@@ -1,0 +1,16 @@
+[package]
+name = "vsa-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vsa-types.workspace = true
+async-trait.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+tokio.workspace = true

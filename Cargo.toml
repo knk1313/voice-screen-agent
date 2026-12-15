@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+vsa-types = { path = "crates/types" }
+vsa-grammar = { path = "crates/grammar" }
+vsa-act = { path = "crates/act" }
+vsa-safety = { path = "crates/safety" }
+vsa-capture = { path = "crates/capture" }
+vsa-models = { path = "crates/models" }
+vsa-voice = { path = "crates/voice" }
+vsa-brain = { path = "crates/brain" }
+vsa-macos = { path = "crates/macos" }
+vsa-macos-ax = { path = "crates/macos-ax" }
+vsa-overlay = { path = "crates/overlay" }
+
+async-trait = "0.1"
+base64 = "0.22"
+bitflags = "2"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-core = "0.3"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "signal", "net"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

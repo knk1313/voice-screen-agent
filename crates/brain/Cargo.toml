@@ -1,0 +1,19 @@
+[package]
+name = "vsa-brain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vsa-types.workspace = true
+vsa-grammar.workspace = true
+async-trait.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+image.workspace = true
