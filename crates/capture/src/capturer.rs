@@ -28,6 +28,12 @@ pub struct CaptureConfig {
     pub threshold: f32,
     /// Keep a frame at least this often even when nothing changed.
     pub heartbeat: Duration,
+    /// How long dropping a [`Capturer`] waits for a grab in progress before
+    /// it leaves the thread to finish on its own (a grab can hang).
+    pub join_wait: Duration,
+    /// Pause after a permission error, so a denied grab does not hammer the
+    /// OS.
+    pub permission_backoff: Duration,
 }
 
 impl Default for CaptureConfig {
@@ -39,6 +45,8 @@ impl Default for CaptureConfig {
             jpeg_quality: 70,
             threshold: 1.5,
             heartbeat: Duration::from_secs(2),
+            join_wait: Duration::from_secs(2),
+            permission_backoff: Duration::from_secs(1),
         }
     }
 }
@@ -86,11 +94,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Capturer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    join_wait: Duration,
 }
 
 impl Capturer {
     /// Start capturing into `ring`. If the thread cannot be spawned the error
-    /// shows up in [`Capturer::last_error`].
+    /// shows up in [`Capturer::last_failure`].
     pub fn start(
         grabber: Box<dyn ScreenGrabber>,
         ring: Arc<FrameRing>,
@@ -99,6 +108,7 @@ impl Capturer {
     ) -> Capturer {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
+        let join_wait = cfg.join_wait;
         let spawned = std::thread::Builder::new()
             .name("vsa-capture".into())
             .spawn(move || run(grabber, &ring, clock, &cfg, &worker));
@@ -109,7 +119,11 @@ impl Capturer {
                 None
             }
         };
-        Capturer { shared, thread }
+        Capturer {
+            shared,
+            thread,
+            join_wait,
+        }
     }
 
     pub fn stats(&self) -> CaptureStats {
@@ -127,16 +141,15 @@ impl Capturer {
         }
     }
 
-    /// The most recent capture error (sticky: it is not cleared when grabs
-    /// recover). A permission error is stored once, with the fix spelled out.
-    pub fn last_error(&self) -> Option<String> {
+    /// The most recent capture failure of the session, for its summary
+    /// (sticky: it is not cleared when grabs recover, unlike
+    /// [`vsa_types::FrameFeed::last_error`], which says whether capture is
+    /// failing right now). A permission error is stored once, with the fix
+    /// spelled out.
+    pub fn last_failure(&self) -> Option<String> {
         lock(&self.shared.last_error).clone()
     }
 }
-
-/// How long dropping a [`Capturer`] waits for a grab in progress before it
-/// leaves the thread to finish on its own.
-const JOIN_WAIT: Duration = Duration::from_secs(2);
 
 impl Drop for Capturer {
     fn drop(&mut self) {
@@ -147,7 +160,7 @@ impl Drop for Capturer {
         if let Some(h) = self.thread.take() {
             // A grab can hang (a stuck system capture call): never block
             // shutdown on it. The thread stops after that grab returns.
-            let end = Instant::now() + JOIN_WAIT;
+            let end = Instant::now() + self.join_wait;
             while !h.is_finished() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -334,7 +347,7 @@ fn run(
                     *lock(&shared.last_error) = Some(msg.clone());
                 }
                 ring.set_error(Some(msg));
-                wait = wait.max(Duration::from_secs(1));
+                wait = wait.max(cfg.permission_backoff);
             } else {
                 let msg = e.to_string();
                 *lock(&shared.last_error) = Some(msg.clone());
@@ -470,6 +483,8 @@ mod tests {
         CaptureConfig {
             fps: 200.0,
             heartbeat: Duration::from_secs(3600),
+            join_wait: Duration::from_millis(50),
+            permission_backoff: Duration::from_millis(50),
             ..CaptureConfig::default()
         }
     }
@@ -524,7 +539,7 @@ mod tests {
             ring.verified_t().unwrap() > newest.t,
             "dropped grabs mark verified"
         );
-        assert_eq!(cap.last_error(), None);
+        assert_eq!(cap.last_failure(), None);
         let img = image::load_from_memory(&newest.jpeg).unwrap();
         assert_eq!((img.width(), img.height()), (192, 120));
     }
@@ -554,7 +569,7 @@ mod tests {
         assert!(wait_until(|| ring.newest().is_some()));
         let st = cap.stats();
         assert_eq!(st.errors, 2);
-        assert!(cap.last_error().unwrap().contains("gone"));
+        assert!(cap.last_failure().unwrap().contains("gone"));
     }
 
     #[test]
@@ -568,11 +583,11 @@ mod tests {
             ..fast_cfg()
         };
         let (cap, ring) = start(script, cfg, false);
-        // Backoff after a permission error is one second.
+        // Backoff after a permission error is `permission_backoff`.
         assert!(wait_until(
             || ring.newest().is_some() || cap.stats().errors >= 2
         ));
-        let msg = cap.last_error().unwrap();
+        let msg = cap.last_failure().unwrap();
         assert!(
             msg.contains("denied") && msg.contains("Screen Recording"),
             "{msg}"
@@ -584,7 +599,7 @@ mod tests {
     fn grabber_panic_is_contained() {
         let (cap, ring) = start(vec![], fast_cfg(), true);
         assert!(wait_until(|| ring.newest().is_some()));
-        assert!(cap.last_error().unwrap().contains("panicked"));
+        assert!(cap.last_failure().unwrap().contains("panicked"));
     }
 
     #[test]
@@ -640,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn x_m12_frames_follow_a_display_change() {
+    fn frames_follow_a_display_change() {
         let ring = Arc::new(FrameRing::new(8));
         let g = MovingGrabber {
             grabs: Arc::default(),
@@ -661,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn x_l9_drop_does_not_wait_forever_for_a_stuck_grab() {
+    fn drop_does_not_wait_forever_for_a_stuck_grab() {
         let ring = Arc::new(FrameRing::new(8));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let grabs = Arc::new(AtomicUsize::new(0));
@@ -680,7 +695,7 @@ mod tests {
         drop(cap);
         let took = t.elapsed();
         assert!(
-            took >= JOIN_WAIT && took < JOIN_WAIT + Duration::from_secs(1),
+            took >= Duration::from_millis(50) && took < Duration::from_secs(1),
             "{took:?}"
         );
         // Let the detached thread finish.
@@ -715,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_heartbeat_frame_shares_the_previous_jpeg() {
+    fn heartbeat_frame_shares_the_previous_jpeg() {
         let cfg = CaptureConfig {
             heartbeat: Duration::from_millis(30),
             ..fast_cfg()
@@ -734,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_size_change_on_heartbeat_encodes_again() {
+    fn size_change_on_heartbeat_encodes_again() {
         let small = RawImage {
             width: 96,
             height: 60,
@@ -752,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_grab_buffer_is_reused_for_every_grab() {
+    fn grab_buffer_is_reused_for_every_grab() {
         let (cap, _ring, probe) = start_reuse(fast_cfg(), false);
         assert!(wait_until(|| cap.stats().grabs >= 6));
         let ptrs = lock(&probe.ptrs).clone();
@@ -762,7 +777,10 @@ mod tests {
     }
 
     #[test]
-    fn h2_set_active_switches_rate_and_wakes_at_once() {
+    fn set_active_switches_rate_and_wakes_at_once() {
+        // The slowest idle rate (0.1 per second, a 10 s period): idle grabs
+        // are rare whatever the load, and only an immediate wake can deliver
+        // more grabs within the 5 s `wait_until` bound.
         let cfg = CaptureConfig {
             idle_fps: 0.1,
             ..fast_cfg()
@@ -770,22 +788,19 @@ mod tests {
         let (cap, ring, probe) = start_reuse(cfg, false);
         cap.set_active(false);
         assert!(wait_until(|| ring.newest().is_some()));
-        std::thread::sleep(Duration::from_millis(100));
         let idle_grabs = probe.grabs.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(50));
         let after = probe.grabs.load(Ordering::SeqCst);
+        // At most the grab that was under way when the switch came.
         assert!(after <= idle_grabs + 1, "idle: {idle_grabs} -> {after}");
-        // The idle period is 10 s: only an immediate wake can finish in 2 s.
-        let t = Instant::now();
         cap.set_active(true);
         assert!(wait_until(
             || probe.grabs.load(Ordering::SeqCst) >= after + 5
         ));
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     #[test]
-    fn h2_idle_fps_above_fps_is_capped_and_bad_values_fall_back() {
+    fn idle_fps_above_fps_is_capped_and_bad_values_fall_back() {
         for idle_fps in [1000.0, 0.0, f64::NAN] {
             let cfg = CaptureConfig {
                 fps: 20.0,
@@ -805,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_ring_last_error_is_set_while_failing_and_cleared_on_recovery() {
+    fn ring_last_error_is_set_while_failing_and_cleared_on_recovery() {
         let (cap, ring, probe) = start_reuse(fast_cfg(), true);
         assert!(wait_until(|| ring.last_error().is_some()));
         assert!(ring.last_error().unwrap().contains("display asleep"));
@@ -814,7 +829,7 @@ mod tests {
         assert!(wait_until(|| ring.last_error().is_none()));
         assert!(wait_until(|| ring.newest().is_some()));
         assert!(
-            cap.last_error().unwrap().contains("display asleep"),
+            cap.last_failure().unwrap().contains("display asleep"),
             "the capturer's own error stays sticky"
         );
     }

@@ -96,7 +96,10 @@ fn words(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Answers every standard question from the text alone. Ignores images.
+/// Answers every standard question from the text alone. Ignores images, so
+/// it reports that it cannot see the screen ([`Decider::sees_screen`]):
+/// the gate asks the user about on-screen commands instead of trusting its
+/// score, and the brain does not trust its `step_done`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalDecider;
 
@@ -110,6 +113,10 @@ impl LocalDecider {
 impl Decider for LocalDecider {
     fn name(&self) -> &str {
         "local"
+    }
+
+    fn sees_screen(&self) -> bool {
+        false
     }
 
     async fn decide(
@@ -163,7 +170,7 @@ impl Decider for LocalDecider {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_l7_every_keyword_pattern_compiles_without_unicode_tables() {
+    fn every_keyword_pattern_compiles_without_unicode_tables() {
         assert!(super::risky().is_some());
         assert!(super::mild().is_some());
         assert!(super::imperative().is_some());
@@ -213,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn s_m6_pressing_the_delete_key_is_not_top_risk_by_keyword() {
+    fn pressing_the_delete_key_is_not_top_risk_by_keyword() {
         for line in [
             "Proposed action: press delete",
             "Proposed action: press forwarddelete",

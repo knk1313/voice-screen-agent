@@ -997,7 +997,7 @@ mod tests {
 
     /// A-M7: the hover pause is in the plan, between move and press.
     #[test]
-    fn a_m7_hover_pause_is_planned_before_mouse_down() {
+    fn hover_pause_is_planned_before_mouse_down() {
         for cmd in [
             Command::Click {
                 at: Point::new(1, 1),
@@ -1031,7 +1031,7 @@ mod tests {
     /// S-M12: a click, double, drag or second hold while a button is held
     /// would press and release it behind the agent's back: refused.
     #[test]
-    fn s_m12_pointer_commands_are_refused_while_a_button_is_held() {
+    fn pointer_commands_are_refused_while_a_button_is_held() {
         let at = Point::new(1, 1);
         for cmd in [
             Command::Click {
@@ -1061,7 +1061,7 @@ mod tests {
     /// S-M12 (found while reasoning through pairs): scroll moves the pointer
     /// first, and with a button held that move is a drag.
     #[test]
-    fn s_m12_scroll_while_a_button_is_held_drags_to_the_spot() {
+    fn scroll_while_a_button_is_held_drags_to_the_spot() {
         let mut held = HeldState {
             button: Some(MouseButton::Left),
             ..HeldState::default()
@@ -1086,7 +1086,7 @@ mod tests {
     /// S-C2 (executor part): held command, control and option never become
     /// flags of typed text; shift still does.
     #[test]
-    fn s_c2_typed_text_never_carries_shortcut_modifiers() {
+    fn typed_text_never_carries_shortcut_modifiers() {
         let mut held = HeldState {
             keys: vec![k("cmd"), k("control"), k("option"), k("shift")],
             button: None,
@@ -1103,7 +1103,7 @@ mod tests {
 
     /// X-M11: long text is paced, with no pause after the last chunk.
     #[test]
-    fn x_m11_text_chunks_are_paced() {
+    fn text_chunks_are_paced() {
         let ev = plan(&Command::Type {
             text: "a".repeat(45),
         });
@@ -1120,7 +1120,7 @@ mod tests {
     /// A repeated modifier in one press is pressed and lifted once, so the
     /// events agree with the held-state tracking.
     #[test]
-    fn s_m12_repeated_modifier_in_a_press_is_pressed_once() {
+    fn repeated_modifier_in_a_press_is_pressed_once() {
         let ev = plan(&Command::Press {
             keys: vec![k("cmd"), k("cmd"), k("x")],
         });

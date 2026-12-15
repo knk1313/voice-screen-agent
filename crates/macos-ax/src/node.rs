@@ -13,6 +13,7 @@ pub(crate) mod attr {
     pub const PLACEHOLDER: &str = "AXPlaceholderValue";
     pub const IDENTIFIER: &str = "AXIdentifier";
     pub const VALUE: &str = "AXValue";
+    pub const NUMBER_OF_CHARACTERS: &str = "AXNumberOfCharacters";
     pub const ENABLED: &str = "AXEnabled";
     pub const FOCUSED: &str = "AXFocused";
     pub const CHILDREN: &str = "AXChildren";

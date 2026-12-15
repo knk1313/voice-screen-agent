@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use vsa_types::exec::AppOpener;
 
-use crate::untrusted::is_hidden_or_control;
+use vsa_types::text::is_hidden_or_control;
 
 /// What a name resolved to.
 #[derive(Clone, Debug, PartialEq, Eq)]

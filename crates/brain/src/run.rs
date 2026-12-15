@@ -26,6 +26,14 @@ pub(crate) struct View {
 
 const VIEW_RECENT: usize = 6;
 
+/// An approval the user gave for `line` that could not be used at once;
+/// valid for that line in turn `turn` only.
+#[derive(Clone, Debug)]
+pub(crate) struct Approval {
+    pub line: String,
+    pub turn: u32,
+}
+
 pub(crate) struct Run {
     pub task: String,
     /// The task came from a partial transcript: the first final one that
@@ -47,6 +55,8 @@ pub(crate) struct Run {
     pub last_dispatch_t: Option<f64>,
     /// The previous turn changed something (an early `step_done` is worth it).
     pub turn_mutated: bool,
+    /// See [`Approval`].
+    pub approved: Option<Approval>,
     pub view: watch::Sender<View>,
 }
 
@@ -64,6 +74,7 @@ impl Run {
             scrolled: None,
             last_dispatch_t: None,
             turn_mutated: false,
+            approved: None,
             view: watch::Sender::new(View::default()),
         }
     }

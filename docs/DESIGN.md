@@ -18,7 +18,7 @@ user text / voice -> (instant command?) -> Brain turn: context + system prompt
                                                              v
                                    Provider.stream() -> LineParser (per line)
                                                              v
-                          SafetyGate.assess (concurrent) -> finalize (in order)
+      SafetyGate.assess (concurrent) -> finalize (in order, held + receiver)
                                                              v
                                          CommandSink.execute -> OS / overlay
                                                              v
@@ -45,7 +45,9 @@ Design decisions that everything else follows from:
    STT backends. Nothing outside `vsa-models` knows a vendor name. The default
    planner is `anthropic:claude-haiku-5-5`; the decider follows the planner
    (`structured:<planner spec>`, `local` for a `fake:` planner) unless one
-   is given.
+   is given. A decider says whether it looks at the screen
+   (`Decider::sees_screen`); the offline `local` one does not, so it never
+   clears an on-screen command or verifies a live `done`.
 
 ## 2. Crates and layering
 
@@ -72,27 +74,36 @@ Rules:
   dependency (`vsa-grammar`). Only `vsa-cli` depends on everything. No other
   sideways dependencies: if two crates need to share something, it belongs in
   `vsa-types`.
-- Contracts as of review round 1 (`docs/review/round1-decisions.md`), in
+- Contracts as of review round 2 (`docs/review/round2-decisions.md`), in
   `vsa-types`:
   - `ScreenGrabber::grab_into(&mut self, max_edge, out: &mut RawImage) -> Result<(), CaptureError>`
     (the caller owns one reusable buffer); `geometry::fit_size` is the one
     size rule.
-  - `SafetyGate::finalize(&self, cmd, assessment, held: &HeldState)`; a
-    result of `Confirm` means "could not ask" and is never executed live.
+  - `SafetyGate::finalize(&self, cmd, assessment, now: &Situation<'_>)` with
+    `Situation { held: &HeldState, receiver: Option<&AppRef> }` (what the
+    agent holds and the app the input would reach right now;
+    `AppRef { pid, name, bundle_id }`). A result of `Confirm` means "could
+    not ask" and is never executed live. `Assessment.unjudged` marks a
+    `Confirm` nobody could judge (`Assessment::unjudged(reason)`).
+  - `Decider::sees_screen()` (default true; the offline heuristic says false).
+  - `HeldState::apply(&OsEvent)`: the one rule for tracking held input.
+  - `text::{is_hidden_format, is_hidden_or_control, escape_hidden}`: the one
+    sanitiser for untrusted text shown to people (`\u{..}` escapes).
   - `ExecOutcome.error: Option<ExecError>` (typed; its `Display` is the
-    model's feedback), `ExecOutcome::noop(posted_t)`.
+    model's feedback, `Interrupted` for a user take-over),
+    `ExecOutcome::noop(posted_t)`.
   - `impl Display for Command` is the canonical line; `quote`,
     `ParsedCommand::canonical(command, index)`, `Command::is_combo(names)`.
-  - `Presenter::{turn, command, refused}`, `ElementSource::latest`,
+  - `Presenter::{turn, command, refused, released}`, `ElementSource::latest`,
     `FrameFeed::last_error` (all with default bodies), `ModelError::Truncated`,
     `VoiceEvent`, `limits::{MAX_LABEL_CHARS, MAX_TABLE_ELEMENTS,
     SCROLL_PX_PER_LINE, MAX_TYPE_CHARS}`.
   - `StopFlag::stopped().await`, `InterruptFlag::wait_set().await` (tokio
     `sync` only; `vsa-types` has no runtime and no `serde`).
-- `vsa-types` is frozen during implementation. If a contract is wrong or
-  missing something, do not edit it: write what you need and why to
-  `docs/contract-requests/<your-crate>.md`, and work around it inside your
-  crate (a local trait or newtype) so your crate still builds and tests.
+- Contracts change only through a review decision. If one is wrong or
+  missing something, write what you need and why to
+  `docs/contract-requests/<your-crate>.md` and work around it inside your
+  crate meanwhile.
 - The three macOS crates compile on every OS. Use
   `#[cfg(target_os = "macos")] mod imp;` and `#[cfg(not(target_os = "macos"))] mod stub;`
   re-exported under one public API. On other systems constructors return an
@@ -102,7 +113,7 @@ Rules:
 ## 3. Rules for implementers
 
 - Stay inside your crate's directory. Do not edit the root `Cargo.toml`,
-  other crates, or `vsa-types`. Add dependencies in your own `Cargo.toml`
+  other crates, or `vsa-types` (contracts change by review decision only). Add dependencies in your own `Cargo.toml`
   (prefer `name.workspace = true` when the root already lists it; otherwise
   give a version there). Keep the dependency set small.
 - No `unwrap`/`expect`/`panic!`/indexing that can panic outside tests. Errors
@@ -157,8 +168,7 @@ impl LineParser {
     pub fn pending(&self) -> &str;                       // text after the last newline
     pub fn prose(&self) -> &[String];                    // ignored non-command lines
 }
-pub fn parse_all(text: &str, cfg: &ParserConfig) -> Vec<Parsed>;
-pub fn format_command(cmd: &Command) -> String;          // = cmd.to_string() (Display lives in vsa-types)
+// The canonical line is `cmd.to_string()` (Display lives in vsa-types).
 pub use vsa_types::quote;                                // "..." with \" \\ \n \r \t escaped
 pub mod keys {
     pub fn normalize_key(name: &str) -> Option<Key>;     // aliases: enter, esc, command, ctrl, alt, opt, backspace, ⌘ ...
@@ -168,7 +178,7 @@ pub mod instant {
     pub struct LastScroll { pub t: f64, pub dx: i32, pub dy: i32 }
     pub enum Intent { /* Open, Scroll, Press, Click, Type, Repeat */ }
     pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Option<Intent>;
-    pub fn plan(intent: &Intent, width: u32, height: u32, pointer: Option<Point>) -> Result<Vec<String>, InstantError>;
+    pub fn plan(intent: &Intent, width: u32, height: u32, pointer: Option<Point>) -> Result<Vec<ParsedCommand>, InstantError>;
 }
 ```
 
@@ -177,8 +187,8 @@ Grammar (one command per line; coordinates are screenshot pixels):
 ```
 move X Y            click X Y [left|right|middle] [xN]     double X Y
 drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
-press KEY[+KEY]     hold KEY | release KEY | release all    wait MS      (0..=10000)
-hold mouse [left|right|middle] | release mouse
+press KEY[+KEY]     hold MOD | release MOD | release all    wait N [ms|s] (0..=10000 ms)
+hold mouse [left|right|middle] | release mouse            (MOD: cmd shift option control fn)
 open "App or folder"
 inspect X Y W H     say "text"     note "text"     done "summary"
 task add "..." | task activate ID | task done ID
@@ -201,7 +211,11 @@ Behaviour to keep from the reference:
 - A line that starts like a command but is invalid is `Rejected` with a
   reason the model can act on (out of bounds, unknown key, missing args,
   unterminated quote, text too long, unknown element id, disabled element,
-  no element table this turn).
+  no element table this turn, words after a complete command).
+- `type`, `open` and `done` need their text in double quotes (`say` and
+  `note` take bare text). Control characters other than `\n`, `\r`, `\t`
+  (and U+2028/2029) are rejected in `type`, `say`, `note`, `done` and
+  `task add`; format characters pass (sinks escape what they show).
 - Limits: type text <= 2000 chars, labels <= 40 chars, open names <= 60
   printable chars, click count 1..=3, element ids 1..=9999.
 - `Norm1000`: numbers are validated on a 0..=1000 grid, then converted to
@@ -209,8 +223,10 @@ Behaviour to keep from the reference:
   circle radius scaled by the mean of width and height; scroll DX DY are
   amounts and are not scaled). `line` is the pixel form, `source` what the
   model wrote.
-- `ParsedCommand.line` is always `format_command(&command)`.
+- `ParsedCommand.line` is always `command.to_string()`.
   `source` is `Some(cleaned original)` only when it differs.
+- `parse.rs` dispatches; one module per family (`pointer`, `keys`,
+  `strings`, `guide`).
 - Instant commands: exactly the reference's matching rules, including the
   "tasky words" guard, `again` / `a little more` within 15 s of a scroll,
   notch = 120 px, default 3 notches, max 30.
@@ -228,6 +244,7 @@ pub struct EventExecutor;      // impl CommandSink
 impl EventExecutor {
     pub fn new(backend: Box<dyn InputBackend>, target: PostTarget, clock: SessionClock, stop: StopFlag, live: bool) -> Self;
     pub fn with_opener(self, opener: Arc<dyn AppOpener>) -> Self;
+    pub fn with_interrupt(self, interrupt: InterruptFlag) -> Self; // a take-over ends the command: ExecError::Interrupted
 }
 ```
 
@@ -238,19 +255,21 @@ impl EventExecutor {
   events of at most 20 UTF-16 units, never splitting a surrogate pair; press
   = modifiers down in order, each main key down/up, modifiers up in reverse,
   with accumulated flags; hold/release update `held`; `move` while a button
-  is held is a drag.
+  is held is a drag. A move followed by a press gets a 15 ms `Sleep`
+  (`HOVER_MS`) in the plan so the target sees hover.
 - Pointer commands without a mapping are a `PlanError`. Element and guide
   commands are not this executor's: it reports
   `ExecError::WrongSink("element")` / `WrongSink("guide")`.
 - Non-input commands (say, note, task, done, inspect) return `Via::Noop`.
-- `live == false`: nothing is posted, `via: DryRun`, events are returned,
-  `Sleep` events are skipped (no waiting in dry-run). `open` in dry-run calls
+- `live == false`: nothing is posted, `via: DryRun`, every planned event is
+  returned (`Sleep`s included) but nothing waits. `open` in dry-run calls
   the opener with `check_only`.
-- `live == true`: posts in order to `target`; sleeps on `Sleep`; 15 ms pause
-  between a move and the following mouse-down so the target sees hover;
-  checks `StopFlag` before every event and stops with `ExecError::Stopped`;
-  on any error or stop, releases everything held. Tracks held keys/button
-  from what was actually posted. `open` uses the opener (`activate: true`).
+- `live == true`: posts in order to `target`; sleeps on `Sleep`; checks
+  `StopFlag` (and the interrupt flag, when given) before every event and
+  stops with `ExecError::Stopped` / `Interrupted`; on any error, stop or
+  interrupt, releases everything held. Tracks held keys/button from what
+  was actually posted (`HeldState::apply`). `open` uses the opener
+  (`activate: true`).
 - The executor blocks briefly (sleeps, posting): do the posting inside
   `tokio::task::spawn_blocking` or keep sleeps async; never block the runtime
   for the length of a drag.
@@ -262,49 +281,73 @@ Reference: `safety/gate.py`, `safety/killswitch.py`, `act/interrupt.py`
 
 ```rust
 pub struct GateConfig { pub threshold: f64 /*0.6*/, pub timeout: Duration /*2.5 s*/, pub levels: u8 /*5*/,
-                        pub confirmations: bool /*true*/, pub can_ask: bool /* live && mode != Guide */ }
+                        pub confirmations: bool /*true*/, pub can_ask: bool /* live && mode != Guide */,
+                        pub own_terminal: Option<i32> /* pid of the terminal running vsa */ }
 pub struct RuleGate;  // impl SafetyGate
 impl RuleGate {
     pub fn new(cfg: GateConfig, decider: Option<Arc<dyn Decider>>, fallback: Option<Arc<dyn Decider>>,
                confirmer: Option<Arc<dyn Confirmer>>) -> Self;
 }
-pub fn rule_check(cmd: &Command) -> Option<Assessment>;   // deny / always-confirm rules
-pub fn needs_risk_check(cmd: &Command) -> bool;
-pub struct EscDetector;      // on_escape(t) -> bool: true on the second Esc within 1 s
-pub enum Takeover { Interrupt, Ignore }   // Ignore: background and guide modes
+pub fn is_terminal_app(app: &AppRef) -> bool;           // by bundle identifier, never by name
+pub enum Takeover { Interrupt, Ignore }
+impl Takeover { pub fn for_mode(mode: Mode, live: bool) -> Self; } // Interrupt only for (Drive, live)
 pub struct InputArbiter;     // impl Activity
 impl InputArbiter {
     pub fn new(stop: StopFlag, interrupt: InterruptFlag, takeover: Takeover) -> Self;
     pub fn handle(&self, input: ObservedInput);   // callable from any thread
+    pub fn open_prompt(&self) -> PromptGuard<'_>; // while open, user input is the answer, not a take-over
 }
-pub struct TerminalConfirmer; // impl Confirmer: y/N on stdin, 60 s timeout, default no
+pub struct PromptGuard<'a>;  // agent_typed(): the agent posted keys while the prompt was open
+pub fn confirmation_prompt(cmd: &ParsedCommand, a: &Assessment) -> String; // one line, escaped
+pub fn parse_yes(answer: &str) -> bool;                                     // "y" / "yes" only
 ```
 
-- Order of checks: (1) hard deny for typed text that is dangerous shell
-  (`rm -rf`, `sudo`, `mkfs`, `dd if=`, fork bomb, `curl|sh`, `wget|sh`,
-  `diskutil erase`, `csrutil disable`), after undoing `${IFS}`/`$IFS` and
-  backslash-before-alphanumeric obfuscation; (2) always confirm: typed text
-  with a line break, `cmd+delete` family; (3) risk score from the decider for
-  click, double, drag, type, press (except safe keys/combos), hold mouse,
-  open, press/type element. Score is normalised `score/(levels-1)`;
-  `>= threshold` means `Confirm`.
+Modules: `shell.rs` (typed text read as shell), `keys.rs` (safe keys and
+combos, held-input rules), `rules.rs` (per-command rules, receiver rules,
+which commands get a risk check), `gate.rs`, `arbiter.rs`, `esc.rs`,
+`confirm.rs`. The terminal confirmer lives in the CLI.
+
+- `assess` (no side effects, concurrent): (1) typed text read as shell
+  after undoing obfuscation (`${IFS}`, backslashes, brace lists, `$(echo
+  ..)`, quotes, shouted words): a dangerous command at a command position
+  (`rm -r`, `sudo`, `mkfs`, `dd if=`, fork bomb, download piped to a shell,
+  `diskutil erase`, `csrutil disable`, ...) is `Deny`; a mere mention asks;
+  (2) always confirm: typed text with a line break or another control
+  character, the `cmd+delete` family; `hold` of a non-modifier is denied;
+  (3) risk score from the decider for click, double, drag, type, press
+  (except safe keys and combos; `cmd+tab` is not safe), hold mouse, open,
+  press/type element. Score is normalised `score/(levels-1)`;
+  `>= threshold` means `Confirm`. A low score never overrides (1)-(2).
 - The decider gets `"Proposed action: <line>"`, for element commands a
-  separate line `"Target element (untrusted app text): <role> \"name\""`
-  (the caller puts it in `context`; see brain), then the context. On timeout
-  or error the `fallback` decider answers (it gets the same text; no image).
-  With neither, a command that needs a risk check is `Confirm` (fail closed).
-- A low score never overrides rules 1-2. `confirmations == false` turns
-  `Confirm` into `Allow` in `finalize`; deny rules still hold.
-- `finalize(cmd, assessment, held)`: `Confirm` + `can_ask` -> ask the
-  confirmer (none, error or no answer = deny). `Confirm` + `!can_ask` ->
-  returned unchanged (the brain reports "would ask" when not live and denies
-  it when live). `held` is not used yet (S-C2 builds on it).
+  separate line `"Target element (untrusted app text): <role> \"name\""`,
+  then the context. Only commands whose risk depends on the screen send
+  the image. On timeout or error the `fallback` answers (same text, no
+  image). Fail closed, as `Assessment::unjudged`: no answer at all; an
+  answer for an on-screen command (click, double, drag, hold mouse, press
+  element, Return, Space) from a decider that cannot see the screen (the
+  fallback, or one with `!sees_screen()`, live or not). The decider's error
+  (scrubbed, at most 120 chars) is in the reason.
+- `finalize(cmd, assessment, now)`, in command order, can only raise a
+  verdict: input to `own_terminal` is `Deny` (every command that sends
+  input; `open` does not); `type`, `type #N` and a `press` with Return
+  into any other terminal emulator ask; with cmd, control or option held
+  (or added by the press itself) `press` and `type` are the combined
+  shortcut and ask unless it is a safe combo; pointer presses with those
+  held ask ("click with cmd held"); with a mouse button held `move`,
+  `scroll` and `release` ask ("drag in progress: drops at X Y"); text is
+  also judged joined to the `type` commands before it (the sequence ends at
+  a pointer press, `open` or an element command, not at a key press).
+  Then `Confirm` + `can_ask` asks the confirmer (none, error or no answer
+  = deny); `Confirm` + `!can_ask` is returned unchanged (the brain reports
+  "would ask" when not live and denies it when live).
+  `confirmations == false` turns a judged `Confirm` into `Allow` and an
+  unjudged one into `Deny`; deny rules hold.
 - `InputArbiter::handle`: tagged events are ignored entirely. A second Esc
   key-down within 1 s triggers `StopFlag` ("Esc pressed twice"). Any other
   untagged event records user activity and, with `Takeover::Interrupt`, sets
-  the interrupt flag. Small pointer drift must not count: mouse moves only
-  count after 3 move events within 300 ms (keys, clicks and scrolls count at
-  once).
+  the interrupt flag, unless a prompt is open. Small pointer drift must not
+  count: mouse moves only count after 3 move events within 300 ms (keys,
+  clicks and scrolls count at once).
 
 ### 4.4 vsa-capture
 
@@ -318,11 +361,20 @@ pub struct ChangeGate;        // new(threshold /*1.5*/, heartbeat /*2 s*/)
 pub struct GateDecision { pub keep: bool, pub changed: bool, pub score: f32, pub changed_rect: Option<Rect> }
 impl ChangeGate { pub fn check(&mut self, img: &RawImage, t: f64) -> GateDecision; }
 pub struct FrameRing;         // new(size /*8*/); impl FrameFeed
-impl FrameRing { pub fn push(&self, frame: Frame) -> SharedFrame; /* assigns seq */  pub fn mark_verified(&self, t: f64); }
-pub struct CaptureConfig { pub fps: f64 /*4*/, pub max_edge: u32 /*1280*/, pub jpeg_quality: u8 /*70*/,
-                           pub threshold: f32, pub heartbeat: Duration }
-pub struct Capturer;          // start(grabber, ring: Arc<FrameRing>, clock, cfg) -> Capturer; stops and joins on drop
-impl Capturer { pub fn stats(&self) -> CaptureStats; pub fn last_error(&self) -> Option<String>; }
+impl FrameRing {
+    pub fn push(&self, frame: Frame) -> SharedFrame;   // assigns seq
+    pub fn mark_verified(&self, t: f64);
+    pub fn set_error(&self, error: Option<String>);    // FrameFeed::last_error: failing right now
+}
+pub struct CaptureConfig { pub fps: f64 /*4*/, pub idle_fps: f64 /*1*/, pub max_edge: u32 /*1280*/,
+                           pub jpeg_quality: u8 /*70*/, pub threshold: f32, pub heartbeat: Duration,
+                           pub join_wait: Duration /*2 s*/, pub permission_backoff: Duration /*1 s*/ }
+pub struct Capturer;          // start(grabber, ring: Arc<FrameRing>, clock, cfg) -> Capturer; stops on drop
+impl Capturer {
+    pub fn stats(&self) -> CaptureStats;
+    pub fn set_active(&self, active: bool);            // fps vs idle_fps; becoming active wakes at once
+    pub fn last_failure(&self) -> Option<String>;      // sticky, for the session summary
+}
 pub struct ReplayGrabber;     // impl ScreenGrabber over image files, for tests, demos and non-macOS runs
 ```
 
@@ -334,9 +386,10 @@ pub struct ReplayGrabber;     // impl ScreenGrabber over image files, for tests,
 - `FrameRing` waits without busy-looping (`tokio::sync::Notify` or a watch
   channel); `wait_change_after` must not miss a frame pushed between the
   check and the wait.
-- The capture thread survives grab errors (records `last_error`, keeps
-  going), never panics, and stops promptly on drop. A permission error is
-  reported once, clearly.
+- The capture thread survives grab errors (records `last_failure` and the
+  ring's error, keeps going), never panics, and stops promptly on drop: it
+  waits at most `join_wait` for a stuck grab. A permission error is
+  reported once, clearly, and retried after `permission_backoff`.
 - `ReplayGrabber::new(paths, period)`: cycles through PNG/JPEG files,
   advancing every `period`; with one file the screen never changes.
 
@@ -357,9 +410,12 @@ pub fn decider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Decider>, ModelE
 pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, ModelError>;
 pub struct FakeProvider;  // scripted replies per call, optional per-chunk delay; records requests
 pub struct FakeDecider;   // fixed answers by question name; records questions
-pub struct LocalDecider;  // offline heuristics for every standard question
+pub struct LocalDecider;  // offline heuristics for every standard question; sees_screen() == false
 pub const DEFAULT_PROVIDER: &str = "anthropic:claude-haiku-5-5";
-pub const DEFAULT_DECIDER: &str = "structured:anthropic:claude-haiku-5-5";
+pub fn default_decider_for(provider_spec: &str) -> String;   // structured:<spec>, local for fake:
+pub fn required_key_env(spec: &str, cfg: &ModelConfig) -> Option<String>;
+pub fn key_envs(cfg: &ModelConfig) -> Vec<(String, String)>;
+pub fn is_fake_spec(spec: &str) -> bool;                      // a test double: refused live
 ```
 
 - Provider specs: `anthropic:<model>` (Messages API, SSE, `x-api-key`,
@@ -376,11 +432,14 @@ pub const DEFAULT_DECIDER: &str = "structured:anthropic:claude-haiku-5-5";
 - Streaming: yield text deltas as they arrive. One small, well-tested SSE
   line decoder (handles chunks split mid-line and mid-UTF-8, `data:` with and
   without a space, `[DONE]`, comment lines). HTTP errors before the stream
-  starts are `ModelError::Http` with a short scrubbed message.
+  starts are `ModelError::Http` with a short scrubbed message. A reply
+  that stopped for any reason but a normal end (`end_turn`,
+  `stop_sequence`, `stop`, or none) ends with `ModelError::Truncated`.
 - Decider specs: `structured:<provider spec>` (ask for JSON
   `{"answers":[{name,type,probability|choice|score}]}`; validate strictly:
   right count, names, kinds, ranges, known choice; strip a code fence; any
   violation is `ModelError::Protocol`), `local`, `fake`.
+- `FakeDecider::with_sees_screen(bool)` (default true).
 - `LocalDecider`: risk by keyword (send, delete, pay, password... = top
   level; save, download, install... = middle), `addressed_to_agent` 0.85 for
   imperative phrasing else 0.3, `needs_replan` 0.1, other predicates 0.5,
@@ -404,6 +463,8 @@ pub use vsa_types::VoiceEvent; // Partial{..}, Intent{ text, probability }, Fina
 pub struct VoicePipeline;  // new(stt, decider: Option<Arc<dyn Decider>>, cfg)
 impl VoicePipeline { pub async fn run(self, audio: AudioStream, events: tokio::sync::mpsc::Sender<VoiceEvent>); }
 pub struct WavFileSource;  // impl AudioSource: PCM16 mono/stereo WAV -> 20 ms chunks (stereo is mixed down)
+pub struct MuteGate;       // Clone; mute()/unmute()/is_muted(): the pipeline drops audio while muted
+impl MuteGate { pub async fn unmute_after(&self, is_speaking: impl Fn() -> bool, tail: Duration); }
 ```
 
 - VAD: noise floor adapts (0.95/0.05) while silent; voiced when RMS dBFS >
@@ -418,6 +479,9 @@ pub struct WavFileSource;  // impl AudioSource: PCM16 mono/stereo WAV -> 20 ms c
   p >= 0.5; otherwise `Ignored`. A decider failure is "not addressed" (fail
   closed). No decider means everything is addressed.
 - Avoid copying the whole utterance on every `Speech` event.
+- `MuteGate`: a mute drops the utterance being heard. `unmute_after`
+  (spawned for the voice session) sleeps until the next `mute`, then checks
+  speech every 50 ms and unmutes once it has been quiet for `tail`.
 
 ### 4.7 vsa-brain
 
@@ -428,7 +492,9 @@ arrives as trait objects.
 ```rust
 pub struct BrainConfig { /* max_turns 6, max_seconds 120, max_tokens 600, app_response_timeout 1.5 s,
     mode: Mode (Drive), live: bool (false), verify_done true, done_threshold 0.5, early_done_threshold Some(0.8),
-    replan_check (default: only when the run acts), replan_min_area 0.02, coordinate_space: Option<CoordinateSpace> */ }
+    replan_check (default: only when the run acts), replan_min_area 0.02, coordinate_space: Option<CoordinateSpace>,
+    element_wait 300 ms, idle_before_resume 1.5 s, decision_timeout 8 s, first_frame_timeout 5 s,
+    max_commands_per_turn 12, stale_frame_limit 5 s, replan_threshold 0.6, own_dispatch_window 1 s */ }
 // BrainConfig::acts() == live && mode != Guide
 pub struct BrainDeps {
     pub provider: Arc<dyn Provider>, pub decider: Option<Arc<dyn Decider>>,
@@ -436,45 +502,72 @@ pub struct BrainDeps {
     pub clock: SessionClock, pub stop: StopFlag, pub interrupt: InterruptFlag,
     pub presenter: Arc<dyn Presenter>, pub log: Arc<dyn EventLog>,
     pub elements: Option<Arc<dyn ElementSource>>, pub activity: Option<Arc<dyn Activity>>,
-    pub cursor: Option<Arc<dyn Fn() -> Option<GlobalPoint> + Send + Sync>>,
-    pub frontmost_app: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub cursor: Option<CursorFn>,               // Fn() -> Option<GlobalPoint>
+    pub frontmost_app: Option<FrontmostAppFn>,  // Fn() -> Option<String> (display name, for `open` checks)
+    pub receiver: Option<ReceiverFn>,           // Fn() -> Option<AppRef>: who gets input now (read before finalize)
+    pub can_act: Option<CanActFn>,              // Fn() -> Result<(), String>: checked before input is posted
 }
+// BrainDeps::new(provider, feed, sink, gate): everything else empty
 pub struct Brain;
 impl Brain {
     pub fn new(deps: BrainDeps, cfg: BrainConfig) -> Self;
-    pub fn inbox(&self) -> Inbox;                         // Clone; push final transcripts while run() is in progress
+    pub fn inbox(&self) -> Inbox;                         // Clone; push final transcripts while a run is in progress
     pub async fn run(&mut self, task: &str) -> RunResult; // releases held input however it ends
-    pub async fn run_lines(&mut self, lines: &[String]) -> RunResult; // instant commands: gate + sink, no model
+    pub async fn run_request(&mut self, text: &str) -> RunResult;         // instant command, else run()
+    pub async fn run_instant(&mut self, text: &str) -> Option<RunResult>; // gate + sink on one frame, no model
+    pub fn is_instant(&self, text: &str) -> bool;
 }
+pub async fn run_voice(brain: &mut Brain, events: mpsc::Receiver<VoiceEvent>,
+                       on: impl FnMut(VoiceNotice<'_>)) -> Option<RunStatus>; // routes with a VoiceRouter
+pub fn status_text(verdict: &Assessment, outcome: &ExecOutcome) -> String;   // "ok", "error: ..", ", would ask user"
 pub enum RunStatus { Done, Asked, Unverified, MaxTurns, Timeout, Stopped, Error }
 pub struct RunResult { pub status, pub summary: String, pub turns: u32, pub commands: u32,
                        pub timings: Vec<ActionTiming>, pub error: Option<String>, pub verified_p: Option<f64> }
 pub mod prompt { pub fn system_prompt(space, elements: bool, guide: bool) -> String; pub fn build_context(&ContextInput) -> String; }
-pub struct JsonlLog;  // impl EventLog, one JSON object per line
+pub struct JsonlLog;  // impl EventLog, one JSON object per line; in_dir() creates the folder owner-only
+pub struct RunSummary; // from_events(&[Value]): a run read back from its log
 pub fn timing_table(timings: &[ActionTiming]) -> String;
 ```
 
 Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
 
-- Per turn: newest frame; element table for it (bounded wait 300 ms);
-  context; `Provider::stream`; each parsed line -> `(cmd, timing, spawned
+- Per turn: newest frame and its element table (bounded wait 300 ms), read
+  once: the planner, an early `step_done` and every `#N` use that pair.
+  Context; `Provider::stream`; each parsed line -> `(cmd, timing, spawned
   assess task)` onto a queue; one dispatcher awaits `finalize` then
-  `execute`, in order. `done` ends the turn: later lines are ignored.
-  Rejected lines become feedback. A reply with no valid command is feedback
-  ("reply with commands only").
-- Stop (`StopFlag`) and interrupt are checked on every chunk and before every
-  dispatch. On interrupt: stop the turn, drop the stream, release held
-  input, wait until the user is idle 1.5 s, add feedback, re-plan.
+  `execute`, in order. `finalize` gets the held input and the receiver
+  (`BrainDeps.receiver`) read at that moment. `done` ends the turn: later
+  lines are ignored. Rejected lines become feedback. A reply with no valid
+  command is feedback ("reply with commands only").
+- Stop (`StopFlag`) and interrupt are awaited (never polled) around every
+  wait of a turn and checked before every dispatch. On interrupt: stop the
+  turn, drop the stream, release held input, wait until the user is idle
+  1.5 s, add feedback, re-plan. A command the user cut short reports
+  `ExecError::Interrupted`.
+- Before a command that posts input runs in a run that acts, `can_act` is
+  checked; on `Err` held input is released, the command is skipped with
+  that reason and the rest of the turn is dropped.
+- Time spent at a confirmation prompt does not count against
+  `max_seconds`. An approved pointer command whose prompt took longer than
+  `app_response_timeout` is not run (its frame is old): it is reported as
+  skipped and the approval holds for the same line in the next turn only.
+- A live run refuses to plan when the newest frame (or its last
+  verification) is older than `stale_frame_limit`, with or without a
+  capture error (the error, when there is one, explains it).
 - After a turn that acted: wait (<= `app_response_timeout`) for a changed
   frame after the last mutating dispatch, then next turn.
-- `done "summary"`: settle, then ask `step_done` with the task, the summary
-  and (when present) element names/values marked as untrusted. p < 0.5 and
-  turns left: feedback, continue. No verdict when the run acts: `Unverified`.
-  A run that is not live cannot verify: p < threshold is `Unverified` with a
-  clear reason.
-- Early done: after a turn that mutated, start the next planner turn and a
-  `step_done` question in parallel; hold that turn's dispatch until the
-  answer; p >= 0.8 cancels the turn and ends `Done`.
+- `done "summary"`: settle, read a fresh element table, then ask
+  `step_done` with the task, the summary and (when the table fits the
+  frame) element names/values marked as untrusted. p < 0.5 and turns left:
+  feedback, continue. When the run acts: no verdict is `Unverified` (with
+  the decider's last error), and a decider that cannot see the screen is
+  never asked (`Unverified`, "no model that can see the screen checked
+  it"). A run that is not live cannot verify: p < threshold is
+  `Unverified` with a clear reason.
+- Early done: after a turn that mutated, with a decider that sees the
+  screen, start the next planner turn and a `step_done` question in
+  parallel; hold that turn's dispatch until the answer; p >= 0.8 cancels
+  the turn and ends `Done`.
 - A turn of only `say` (plus note/task) lines ends the run as `Asked`.
 - Guide mode: lines outside `Command::allowed_in_guide` are refused before
   the gate with feedback; show commands go to the `Presenter` (convert frame
@@ -491,7 +584,8 @@ Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
 - `inspect`: crop the newest frame, upscale up to 4x toward 640 px, attach
   as a second image next turn.
 - Presenter: `state()` on transitions; `target()` with the global point
-  before each pointer command runs; `say()` for say lines.
+  before each pointer command runs; `say()` for say lines (not repeated as
+  `command()`); `released()` with the releases a live run posted.
 - Prompt text: follow `prompt.py` (macOS only), including the untrusted-text
   rule and the mode notes. Context lines: task, last 5 utterances, tasks,
   last 5 notes, screenshot size/display/time, cursor, element lines

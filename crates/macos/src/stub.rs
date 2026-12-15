@@ -26,8 +26,20 @@ pub fn frontmost_app() -> Option<AppInfo> {
     None
 }
 
+pub fn frontmost_app_excluding(_skip_pids: &[i32]) -> Option<AppInfo> {
+    None
+}
+
 pub fn find_app(_name_or_bundle: &str) -> Option<AppInfo> {
     None
+}
+
+pub fn host_terminal() -> Option<AppInfo> {
+    None
+}
+
+pub fn activate_app(_pid: i32) -> bool {
+    false
 }
 
 pub fn running_app_bundle(_name_or_bundle: &str) -> Option<PathBuf> {
@@ -117,6 +129,8 @@ impl CgEventBackend {
     pub fn new() -> Result<Self, InputError> {
         Err(InputError::Failed(UNSUPPORTED.to_owned()))
     }
+
+    pub fn settle(&mut self) {}
 }
 
 impl InputBackend for CgEventBackend {
@@ -203,6 +217,10 @@ mod tests {
         assert!(crate::display_under_cursor().is_none());
         assert!(crate::frontmost_app().is_none());
         assert!(crate::find_app("Safari").is_none());
+        assert!(crate::host_terminal().is_none());
+        assert!(crate::frontmost_app_excluding(&[1]).is_none());
+        assert!(crate::default_target_app().is_none());
+        assert!(!crate::activate_app(1));
         assert_eq!(crate::permissions(), Permissions::default());
         assert!(!crate::request_screen_recording());
         assert!(!crate::request_accessibility());

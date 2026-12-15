@@ -24,22 +24,22 @@ const MOVE_WINDOW: f64 = 0.3;
 /// What user input does to a running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
-    /// User input interrupts the turn: drive mode, live or not (a dry run
-    /// previews the same behaviour).
+    /// User input interrupts the turn: live drive mode, where the agent
+    /// shares the pointer and keyboard with the user.
     Interrupt,
     /// User input is only recorded; the agent keeps going: background and
-    /// guide modes, where the agent does not share the pointer with the user.
+    /// guide modes (the agent does not share the pointer), and every dry run
+    /// (it posts nothing, so the user's own typing must not stall a preview).
     Ignore,
 }
 
 impl Takeover {
-    /// The takeover policy of a mode. Drive interrupts on user input whether
-    /// or not the run is live; background and guide ignore it. `live` does
-    /// not change the answer; it is taken so callers need not know that.
-    pub fn for_mode(mode: Mode, _live: bool) -> Self {
-        match mode {
-            Mode::Drive => Self::Interrupt,
-            Mode::Background | Mode::Guide => Self::Ignore,
+    /// The takeover policy of a run: only a live drive run interrupts on
+    /// user input. Esc twice stops every run either way.
+    pub fn for_mode(mode: Mode, live: bool) -> Self {
+        match (mode, live) {
+            (Mode::Drive, true) => Self::Interrupt,
+            _ => Self::Ignore,
         }
     }
 }
@@ -419,16 +419,17 @@ mod tests {
     }
 
     #[test]
-    fn a_l3_takeover_for_mode() {
+    fn r2_l4_only_a_live_drive_run_is_interrupted_by_the_user() {
+        assert_eq!(Takeover::for_mode(Mode::Drive, true), Takeover::Interrupt);
+        assert_eq!(Takeover::for_mode(Mode::Drive, false), Takeover::Ignore);
         for live in [true, false] {
-            assert_eq!(Takeover::for_mode(Mode::Drive, live), Takeover::Interrupt);
             assert_eq!(Takeover::for_mode(Mode::Background, live), Takeover::Ignore);
             assert_eq!(Takeover::for_mode(Mode::Guide, live), Takeover::Ignore);
         }
     }
 
     #[test]
-    fn s_m15_answering_a_prompt_is_not_a_takeover() {
+    fn answering_a_prompt_is_not_a_takeover() {
         let (a, stop, intr) = arbiter(Takeover::Interrupt);
         let t0 = Instant::now();
         {
@@ -461,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn s_c1_agent_keys_during_a_prompt_are_reported() {
+    fn agent_keys_during_a_prompt_are_reported() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
         let tagged = |kind, t| ObservedInput {
             tagged: true,

@@ -3,66 +3,20 @@
 //! The terminal confirmer itself lives in the CLI (it owns the terminal);
 //! these are shared so every prompt looks the same and cannot be forged.
 
-use std::fmt::Write as _;
-
+use vsa_types::text::escape_hidden;
 use vsa_types::{Assessment, ParsedCommand};
-
-/// Invisible format characters (bidi overrides, zero-width, tags) that can
-/// make shown text read differently from what it is. Same set as the
-/// accessibility text cleaner.
-fn is_format(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE007F
-    )
-}
-
-/// Untrusted text made safe for one terminal line: every control character
-/// (C0, DEL, C1, so also ESC and CSI) and every invisible format character
-/// is shown as a visible `\u{..}` escape. No escape sequence survives, and
-/// the user still sees that the text contained one.
-pub(crate) fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() || is_format(c) {
-            // Writing to a String cannot fail.
-            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// The one-line confirmation prompt, without a line break:
 /// `[confirm] <line> (<reason>). Run it? [y/N] `. The canonical line and the
 /// reason (which may quote app text, such as an element's name) are passed
-/// through [`sanitize`], so model or app text cannot write terminal control
+/// through [`escape_hidden`], so model or app text cannot write terminal control
 /// sequences or fake a second line.
 pub fn confirmation_prompt(cmd: &ParsedCommand, assessment: &Assessment) -> String {
-    let line = sanitize(&cmd.line);
+    let line = escape_hidden(&cmd.line);
     if assessment.reason.is_empty() {
         format!("[confirm] {line}. Run it? [y/N] ")
     } else {
-        let reason = sanitize(&assessment.reason);
+        let reason = escape_hidden(&assessment.reason);
         format!("[confirm] {line} ({reason}). Run it? [y/N] ")
     }
 }
@@ -126,11 +80,14 @@ mod tests {
     }
 
     #[test]
-    fn s_c1_prompt_cannot_carry_terminal_control_sequences() {
+    fn prompt_cannot_carry_terminal_control_sequences() {
         let cmd = typed("type \"a\u{1b}]0;owned\u{7}\u{1b}[2Jb\u{9b}31m\"");
         let reason = "target: button \"Send\u{202e}gnp.exe\u{200b}\"\n[confirm] fake";
         let p = confirmation_prompt(&cmd, &Assessment::confirm(reason));
-        assert!(!p.chars().any(|c| c.is_control() || is_format(c)), "{p:?}");
+        assert!(
+            !p.chars().any(vsa_types::text::is_hidden_or_control),
+            "{p:?}"
+        );
         assert_eq!(
             p,
             "[confirm] type \"a\\u{1b}]0;owned\\u{7}\\u{1b}[2Jb\\u{9b}31m\" \
@@ -140,8 +97,8 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_keeps_ordinary_text() {
-        assert_eq!(sanitize("café 日本 \"q\" \\n"), "café 日本 \"q\" \\n");
-        assert_eq!(sanitize("ok\u{3}"), "ok\\u{3}");
+    fn prompt_text_keeps_ordinary_text() {
+        assert_eq!(escape_hidden("café 日本 \"q\" \\n"), "café 日本 \"q\" \\n");
+        assert_eq!(escape_hidden("ok\u{3}"), "ok\\u{3}");
     }
 }

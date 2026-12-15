@@ -1,15 +1,23 @@
 //! Microphone through AVAudioEngine: an input-node tap delivers float
 //! buffers on an audio thread; they are mixed to mono, resampled and sent
 //! as PCM16 chunks. The engine lives on its own thread and stops when the
-//! stream is dropped, or when the audio hardware changes (the engine stops
-//! itself then and the stream ends, so the caller sees it).
+//! stream is dropped.
+//!
+//! When the audio hardware changes (headphones plugged in, a Bluetooth
+//! headset switching profile right after the engine starts) the engine
+//! stops itself and posts a configuration-change notification. The tap is
+//! then installed again with the new format and the engine restarted; the
+//! stream ends only after three failed restarts within 10 s (see
+//! `crate::restart`).
 //!
 //! AVAudioEngine raises Objective-C exceptions (which would end the
-//! process) for a tap format that does not match the hardware. The tap is
-//! installed with no format of its own (the bus's current format is used),
-//! after checking that the input has a usable rate and channel count, and
-//! each buffer's own format is read in the callback.
+//! process) for a tap format that does not match the hardware, and on some
+//! systems with no input device. The tap is installed with no format of its
+//! own (the bus's current format), after checking that the input has a
+//! usable rate and channel count; every engine call that can raise runs
+//! inside `objc2::exception::catch`.
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,16 +28,19 @@ use std::time::Duration;
 use block2::RcBlock;
 use futures_channel::mpsc as fmpsc;
 use futures_core::Stream;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::AnyObject;
+use objc2::exception::catch;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2_av_foundation::AVAuthorizationStatus;
 use objc2_avf_audio::{
-    AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioPCMBuffer, AVAudioTime,
+    AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioInputNode,
+    AVAudioPCMBuffer, AVAudioTime,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 use vsa_types::audio::{AudioChunk, AudioError, AudioSource, AudioStream};
 
 use crate::dsp::{Resampler, mix_interleaved, mix_planar};
+use crate::restart::RestartPolicy;
 
 /// Default output rate: what speech-to-text wants.
 pub const DEFAULT_RATE: u32 = 16_000;
@@ -43,8 +54,11 @@ const MAX_CHANNELS: usize = 16;
 const PROMPT_WAIT: Duration = Duration::from_secs(60);
 /// How long it waits for the engine to start.
 const START_WAIT: Duration = Duration::from_secs(5);
-/// How often the engine thread checks for a stop or a hardware change.
+/// How often the engine thread checks for a stop or a hardware change (and
+/// retries a failed restart).
 const ENGINE_POLL: Duration = Duration::from_millis(200);
+/// How long after a failed restart the next one is tried, seconds.
+const RETRY_AFTER_S: f64 = 1.5;
 
 const PERMISSION_HELP: &str = "grant Microphone access to this app (System Settings > Privacy & \
      Security > Microphone)";
@@ -197,14 +211,28 @@ impl TapState {
     }
 }
 
-fn run_engine(
+type TapBlock = RcBlock<dyn Fn(NonNull<AVAudioPCMBuffer>, NonNull<AVAudioTime>)>;
+
+const ENGINE_EXCEPTION: &str = "the audio engine raised an exception";
+
+/// A started engine with our tap installed. The block must live until the
+/// tap is removed; dropping it drops its copy of the chunk sender.
+struct Running {
+    input: Retained<AVAudioInputNode>,
+    _block: TapBlock,
+}
+
+/// Read the input format, install the tap and start the engine. The
+/// AVAudioEngine calls here can raise Objective-C exceptions (no input
+/// device, the format changing between the read and the install): the
+/// caller runs this inside `catch`.
+fn start_tap_inner(
+    engine: &AVAudioEngine,
     rate: u32,
-    tx: fmpsc::Sender<AudioChunk>,
-    ready: &mpsc::Sender<Result<(), AudioError>>,
-    stop: &mpsc::Receiver<()>,
-) {
-    // SAFETY (this block): plain AVAudioEngine construction and reads.
-    let engine = unsafe { AVAudioEngine::new() };
+    tx: &fmpsc::Sender<AudioChunk>,
+) -> Result<Running, AudioError> {
+    // SAFETY (this block): plain AVAudioEngine reads; exceptions are caught
+    // by the caller.
     let input = unsafe { engine.inputNode() };
     let format = unsafe { input.outputFormatForBus(0) };
     let device_rate = unsafe { format.sampleRate() };
@@ -212,14 +240,12 @@ fn run_engine(
     if !(device_rate.is_finite() && device_rate >= 1.0) || channels == 0 || channels > MAX_CHANNELS
     {
         // A zero format is also what a missing grant looks like.
-        let err = match super::apps::microphone_status() {
+        return Err(match super::apps::microphone_status() {
             Some(AVAuthorizationStatus::Authorized) => {
                 AudioError::NoDevice("no usable audio input device".to_owned())
             }
             _ => AudioError::Permission(PERMISSION_HELP.to_owned()),
-        };
-        let _ = ready.send(Err(err));
-        return;
+        });
     }
     let out_rate = if rate == 0 {
         device_rate.round() as u32
@@ -227,11 +253,11 @@ fn run_engine(
         rate
     };
     let state = Mutex::new(TapState {
-        tx,
+        tx: tx.clone(),
         resampler: Resampler::new(device_rate.round() as u32, out_rate),
         device_rate,
     });
-    let block = RcBlock::new(
+    let block: TapBlock = RcBlock::new(
         move |buf: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| {
             autoreleasepool(|_| {
                 // SAFETY: the engine passes a valid buffer for the duration
@@ -243,25 +269,80 @@ fn run_engine(
         },
     );
     // SAFETY: bus 0 exists on the input node; with no format the tap uses
-    // the bus's own current format, so there is no format to mismatch (the
-    // case that raises an exception); the rate and channel count were
-    // checked above. The block matches AVAudioNodeTapBlock and is retained
-    // by the engine until the tap is removed.
+    // the bus's own current format; the rate and channel count were checked
+    // above. The block matches AVAudioNodeTapBlock and is retained by the
+    // engine until the tap is removed (and by `Running` until then).
     unsafe {
         input.installTapOnBus_bufferSize_format_block(0, TAP_FRAMES, None, RcBlock::as_ptr(&block));
     }
-    // The engine stops itself when the hardware changes; end the stream then.
-    let changed = Arc::new(AtomicBool::new(false));
-    let observer = {
-        let changed = Arc::clone(&changed);
+    // SAFETY: starting a configured engine; errors come back as NSError.
+    if let Err(e) = unsafe { engine.startAndReturnError() } {
+        // SAFETY: removing the tap installed above.
+        unsafe { input.removeTapOnBus(0) };
+        return Err(AudioError::Failed(format!(
+            "cannot start the microphone: {}",
+            e.localizedDescription()
+        )));
+    }
+    Ok(Running {
+        input,
+        _block: block,
+    })
+}
+
+/// [`start_tap_inner`] with Objective-C exceptions turned into an error
+/// (review round 2, M5). After an exception the tap is removed if it got
+/// installed.
+fn start_tap(
+    engine: &AVAudioEngine,
+    rate: u32,
+    tx: &fmpsc::Sender<AudioChunk>,
+) -> Result<Running, AudioError> {
+    match catch(AssertUnwindSafe(|| start_tap_inner(engine, rate, tx))) {
+        Ok(started) => started,
+        Err(_) => {
+            // SAFETY: removing a tap that may or may not be installed is
+            // allowed; a second exception is caught too.
+            let _ = catch(AssertUnwindSafe(|| unsafe {
+                engine.stop();
+                engine.inputNode().removeTapOnBus(0);
+            }));
+            Err(AudioError::Failed(ENGINE_EXCEPTION.to_owned()))
+        }
+    }
+}
+
+/// Stop the engine and remove our tap; exceptions are swallowed (the
+/// engine is being torn down anyway).
+fn stop_tap(engine: &AVAudioEngine, running: Running) {
+    // SAFETY: stopping the engine we started and removing our own tap.
+    let _ = catch(AssertUnwindSafe(|| unsafe {
+        engine.stop();
+        running.input.removeTapOnBus(0);
+    }));
+    drop(running);
+}
+
+/// Watch the engine's configuration-change notification; the flag is set
+/// from whatever queue the notification arrives on.
+struct ChangeWatch {
+    changed: Arc<AtomicBool>,
+    center: Retained<NSNotificationCenter>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl ChangeWatch {
+    fn new(engine: &AVAudioEngine) -> Self {
+        let changed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&changed);
         let on_change = RcBlock::new(move |_n: NonNull<NSNotification>| {
-            changed.store(true, Ordering::Release);
+            flag.store(true, Ordering::Release);
         });
         let center = NSNotificationCenter::defaultCenter();
-        let engine_obj: &AnyObject = &engine;
+        let engine_obj: &AnyObject = engine;
         // SAFETY: the notification name is a constant NSString from
         // AVFAudio; the object filter is our live engine; the block only
-        // sets a flag and may run on any queue.
+        // sets a flag and may run on any queue (the center copies it).
         let token = unsafe {
             center.addObserverForName_object_queue_usingBlock(
                 Some(AVAudioEngineConfigurationChangeNotification),
@@ -270,36 +351,71 @@ fn run_engine(
                 &on_change,
             )
         };
-        (center, token)
+        Self {
+            changed,
+            center,
+            token,
+        }
+    }
+
+    /// True once after each change.
+    fn take(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for ChangeWatch {
+    fn drop(&mut self) {
+        // SAFETY: removing the observer token this watch registered.
+        unsafe { self.center.removeObserver((*self.token).as_ref()) };
+    }
+}
+
+fn run_engine(
+    rate: u32,
+    tx: fmpsc::Sender<AudioChunk>,
+    ready: &mpsc::Sender<Result<(), AudioError>>,
+    stop: &mpsc::Receiver<()>,
+) {
+    // SAFETY: plain construction; it raises nothing.
+    let engine = unsafe { AVAudioEngine::new() };
+    let watch = ChangeWatch::new(&engine);
+    let mut running = match start_tap(&engine, rate, &tx) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
     };
-    // SAFETY: starting a configured engine; errors come back as NSError.
-    if let Err(e) = unsafe { engine.startAndReturnError() } {
-        // SAFETY: removing the tap and observer we installed above.
-        unsafe {
-            input.removeTapOnBus(0);
-            observer.0.removeObserver((*observer.1).as_ref());
-        }
-        let _ = ready.send(Err(AudioError::Failed(format!(
-            "cannot start the microphone: {}",
-            e.localizedDescription()
-        ))));
-        return;
-    }
     let _ = ready.send(Ok(()));
-    // Until the stream (holding the sender) is dropped or the hardware
-    // changes.
-    loop {
-        match stop.recv_timeout(ENGINE_POLL) {
-            Err(mpsc::RecvTimeoutError::Timeout) if !changed.load(Ordering::Acquire) => {}
-            _ => break,
+    let mut policy = RestartPolicy::default();
+    // Until the stream (holding the stop sender) is dropped, or restarting
+    // after audio configuration changes keeps failing.
+    // After a failed restart: when to try again without a new change.
+    let mut retry_at: Option<f64> = None;
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(ENGINE_POLL) {
+        // A change (the engine stopped itself), or a restart that failed
+        // earlier: start again with the device's current format. A device
+        // that just went away may need a moment before the next one is
+        // the default input, so a failed restart waits before retrying.
+        let changed = watch.take();
+        let retry_due = retry_at.is_some_and(|t| super::mono_now() >= t);
+        if !changed && !retry_due {
+            continue;
+        }
+        if let Some(r) = running.take() {
+            stop_tap(&engine, r);
+        }
+        running = start_tap(&engine, rate, &tx).ok();
+        let now = super::mono_now();
+        retry_at = running.is_none().then_some(now + RETRY_AFTER_S);
+        if policy.record(now, running.is_some()) {
+            break;
         }
     }
-    // SAFETY: stopping the engine we started, removing our tap and
-    // observer. Dropping the block then drops the sender: the stream ends.
-    unsafe {
-        observer.0.removeObserver((*observer.1).as_ref());
-        input.removeTapOnBus(0);
-        engine.stop();
+    if let Some(r) = running.take() {
+        stop_tap(&engine, r);
     }
-    drop(block);
+    drop(watch);
+    // `tx` is dropped here, after the last tap block: the stream ends.
 }

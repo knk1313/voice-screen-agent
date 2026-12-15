@@ -70,6 +70,13 @@ impl Answer {
 #[async_trait]
 pub trait Decider: Send + Sync {
     fn name(&self) -> &str;
+    /// Whether this backend looks at the screenshot. A decider that does
+    /// not (offline keyword heuristics) cannot judge commands whose risk
+    /// depends on what is on screen; the gate asks the user about those
+    /// instead, and the brain does not trust its `step_done` verdict.
+    fn sees_screen(&self) -> bool {
+        true
+    }
     /// One answer per question, in question order, each of the question's
     /// kind. A backend that cannot answer all of them returns an error; it
     /// never guesses or returns a partial list.
@@ -143,4 +150,31 @@ pub fn needs_replan() -> Question {
          screen changed in a way that makes the remaining steps wrong, e.g. a dialog, \
          error, login wall or a different app appeared)?",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plain;
+
+    #[async_trait]
+    impl Decider for Plain {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        async fn decide(
+            &self,
+            _q: &[Question],
+            _t: &str,
+            _i: &[SharedFrame],
+        ) -> Result<Vec<Answer>, ModelError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_decider_sees_the_screen_unless_it_says_otherwise() {
+        assert!(Plain.sees_screen());
+    }
 }

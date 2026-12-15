@@ -71,6 +71,8 @@ unsafe extern "C-unwind" fn tap_callback(
     // `tap_create`; the box outlives the tap (it is dropped only after the
     // tap is disabled and its run loop source removed).
     let state = unsafe { &*state };
+    // The "tap disabled" pseudo-events may carry no real event (review
+    // round 2, L3): `event` is only returned, never read, on this path.
     if is_tap_disabled(etype.0) {
         let tap = state.tap.load(Ordering::Acquire);
         if !tap.is_null() {

@@ -30,9 +30,92 @@ pub fn needs_ascii_switch(current: &SourceInfo, ascii: &SourceInfo) -> bool {
     !plain && current.id != ascii.id
 }
 
+/// The user's input source while typed text goes through an ASCII one,
+/// and when to give it back. Generic over the saved source so the rules
+/// are tested without TIS.
+///
+/// Review round 2, H2: the switch must not outlive a command. The backend
+/// gives the source back before its next non-text event, when a command
+/// ends (`settle`), when it is dropped, and, as a backstop that needs no
+/// caller, when nothing was typed for a short idle time.
+#[derive(Debug)]
+pub struct SwitchSlot<S> {
+    saved: Option<S>,
+    /// Bumped on every text event; an idle restore only runs when it has
+    /// not changed since the restore was scheduled.
+    generation: u64,
+}
+
+impl<S> Default for SwitchSlot<S> {
+    fn default() -> Self {
+        Self {
+            saved: None,
+            generation: 0,
+        }
+    }
+}
+
+impl<S> SwitchSlot<S> {
+    /// True while an ASCII source is selected on our behalf.
+    pub fn is_switched(&self) -> bool {
+        self.saved.is_some()
+    }
+
+    /// Remember the source to select again (after a switch happened).
+    pub fn switched(&mut self, saved: S) {
+        self.saved = Some(saved);
+    }
+
+    /// A text event was posted; returns the generation an idle restore
+    /// must still see to run.
+    pub fn typed(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Give the source back now (once).
+    pub fn take(&mut self) -> Option<S> {
+        self.saved.take()
+    }
+
+    /// Give the source back only when nothing was typed since `generation`
+    /// was handed out.
+    pub fn take_if_idle(&mut self, generation: u64) -> Option<S> {
+        if self.generation == generation {
+            self.saved.take()
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r2_h2_idle_restore_waits_for_typing_to_stop() {
+        let mut slot = SwitchSlot::<&str>::default();
+        assert!(!slot.is_switched());
+        slot.switched("kotoeri");
+        let first = slot.typed();
+        let second = slot.typed();
+        // The restore scheduled after the first event finds more typing.
+        assert_eq!(slot.take_if_idle(first), None);
+        assert!(slot.is_switched());
+        assert_eq!(slot.take_if_idle(second), Some("kotoeri"));
+        assert!(!slot.is_switched());
+    }
+
+    #[test]
+    fn r2_h2_the_source_is_given_back_exactly_once() {
+        let mut slot = SwitchSlot::<&str>::default();
+        slot.switched("kotoeri");
+        let g = slot.typed();
+        assert_eq!(slot.take(), Some("kotoeri"));
+        assert_eq!(slot.take(), None);
+        assert_eq!(slot.take_if_idle(g), None);
+    }
 
     fn src(id: &str, kind: &str, ascii: bool) -> SourceInfo {
         SourceInfo {

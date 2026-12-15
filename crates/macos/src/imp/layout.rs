@@ -18,16 +18,16 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFNotificationCenter, CFNotificationName,
     CFNotificationSuspensionBehavior, CFRetained, CFString, CFType,
 };
 
-use crate::ime::{SourceInfo, needs_ascii_switch};
+use crate::ime::{SourceInfo, SwitchSlot, needs_ascii_switch};
 use crate::keycodes::{Stroke, build_layout_table, unless_dead_key};
 
 /// How long a built table is trusted before it is rebuilt, in case a
@@ -376,50 +376,150 @@ fn source_info(source: &CFType) -> SourceInfo {
     }
 }
 
+/// On the main thread: the current source and the ASCII-capable one, when
+/// the current one may compose typed text.
+fn composing_sources() -> Option<(CFRetained<CFType>, CFRetained<CFType>)> {
+    // SAFETY: plain Copy functions; ownership handled by `owned`.
+    let current = owned(unsafe { TISCopyCurrentKeyboardInputSource() })?;
+    // SAFETY: as above.
+    let ascii = owned(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() })?;
+    needs_ascii_switch(&source_info(&current), &source_info(&ascii)).then_some((current, ascii))
+}
+
+/// On the main thread: select `source` and rebuild the character table for
+/// it at once (review round 2, L4: the first key after a switch must not
+/// use the previous source's table). Returns the TIS status.
+fn select_on_main(source: &CFType) -> i32 {
+    // SAFETY: `source` is a live input source for the call.
+    let err = unsafe { TISSelectInputSource(as_source(source)) };
+    store(build_with_tis());
+    err
+}
+
 /// On the main thread: select the ASCII-capable source when the current one
 /// may compose text. Returns the source to restore.
 fn select_ascii_on_main() -> Result<Option<SavedSource>, String> {
-    // SAFETY: plain Copy functions; ownership handled by `owned`.
-    let Some(current) = owned(unsafe { TISCopyCurrentKeyboardInputSource() }) else {
+    let Some((current, ascii)) = composing_sources() else {
         return Ok(None);
     };
-    // SAFETY: as above.
-    let Some(ascii) = owned(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() }) else {
-        return Ok(None);
-    };
-    if !needs_ascii_switch(&source_info(&current), &source_info(&ascii)) {
-        return Ok(None);
-    }
-    // SAFETY: `ascii` is a live input source owned by this function.
-    let err = unsafe { TISSelectInputSource(as_source(&ascii)) };
+    let err = select_on_main(&ascii);
     if err != 0 {
         return Err(format!(
             "cannot switch to an ASCII input source before typing (error {err})"
         ));
     }
-    store(build_with_tis());
     Ok(Some(SavedSource(current)))
 }
 
-/// Make typed text bypass a composing input method: select the current
-/// ASCII-capable input source if the active one is an input method or a
-/// non-ASCII layout. `Ok(Some(saved))` when a switch happened; hand `saved`
-/// to [`restore_input_source`] after typing.
-pub fn select_ascii_for_typing() -> Result<Option<SavedSource>, String> {
-    super::on_main(SWITCH_WAIT, select_ascii_on_main).unwrap_or_else(|| {
-        Err(
-            "cannot check the input method before typing: the main thread is not servicing \
-             its queue"
-                .to_owned(),
-        )
-    })
+/// How long text events may still be on their way to the app after the
+/// last one was posted: the source is given back only after this (review
+/// round 2, H2.4).
+const RESTORE_DELAY: Duration = Duration::from_millis(150);
+/// With no explicit restore, the source is given back this long after the
+/// last text event (a backstop so a switch never outlives a command).
+const IDLE_RESTORE: Duration = Duration::from_millis(400);
+
+const MAIN_BUSY: &str = "cannot check the input method before typing: the main thread is not \
+     servicing its queue";
+
+type Slot = Arc<Mutex<SwitchSlot<SavedSource>>>;
+
+fn lock_slot(slot: &Slot) -> MutexGuard<'_, SwitchSlot<SavedSource>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Select `saved` again (best effort; runs on the main thread).
-pub fn restore_input_source(saved: SavedSource) {
-    let _ = super::on_main(SWITCH_WAIT, move || {
-        let saved = saved;
-        // SAFETY: `saved.0` is a live input source we own.
-        unsafe { TISSelectInputSource(as_source(&saved.0)) }
-    });
+/// The input-source switch around typed text, for one backend.
+///
+/// A composing input method (Japanese, Chinese, Korean...) would turn
+/// posted text into kana or leave it uncommitted, so before system-wide
+/// text the current ASCII-capable source is selected. The user's source
+/// is selected again by [`TypingSource::restore`] (before the next
+/// non-text event, at the end of a command, on drop) and, failing that,
+/// automatically [`IDLE_RESTORE`] after the last text event. A switch
+/// whose main-thread job comes too late never happens (see
+/// [`crate::handoff`]).
+pub struct TypingSource {
+    slot: Slot,
 }
+
+impl Default for TypingSource {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(SwitchSlot::default())),
+        }
+    }
+}
+
+impl TypingSource {
+    /// Before a text event. With `may_switch == false` (text posted to one
+    /// process, Background mode) the system-wide source is never changed:
+    /// when the active source would compose the text, this fails instead.
+    pub fn before_text(&self, may_switch: bool) -> Result<(), String> {
+        {
+            let mut slot = lock_slot(&self.slot);
+            if slot.is_switched() {
+                // Typing goes on: no idle restore scheduled before now may run.
+                slot.typed();
+                return Ok(());
+            }
+        }
+        if !may_switch {
+            let composing = super::on_main(SWITCH_WAIT, || composing_sources().is_some())
+                .ok_or_else(|| MAIN_BUSY.to_owned())?;
+            return if composing {
+                Err("the active input method would compose this text".to_owned())
+            } else {
+                Ok(())
+            };
+        }
+        let saved = super::on_main_unless_late(SWITCH_WAIT, select_ascii_on_main)
+            .ok_or_else(|| MAIN_BUSY.to_owned())??;
+        if let Some(saved) = saved {
+            lock_slot(&self.slot).switched(saved);
+            std::thread::sleep(SOURCE_SETTLE);
+        }
+        Ok(())
+    }
+
+    /// After a text event: schedule the idle restore.
+    pub fn after_text(&self) {
+        let generation = {
+            let mut slot = lock_slot(&self.slot);
+            if !slot.is_switched() {
+                return;
+            }
+            slot.typed()
+        };
+        let Ok(when) = DispatchTime::try_from(IDLE_RESTORE) else {
+            return;
+        };
+        let slot = Arc::clone(&self.slot);
+        // Runs on the main thread; nothing in it panics (dispatch calls it
+        // through an `extern "C"` trampoline).
+        let _ = DispatchQueue::main().after(when, move || {
+            let saved = lock_slot(&slot).take_if_idle(generation);
+            if let Some(saved) = saved {
+                let _ = select_on_main(&saved.0);
+            }
+        });
+    }
+
+    /// Select the user's source again now, if we switched it: after
+    /// [`RESTORE_DELAY`], on the main thread. If the main thread is late,
+    /// the restore still runs there later.
+    pub fn restore(&self) {
+        let saved = lock_slot(&self.slot).take();
+        if let Some(saved) = saved {
+            std::thread::sleep(RESTORE_DELAY);
+            let _ = super::on_main(SWITCH_WAIT, move || {
+                // Move the whole `SavedSource` (it is `Send`), not its field.
+                let saved = saved;
+                select_on_main(&saved.0)
+            });
+        }
+    }
+}
+
+/// Pause around a switch to the ASCII source so events already posted are
+/// handled under the source they were posted for.
+const SOURCE_SETTLE: Duration = Duration::from_millis(30);

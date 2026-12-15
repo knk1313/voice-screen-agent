@@ -1197,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m12_final_transcription_does_not_stall_audio_intake() {
+    async fn final_transcription_does_not_stall_audio_intake() {
         let stt = Arc::new(FakeStt::new("open the browser").slow(3000));
         let drained = Arc::new(Mutex::new(None));
         let src = timed(
@@ -1225,7 +1225,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m12_full_queue_drops_the_oldest_waiting_utterance_with_a_reason() {
+    async fn full_queue_drops_the_oldest_waiting_utterance_with_a_reason() {
         let stt = Arc::new(FakeStt::new("open the browser").slow(10_000));
         let cfg = VoiceConfig {
             max_pending_finals: 1,
@@ -1261,7 +1261,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m12_an_early_intent_waits_for_the_earlier_final() {
+    async fn an_early_intent_waits_for_the_earlier_final() {
         let stt = Arc::new(FakeStt::new("open the browser please").then(Step {
             delay: Duration::from_secs(5),
             reply: Ok("first one here".into()),
@@ -1285,7 +1285,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m13_muted_audio_never_reaches_the_vad() {
+    async fn muted_audio_never_reaches_the_vad() {
         let stt = Arc::new(FakeStt::new("the agent talking"));
         let gate = MuteGate::new();
         gate.mute();
@@ -1332,7 +1332,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m13_utterance_in_progress_is_discarded_when_muted() {
+    async fn utterance_in_progress_is_discarded_when_muted() {
         let stt = Arc::new(FakeStt::new("what remains"));
         let gate = MuteGate::new();
         let evs = run_with_mute_schedule(&stt, &gate, false).await;
@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m13_a_mute_between_two_chunks_still_discards() {
+    async fn a_mute_between_two_chunks_still_discards() {
         let stt = Arc::new(FakeStt::new("what remains"));
         let gate = MuteGate::new();
         let evs = run_with_mute_schedule(&stt, &gate, true).await;
@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn m13_unmuted_gate_changes_nothing() {
+    async fn unmuted_gate_changes_nothing() {
         let stt = Arc::new(FakeStt::new("open the browser"));
         let (tx, mut rx) = mpsc::channel(64);
         let stt_dyn: Arc<dyn Stt> = stt.clone();
@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn l6_slow_receiver_never_blocks_audio_and_loses_no_final() {
+    async fn slow_receiver_never_blocks_audio_and_loses_no_final() {
         let stt = Arc::new(FakeStt::new("open the browser"));
         let drained = Arc::new(Mutex::new(None));
         let src = timed(
@@ -1443,7 +1443,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn l8_an_empty_final_after_an_intent_is_reported_as_ignored() {
+    async fn an_empty_final_after_an_intent_is_reported_as_ignored() {
         let stt = Arc::new(FakeStt::new("   ").then(Step {
             delay: Duration::ZERO,
             reply: Ok("open the browser please".into()),
@@ -1460,7 +1460,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn l8_a_failed_final_after_an_intent_is_reported_as_ignored() {
+    async fn a_failed_final_after_an_intent_is_reported_as_ignored() {
         let stt = Arc::new(
             FakeStt::new("open the browser please")
                 .then(Step {

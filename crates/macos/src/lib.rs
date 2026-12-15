@@ -9,7 +9,12 @@
 //! The crate builds everywhere. On other systems the constructors return an
 //! error and the queries return nothing; the platform-free parts (key codes,
 //! event classification, pixel conversion, `open` resolution, audio
-//! resampling) live in private modules and are tested on every OS.
+//! resampling and restart rules, host-terminal detection, the overlay
+//! exclusion rule, the input-source switch rules) live in private modules
+//! and are tested on every OS.
+//!
+//! Apps are identified by pid and bundle identifier ([`AppInfo::same_app`]),
+//! never by display name, which is translated.
 //!
 //! Requirements and threading:
 //!
@@ -33,14 +38,22 @@ mod cli_grab;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod dsp;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod exclusion;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod handoff;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod ime;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod keycodes;
 mod opener;
+mod permits;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod pixels;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod restart;
 mod speech;
-mod untrusted;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod terminal;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod windows;
 
@@ -64,6 +77,7 @@ use vsa_types::geometry::GlobalPoint;
 
 pub use cli_grab::CliGrabber;
 pub use opener::MacOpener;
+pub use permits::{MissingPermission, PermissionKind, PermissionNeeds, missing_permissions};
 pub use platform::{CgEventBackend, InputTap, MicSource, ScreenshotGrabber};
 pub use speech::SpeechPresenter;
 
@@ -75,7 +89,30 @@ pub const AGENT_TAG: i64 = 0x05C7_D1FE;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppInfo {
     pub pid: i32,
+    /// Display name (`localizedName`): translated, so for messages only.
     pub name: String,
+    /// `com.apple.Terminal`; `None` for a process without a bundle.
+    pub bundle_id: Option<String>,
+}
+
+impl AppInfo {
+    /// The same app: the same process, or the same bundle identifier
+    /// (case-insensitive). Never compares display names, which are
+    /// translated (review round 2, H1).
+    pub fn same_app(&self, other: &AppInfo) -> bool {
+        self.pid == other.pid
+            || terminal::same_bundle(self.bundle_id.as_deref(), other.bundle_id.as_deref())
+    }
+}
+
+impl From<AppInfo> for vsa_types::AppRef {
+    fn from(a: AppInfo) -> Self {
+        vsa_types::AppRef {
+            pid: a.pid,
+            name: a.name,
+            bundle_id: a.bundle_id,
+        }
+    }
 }
 
 /// A handle that makes a [`ScreenshotGrabber`] rebuild its content filter
@@ -146,10 +183,58 @@ pub fn cursor_position() -> Option<GlobalPoint> {
     platform::cursor_position()
 }
 
-/// The app that owns the frontmost normal window (falls back to the
-/// system's notion of the frontmost app).
+/// The frontmost app: the system's answer (`NSWorkspace`), else the owner
+/// of the frontmost visible normal window (fully transparent windows do
+/// not count). Never this process. This is the truth about who receives
+/// input, so it can be the terminal that runs vsa: that is what the
+/// terminal-in-front checks need. For a default target use
+/// [`default_target_app`].
 pub fn frontmost_app() -> Option<AppInfo> {
     platform::frontmost_app()
+}
+
+/// [`frontmost_app`], skipping the apps with these pids: the system's
+/// frontmost app if it is not skipped, else the owner of the frontmost
+/// visible normal window that is not skipped.
+pub fn frontmost_app_excluding(skip_pids: &[i32]) -> Option<AppInfo> {
+    platform::frontmost_app_excluding(skip_pids)
+}
+
+/// The app Background mode should target when none was named: the
+/// frontmost app that is not the terminal running vsa ([`host_terminal`]),
+/// so typing `vsa run --mode background ...` in a terminal never makes the
+/// terminal the target (review round 2, M2; design review F1). `None` when
+/// no other app has a visible window. When the host terminal is unknown
+/// (an unknown terminal, tmux, ssh) this is [`frontmost_app`], which may
+/// then be the terminal: the caller should refuse a host-terminal target
+/// or require `--target-app`.
+pub fn default_target_app() -> Option<AppInfo> {
+    let skip: Vec<i32> = host_terminal().map(|t| t.pid).into_iter().collect();
+    frontmost_app_excluding(&skip)
+}
+
+/// The terminal app that runs this process, by bundle identifier: the
+/// first regular app among our parent processes (the "responsible" app),
+/// else the running app named by `__CFBundleIdentifier` (LaunchServices
+/// sets it for every app it starts; shells inherit it), else the running
+/// app for `TERM_PROGRAM` (`Apple_Terminal` -> `com.apple.Terminal`, ...).
+/// Over ssh (`SSH_CONNECTION` set) only the parent chain counts. `None`
+/// when none of these finds a running app (tmux started elsewhere, an
+/// unknown terminal): callers must treat that as "cannot tell", never as
+/// "not the terminal".
+pub fn host_terminal() -> Option<AppInfo> {
+    platform::host_terminal()
+}
+
+/// Bring the app with this pid to the front, for example the app the user
+/// was in before a confirmation prompt took them to the terminal. Asks the
+/// app to activate; since macOS 14 a request from a process that is not
+/// the active app may be ignored, so after 400 ms without effect it asks
+/// LaunchServices through `/usr/bin/open`. Returns true once the app is in
+/// front (blocks up to about 3 s: call it from `spawn_blocking`). False for
+/// a pid that is gone, has no app, or did not come forward.
+pub fn activate_app(pid: i32) -> bool {
+    platform::activate_app(pid)
 }
 
 /// A running app by bundle identifier, then localized name, then executable
@@ -187,6 +272,27 @@ pub fn request_accessibility() -> bool {
 /// true when already granted. Returns at once.
 pub fn request_input_monitoring() -> bool {
     platform::request_input_monitoring()
+}
+
+/// Ask for every grant in `needs` that is missing (Screen Recording,
+/// Accessibility, Input Monitoring: each shows its prompt or lists the app
+/// in System Settings) and return all that are still missing, so a first
+/// live run can name them together instead of failing at each in turn
+/// (review round 2, L10). A refused microphone is listed, an undecided one
+/// is not (the voice input asks for it and waits for the answer). Returns
+/// at once.
+pub fn request_missing(needs: &PermissionNeeds) -> Vec<MissingPermission> {
+    let have = permissions();
+    let missing = missing_permissions(&have, needs);
+    for m in &missing {
+        let _ = match m.kind {
+            PermissionKind::ScreenRecording => request_screen_recording(),
+            PermissionKind::Accessibility => request_accessibility(),
+            PermissionKind::InputMonitoring => request_input_monitoring(),
+            PermissionKind::Microphone => false,
+        };
+    }
+    missing
 }
 
 /// Ask for the microphone. `Some(true)`/`Some(false)` when the answer is

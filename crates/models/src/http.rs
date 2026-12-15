@@ -15,6 +15,15 @@ use vsa_types::{ModelError, TextStream};
 use crate::redact::{error_text, scrub};
 use crate::sse::{SseDecoder, SseEvent};
 
+/// Whether a reply's stop reason means the model finished on its own:
+/// `end_turn`, `stop_sequence` (Anthropic), `stop` (Chat Completions) or no
+/// reason at all. Every other reason (`max_tokens`, `length`,
+/// `content_filter`, `refusal`, `pause_turn`, a context-window limit, ...)
+/// cut the reply short, so its unterminated tail must not run.
+pub(crate) fn finished_cleanly(reason: Option<&str>) -> bool {
+    matches!(reason, None | Some("end_turn" | "stop_sequence" | "stop"))
+}
+
 /// Longest error description that goes into a [`ModelError`].
 const ERROR_LIMIT: usize = 300;
 

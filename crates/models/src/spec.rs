@@ -14,8 +14,6 @@ use crate::stt::{CommandStt, FakeStt, HttpStt};
 
 /// The planner used when nothing else is chosen.
 pub const DEFAULT_PROVIDER: &str = "anthropic:claude-haiku-5-5";
-/// The decider used when nothing else is chosen.
-pub const DEFAULT_DECIDER: &str = "structured:anthropic:claude-haiku-5-5";
 
 const PROVIDER_VENDORS: &str =
     "anthropic, openai, openrouter, ollama, lmstudio, openai-compatible, fake";
@@ -77,6 +75,18 @@ pub fn default_decider_for(provider_spec: &str) -> String {
         "local".to_owned()
     } else {
         format!("structured:{spec}")
+    }
+}
+
+/// Whether `spec` builds a test double (`fake`, `fake:<x>`, or
+/// `structured:fake:<x>`) for a provider, decider or speech-to-text. A live
+/// run refuses these: a fake decider scores everything 0.
+pub fn is_fake_spec(spec: &str) -> bool {
+    let (vendor, rest) = split_spec(spec);
+    match vendor.as_str() {
+        "fake" => true,
+        "structured" => is_fake_spec(rest),
+        _ => false,
     }
 }
 
@@ -167,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn a_m3_required_key_env_covers_providers_deciders_and_stt() {
+    fn required_key_env_covers_providers_deciders_and_stt() {
         let cfg = ModelConfig::default();
         let key = |s: &str| required_key_env(s, &cfg);
         assert_eq!(key("anthropic:m").as_deref(), Some("ANTHROPIC_API_KEY"));
@@ -205,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_m3_key_envs_lists_every_keyed_vendor_with_overrides() {
+    fn key_envs_lists_every_keyed_vendor_with_overrides() {
         let cfg = ModelConfig::default().with_key_env("openai", "MY_OPENAI");
         let got = key_envs(&cfg);
         let names: Vec<&str> = got.iter().map(|(v, _)| v.as_str()).collect();
@@ -224,12 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn a_m4_default_decider_follows_the_planner() {
+    fn default_decider_follows_the_planner() {
         assert_eq!(
             default_decider_for("ollama:llama3.2:3b"),
             "structured:ollama:llama3.2:3b"
         );
-        assert_eq!(default_decider_for(DEFAULT_PROVIDER), DEFAULT_DECIDER);
+        assert_eq!(
+            default_decider_for(DEFAULT_PROVIDER),
+            "structured:anthropic:claude-haiku-5-5"
+        );
         assert_eq!(default_decider_for("fake:demo"), "local");
         assert_eq!(default_decider_for(" Fake:x "), "local");
         // The result is always buildable.
@@ -299,8 +312,10 @@ mod tests {
             "structured:anthropic:claude-haiku-5-5"
         );
         assert_eq!(
-            decider(DEFAULT_DECIDER, &cfg).unwrap().name(),
-            DEFAULT_DECIDER
+            decider("structured:anthropic:claude-haiku-5-5", &cfg)
+                .unwrap()
+                .name(),
+            "structured:anthropic:claude-haiku-5-5"
         );
         assert_eq!(
             decider("structured:ollama:llama3.2:3b", &cfg)
@@ -341,5 +356,39 @@ mod tests {
         assert!(err(stt("command:", &cfg)).contains("needs a program"));
         assert!(err(stt("openai", &cfg)).contains("needs a model"));
         assert!(err(stt("deepgram:x", &cfg)).contains("unknown speech-to-text vendor"));
+    }
+
+    #[test]
+    fn r2_l3_only_the_offline_decider_is_blind() {
+        let cfg = ModelConfig::default();
+        for spec in ["local", "LOCAL", " local", "local:x"] {
+            assert!(!decider(spec, &cfg).unwrap().sees_screen(), "{spec:?}");
+        }
+        for spec in ["fake", "structured:anthropic:m", "structured:ollama:m"] {
+            assert!(decider(spec, &cfg).unwrap().sees_screen(), "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn r2_f4_fake_specs_are_recognised_however_spelled() {
+        for spec in [
+            "fake",
+            "FAKE",
+            " fake:x",
+            "fake:demo",
+            "structured:fake:x",
+            "Structured: Fake:y",
+        ] {
+            assert!(is_fake_spec(spec), "{spec:?}");
+        }
+        for spec in [
+            "local",
+            "structured:anthropic:m",
+            "anthropic:fake",
+            "openai:m",
+            "",
+        ] {
+            assert!(!is_fake_spec(spec), "{spec:?}");
+        }
     }
 }

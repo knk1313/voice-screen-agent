@@ -4,6 +4,7 @@
 //! [`Presenter`]s. Calls must return quickly and never fail the run.
 
 use crate::command::ParsedCommand;
+use crate::event::OsEvent;
 use crate::exec::ExecOutcome;
 use crate::geometry::GlobalPoint;
 use crate::safety::Assessment;
@@ -58,6 +59,9 @@ pub trait Presenter: Send + Sync {
     /// A line was not run before reaching the gate (rejected by the parser,
     /// refused by the mode, skipped after an interrupt); `reason` says why.
     fn refused(&self, _line: &str, _reason: &str) {}
+    /// Held input was released in a live run (stop, interrupt, end of run);
+    /// `events` are the releases that were posted, never empty.
+    fn released(&self, _events: &[OsEvent]) {}
 }
 
 /// Shows nothing.

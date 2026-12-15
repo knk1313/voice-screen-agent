@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use vsa_types::text::is_hidden_or_control;
 use vsa_types::{AgentState, GlobalPoint, Ink};
 
 /// Longest marker label, in characters (the grammar's label limit).
@@ -213,14 +214,15 @@ fn say_seconds(text: &str) -> f64 {
 /// characters (bidi overrides, zero-width and tag characters) become spaces,
 /// whitespace runs collapse, and a cut line ends with an ellipsis. Text on the
 /// overlay comes from the model, the screen and speech, so it must not be
-/// able to reorder or hide what is shown.
+/// able to reorder or hide what is shown. The character list is the one in
+/// `vsa_types::text`.
 pub fn clean_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let mut pending_space = false;
     let mut cut = false;
     for c in text.chars() {
-        if c.is_whitespace() || c.is_control() || is_format_override(c) {
+        if c.is_whitespace() || is_hidden_or_control(c) {
             pending_space = count > 0;
             continue;
         }
@@ -249,37 +251,6 @@ pub fn clean_line(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-/// Invisible format characters that can hide or reorder text without being
-/// visible themselves: soft hyphen, Arabic and Syriac format marks,
-/// zero-width spaces and joiners, bidi marks, embeddings, overrides and
-/// isolates, word joiners, the byte-order mark, interlinear annotation marks,
-/// Egyptian and shorthand format controls, musical formatting and tag
-/// characters. Same list as `vsa-macos-ax` uses for accessibility text.
-fn is_format_override(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE007F
-    )
 }
 
 fn valid_coord(v: f64) -> bool {
@@ -393,7 +364,7 @@ mod tests {
             let got = clean_line(input, 80);
             assert_eq!(&got, want, "input {input:?}");
             assert!(
-                !got.chars().any(|c| c.is_control() || is_format_override(c)),
+                !got.chars().any(is_hidden_or_control),
                 "{got:?} still has a control or format character"
             );
         }

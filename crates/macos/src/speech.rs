@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use vsa_types::present::{AgentState, Presenter};
 
-use crate::untrusted::is_hidden_or_control;
+use vsa_types::text::is_hidden_or_control;
 
 const SAY_BIN: &str = "/usr/bin/say";
 /// Longest utterance passed to `say`; also keeps the stdin write well

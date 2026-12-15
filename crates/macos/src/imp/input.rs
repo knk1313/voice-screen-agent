@@ -14,7 +14,7 @@ use vsa_types::event::{InputBackend, InputError, OsEvent, PostTarget};
 use vsa_types::geometry::GlobalPoint;
 use vsa_types::key::{Key, Modifiers, MouseButton};
 
-use super::layout::{SavedSource, restore_input_source, select_ascii_for_typing, stroke_for};
+use super::layout::{TypingSource, stroke_for};
 use crate::AGENT_TAG;
 use crate::classify::{mouse_types, move_type};
 use crate::keycodes::{Stroke, cg_flags, named_key_code, text_flags};
@@ -28,9 +28,6 @@ const FIELD_WINDOW_THAT_CAN_HANDLE: CGEventField = CGEventField(92);
 /// Pause after each text event: some apps drop or reorder text events
 /// posted back to back (the reference backend sleeps 4 ms per chunk).
 const TEXT_PACE: Duration = Duration::from_millis(4);
-/// Pause around an input-source switch so events already posted are handled
-/// under the source they were posted for.
-const SOURCE_SETTLE: Duration = Duration::from_millis(30);
 
 /// The event source. CF objects may be retained and released from any
 /// thread; the source is only used by the backend that owns it, one call at
@@ -46,11 +43,16 @@ unsafe impl Send for Source {}
 ///
 /// Typed text (`Unicode` events) never carries cmd, control or option, is
 /// paced a few milliseconds per event, and bypasses a composing input
-/// method: before the first text event the current ASCII-capable input
-/// source is selected, and the user's source is selected again before the
-/// next non-text event or when the backend is dropped. Both switches run on
-/// the main thread, so drop the backend while the main thread still runs
-/// [`crate::run_main_queue`].
+/// method. System-wide (`PostTarget::Hid`): before the first text event the
+/// current ASCII-capable input source is selected, and the user's source
+/// is selected again before the next non-text event, at
+/// [`CgEventBackend::settle`] (call it when a command ends), when the
+/// backend is dropped, and otherwise automatically 400 ms after the last
+/// text event. To one process (`PostTarget::Process`, Background mode) the
+/// user's keyboard is never switched: text that the active input method
+/// would compose fails with `InputError::Failed` instead. The switches run
+/// on the main thread, so drop the backend while the main thread still
+/// runs [`crate::run_main_queue`].
 pub struct CgEventBackend {
     source: Source,
     /// Stroke each held key went down with, so it goes up with the same code
@@ -59,8 +61,8 @@ pub struct CgEventBackend {
     /// Last point sent per target, for button events without a position.
     last_point: HashMap<PostTarget, GlobalPoint>,
     buttons: HashSet<MouseButton>,
-    /// The user's input source while we type with an ASCII one selected.
-    saved_source: Option<SavedSource>,
+    /// The input-source switch around typed text.
+    typing: TypingSource,
 }
 
 impl std::fmt::Debug for CgEventBackend {
@@ -100,7 +102,7 @@ impl CgEventBackend {
             down: HashMap::new(),
             last_point: HashMap::new(),
             buttons: HashSet::new(),
-            saved_source: None,
+            typing: TypingSource::default(),
         })
     }
 
@@ -207,14 +209,12 @@ impl CgEventBackend {
         if units.is_empty() {
             return Ok(());
         }
-        if self.saved_source.is_none() {
-            // A composing input method would turn the text into kana or
-            // leave it uncommitted: type through an ASCII source instead.
-            if let Some(saved) = select_ascii_for_typing().map_err(InputError::Failed)? {
-                self.saved_source = Some(saved);
-                std::thread::sleep(SOURCE_SETTLE);
-            }
-        }
+        // A composing input method would turn the text into kana or leave
+        // it uncommitted: type through an ASCII source instead, or, posting
+        // to one process, refuse rather than change the user's keyboard.
+        self.typing
+            .before_text(target == PostTarget::Hid)
+            .map_err(InputError::Failed)?;
         for down in [true, false] {
             let ev = CGEvent::new_keyboard_event(Some(&self.source.0), 0, down)
                 .ok_or_else(|| InputError::Failed("cannot create a text event".to_owned()))?;
@@ -225,16 +225,17 @@ impl CgEventBackend {
             }
             self.deliver(&ev, text_flags(flags), target);
         }
+        self.typing.after_text();
         std::thread::sleep(TEXT_PACE);
         Ok(())
     }
 
-    /// Give the user their input source back after typing.
-    fn restore_source(&mut self) {
-        if let Some(saved) = self.saved_source.take() {
-            std::thread::sleep(SOURCE_SETTLE);
-            restore_input_source(saved);
-        }
+    /// End of a command: give the user their input source back if typing
+    /// switched it (after a short wait for text events still on their way).
+    /// Cheap when nothing was switched. Review round 2, H2.1: the switch
+    /// must not last while the model thinks or a confirmation waits.
+    pub fn settle(&mut self) {
+        self.typing.restore();
     }
 
     fn scroll(
@@ -274,7 +275,7 @@ impl InputBackend for CgEventBackend {
 
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
         if !matches!(event, OsEvent::Unicode { .. }) {
-            self.restore_source();
+            self.typing.restore();
         }
         match event {
             OsEvent::Sleep { .. } => Err(InputError::Failed(
@@ -321,6 +322,6 @@ impl InputBackend for CgEventBackend {
 
 impl Drop for CgEventBackend {
     fn drop(&mut self) {
-        self.restore_source();
+        self.typing.restore();
     }
 }

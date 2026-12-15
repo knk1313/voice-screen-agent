@@ -20,8 +20,3 @@ Nothing blocks the crate; these are worked around locally.
    fake-side `tokio::time::Instant` stamps and only check that session-clock
    timing marks are monotonic. A clock that can be driven (or built from
    `tokio::time::Instant`) would let tests assert exact millisecond clocks.
-
-4. `ElementSource` has only the waiting `table_for(frame)`. The `step_done`
-   question wants "the newest table, never waiting" (the reference's
-   `for_frame`); the brain uses `table_for` with the 300 ms element bound
-   and drops tables read for an older frame.

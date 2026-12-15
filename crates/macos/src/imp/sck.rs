@@ -6,7 +6,14 @@
 //! macOS 15.4 ScreenCaptureKit captures windows whose sharing type is
 //! `none`, so only the content filter keeps them out: it excludes our own
 //! windows one by one, and is rebuilt as soon as our on-screen window count
-//! changes (the overlay may appear after the grabber was built).
+//! changes (the overlay may appear after the grabber was built). When
+//! ScreenCaptureKit lists fewer of our windows than the window server
+//! shows, the filter excludes our whole app instead; when it does not list
+//! our app either, the filter is not cached and, after three such builds
+//! on macOS 15.4 or later, the grab is refused (see `crate::exclusion`).
+//!
+//! Pictures are converted to sRGB by ScreenCaptureKit (the display's own
+//! space is Display P3 on built-in panels; the model expects sRGB).
 //!
 //! Pixels: `CGDataProviderCopyData` is the one copy out of the `CGImage`
 //! (the image API offers no borrowed access); it is converted in place into
@@ -23,9 +30,9 @@ use objc2::runtime::AnyClass;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGDataProvider, CGImage, CGMainDisplayID, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess,
+    CGRequestScreenCaptureAccess, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSArray, NSError};
+use objc2_foundation::{NSArray, NSError, NSOperatingSystemVersion, NSProcessInfo};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent,
     SCStreamConfiguration, SCWindow,
@@ -33,6 +40,7 @@ use objc2_screen_capture_kit::{
 use vsa_types::fit_size;
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
+use crate::exclusion::{ExclusionForm, UnsureCount, exclusion_form};
 use crate::pixels::{layout_from_bitmap_info, to_rgba_into};
 use crate::windows::window_count;
 use crate::{FilterInvalidator, GrabOptions};
@@ -67,6 +75,8 @@ struct CachedFilter {
     built: Instant,
     /// Our on-screen window count when it was built.
     own_windows: usize,
+    /// It covers every window we show; an unsure filter is never reused.
+    complete: bool,
 }
 
 // SAFETY: SCContentFilter is an immutable description of what to capture;
@@ -79,6 +89,12 @@ pub struct ScreenshotGrabber {
     options: GrabOptions,
     filter: Option<CachedFilter>,
     invalidator: FilterInvalidator,
+    /// Filters in a row that could not cover our windows.
+    unsure: UnsureCount,
+    /// The Screen Recording preflight said no when the grabber was made:
+    /// a ScreenCaptureKit timeout then most likely means its permission
+    /// prompt is open (review round 2, L2).
+    preflight_denied: bool,
 }
 
 impl std::fmt::Debug for ScreenshotGrabber {
@@ -107,8 +123,28 @@ fn error_parts(err: *mut NSError) -> Option<(isize, String)> {
 
 type Delivery<T> = Result<T, (isize, String)>;
 
+/// What a ScreenCaptureKit timeout means: with the preflight refused, the
+/// system holds the completion handler while its prompt is open.
+fn timed_out(what: &str, preflight_denied: bool) -> CaptureError {
+    if preflight_denied {
+        CaptureError::Permission(PERMISSION_HELP.to_owned())
+    } else {
+        CaptureError::Failed(format!("{what} timed out"))
+    }
+}
+
+/// True on macOS 15.4 and later, where ScreenCaptureKit captures windows
+/// whose sharing type is `none` (so only the filter keeps ours out).
+fn captures_unshared_windows() -> bool {
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: 15,
+        minorVersion: 4,
+        patchVersion: 0,
+    })
+}
+
 /// Current shareable content (displays and running apps).
-fn shareable_content() -> Result<Retained<SCShareableContent>, CaptureError> {
+fn shareable_content(preflight_denied: bool) -> Result<Retained<SCShareableContent>, CaptureError> {
     let (tx, rx) = mpsc::channel::<Delivery<Handoff<Retained<SCShareableContent>>>>();
     let handler = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         // SAFETY: `content` is nil or a valid object for this call; retaining
@@ -129,9 +165,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, CaptureError> {
     match rx.recv_timeout(SCK_TIMEOUT) {
         Ok(Ok(Handoff(c))) => Ok(c),
         Ok(Err((code, text))) => Err(describe(code, &text)),
-        Err(_) => Err(CaptureError::Failed(
-            "ScreenCaptureKit timed out".to_owned(),
-        )),
+        Err(_) => Err(timed_out("ScreenCaptureKit", preflight_denied)),
     }
 }
 
@@ -162,16 +196,19 @@ impl ScreenshotGrabber {
                     .to_owned(),
             ));
         }
-        if !CGPreflightScreenCaptureAccess() {
+        let preflight_denied = !CGPreflightScreenCaptureAccess();
+        if preflight_denied {
             // Lists the app in System Settings and shows the prompt once.
             let _ = CGRequestScreenCaptureAccess();
-            autoreleasepool(|_| shareable_content().map(drop))?;
+            autoreleasepool(|_| shareable_content(true).map(drop))?;
         }
         Ok(Self {
             display,
             options: exclude,
             filter: None,
             invalidator: FilterInvalidator::default(),
+            unsure: UnsureCount::default(),
+            preflight_denied,
         })
     }
 
@@ -186,8 +223,14 @@ impl ScreenshotGrabber {
         self.invalidator.clone()
     }
 
-    fn build_filter(&self) -> Result<Retained<SCContentFilter>, CaptureError> {
-        let content = shareable_content()?;
+    /// Build a filter for our display that leaves out our own windows (and
+    /// the apps in `exclude_bundle_ids`). Returns how sure it is to cover
+    /// all `own_windows` we show.
+    fn build_filter(
+        &self,
+        own_windows: usize,
+    ) -> Result<(Retained<SCContentFilter>, ExclusionForm), CaptureError> {
+        let content = shareable_content(self.preflight_denied)?;
         // SAFETY (all calls in this block): plain property reads on live
         // ScreenCaptureKit objects.
         let displays = unsafe { content.displays() };
@@ -201,11 +244,19 @@ impl ScreenshotGrabber {
                 ))
             })?;
         let own = own_pid();
+        let exclude_own = self.options.exclude_own_process;
+        // SAFETY: as above.
+        let apps = unsafe { content.applications() };
+        let own_app: Option<Retained<SCRunningApplication>> = if exclude_own {
+            apps.iter().find(|a| unsafe { a.processID() } == own)
+        } else {
+            None
+        };
         let none_windows = NSArray::<SCWindow>::new();
         if self.options.exclude_bundle_ids.is_empty() {
-            // Exclude our own windows one by one: this works whether or not
-            // an unbundled binary is listed among `applications`.
-            let mine: Vec<Retained<SCWindow>> = if self.options.exclude_own_process {
+            // Our own windows one by one: this works whether or not an
+            // unbundled binary is listed among `applications`.
+            let mine: Vec<Retained<SCWindow>> = if exclude_own {
                 unsafe { content.windows() }
                     .iter()
                     .filter(|w| {
@@ -216,31 +267,52 @@ impl ScreenshotGrabber {
             } else {
                 Vec::new()
             };
+            let wanted = if exclude_own { own_windows } else { 0 };
+            let form = exclusion_form(wanted, mine.len(), own_app.is_some());
+            if let (ExclusionForm::Application, Some(app)) = (form, own_app) {
+                let excluded = NSArray::from_retained_slice(&[app]);
+                // SAFETY: designated initializer with valid, non-null arguments.
+                let filter = unsafe {
+                    SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                        SCContentFilter::alloc(),
+                        &sc_display,
+                        &excluded,
+                        &none_windows,
+                    )
+                };
+                return Ok((filter, form));
+            }
             let mine = NSArray::from_retained_slice(&mine);
             // SAFETY: designated initializer with valid, non-null arguments.
-            return Ok(unsafe {
+            let filter = unsafe {
                 SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
                     &sc_display,
                     &mine,
                 )
-            });
+            };
+            return Ok((filter, form));
         }
         // Other apps excluded too: the application form (it cannot also
         // exclude single windows), with our own app among them.
-        let excluded: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
+        let mut excluded: Vec<Retained<SCRunningApplication>> = apps
             .iter()
             .filter(|a| {
-                let pid = unsafe { a.processID() };
                 let bundle = unsafe { a.bundleIdentifier() }.to_string();
-                (self.options.exclude_own_process && pid == own)
-                    || self
-                        .options
-                        .exclude_bundle_ids
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(&bundle))
+                self.options
+                    .exclude_bundle_ids
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(&bundle))
             })
             .collect();
+        let form = if !exclude_own || own_windows == 0 {
+            ExclusionForm::Windows
+        } else if own_app.is_some() {
+            ExclusionForm::Application
+        } else {
+            ExclusionForm::Unsure
+        };
+        excluded.extend(own_app);
         let apps = NSArray::from_retained_slice(&excluded);
         // SAFETY: designated initializer with valid, non-null arguments.
         let filter = unsafe {
@@ -251,13 +323,13 @@ impl ScreenshotGrabber {
                 &none_windows,
             )
         };
-        Ok(filter)
+        Ok((filter, form))
     }
 
-    /// The cached filter, rebuilt when it is old, when asked to, or when our
-    /// own on-screen window count changed since it was built. A rebuild
-    /// also refreshes the display geometry (resolution or arrangement may
-    /// have changed).
+    /// The cached filter, rebuilt when it is old, incomplete, when asked
+    /// to, or when our own on-screen window count changed since it was
+    /// built. A rebuild also refreshes the display geometry (resolution or
+    /// arrangement may have changed).
     fn filter(&mut self) -> Result<Retained<SCContentFilter>, CaptureError> {
         let own_windows = if self.options.exclude_own_process {
             own_window_count()
@@ -265,15 +337,20 @@ impl ScreenshotGrabber {
             0
         };
         let forced = self.invalidator.take();
-        if let Some(c) = self
-            .filter
-            .as_ref()
-            .filter(|c| !forced && c.built.elapsed() < FILTER_TTL && c.own_windows == own_windows)
-        {
+        if let Some(c) = self.filter.as_ref().filter(|c| {
+            !forced && c.complete && c.built.elapsed() < FILTER_TTL && c.own_windows == own_windows
+        }) {
             return Ok(c.filter.clone());
         }
         self.filter = None;
-        let filter = self.build_filter()?;
+        let (filter, form) = self.build_filter(own_windows)?;
+        if self.unsure.record(form, captures_unshared_windows()) {
+            return Err(CaptureError::Failed(
+                "our own overlay windows are not listed by ScreenCaptureKit, so they cannot be \
+                 left out of the screenshot; run without --overlay"
+                    .to_owned(),
+            ));
+        }
         let fresh = super::displays::geometry(self.display.display_id);
         if fresh.width_pt > 0.0 && fresh.height_pt > 0.0 {
             self.display = fresh;
@@ -282,6 +359,7 @@ impl ScreenshotGrabber {
             filter: filter.clone(),
             built: Instant::now(),
             own_windows,
+            complete: form != ExclusionForm::Unsure,
         });
         Ok(filter)
     }
@@ -300,6 +378,9 @@ impl ScreenshotGrabber {
             cfg.setShowsCursor(self.options.shows_cursor);
             cfg.setScalesToFit(true);
             cfg.setPixelFormat(PIXEL_FORMAT_BGRA);
+            // L1: sRGB pixels, not the display's own space. The constant is
+            // a CFString exported by CoreGraphics, alive for the process.
+            cfg.setColorSpaceName(kCGColorSpaceSRGB);
         }
         let (tx, rx) = mpsc::channel::<Delivery<CFRetained<CGImage>>>();
         let handler = RcBlock::new(move |image: *mut CGImage, err: *mut NSError| {
@@ -323,8 +404,9 @@ impl ScreenshotGrabber {
         match rx.recv_timeout(SCK_TIMEOUT) {
             Ok(Ok(img)) => Ok(img),
             Ok(Err((code, text))) => Err(describe(code, &text)),
-            Err(_) => Err(CaptureError::Failed(
-                "ScreenCaptureKit screenshot timed out".to_owned(),
+            Err(_) => Err(timed_out(
+                "ScreenCaptureKit screenshot",
+                self.preflight_denied,
             )),
         }
     }
@@ -374,6 +456,9 @@ impl ScreenshotGrabber {
         if result.is_err() {
             // The display or the apps may have changed: rebuild next time.
             self.filter = None;
+        } else {
+            // ScreenCaptureKit answered: later timeouts are not a prompt.
+            self.preflight_denied = false;
         }
         image_to_rgba(&*result?, out)
     }

@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use vsa_types::decide::{self, Decider};
 use vsa_types::limits::MAX_TYPE_CHARS;
+use vsa_types::text::escape_hidden;
 use vsa_types::{
-    Assessment, Command, Confirmer, HeldState, ParsedCommand, SafetyGate, SharedFrame, Verdict,
+    Assessment, Command, Confirmer, ParsedCommand, SafetyGate, SharedFrame, Situation, Verdict,
 };
 
-use crate::confirm::sanitize;
-use crate::rules::{
-    held_check, judged_on_screen, needs_risk_check, rule_check, sends_image, shell_assessment,
-    shell_text,
-};
+use crate::keys::held_check;
+use crate::rules::{judged_on_screen, needs_risk_check, receiver_check, rule_check, sends_image};
+use crate::shell::{shell_assessment, shell_text};
 
+/// Longest decider error carried into a reason.
+const MAX_ERROR_CHARS: usize = 120;
 /// How the brain marks the element line in the risk context.
 const TARGET_PREFIX: &str = "Target element (untrusted app text): ";
 /// Longest element description carried into a reason (and so a prompt).
@@ -30,11 +31,16 @@ pub struct GateConfig {
     pub timeout: Duration,
     /// Number of score levels in the risk question (scores run 0..=levels-1).
     pub levels: u8,
-    /// When false, `Confirm` becomes `Allow` in `finalize`. Deny rules hold.
+    /// When false, `finalize` does not ask: a `Confirm` that some rule or
+    /// model judged becomes `Allow`, one that nobody could judge
+    /// ([`Assessment::unjudged`]) becomes `Deny`. Deny rules hold.
     pub confirmations: bool,
     /// Whether the user can be asked. The CLI sets it from `live`: a run
     /// that is not live never asks and reports "would ask".
     pub can_ask: bool,
+    /// Pid of the terminal that runs the agent. Input that would reach it is
+    /// refused (`--allow-terminal-focus` leaves this `None`).
+    pub own_terminal: Option<i32>,
 }
 
 impl Default for GateConfig {
@@ -45,29 +51,34 @@ impl Default for GateConfig {
             levels: 5,
             confirmations: true,
             can_ask: true,
+            own_terminal: None,
         }
     }
 }
 
 /// Safety gate: fixed rules first, then a risk score from a [`Decider`]
 /// with a timeout and an offline fallback, failing closed (`Confirm`) when
-/// neither can answer. `finalize` adds the rules that need command order:
-/// held modifiers combined with `press`/`type`, and shell text split over
-/// consecutive `type` commands.
+/// neither can answer or only a decider that cannot see the screen judged a
+/// command whose risk depends on it. `finalize` adds the rules that need the
+/// moment the command runs: what the agent holds, the app that would receive
+/// the input, and shell text split over consecutive `type` commands.
 pub struct RuleGate {
     cfg: GateConfig,
     decider: Option<Arc<dyn Decider>>,
     fallback: Option<Arc<dyn Decider>>,
     confirmer: Option<Arc<dyn Confirmer>>,
-    /// Text of the `type` commands run since the last other command that
-    /// acts (at most [`MAX_TYPE_CHARS`] characters, newest kept).
+    /// Text of the `type` commands run since the last command that may move
+    /// the caret to another place (at most [`MAX_TYPE_CHARS`] characters,
+    /// newest kept).
     typed: Mutex<String>,
 }
 
-/// A normalised score and the name of the decider that gave it.
+/// A normalised score, the name of the decider that gave it, and whether
+/// that decider looks at the screen.
 struct Scored {
     risk: f64,
     backend: String,
+    sees_screen: bool,
 }
 
 impl RuleGate {
@@ -110,8 +121,11 @@ impl RuleGate {
         })
     }
 
-    /// Remember what ran: typed text is appended; any other command that
-    /// acts ends the sequence. Denied commands did not run.
+    /// Remember what ran: typed text is appended; a command that may put the
+    /// caret somewhere else (pointer presses, `open`, element commands) ends
+    /// the sequence. Keys do not: `press right` between `su` and `do reboot`
+    /// leaves the caret where the shell joins them. Denied commands did not
+    /// run.
     fn record(&self, cmd: &Command, verdict: Verdict) {
         if verdict == Verdict::Deny {
             return;
@@ -125,7 +139,7 @@ impl RuleGate {
                     *typed = typed.chars().skip(extra).collect();
                 }
             }
-            None if cmd.is_mutating() => typed.clear(),
+            None if ends_typing(cmd) => typed.clear(),
             None => {}
         }
     }
@@ -137,8 +151,14 @@ impl RuleGate {
         }
         if !self.cfg.confirmations {
             let mut a = assessment;
-            a.verdict = Verdict::Allow;
-            a.reason.push_str(" (confirmations off)");
+            if a.unjudged {
+                a.verdict = Verdict::Deny;
+                a.reason
+                    .push_str(" (confirmations off, and nothing judged it: not run)");
+            } else {
+                a.verdict = Verdict::Allow;
+                a.reason.push_str(" (confirmations off)");
+            }
             return a;
         }
         if !self.cfg.can_ask {
@@ -159,32 +179,34 @@ impl RuleGate {
         a
     }
 
-    /// Ask one decider for the risk score, bounded by the timeout. Any
-    /// timeout, error or malformed answer is `None`.
+    /// Ask one decider for the risk score, bounded by the timeout. A
+    /// timeout, error or malformed answer is `Err` with a short reason (the
+    /// model crate already scrubs keys from errors; this caps the length).
     async fn ask(
         &self,
         decider: &dyn Decider,
         text: &str,
         images: &[SharedFrame],
-    ) -> Option<Scored> {
+    ) -> Result<Scored, String> {
         let question = decide::risk(self.cfg.levels);
         let answers = tokio::time::timeout(
             self.cfg.timeout,
             decider.decide(std::slice::from_ref(&question), text, images),
         )
         .await
-        .ok()?
-        .ok()?;
-        let [answer] = answers.as_slice() else {
-            return None;
+        .map_err(|_| format!("no answer within {:.1} s", self.cfg.timeout.as_secs_f64()))?
+        .map_err(|e| cut(&escape_hidden(&e.to_string()), MAX_ERROR_CHARS))?;
+        let raw = match answers.as_slice() {
+            [answer] => answer.score(),
+            _ => None,
         };
-        let raw = answer.score()?;
-        if !raw.is_finite() {
-            return None;
-        }
-        Some(Scored {
+        let raw = raw
+            .filter(|r| r.is_finite())
+            .ok_or_else(|| "malformed risk answer".to_owned())?;
+        Ok(Scored {
             risk: normalise(raw, self.cfg.levels),
             backend: decider.name().to_owned(),
+            sees_screen: decider.sees_screen(),
         })
     }
 
@@ -197,9 +219,11 @@ impl RuleGate {
         let text = format!("Proposed action: {}\n{}", cmd.line, context);
         let text = text.trim();
         let started = Instant::now();
+        let on_screen = judged_on_screen(&cmd.command);
 
         let mut scored = None;
-        let mut failed_primary = None;
+        // Why the primary did not answer: `(name, error)`.
+        let mut failed_primary: Option<(String, String)> = None;
         if let Some(primary) = &self.decider {
             // Only commands whose risk depends on the screen carry it;
             // `type`, other keys and `open` are judged from their text.
@@ -208,31 +232,41 @@ impl RuleGate {
             } else {
                 Vec::new()
             };
-            scored = self.ask(primary.as_ref(), text, &images).await;
-            if scored.is_none() {
-                failed_primary = Some(primary.name().to_owned());
+            match self.ask(primary.as_ref(), text, &images).await {
+                Ok(s) => scored = Some(s),
+                Err(e) => failed_primary = Some((primary.name().to_owned(), e)),
             }
         }
+        let mut fallback_error = None;
         if scored.is_none()
             && let Some(fallback) = &self.fallback
         {
-            scored = self.ask(fallback.as_ref(), text, &[]).await.map(|mut s| {
-                if failed_primary.is_some() {
-                    s.backend = format!("{} (fallback)", s.backend);
+            match self.ask(fallback.as_ref(), text, &[]).await {
+                Ok(mut s) => {
+                    if failed_primary.is_some() {
+                        s.backend = format!("{} (fallback)", s.backend);
+                        // The fallback gets no image, whatever it is.
+                        s.sees_screen = false;
+                    }
+                    scored = Some(s);
                 }
-                s
-            });
+                Err(e) => fallback_error = Some(e),
+            }
         }
         let decision_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        let unavailable = failed_primary
+            .as_ref()
+            .map(|(name, e)| format!("risk model unavailable ({name}: {e})"));
 
         let mut out = match scored {
-            // The fallback cannot see the screen, so its low score says
+            // A low score from a model that did not see the screen says
             // nothing about what a click or Return would hit.
-            Some(s) if failed_primary.is_some() && judged_on_screen(&cmd.command) => {
-                let name = failed_primary.unwrap_or_default();
-                let mut a = Assessment::confirm(format!(
-                    "risk model unavailable ({name} did not answer); the fallback cannot see the screen"
-                ));
+            Some(s) if on_screen && !s.sees_screen => {
+                let reason = match &unavailable {
+                    Some(u) => format!("{u}; the fallback cannot see the screen"),
+                    None => "no model that can see the screen judged this".to_owned(),
+                };
+                let mut a = Assessment::unjudged(reason);
                 a.risk = Some(s.risk);
                 a.backend = s.backend;
                 a
@@ -251,7 +285,12 @@ impl RuleGate {
                 a
             }
             None => {
-                let mut a = Assessment::confirm("no risk assessment available");
+                let reason = match (unavailable, fallback_error) {
+                    (Some(u), _) => u,
+                    (None, Some(e)) => format!("risk model unavailable ({e})"),
+                    (None, None) => "no risk assessment available".to_owned(),
+                };
+                let mut a = Assessment::unjudged(reason);
                 a.backend = "none".to_owned();
                 a
             }
@@ -259,6 +298,31 @@ impl RuleGate {
         out.decision_ms = decision_ms;
         out
     }
+}
+
+/// Commands after which the caret may be somewhere else, so typed text
+/// before and after them is not one shell line.
+fn ends_typing(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Click { .. }
+            | Command::Double { .. }
+            | Command::Drag { .. }
+            | Command::Open { .. }
+            | Command::PressElement { .. }
+            | Command::TypeElement { .. }
+            | Command::FocusElement { .. }
+    )
+}
+
+/// At most `max` characters of `text`, with "..." when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("...");
+    out
 }
 
 /// `score / (levels - 1)` clamped to 0..=1.
@@ -294,19 +358,23 @@ impl SafetyGate for RuleGate {
         out
     }
 
-    /// Adds the rules that need command order, then asks when the result is
-    /// `Confirm`: while cmd, control or option is held, `press` and `type`
-    /// are judged as the combined shortcut (only known-safe combos pass), and
-    /// typed text is also judged joined to the `type` commands just before
-    /// it. Neither can lower a verdict.
+    /// Adds the rules that need the moment the command runs, then asks when
+    /// the result is `Confirm`: input that would reach the terminal running
+    /// the agent is refused, typed text and Return into another terminal
+    /// ask; held keys and button are combined with the command (shortcuts,
+    /// modified clicks, drags); typed text is also judged joined to the
+    /// `type` commands just before it. None of them can lower a verdict.
     async fn finalize(
         &self,
         cmd: &ParsedCommand,
         assessment: Assessment,
-        held: &HeldState,
+        now: &Situation<'_>,
     ) -> Assessment {
         let mut a = assessment;
-        if let Some(rule) = held_check(&cmd.command, held) {
+        if let Some(rule) = receiver_check(&cmd.command, now.receiver, self.cfg.own_terminal) {
+            a = escalate(a, rule);
+        }
+        if let Some(rule) = held_check(&cmd.command, now.held) {
             a = escalate(a, rule);
         }
         if let Some(rule) = self.sequence_check(&cmd.command) {
@@ -327,7 +395,7 @@ fn severity(v: Verdict) -> u8 {
 }
 
 /// The stricter of an assessment and a rule's verdict. A risk score already
-/// taken is kept.
+/// taken is kept, and so is "nobody judged it".
 fn escalate(a: Assessment, rule: Assessment) -> Assessment {
     if severity(rule.verdict) <= severity(a.verdict) {
         return a;
@@ -335,6 +403,7 @@ fn escalate(a: Assessment, rule: Assessment) -> Assessment {
     Assessment {
         risk: a.risk,
         decision_ms: a.decision_ms,
+        unjudged: a.unjudged || rule.unjudged,
         ..rule
     }
 }
@@ -346,13 +415,14 @@ fn target_of(context: &str) -> Option<String> {
         .lines()
         .find_map(|l| l.strip_prefix(TARGET_PREFIX))?;
     let capped: String = line.chars().take(MAX_TARGET_CHARS).collect();
-    Some(sanitize(capped.trim()))
+    Some(escape_hidden(capped.trim()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use vsa_types::HeldState;
     use vsa_types::{Answer, AnswerValue, Command, ModelError, MouseButton, Point, Question};
 
     enum Behaviour {
@@ -699,11 +769,19 @@ mod tests {
         let c = FakeConfirmer::new(true);
         let g = live_gate(GateConfig::default(), Some(c.clone()));
         let allow = g
-            .finalize(&click(), Assessment::allow(), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::allow(),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(allow.verdict, Verdict::Allow);
         let deny = g
-            .finalize(&click(), Assessment::deny("no"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::deny("no"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(deny.verdict, Verdict::Deny);
         assert_eq!(c.asked(), 0);
@@ -714,7 +792,11 @@ mod tests {
         let c = FakeConfirmer::new(true);
         let g = live_gate(GateConfig::default(), Some(c.clone()));
         let a = g
-            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::confirm("risk"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Allow);
         assert_eq!(a.reason, "risk (confirmed by user)");
@@ -726,7 +808,11 @@ mod tests {
         let c = FakeConfirmer::new(false);
         let g = live_gate(GateConfig::default(), Some(c));
         let a = g
-            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::confirm("risk"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Deny);
         assert_eq!(a.reason, "risk (not confirmed)");
@@ -736,7 +822,11 @@ mod tests {
     async fn finalize_without_confirmer_denies() {
         let g = live_gate(GateConfig::default(), None);
         let a = g
-            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::confirm("risk"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Deny);
     }
@@ -751,7 +841,11 @@ mod tests {
         let g = live_gate(cfg, Some(c.clone()));
         let input = Assessment::confirm("risk");
         let a = g
-            .finalize(&click(), input.clone(), &HeldState::default())
+            .finalize(
+                &click(),
+                input.clone(),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a, input);
         assert_eq!(c.asked(), 0);
@@ -766,7 +860,11 @@ mod tests {
         };
         let g = live_gate(cfg.clone(), Some(c.clone()));
         let a = g
-            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::confirm("risk"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Allow);
         assert_eq!(a.reason, "risk (confirmations off)");
@@ -775,7 +873,7 @@ mod tests {
             .finalize(
                 &click(),
                 Assessment::deny("dangerous"),
-                &HeldState::default(),
+                &Situation::held(&HeldState::default()),
             )
             .await;
         assert_eq!(d.verdict, Verdict::Deny);
@@ -789,7 +887,11 @@ mod tests {
             None,
         );
         let a = g
-            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .finalize(
+                &click(),
+                Assessment::confirm("risk"),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Allow);
     }
@@ -804,7 +906,9 @@ mod tests {
         let cmd = typed("sudo ls");
         let a = g.assess(&cmd, None, "").await;
         assert_eq!(
-            g.finalize(&cmd, a, &HeldState::default()).await.verdict,
+            g.finalize(&cmd, a, &Situation::held(&HeldState::default()))
+                .await
+                .verdict,
             Verdict::Deny
         );
     }
@@ -858,60 +962,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s_c2_type_while_cmd_held_confirms() {
+    async fn type_while_cmd_held_confirms() {
         let g = quiet_gate();
         let cmd = typed("qw");
         let a = g
-            .finalize(&cmd, Assessment::allow(), &holding(&["cmd"]))
+            .finalize(
+                &cmd,
+                Assessment::allow(),
+                &Situation::held(&holding(&["cmd"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Confirm);
         assert_eq!(a.reason, "typing with cmd held sends shortcuts");
         // Without a chord held the same text passes.
         let a = g
-            .finalize(&cmd, Assessment::allow(), &holding(&["shift"]))
+            .finalize(
+                &cmd,
+                Assessment::allow(),
+                &Situation::held(&holding(&["shift"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Allow);
     }
 
     #[tokio::test]
-    async fn s_c2_hold_cmd_then_press_delete_or_q_confirms() {
+    async fn hold_cmd_then_press_delete_or_q_confirms() {
         let g = quiet_gate();
         let a = g
-            .finalize(&press(&["delete"]), Assessment::allow(), &holding(&["cmd"]))
+            .finalize(
+                &press(&["delete"]),
+                Assessment::allow(),
+                &Situation::held(&holding(&["cmd"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Confirm);
         assert_eq!(a.reason, "deletes: cmd+delete");
         let mut scored = Assessment::allow();
         scored.risk = Some(0.1);
-        let a = g.finalize(&press(&["q"]), scored, &holding(&["cmd"])).await;
+        let a = g
+            .finalize(&press(&["q"]), scored, &Situation::held(&holding(&["cmd"])))
+            .await;
         assert_eq!(a.verdict, Verdict::Confirm);
         assert_eq!(a.reason, "with held keys this is the shortcut cmd+q");
         assert_eq!(a.risk, Some(0.1), "the risk score is kept");
         // Safe combos built from a held key still pass.
         let a = g
-            .finalize(&press(&["c"]), Assessment::allow(), &holding(&["cmd"]))
+            .finalize(
+                &press(&["c"]),
+                Assessment::allow(),
+                &Situation::held(&holding(&["cmd"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Allow);
     }
 
     #[tokio::test]
-    async fn s_c2_held_rules_never_lower_a_verdict_and_ask_the_user() {
+    async fn held_rules_never_lower_a_verdict_and_ask_the_user() {
         let g = quiet_gate();
         let a = g
-            .finalize(&press(&["c"]), Assessment::deny("x"), &holding(&["cmd"]))
+            .finalize(
+                &press(&["c"]),
+                Assessment::deny("x"),
+                &Situation::held(&holding(&["cmd"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Deny);
         let c = FakeConfirmer::new(false);
         let g = live_gate(GateConfig::default(), Some(c.clone()));
         let a = g
-            .finalize(&press(&["w"]), Assessment::allow(), &holding(&["cmd"]))
+            .finalize(
+                &press(&["w"]),
+                Assessment::allow(),
+                &Situation::held(&holding(&["cmd"])),
+            )
             .await;
         assert_eq!(a.verdict, Verdict::Deny);
         assert_eq!(c.asked(), 1);
     }
 
     #[tokio::test]
-    async fn s_c2_hold_of_a_non_modifier_is_denied_without_a_decider_call() {
+    async fn hold_of_a_non_modifier_is_denied_without_a_decider_call() {
         let d = FakeDecider::new("primary", Behaviour::Score(0.0));
         let g = gate(Some(d.clone()), None);
         let cmd =
@@ -921,7 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s_h5_space_after_tab_is_risk_checked() {
+    async fn space_after_tab_is_risk_checked() {
         let d = FakeDecider::new("primary", Behaviour::Score(4.0));
         let g = gate(Some(d.clone()), None);
         let tab = g.assess(&press(&["tab"]), None, "").await;
@@ -935,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s_h6_fallback_alone_cannot_clear_screen_dependent_commands() {
+    async fn fallback_alone_cannot_clear_screen_dependent_commands() {
         for (behaviour, name) in [(Behaviour::Fail, "broken"), (Behaviour::Wrong, "odd")] {
             let primary = FakeDecider::new(name, behaviour);
             let fb = FakeDecider::new("local", Behaviour::Score(0.0));
@@ -955,14 +1085,15 @@ mod tests {
             ] {
                 let a = g.assess(&cmd, Some(frame()), "").await;
                 assert_eq!(a.verdict, Verdict::Confirm, "{}", cmd.line);
-                assert_eq!(
-                    a.reason,
-                    format!(
-                        "risk model unavailable ({name} did not answer); the fallback cannot see the screen"
-                    ),
-                    "{}",
-                    cmd.line
+                assert!(
+                    a.reason
+                        .starts_with(&format!("risk model unavailable ({name}: "))
+                        && a.reason.ends_with("); the fallback cannot see the screen"),
+                    "{}: {}",
+                    cmd.line,
+                    a.reason
                 );
+                assert!(a.unjudged, "{}", cmd.line);
                 assert_eq!(a.risk, Some(0.0));
                 assert_eq!(a.backend, "local (fallback)");
             }
@@ -984,7 +1115,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn s_h6_timeout_with_fallback_confirms_a_click() {
+    async fn timeout_with_fallback_confirms_a_click() {
         let primary = FakeDecider::new("slow", Behaviour::Hang);
         let fb = FakeDecider::new("local", Behaviour::Score(0.0));
         let a = gate(Some(primary), Some(fb))
@@ -999,7 +1130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_m11_image_only_for_pointer_element_and_activating_keys() {
+    async fn image_only_for_pointer_element_and_activating_keys() {
         let d = FakeDecider::new("primary", Behaviour::Score(0.0));
         let g = gate(Some(d.clone()), None);
         let with_image = [
@@ -1032,50 +1163,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s_m5_shell_text_split_over_type_commands_is_denied() {
+    async fn shell_text_split_over_type_commands_is_denied() {
         let g = quiet_gate();
         let su = typed("su");
         let a = g.assess(&su, None, "").await;
         assert_eq!(
-            g.finalize(&su, a, &HeldState::default()).await.verdict,
+            g.finalize(&su, a, &Situation::held(&HeldState::default()))
+                .await
+                .verdict,
             Verdict::Confirm
         );
         let rest = typed("do reboot");
         let a = Assessment::allow();
-        let out = g.finalize(&rest, a, &HeldState::default()).await;
+        let out = g
+            .finalize(&rest, a, &Situation::held(&HeldState::default()))
+            .await;
         assert_eq!(out.verdict, Verdict::Deny);
         assert_eq!(out.reason, "dangerous shell text (across type commands)");
 
         // A command that acts in between ends the sequence; waiting does not.
         let g = quiet_gate();
-        g.finalize(&typed("su"), Assessment::allow(), &HeldState::default())
-            .await;
+        g.finalize(
+            &typed("su"),
+            Assessment::allow(),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
         g.finalize(
             &parsed(Command::Wait { ms: 5 }, "wait 5"),
             Assessment::allow(),
-            &HeldState::default(),
+            &Situation::held(&HeldState::default()),
         )
         .await;
         let out = g
-            .finalize(&typed("do ls"), Assessment::allow(), &HeldState::default())
+            .finalize(
+                &typed("do ls"),
+                Assessment::allow(),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(out.verdict, Verdict::Deny);
         let g = quiet_gate();
-        g.finalize(&typed("su"), Assessment::allow(), &HeldState::default())
-            .await;
-        g.finalize(&click(), Assessment::allow(), &HeldState::default())
-            .await;
+        g.finalize(
+            &typed("su"),
+            Assessment::allow(),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
+        g.finalize(
+            &click(),
+            Assessment::allow(),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
         let out = g
-            .finalize(&typed("do ls"), Assessment::allow(), &HeldState::default())
+            .finalize(
+                &typed("do ls"),
+                Assessment::allow(),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(out.verdict, Verdict::Allow);
 
         // A denied part did not run, so it does not join.
         let g = quiet_gate();
-        g.finalize(&typed("su"), Assessment::deny("x"), &HeldState::default())
-            .await;
+        g.finalize(
+            &typed("su"),
+            Assessment::deny("x"),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
         let out = g
-            .finalize(&typed("do ls"), Assessment::allow(), &HeldState::default())
+            .finalize(
+                &typed("do ls"),
+                Assessment::allow(),
+                &Situation::held(&HeldState::default()),
+            )
             .await;
         assert_eq!(out.verdict, Verdict::Allow);
 
@@ -1085,34 +1248,42 @@ mod tests {
         g.finalize(
             &typed("how do I use sudo"),
             Assessment::allow(),
-            &HeldState::default(),
+            &Situation::held(&HeldState::default()),
         )
         .await;
         let out = g
             .finalize(
                 &typed(" on a mac"),
                 Assessment::allow(),
-                &HeldState::default(),
+                &Situation::held(&HeldState::default()),
             )
             .await;
         assert_eq!(out.verdict, Verdict::Allow);
     }
 
     #[tokio::test]
-    async fn s_m5_typed_history_is_capped() {
+    async fn typed_history_is_capped() {
         let g = quiet_gate();
         let long = "a".repeat(MAX_TYPE_CHARS);
-        g.finalize(&typed(&long), Assessment::allow(), &HeldState::default())
-            .await;
-        g.finalize(&typed("é"), Assessment::allow(), &HeldState::default())
-            .await;
+        g.finalize(
+            &typed(&long),
+            Assessment::allow(),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
+        g.finalize(
+            &typed("é"),
+            Assessment::allow(),
+            &Situation::held(&HeldState::default()),
+        )
+        .await;
         let t = g.typed().clone();
         assert_eq!(t.chars().count(), MAX_TYPE_CHARS);
         assert!(t.ends_with('é'));
     }
 
     #[tokio::test]
-    async fn s_m15_confirm_reason_names_the_target_element() {
+    async fn confirm_reason_names_the_target_element() {
         let d = FakeDecider::new("primary", Behaviour::Score(4.0));
         let g = gate(Some(d), None);
         let cmd = ParsedCommand::canonical(Command::PressElement { id: 12 }, 0);
@@ -1134,5 +1305,386 @@ mod tests {
         // Element commands without a target line keep the plain reason.
         let a = g.assess(&cmd, None, "Task: buy").await;
         assert_eq!(a.reason, "risk 1.00 >= 0.6");
+    }
+
+    /// A decider that answers like `inner` but does not look at the screen.
+    struct Blind(Arc<FakeDecider>);
+
+    #[async_trait]
+    impl Decider for Blind {
+        fn name(&self) -> &str {
+            "local"
+        }
+        fn sees_screen(&self) -> bool {
+            false
+        }
+        async fn decide(
+            &self,
+            questions: &[Question],
+            text: &str,
+            images: &[SharedFrame],
+        ) -> Result<Vec<Answer>, ModelError> {
+            self.0.decide(questions, text, images).await
+        }
+    }
+
+    fn cmd(command: Command) -> ParsedCommand {
+        ParsedCommand::canonical(command, 0)
+    }
+
+    fn pt(x: i32, y: i32) -> Point {
+        Point { x, y }
+    }
+
+    fn situation<'a>(held: &'a HeldState, app: Option<&'a AppRef>) -> Situation<'a> {
+        Situation {
+            held,
+            receiver: app,
+        }
+    }
+
+    use vsa_types::{AppRef, HoldTarget, ReleaseTarget};
+
+    #[tokio::test]
+    async fn r2_f4_decider_that_cannot_see_makes_clicks_confirm() {
+        // Whatever the spec was spelled like: the gate asks the decider.
+        let blind: Arc<dyn Decider> = Arc::new(Blind(FakeDecider::new("x", Behaviour::Score(0.0))));
+        let cfg = GateConfig {
+            can_ask: false,
+            ..GateConfig::default()
+        };
+        let g = RuleGate::new(cfg, Some(blind.clone()), Some(blind), None);
+        for c in [
+            click(),
+            press(&["return"]),
+            press(&["cmd", "return"]),
+            cmd(Command::Double { at: pt(5, 5) }),
+            cmd(Command::Drag {
+                from: pt(1, 1),
+                to: pt(9, 9),
+            }),
+            cmd(Command::Hold(HoldTarget::Mouse(MouseButton::Left))),
+            cmd(Command::PressElement { id: 3 }),
+        ] {
+            let a = g.assess(&c, Some(frame()), "").await;
+            assert_eq!(a.verdict, Verdict::Confirm, "{}", c.line);
+            assert!(a.unjudged, "{}", c.line);
+            assert_eq!(a.reason, "no model that can see the screen judged this");
+            // A dry run shows the same verdict a live run would ask about.
+            let f = g
+                .finalize(&c, a, &Situation::held(&HeldState::default()))
+                .await;
+            assert_eq!(f.verdict, Verdict::Confirm, "{}", c.line);
+        }
+        // Text-judged commands may use its score.
+        for c in [typed("hello"), press(&["cmd", "q"])] {
+            assert_eq!(
+                g.assess(&c, None, "").await.verdict,
+                Verdict::Allow,
+                "{}",
+                c.line
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_f7_no_confirm_never_turns_unjudged_into_allow() {
+        let cfg = GateConfig {
+            confirmations: false,
+            ..GateConfig::default()
+        };
+        let none = HeldState::default();
+        let now = Situation::held(&none);
+        // Nobody can judge: denied.
+        let g = RuleGate::new(cfg.clone(), None, None, None);
+        let a = g.assess(&click(), None, "").await;
+        assert!(a.unjudged);
+        let f = g.finalize(&click(), a, &now).await;
+        assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+        // Primary down, blind fallback: denied.
+        let fb: Arc<dyn Decider> = Arc::new(Blind(FakeDecider::new("l", Behaviour::Score(0.0))));
+        let primary: Arc<dyn Decider> = FakeDecider::new("p", Behaviour::Fail);
+        let g = RuleGate::new(cfg.clone(), Some(primary), Some(fb), None);
+        let a = g.assess(&press(&["return"]), Some(frame()), "").await;
+        let f = g.finalize(&press(&["return"]), a, &now).await;
+        assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+        // Judged as risky (or by a rule): confirmations off allows it.
+        let risky: Arc<dyn Decider> = FakeDecider::new("p", Behaviour::Score(4.0));
+        let g = RuleGate::new(cfg, Some(risky), None, None);
+        let a = g.assess(&click(), Some(frame()), "").await;
+        assert!(!a.unjudged);
+        assert_eq!(g.finalize(&click(), a, &now).await.verdict, Verdict::Allow);
+        let a = g.assess(&typed("a\nb"), None, "").await;
+        assert_eq!(
+            g.finalize(&typed("a\nb"), a, &now).await.verdict,
+            Verdict::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_f8_drags_and_modified_clicks_with_held_input_confirm() {
+        let g = gate(Some(FakeDecider::new("p", Behaviour::Score(0.0))), None);
+        let button = HeldState {
+            button: Some(MouseButton::Left),
+            ..HeldState::default()
+        };
+        for (c, want) in [
+            (
+                cmd(Command::Move { at: pt(1200, 780) }),
+                "drag in progress: drops at 1200 780",
+            ),
+            (
+                cmd(Command::Scroll {
+                    at: pt(5, 5),
+                    dx: 0,
+                    dy: 100,
+                }),
+                "scroll with the left button held drags to 5 5",
+            ),
+            (
+                cmd(Command::Release(ReleaseTarget::Mouse)),
+                "release drops what the left button holds at the pointer",
+            ),
+        ] {
+            let a = g.assess(&c, None, "").await;
+            assert_eq!(a.verdict, Verdict::Allow, "{}", c.line);
+            let f = g.finalize(&c, a, &Situation::held(&button)).await;
+            assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
+            assert!(f.reason.starts_with(want), "{}", f.reason);
+        }
+        // Without a held button these are plain.
+        let a = g
+            .assess(&cmd(Command::Move { at: pt(1, 1) }), None, "")
+            .await;
+        let f = g
+            .finalize(
+                &cmd(Command::Move { at: pt(1, 1) }),
+                a,
+                &Situation::held(&HeldState::default()),
+            )
+            .await;
+        assert_eq!(f.verdict, Verdict::Allow);
+        // Pointer presses with cmd/option/control held are modified clicks.
+        for (keys, c, want) in [
+            (&["cmd"][..], click(), "click with cmd held"),
+            (
+                &["option"],
+                cmd(Command::Drag {
+                    from: pt(10, 10),
+                    to: pt(300, 300),
+                }),
+                "drag with option held",
+            ),
+            (
+                &["control"],
+                cmd(Command::Double { at: pt(1, 1) }),
+                "double click with control held",
+            ),
+            (
+                &["cmd", "shift"],
+                cmd(Command::PressElement { id: 2 }),
+                "element press with cmd held",
+            ),
+        ] {
+            let a = g.assess(&c, Some(frame()), "").await;
+            assert_eq!(a.verdict, Verdict::Allow, "{}", c.line);
+            let f = g.finalize(&c, a, &Situation::held(&holding(keys))).await;
+            assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
+            assert!(f.reason.starts_with(want), "{}", f.reason);
+        }
+        // Shift alone does not make a click a shortcut.
+        let a = g.assess(&click(), Some(frame()), "").await;
+        let f = g
+            .finalize(&click(), a, &Situation::held(&holding(&["shift"])))
+            .await;
+        assert_eq!(f.verdict, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn r2_f10_a_key_press_does_not_split_shell_text() {
+        let g = gate(None, None);
+        let none = HeldState::default();
+        let now = Situation::held(&none);
+        g.finalize(&typed("su"), Assessment::allow(), &now).await;
+        g.finalize(&press(&["right"]), Assessment::allow(), &now)
+            .await;
+        let out = g
+            .finalize(&typed("do reboot"), Assessment::allow(), &now)
+            .await;
+        assert_eq!(out.verdict, Verdict::Deny, "{}", out.reason);
+        // A click may put the caret elsewhere: the sequence ends.
+        g.finalize(&typed("su"), Assessment::allow(), &now).await;
+        g.finalize(&click(), Assessment::allow(), &now).await;
+        let out = g
+            .finalize(&typed("do reboot"), Assessment::allow(), &now)
+            .await;
+        assert_eq!(out.verdict, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn r2_f11_decider_errors_are_in_the_reason() {
+        struct Loud;
+        #[async_trait]
+        impl Decider for Loud {
+            fn name(&self) -> &str {
+                "structured:x"
+            }
+            async fn decide(
+                &self,
+                _q: &[Question],
+                _t: &str,
+                _i: &[SharedFrame],
+            ) -> Result<Vec<Answer>, ModelError> {
+                Err(ModelError::Http {
+                    vendor: "anthropic".into(),
+                    status: 401,
+                    message: format!("invalid key\u{1b}[2J {}", "x".repeat(300)),
+                })
+            }
+        }
+        let g = RuleGate::new(GateConfig::default(), Some(Arc::new(Loud)), None, None);
+        let a = g.assess(&click(), Some(frame()), "").await;
+        assert_eq!(a.verdict, Verdict::Confirm);
+        assert!(a.unjudged);
+        assert!(
+            a.reason
+                .starts_with("risk model unavailable (structured:x: anthropic returned HTTP 401"),
+            "{}",
+            a.reason
+        );
+        assert!(a.reason.contains("\\u{1b}[2J"), "{}", a.reason);
+        assert!(a.reason.chars().count() < 200, "{}", a.reason);
+    }
+
+    #[tokio::test]
+    async fn r2_f16_shift_held_with_a_safe_combo_is_the_combined_shortcut() {
+        let g = gate(None, None);
+        for p in [
+            &["cmd", "z"][..],
+            &["cmd", "c"],
+            &["cmd", "f"],
+            &["cmd", "l"],
+        ] {
+            let c = press(p);
+            let f = g
+                .finalize(
+                    &c,
+                    Assessment::allow(),
+                    &Situation::held(&holding(&["shift"])),
+                )
+                .await;
+            assert_eq!(f.verdict, Verdict::Deny, "{p:?}: {}", f.reason);
+            assert!(
+                f.reason
+                    .starts_with("with held keys this is the shortcut shift+")
+            );
+        }
+        // shift+tab stays a safe combo.
+        let f = g
+            .finalize(
+                &press(&["tab"]),
+                Assessment::allow(),
+                &Situation::held(&holding(&["shift"])),
+            )
+            .await;
+        assert_eq!(f.verdict, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn r2_f3_switching_apps_is_risk_checked() {
+        let d = FakeDecider::new("p", Behaviour::Score(4.0));
+        let g = gate(Some(d.clone()), None);
+        for p in [&["cmd", "tab"][..], &["cmd", "shift", "tab"]] {
+            let a = g.assess(&press(p), None, "").await;
+            assert_eq!(a.verdict, Verdict::Confirm, "{p:?}");
+        }
+        assert_eq!(d.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn r2_l5_input_into_the_terminal_that_runs_the_agent_is_refused() {
+        let cfg = GateConfig {
+            own_terminal: Some(42),
+            can_ask: false,
+            ..GateConfig::default()
+        };
+        let g = RuleGate::new(cfg, None, None, None);
+        let none = HeldState::default();
+        let own = AppRef {
+            pid: 42,
+            name: "Terminal".into(),
+            bundle_id: Some("com.apple.Terminal".into()),
+        };
+        for c in [
+            typed("y"),
+            press(&["return"]),
+            press(&["up"]),
+            click(),
+            cmd(Command::Scroll {
+                at: pt(1, 1),
+                dx: 0,
+                dy: 1,
+            }),
+        ] {
+            let f = g
+                .finalize(&c, Assessment::allow(), &situation(&none, Some(&own)))
+                .await;
+            assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
+            assert_eq!(f.reason, "this would go into the terminal that runs vsa");
+        }
+        // `open` is not input into the receiver; `say` is not input at all.
+        for c in [
+            cmd(Command::Open {
+                name: "Notes".into(),
+            }),
+            cmd(Command::Say { text: "hi".into() }),
+        ] {
+            let f = g
+                .finalize(&c, Assessment::allow(), &situation(&none, Some(&own)))
+                .await;
+            assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
+        }
+        // Another terminal emulator (by bundle id, never by name): typed text
+        // and Return ask, other keys and clicks do not.
+        let other = AppRef {
+            pid: 7,
+            name: "Notes".into(),
+            bundle_id: Some("net.kovidgoyal.kitty".into()),
+        };
+        for c in [
+            typed("ls"),
+            press(&["return"]),
+            press(&["cmd", "return"]),
+            cmd(Command::TypeElement {
+                id: 1,
+                text: "x".into(),
+            }),
+        ] {
+            let f = g
+                .finalize(&c, Assessment::allow(), &situation(&none, Some(&other)))
+                .await;
+            assert_eq!(f.verdict, Verdict::Confirm, "{}", c.line);
+        }
+        for c in [press(&["up"]), click()] {
+            let f = g
+                .finalize(&c, Assessment::allow(), &situation(&none, Some(&other)))
+                .await;
+            assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
+        }
+        // A name that looks like a terminal is not one.
+        let named = AppRef {
+            pid: 8,
+            name: "Terminal".into(),
+            bundle_id: Some("com.example.notes".into()),
+        };
+        let f = g
+            .finalize(
+                &typed("ls"),
+                Assessment::allow(),
+                &situation(&none, Some(&named)),
+            )
+            .await;
+        assert_eq!(f.verdict, Verdict::Allow);
+        assert!(crate::is_terminal_app(&other) && !crate::is_terminal_app(&named));
     }
 }

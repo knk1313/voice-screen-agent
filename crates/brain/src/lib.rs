@@ -15,10 +15,10 @@
 //!
 //! Front ends call [`Brain::run`] (a task for the planner),
 //! [`Brain::run_instant`] / [`Brain::run_request`] (instant commands such
-//! as "scroll down" without a model call), [`Brain::run_commands`] (parsed
-//! commands) and [`run_voice`] (routes the voice pipeline's events with a
-//! [`VoiceRouter`]). Log events are named by [`log::kinds`];
-//! [`RunSummary`] reads a run back from them.
+//! as "scroll down" without a model call) and [`run_voice`] (routes the
+//! voice pipeline's events with a [`VoiceRouter`]). Log events are named by
+//! [`log::kinds`]; [`RunSummary`] reads a run back from them;
+//! [`status_text`] is the one wording of a command's outcome.
 
 mod brain;
 mod config;
@@ -37,7 +37,8 @@ mod util;
 mod voice;
 
 pub use brain::Brain;
-pub use config::{BrainConfig, BrainDeps, CursorFn, FrontmostAppFn};
+pub use config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FrontmostAppFn, ReceiverFn};
+pub use dispatch::status_text;
 pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};
 pub use result::{RunResult, RunStatus};

@@ -47,6 +47,11 @@ impl NodeSpec {
     pub fn value(self, v: &str) -> Self {
         self.string(attr::VALUE, v)
     }
+    /// Any boolean attribute.
+    pub fn flag(mut self, k: &str, v: bool) -> Self {
+        self.bools.insert(k.into(), v);
+        self
+    }
     pub fn enabled(mut self, v: bool) -> Self {
         self.bools.insert(attr::ENABLED.into(), v);
         self
@@ -295,6 +300,14 @@ impl FakeNode {
             attr::PARENT => node(d.parent),
             attr::FOCUSED_ELEMENT => node(focused),
             attr::FOCUSED => AttrValue::Bool(focused == Some(self.id)),
+            // Like a real text element: the length of its value.
+            attr::NUMBER_OF_CHARACTERS => d
+                .spec
+                .strings
+                .get(attr::VALUE)
+                .map_or(AttrValue::Missing, |v| {
+                    AttrValue::Int(i64::try_from(v.chars().count()).unwrap_or(i64::MAX))
+                }),
             _ => {
                 if let Some(s) = d.spec.strings.get(name) {
                     AttrValue::Str(s.clone())

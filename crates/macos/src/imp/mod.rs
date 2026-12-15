@@ -11,9 +11,10 @@ mod sck;
 mod tap;
 
 pub use apps::{
-    find_app, frontmost_app, on_screen_windows, permissions, request_accessibility,
-    request_input_monitoring, request_microphone, request_screen_recording, running_app_bundle,
-    screen_recording_allowed, secure_input_active,
+    activate_app, find_app, frontmost_app, frontmost_app_excluding, host_terminal,
+    on_screen_windows, permissions, request_accessibility, request_input_monitoring,
+    request_microphone, request_screen_recording, running_app_bundle, screen_recording_allowed,
+    secure_input_active,
 };
 pub use displays::{cursor_position, displays};
 pub use input::CgEventBackend;
@@ -22,13 +23,15 @@ pub use mic::MicSource;
 pub use sck::ScreenshotGrabber;
 pub use tap::InputTap;
 
-use std::sync::OnceLock;
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
+
+use crate::handoff::Handoff;
 
 /// One slice of the main run loop in [`run_main_queue`]: how often `until`
 /// is checked.
@@ -66,6 +69,26 @@ pub(crate) fn on_main<T: Send + 'static>(
         let _ = tx.send(autoreleasepool(|_| f()));
     });
     rx.recv_timeout(timeout).ok()
+}
+
+/// Like [`on_main`], except that a late `f` never runs: once the wait
+/// timed out, the job is cancelled (review round 2, H2.5). For jobs whose
+/// effect someone must undo, such as switching the input source.
+pub(crate) fn on_main_unless_late<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if is_main_thread() {
+        return Some(f());
+    }
+    let handoff = Arc::new(Handoff::<T>::default());
+    let job = Arc::clone(&handoff);
+    // Nothing in the job panics: dispatch calls it through an `extern "C"`
+    // trampoline (review round 2, L13).
+    DispatchQueue::main().exec_async(move || {
+        autoreleasepool(|_| job.run(f));
+    });
+    handoff.wait(timeout)
 }
 
 /// See [`crate::run_main_queue`].

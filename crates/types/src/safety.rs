@@ -36,6 +36,11 @@ pub struct Assessment {
     pub risk: Option<f64>,
     pub decision_ms: Option<f64>,
     pub backend: String,
+    /// True when nobody judged the command: it needed a risk score and no
+    /// decider answered, or only one that cannot see the screen did. With
+    /// confirmations turned off such a `Confirm` becomes `Deny`, never
+    /// `Allow`.
+    pub unjudged: bool,
 }
 
 impl Assessment {
@@ -46,6 +51,7 @@ impl Assessment {
             risk: None,
             decision_ms: None,
             backend: String::new(),
+            unjudged: false,
         }
     }
 
@@ -64,6 +70,48 @@ impl Assessment {
             ..Self::allow()
         }
     }
+
+    /// `Confirm` because nobody could judge the command (see
+    /// [`Assessment::unjudged`]).
+    pub fn unjudged(reason: impl Into<String>) -> Self {
+        Self {
+            unjudged: true,
+            ..Self::confirm(reason)
+        }
+    }
+}
+
+/// An app that input may reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppRef {
+    pub pid: i32,
+    /// Display name, for messages only: never compare identities by it.
+    pub name: String,
+    /// The bundle identifier (`com.apple.Terminal`), when the app has one.
+    pub bundle_id: Option<String>,
+}
+
+/// What is true at the moment a command would run, for the rules that
+/// depend on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Situation<'a> {
+    /// What the agent holds right now (keys and button a rule may combine
+    /// with this command).
+    pub held: &'a HeldState,
+    /// The app the input would reach: the frontmost app in Drive, the target
+    /// app in Background. `None` when unknown (and in a dry run with no
+    /// target).
+    pub receiver: Option<&'a AppRef>,
+}
+
+impl<'a> Situation<'a> {
+    /// Holding `held`, receiver unknown.
+    pub fn held(held: &'a HeldState) -> Self {
+        Self {
+            held,
+            receiver: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -80,8 +128,9 @@ pub trait SafetyGate: Send + Sync {
 
     /// Turn an assessment into the final verdict, asking the user when it
     /// says `Confirm`. Called in command order, just before the command
-    /// would run, so `held` is what the agent holds at that moment (keys a
-    /// rule may combine with this command).
+    /// would run, so `now` is the situation at that moment: what the agent
+    /// holds and which app would receive the input. Rules that depend on it
+    /// (held keys, the terminal that runs the agent) apply here.
     ///
     /// The result is `Allow` or `Deny` when the gate can ask. A result of
     /// `Confirm` means "could not ask": when not live the caller reports
@@ -90,7 +139,7 @@ pub trait SafetyGate: Send + Sync {
         &self,
         cmd: &ParsedCommand,
         assessment: Assessment,
-        held: &HeldState,
+        now: &Situation<'_>,
     ) -> Assessment;
 }
 
@@ -98,4 +147,26 @@ pub trait SafetyGate: Send + Sync {
 #[async_trait]
 pub trait Confirmer: Send + Sync {
     async fn confirm(&self, cmd: &ParsedCommand, assessment: &Assessment) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructors_set_unjudged_only_for_unjudged() {
+        assert!(!Assessment::allow().unjudged);
+        assert!(!Assessment::deny("x").unjudged);
+        assert!(!Assessment::confirm("x").unjudged);
+        let u = Assessment::unjudged("risk model unavailable");
+        assert_eq!((u.verdict, u.unjudged), (Verdict::Confirm, true));
+        assert_eq!(u.reason, "risk model unavailable");
+    }
+
+    #[test]
+    fn situation_from_held_has_no_receiver() {
+        let held = HeldState::default();
+        let s = Situation::held(&held);
+        assert!(s.receiver.is_none() && s.held.is_empty());
+    }
 }

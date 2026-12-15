@@ -15,20 +15,30 @@ pub struct WinInfo {
     pub w: f64,
     pub h: f64,
     pub owner: String,
+    /// `kCGWindowAlpha`: 0 for a window that is on screen but invisible.
+    pub alpha: f64,
 }
 
 impl WinInfo {
+    /// A window a person can see: some opacity and a side of 8 points or
+    /// more. Full-screen transparent helper windows (annotation and
+    /// recording tools, some menu-bar apps) sit at layer 0 with alpha 0.
+    pub fn is_visible(&self) -> bool {
+        self.alpha > 0.0 && self.w >= 8.0 && self.h >= 8.0
+    }
+
     pub fn contains(&self, p: GlobalPoint) -> bool {
         p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
     }
 }
 
-/// The owner of the frontmost normal (layer 0) window, skipping `skip_pid`
-/// (our own process) and tiny helper windows.
-pub fn frontmost(windows: &[WinInfo], skip_pid: i32) -> Option<&WinInfo> {
+/// The frontmost normal (layer 0) visible window whose owner is not in
+/// `skip_pids` (our own process, the terminal that runs us). Tiny and
+/// fully transparent windows are skipped.
+pub fn frontmost<'a>(windows: &'a [WinInfo], skip_pids: &[i32]) -> Option<&'a WinInfo> {
     windows
         .iter()
-        .find(|w| w.layer == 0 && w.pid != skip_pid && w.w >= 8.0 && w.h >= 8.0)
+        .find(|w| w.layer == 0 && !skip_pids.contains(&w.pid) && w.is_visible())
 }
 
 /// The window of `pid` under `p`, else that app's frontmost normal window.
@@ -78,6 +88,7 @@ mod tests {
             w,
             h,
             owner: format!("app{pid}"),
+            alpha: 1.0,
         }
     }
 
@@ -90,8 +101,27 @@ mod tests {
             win(4, 42, 0, 10.0, 10.0, 800.0, 600.0),
             win(5, 7, 0, 0.0, 0.0, 800.0, 600.0),
         ];
-        assert_eq!(frontmost(&list, 99).map(|w| w.id), Some(4));
-        assert_eq!(frontmost(&[], 1), None);
+        assert_eq!(frontmost(&list, &[99]).map(|w| w.id), Some(4));
+        assert_eq!(frontmost(&[], &[1]), None);
+    }
+
+    #[test]
+    fn r2_m2_invisible_windows_are_never_frontmost() {
+        let mut clear = win(1, 50, 0, 0.0, 0.0, 1440.0, 900.0);
+        clear.alpha = 0.0;
+        let list = vec![clear, win(2, 42, 0, 10.0, 10.0, 800.0, 600.0)];
+        assert_eq!(frontmost(&list, &[]).map(|w| w.pid), Some(42));
+    }
+
+    #[test]
+    fn r2_f1_frontmost_can_skip_the_host_terminal() {
+        let list = vec![
+            win(1, 300, 0, 0.0, 0.0, 800.0, 600.0), // the terminal running vsa
+            win(2, 42, 0, 10.0, 10.0, 800.0, 600.0),
+        ];
+        assert_eq!(frontmost(&list, &[99]).map(|w| w.pid), Some(300));
+        assert_eq!(frontmost(&list, &[99, 300]).map(|w| w.pid), Some(42));
+        assert_eq!(frontmost(&list, &[300, 42]), None);
     }
 
     #[test]

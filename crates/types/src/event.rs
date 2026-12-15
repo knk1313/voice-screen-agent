@@ -169,6 +169,26 @@ impl HeldState {
             .fold(Modifiers::empty(), |a, m| a | m)
     }
 
+    /// Keep the state in step with one event that was posted (or, in a dry
+    /// run, planned): a key down adds the key once, a key up removes it, a
+    /// button down holds that button, and a button up releases it only when
+    /// it is the button held. Other events change nothing.
+    pub fn apply(&mut self, event: &OsEvent) {
+        match event {
+            OsEvent::KeyDown { key, .. } => {
+                if !self.keys.contains(key) {
+                    self.keys.push(key.clone());
+                }
+            }
+            OsEvent::KeyUp { key, .. } => self.keys.retain(|k| k != key),
+            OsEvent::MouseDown { button, .. } => self.button = Some(*button),
+            OsEvent::MouseUp { button, .. } if self.button == Some(*button) => {
+                self.button = None;
+            }
+            _ => {}
+        }
+    }
+
     /// "cmd, shift, mouse:left" or "none".
     pub fn describe(&self) -> String {
         let mut parts: Vec<String> = self.keys.iter().map(|k| k.name().to_owned()).collect();
@@ -208,4 +228,60 @@ pub enum InputError {
 pub trait InputBackend: Send {
     fn name(&self) -> &str;
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(name: &str) -> Key {
+        Key::canonical(name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    #[test]
+    fn apply_follows_posted_events() {
+        let mut h = HeldState::default();
+        let flags = Modifiers::empty();
+        h.apply(&OsEvent::KeyDown {
+            key: key("cmd"),
+            flags,
+        });
+        h.apply(&OsEvent::KeyDown {
+            key: key("cmd"),
+            flags,
+        });
+        h.apply(&OsEvent::KeyDown {
+            key: key("shift"),
+            flags,
+        });
+        assert_eq!(h.describe(), "cmd, shift");
+        h.apply(&OsEvent::KeyUp {
+            key: key("cmd"),
+            flags,
+        });
+        assert_eq!(h.keys, vec![key("shift")]);
+        let down = |button| OsEvent::MouseDown {
+            at: None,
+            button,
+            click_state: 1,
+            flags,
+        };
+        let up = |button| OsEvent::MouseUp {
+            at: None,
+            button,
+            click_state: 1,
+            flags,
+        };
+        h.apply(&down(MouseButton::Left));
+        // Releasing another button does not forget the held one.
+        h.apply(&up(MouseButton::Right));
+        assert_eq!(h.button, Some(MouseButton::Left));
+        h.apply(&OsEvent::Sleep { ms: 5 });
+        h.apply(&up(MouseButton::Left));
+        h.apply(&OsEvent::KeyUp {
+            key: key("shift"),
+            flags,
+        });
+        assert!(h.is_empty());
+    }
 }

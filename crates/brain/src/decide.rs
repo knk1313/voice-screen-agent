@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use vsa_types::decide::{self as dq};
-use vsa_types::{Answer, Frame, Question, SharedFrame, quote};
+use vsa_types::{Answer, ElementTable, Frame, Question, SharedFrame, quote};
 
 use crate::brain::Shared;
 use crate::log::kinds;
@@ -51,10 +51,12 @@ pub(crate) async fn decide(
             Some(answers)
         }
         Ok(Err(e)) => {
+            let error = cut(&e.to_string(), 300);
             sh.log(
                 kinds::DECISION_ERROR,
-                json!({ "questions": names, "error": cut(&e.to_string(), 300) }),
+                json!({ "questions": names, "error": error }),
             );
+            sh.set_decision_error(Some(format!("{}: {}", decider.name(), cut(&error, 120))));
             None
         }
         Err(_) => {
@@ -62,6 +64,7 @@ pub(crate) async fn decide(
                 kinds::DECISION_ERROR,
                 json!({ "questions": names, "error": "timed out" }),
             );
+            sh.set_decision_error(Some(format!("{}: timed out", decider.name())));
             None
         }
     }
@@ -76,18 +79,13 @@ fn probability(answers: &[Answer], name: &str) -> Option<f64> {
 }
 
 /// Element names and values for a `step_done` question, so a decider can
-/// read a result label instead of squinting at pixels. Uses the newest
-/// table already read ([`vsa_types::ElementSource::latest`]): it never walks
-/// the tree again, so the table `#N` resolves against is never replaced
-/// mid-turn. Only a table read for this frame (or later) counts: an older
-/// one could contradict the screen.
-pub(crate) fn app_state(sh: &Shared, frame: &Frame) -> String {
-    let Some(table) = sh.elements.as_ref().and_then(|src| src.latest()) else {
+/// read a result label instead of squinting at pixels. `table` is the one
+/// the caller already read for this turn (or, after the turn, a fresh one);
+/// it counts only when it fits `frame`.
+pub(crate) fn app_state(frame: &Frame, table: Option<&ElementTable>) -> String {
+    let Some(table) = table.filter(|t| t.fits(frame)) else {
         return String::new();
     };
-    if table.frame_seq < frame.seq {
-        return String::new();
-    }
     let parts: Vec<String> = table
         .elements
         .iter()
@@ -114,14 +112,19 @@ pub(crate) fn app_state(sh: &Shared, frame: &Frame) -> String {
     }
 }
 
-/// `step_done` for `expected` on the newest frame.
-pub(crate) async fn step_done(sh: &Shared, task: &str, expected: &str) -> Option<f64> {
-    let frame = sh.feed.newest()?;
+/// `step_done` for `expected` on `frame`, with `table`'s names and values.
+pub(crate) async fn step_done(
+    sh: &Shared,
+    task: &str,
+    expected: &str,
+    frame: &SharedFrame,
+    table: Option<&ElementTable>,
+) -> Option<f64> {
     let text = format!(
         "Task: {task}\nExpected effect: {expected}{}",
-        app_state(sh, &frame)
+        app_state(frame, table)
     );
-    let answers = decide(sh, &[dq::step_done()], &text, &[frame]).await?;
+    let answers = decide(sh, &[dq::step_done()], &text, &[Arc::clone(frame)]).await?;
     probability(&answers, dq::STEP_DONE)
 }
 
@@ -144,17 +147,27 @@ pub(crate) fn app_check(sh: &Shared, opened: Option<&str>) -> Option<String> {
     }
 }
 
-/// `step_done` about the whole task on the settled frame, while the next
-/// planner turn starts. Owns what it needs so it can race that turn.
+/// `step_done` about the whole task on the turn's frame and table (the
+/// ones the planner sees), while that planner turn starts. Owns what it
+/// needs so it can race the turn.
 pub(crate) async fn early_done(
     sh: Arc<Shared>,
     task: String,
     opened: Option<String>,
+    frame: SharedFrame,
+    table: Option<Arc<ElementTable>>,
 ) -> Option<f64> {
     if app_check(&sh, opened.as_deref()).is_some() {
         return Some(0.0);
     }
-    step_done(&sh, &task, "everything the task asks for is complete.").await
+    step_done(
+        &sh,
+        &task,
+        "everything the task asks for is complete.",
+        &frame,
+        table.as_deref(),
+    )
+    .await
 }
 
 /// True when only a small region changed compared with `base` (a caret, a

@@ -92,21 +92,9 @@ impl EventExecutor {
     }
 
     /// Keep `held` in step with an event that was posted (or, in dry-run,
-    /// planned).
+    /// planned): the one shared rule, [`HeldState::apply`].
     fn track(&mut self, event: &OsEvent) {
-        match event {
-            OsEvent::KeyDown { key, .. } => {
-                if !self.held.keys.contains(key) {
-                    self.held.keys.push(key.clone());
-                }
-            }
-            OsEvent::KeyUp { key, .. } => self.held.keys.retain(|k| k != key),
-            OsEvent::MouseDown { button, .. } => self.held.button = Some(*button),
-            OsEvent::MouseUp { button, .. } if self.held.button == Some(*button) => {
-                self.held.button = None;
-            }
-            _ => {}
-        }
+        self.held.apply(event);
     }
 
     /// Why the command must not go on, if it must not: the kill switch
@@ -1017,7 +1005,7 @@ mod tests {
 
     /// A-M5: every way a command can fail carries a typed `ExecError`.
     #[tokio::test(start_paused = true)]
-    async fn a_m5_failures_are_typed() {
+    async fn failures_are_typed() {
         let (mut ex, _, stop) = exec(true);
         let none = ex.execute(&pc(click(5, 5)), None).await;
         assert_eq!(none.error, Some(ExecError::NoMapping));
@@ -1051,7 +1039,7 @@ mod tests {
     /// A-M6: a stop ends a wait at the instant it fires, not at the next
     /// polling slice.
     #[tokio::test(start_paused = true)]
-    async fn a_m6_stop_ends_a_wait_at_once() {
+    async fn stop_ends_a_wait_at_once() {
         let (mut ex, _, stop) = exec(true);
         let start = Instant::now();
         let stopper = async {
@@ -1067,7 +1055,7 @@ mod tests {
 
     /// A-M6: the same for the hover pause inside a click.
     #[tokio::test(start_paused = true)]
-    async fn a_m6_stop_during_the_hover_pause_posts_no_press() {
+    async fn stop_during_the_hover_pause_posts_no_press() {
         let (mut ex, backend, stop) = exec(true);
         let stopper = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1083,7 +1071,7 @@ mod tests {
     /// A-M7: dry run and live show the same events, `Sleep` and the hover
     /// pause included.
     #[tokio::test(start_paused = true)]
-    async fn a_m7_dry_run_and_live_report_the_same_events() {
+    async fn dry_run_and_live_report_the_same_events() {
         for command in [
             click(10, 20),
             Command::Drag {
@@ -1109,7 +1097,7 @@ mod tests {
 
     /// A-L4: `posted_t` is stamped after the last event returned.
     #[tokio::test(start_paused = true)]
-    async fn a_l4_posted_t_is_stamped_after_posting() {
+    async fn posted_t_is_stamped_after_posting() {
         let clock = SessionClock::new();
         let mut ex = EventExecutor::new(
             Box::new(SlowBackend(Duration::from_millis(30))),
@@ -1128,7 +1116,7 @@ mod tests {
     /// that is already held, a dry-run `open`, and commands that failed
     /// before posting anything.
     #[tokio::test(start_paused = true)]
-    async fn a_l4_noops_have_no_posted_t() {
+    async fn noops_have_no_posted_t() {
         let (mut ex, _, stop) = exec(true);
         run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
         let again = run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
@@ -1178,7 +1166,7 @@ mod tests {
 
     /// S-H2: a stop during a wait releases what is held at that instant.
     #[tokio::test(start_paused = true)]
-    async fn s_h2_stop_during_a_wait_releases_held_keys_at_once() {
+    async fn stop_during_a_wait_releases_held_keys_at_once() {
         let (mut ex, backend, stop) = exec(true);
         run(&mut ex, Command::Hold(HoldTarget::Key(k("cmd")))).await;
         run(&mut ex, Command::Hold(HoldTarget::Mouse(MouseButton::Left))).await;
@@ -1201,7 +1189,7 @@ mod tests {
     /// S-H2: a command that arrives after the stop still lets go of what an
     /// earlier command left held.
     #[tokio::test(start_paused = true)]
-    async fn s_h2_command_after_a_stop_releases_what_is_held() {
+    async fn command_after_a_stop_releases_what_is_held() {
         let (mut ex, backend, stop) = exec(true);
         run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
         stop.trigger("Esc pressed twice");
@@ -1218,7 +1206,7 @@ mod tests {
     /// S-M12: `hold mouse right` then `click ... left` is refused and the
     /// executor still knows the right button is down.
     #[tokio::test(start_paused = true)]
-    async fn s_m12_click_while_a_button_is_held_is_refused_and_tracked() {
+    async fn click_while_a_button_is_held_is_refused_and_tracked() {
         for live in [false, true] {
             let (mut ex, backend, _) = exec(live);
             run(
@@ -1252,7 +1240,7 @@ mod tests {
 
     /// S-M12: a mouse-up of another button never clears the held one.
     #[tokio::test(start_paused = true)]
-    async fn s_m12_track_clears_the_button_only_when_it_matches() {
+    async fn track_clears_the_button_only_when_it_matches() {
         let (mut ex, _, _) = exec(true);
         ex.track(&OsEvent::MouseDown {
             at: None,
@@ -1279,7 +1267,7 @@ mod tests {
     /// S-M12 (state must equal what was posted): a release that fails to
     /// post stays held, and a later release retries it.
     #[tokio::test(start_paused = true)]
-    async fn s_m12_a_failed_release_stays_held_until_it_goes_out() {
+    async fn a_failed_release_stays_held_until_it_goes_out() {
         let backend = RecordingBackend::new().fail_at(1, "tap died");
         let mut ex = EventExecutor::new(
             Box::new(backend.clone()),
@@ -1299,7 +1287,7 @@ mod tests {
     /// S-M12: a move or scroll while a button is held is posted as a drag
     /// with that button, and the held state stays right across commands.
     #[tokio::test(start_paused = true)]
-    async fn s_m12_scroll_while_held_is_a_drag_and_state_survives() {
+    async fn scroll_while_held_is_a_drag_and_state_survives() {
         let (mut ex, backend, _) = exec(true);
         run(
             &mut ex,
@@ -1328,7 +1316,7 @@ mod tests {
     /// S-M14: the user taking over cuts a long wait short and releases what
     /// is held.
     #[tokio::test(start_paused = true)]
-    async fn s_m14_interrupt_ends_a_wait_and_releases_held_keys() {
+    async fn interrupt_ends_a_wait_and_releases_held_keys() {
         let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
         run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
         let start = Instant::now();
@@ -1349,7 +1337,7 @@ mod tests {
     /// S-M14: an interrupt between events stops the command there; the
     /// button the command itself pressed is lifted.
     #[tokio::test(start_paused = true)]
-    async fn s_m14_interrupt_between_events_stops_a_drag_and_lifts_the_button() {
+    async fn interrupt_between_events_stops_a_drag_and_lifts_the_button() {
         let interrupt = InterruptFlag::new();
         let inner = RecordingBackend::new();
         let mut ex = EventExecutor::new(
@@ -1383,7 +1371,7 @@ mod tests {
     /// S-M14: an interrupt that is already set keeps the next command from
     /// posting anything; without one, commands run as before.
     #[tokio::test(start_paused = true)]
-    async fn s_m14_interrupt_set_before_a_command_posts_nothing() {
+    async fn interrupt_set_before_a_command_posts_nothing() {
         let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
         interrupt.set();
         let out = run(&mut ex, click(1, 1)).await;
@@ -1400,7 +1388,7 @@ mod tests {
     /// S-C2 (executor part): text typed while cmd is held is posted without
     /// the cmd flag.
     #[tokio::test(start_paused = true)]
-    async fn s_c2_typing_with_cmd_held_posts_plain_text() {
+    async fn typing_with_cmd_held_posts_plain_text() {
         let (mut ex, backend, _) = exec(true);
         run(&mut ex, Command::Hold(HoldTarget::Key(k("cmd")))).await;
         run(&mut ex, Command::Type { text: "qw".into() }).await;
@@ -1412,7 +1400,7 @@ mod tests {
 
     /// X-M11: a long text is posted in paced chunks.
     #[tokio::test(start_paused = true)]
-    async fn x_m11_long_text_is_paced_between_chunks() {
+    async fn long_text_is_paced_between_chunks() {
         let (mut ex, backend, _) = exec(true);
         let start = Instant::now();
         let out = run(

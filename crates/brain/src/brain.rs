@@ -1,12 +1,12 @@
 //! The run loop: turns until done, asked, out of turns or time, or stopped.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep_until};
 use vsa_grammar::instant::{self, InstantError, Intent, LastScroll};
 use vsa_grammar::{ParserConfig, parse_line};
 use vsa_types::{
@@ -15,7 +15,7 @@ use vsa_types::{
     SafetyGate, SessionClock, SharedFrame, StopFlag, Verdict,
 };
 
-use crate::config::{BrainConfig, BrainDeps, CursorFn, FrontmostAppFn};
+use crate::config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FrontmostAppFn, ReceiverFn};
 use crate::decide::{app_check, step_done};
 use crate::dispatch::Dispatcher;
 use crate::inbox::{INBOX_CAP, Inbox};
@@ -24,8 +24,11 @@ use crate::result::{RunResult, RunStatus};
 use crate::run::{Run, fill_app_responses, settle};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
-use crate::turn::{Queued, Step, Turn, read_table, step_turn};
-use crate::util::{SinkGuard, cut, deadline_after, halted, push_capped, secs};
+use crate::turn::{Queued, Step, Turn, TurnEnd, read_table, step_turn};
+use crate::util::{
+    Pauses, ReleaseReport, SinkGuard, cut, deadline_after, halted, push_capped, secs,
+    until_deadline,
+};
 
 /// What every part of a run reads and nobody mutates.
 pub(crate) struct Shared {
@@ -42,14 +45,49 @@ pub(crate) struct Shared {
     pub activity: Option<Arc<dyn Activity>>,
     pub cursor: Option<CursorFn>,
     pub frontmost_app: Option<FrontmostAppFn>,
+    pub receiver: Option<ReceiverFn>,
+    pub can_act: Option<CanActFn>,
     pub cfg: BrainConfig,
     /// The space the planner writes coordinates in.
     pub space: CoordinateSpace,
+    /// Time at confirmation prompts this run (not counted against it).
+    pub pauses: Pauses,
+    /// The newest decider error this run, for the result when a `done`
+    /// could not be verified.
+    pub decision_error: Mutex<Option<String>>,
 }
 
 impl Shared {
     pub(crate) fn log(&self, kind: &str, fields: Value) {
         self.log.event(kind, fields);
+    }
+
+    /// Where released input is reported.
+    pub(crate) fn release_report(&self) -> ReleaseReport {
+        ReleaseReport {
+            log: Arc::clone(&self.log),
+            presenter: Arc::clone(&self.presenter),
+            live: self.cfg.live,
+        }
+    }
+
+    /// True when a decider is wired and it looks at the screen.
+    pub(crate) fn decider_sees_screen(&self) -> bool {
+        self.decider.as_ref().is_some_and(|d| d.sees_screen())
+    }
+
+    pub(crate) fn set_decision_error(&self, error: Option<String>) {
+        *self
+            .decision_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    fn decision_error(&self) -> Option<String> {
+        self.decision_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The kill switch fired or the user took over.
@@ -97,7 +135,9 @@ const MAX_TRANSCRIPT: usize = 50;
 
 /// What a run without the model executes.
 enum Batch {
-    /// Commands the caller built (already parsed).
+    /// Commands the caller built (already parsed). Only tests build
+    /// batches by hand; no front end needs it yet.
+    #[cfg(test)]
     Commands(Vec<ParsedCommand>),
     /// An instant command, planned against the run's frame.
     Intent(Intent),
@@ -120,6 +160,8 @@ impl Brain {
             activity,
             cursor,
             frontmost_app,
+            receiver,
+            can_act,
         } = deps;
         let space = cfg
             .coordinate_space
@@ -140,8 +182,12 @@ impl Brain {
                 activity,
                 cursor,
                 frontmost_app,
+                receiver,
+                can_act,
                 cfg,
                 space,
+                pauses: Pauses::default(),
+                decision_error: Mutex::new(None),
             }),
             sink,
             tasks: TaskStore::new(),
@@ -176,7 +222,8 @@ impl Brain {
     }
 
     /// The last scroll that ran in this session ("again" repeats it).
-    pub fn last_scroll(&self) -> Option<LastScroll> {
+    #[cfg(test)]
+    pub(crate) fn last_scroll(&self) -> Option<LastScroll> {
         self.last_scroll
     }
 
@@ -211,7 +258,7 @@ impl Brain {
 
     /// Run a task that started from a partial transcript: the first final
     /// transcript pushed to the [`Inbox`] that differs replaces it.
-    pub async fn run_from_partial(&mut self, task: &str) -> RunResult {
+    pub(crate) async fn run_from_partial(&mut self, task: &str) -> RunResult {
         self.run_task(task, true).await
     }
 
@@ -238,8 +285,10 @@ impl Brain {
     /// Gate and run `commands` in order against the newest frame, without
     /// the model and without verification. Each command is checked again
     /// against that frame (coordinates in it, element ids in its table).
-    /// Any denial, failure or interrupt makes the result `Error`.
-    pub async fn run_commands(&mut self, commands: Vec<ParsedCommand>) -> RunResult {
+    /// Any denial, failure or interrupt makes the result `Error`. A list
+    /// longer than the per-turn limit is refused whole.
+    #[cfg(test)]
+    pub(crate) async fn run_commands(&mut self, commands: Vec<ParsedCommand>) -> RunResult {
         let label = commands
             .iter()
             .map(|c| c.line.as_str())
@@ -258,18 +307,25 @@ impl Brain {
             last_scroll,
             ..
         } = self;
-        let mut sink = SinkGuard::new(sink.as_mut(), Arc::clone(&sh.log));
+        let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
         sh.interrupt.clear();
+        sh.pauses.reset();
+        sh.set_decision_error(None);
         if tasks.active().is_none_or(|t| t.title != task) {
             tasks.add(task, true);
         }
         let mut run = Run::new(task, from_partial);
         let mut result = RunResult::new(RunStatus::MaxTurns);
+        // Time at confirmation prompts moves this deadline (see `Pauses`).
         let deadline = deadline_after(secs(sh.cfg.max_seconds));
         log_start(&sh, task, None);
         let first = unless_stopped(
             &sh,
-            timeout_at(deadline, sh.feed.wait_first(sh.cfg.first_frame_timeout)),
+            until_deadline(
+                &sh.pauses,
+                deadline,
+                sh.feed.wait_first(sh.cfg.first_frame_timeout),
+            ),
         )
         .await
         .and_then(Result::ok)
@@ -287,7 +343,7 @@ impl Brain {
             if turn >= sh.cfg.max_turns {
                 break;
             }
-            if Instant::now() >= deadline {
+            if sh.pauses.passed(deadline) {
                 result.status = RunStatus::Timeout;
                 break;
             }
@@ -298,7 +354,7 @@ impl Brain {
                     // user keeps working, so there is no pause to wait for.
                     sh.log(kinds::INTERRUPT, json!({ "source": "replan" }));
                 } else {
-                    wait_for_idle(&sh, deadline).await;
+                    wait_for_idle(&sh, sh.pauses.moved(deadline)).await;
                     run.feedback(INTERRUPTED);
                 }
                 replanned = false;
@@ -314,13 +370,14 @@ impl Brain {
                 run.heard(&text);
                 push_capped(transcript, text, MAX_TRANSCRIPT);
             }
-            let step = timeout_at(
+            let step = until_deadline(
+                &sh.pauses,
                 deadline,
                 step_turn(&sh, sink.sink(), tasks, &mut run, transcript, turn),
             )
             .await;
             let end = match step {
-                Err(_) => {
+                Err(()) => {
                     result.status = RunStatus::Timeout;
                     break;
                 }
@@ -350,92 +407,24 @@ impl Brain {
                 sink.release();
                 continue;
             }
-            if sh.cfg.mode == Mode::Guide
-                && end.showed
-                && (end.done_summary.is_some() || !end.inspected)
-            {
-                // Answered: the user acts next. Nothing changed on screen,
-                // so there is nothing to verify.
-                let start = run.said.len().saturating_sub(2);
-                let said = run.said.get(start..).unwrap_or(&[]).join(" ");
-                let summary = end
-                    .done_summary
-                    .clone()
-                    .or_else(|| (!said.is_empty()).then_some(said))
-                    .unwrap_or_else(|| "answered".to_owned());
-                result.set(RunStatus::Done, summary);
-                break;
-            }
-            if end.done_summary.is_none() && end.asked {
-                let said = run.said.last().cloned().unwrap_or_default();
-                sh.log(kinds::ASKED, json!({ "turn": turn, "said": said }));
-                result.set(RunStatus::Asked, said);
-                break;
-            }
-            if let Some(summary) = end.done_summary {
-                let p = if sh.cfg.verify_done {
-                    let verified = unless_halted(
-                        &sh,
-                        timeout_at(deadline, verify_done(&sh, &mut run, &summary)),
-                    )
-                    .await;
-                    match verified {
-                        // Stopped or interrupted while verifying: the loop
-                        // ends the run or re-plans.
-                        None => {
-                            sink.release();
-                            continue;
-                        }
-                        Some(Ok(p)) => p,
-                        Some(Err(_)) => {
-                            result.set(RunStatus::Timeout, summary);
-                            break;
-                        }
-                    }
-                } else {
-                    None
-                };
-                result.verified_p = p;
-                if sh.cfg.verify_done && sh.cfg.acts() && p.is_none() {
-                    // The action may have worked: a missing verdict is no
-                    // reason to repeat it.
-                    result.set(RunStatus::Unverified, summary);
-                    result.error =
-                        Some("model said done but step_done returned no verdict".to_owned());
-                    break;
+            match conclude(&sh, &mut run, &mut result, end, turn, deadline).await {
+                Next::Finish => break,
+                Next::Continue => continue,
+                Next::Halted => {
+                    sink.release();
+                    continue;
                 }
-                if let Some(p) = p
-                    && p < sh.cfg.done_threshold
-                {
-                    let dry = !sh.cfg.live;
-                    if !dry && turn < sh.cfg.max_turns {
-                        sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
-                        run.feedback(format!(
-                            "Verifier thinks the task is not done yet (p={p:.2}). Check the \
-                             screen and continue."
-                        ));
-                        continue;
-                    }
-                    let why = if dry {
-                        "dry-run: the screen never changes"
-                    } else {
-                        "no turns left"
-                    };
-                    result.set(RunStatus::Unverified, summary);
-                    result.error = Some(format!(
-                        "model said done but step_done p={p:.2} < {:.2} (the latest screenshot \
-                         does not show the claimed effect; {why})",
-                        sh.cfg.done_threshold
-                    ));
-                    break;
-                }
-                result.set(RunStatus::Done, summary);
-                break;
+                Next::Settle => {}
             }
             // Let the screen react before the next observation.
-            match unless_halted(&sh, timeout_at(deadline, settle(&sh, run.last_dispatch_t))).await {
+            match unless_halted(
+                &sh,
+                until_deadline(&sh.pauses, deadline, settle(&sh, run.last_dispatch_t)),
+            )
+            .await
+            {
                 None => sink.release(),
-                Some(Err(_)) => {
+                Some(Err(())) => {
                     result.status = RunStatus::Timeout;
                     break;
                 }
@@ -458,11 +447,12 @@ impl Brain {
             last_scroll,
             ..
         } = self;
-        let mut sink = SinkGuard::new(sink.as_mut(), Arc::clone(&sh.log));
+        let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
         sh.interrupt.clear();
         let mut run = Run::new(label, false);
         let mut result = RunResult::new(RunStatus::Done);
         let lines: Option<Vec<&str>> = match &batch {
+            #[cfg(test)]
             Batch::Commands(c) => Some(c.iter().map(|c| c.line.as_str()).collect()),
             Batch::Intent(_) => None,
         };
@@ -476,6 +466,7 @@ impl Brain {
         let prepared = match frame {
             None => Err(match batch {
                 Batch::Intent(_) => InstantError::NoFrame.to_string(),
+                #[cfg(test)]
                 Batch::Commands(_) => NO_FRAMES.to_owned(),
             }),
             Some(frame) => match stale_screen(&sh) {
@@ -555,6 +546,7 @@ async fn prepare(
     String,
 > {
     let commands = match batch {
+        #[cfg(test)]
         Batch::Commands(c) => c,
         Batch::Intent(intent) => {
             let pointer = sh
@@ -624,14 +616,14 @@ fn remember_scroll(last: &mut Option<LastScroll>, run: &Run) {
     }
 }
 
-/// A live run does not plan on a stale screen: when capture is failing and
-/// the newest frame (or its last verification) is older than
-/// `stale_frame_limit`, the reason to end the run.
+/// A live run does not plan on a stale screen: when the newest frame (or
+/// its last verification) is older than `stale_frame_limit`, the reason to
+/// end the run. Age alone decides: a grabber that hangs reports no error.
+/// The capture error, when there is one, only explains it.
 fn stale_screen(sh: &Shared) -> Option<String> {
     if !sh.cfg.live {
         return None;
     }
-    let error = sh.feed.last_error()?;
     let seen = sh
         .feed
         .newest()
@@ -640,18 +632,24 @@ fn stale_screen(sh: &Shared) -> Option<String> {
     if age.is_some_and(|a| a <= sh.cfg.stale_frame_limit.as_secs_f64()) {
         return None;
     }
+    let error = sh.feed.last_error();
     sh.log(
         kinds::STALE_SCREEN,
-        json!({ "error": cut(&error, 300), "age_s": age }),
+        json!({ "error": error.as_deref().map(|e| cut(e, 300)), "age_s": age }),
     );
     let screen = match age {
         Some(a) => format!("the newest screenshot is {a:.1} s old"),
         None => "there is no screenshot".to_owned(),
     };
-    Some(format!(
-        "screen capture is failing ({}); {screen}, so the agent will not act on it",
-        cut(&error, 300)
-    ))
+    Some(match error {
+        Some(e) => format!(
+            "screen capture is failing ({}); {screen}, so the agent will not act on it",
+            cut(&e, 300)
+        ),
+        None => format!(
+            "screen capture has stopped delivering frames; {screen}, so the agent will not act on it"
+        ),
+    })
 }
 
 fn stop_reason(sh: &Shared) -> String {
@@ -688,7 +686,127 @@ async fn wait_for_idle(sh: &Shared, deadline: Instant) {
     }
 }
 
+/// What the run loop does after a turn.
+enum Next {
+    /// The run ends with `result` as it is.
+    Finish,
+    /// Plan again at once (feedback was added).
+    Continue,
+    /// Stopped or interrupted while verifying: release, then the loop ends
+    /// the run or re-plans.
+    Halted,
+    /// Nothing ended the run: let the screen settle, then plan again.
+    Settle,
+}
+
+/// After a turn: a guide answer, a question for the user or `done` ends the
+/// run (a `done` is verified first when the run can verify it).
+async fn conclude(
+    sh: &Shared,
+    run: &mut Run,
+    result: &mut RunResult,
+    end: TurnEnd,
+    turn: u32,
+    deadline: Instant,
+) -> Next {
+    if sh.cfg.mode == Mode::Guide && end.showed && (end.done_summary.is_some() || !end.inspected) {
+        // Answered: the user acts next. Nothing changed on screen, so there
+        // is nothing to verify.
+        let start = run.said.len().saturating_sub(2);
+        let said = run.said.get(start..).unwrap_or(&[]).join(" ");
+        let summary = end
+            .done_summary
+            .or_else(|| (!said.is_empty()).then_some(said))
+            .unwrap_or_else(|| "answered".to_owned());
+        result.set(RunStatus::Done, summary);
+        return Next::Finish;
+    }
+    let Some(summary) = end.done_summary else {
+        if end.asked {
+            let said = run.said.last().cloned().unwrap_or_default();
+            sh.log(kinds::ASKED, json!({ "turn": turn, "said": said }));
+            result.set(RunStatus::Asked, said);
+            return Next::Finish;
+        }
+        return Next::Settle;
+    };
+    if !sh.cfg.verify_done {
+        result.set(RunStatus::Done, summary);
+        return Next::Finish;
+    }
+    if sh.cfg.acts() && sh.decider.is_some() && !sh.decider_sees_screen() {
+        // A decider that cannot see the screen answers `step_done` with a
+        // constant: that is no verdict, and a run that acted must not
+        // report success on it.
+        sh.log(
+            kinds::DONE_CHECK,
+            json!({ "ok": false, "reason": NO_SEEING_DECIDER }),
+        );
+        result.set(RunStatus::Unverified, summary);
+        result.error = Some(format!("model said done, but {NO_SEEING_DECIDER}"));
+        return Next::Finish;
+    }
+    let verified = unless_halted(
+        sh,
+        until_deadline(&sh.pauses, deadline, verify_done(sh, run, &summary)),
+    )
+    .await;
+    let p = match verified {
+        None => return Next::Halted,
+        Some(Err(())) => {
+            result.set(RunStatus::Timeout, summary);
+            return Next::Finish;
+        }
+        Some(Ok(p)) => p,
+    };
+    result.verified_p = p;
+    let Some(p) = p else {
+        if !sh.cfg.acts() {
+            result.set(RunStatus::Done, summary);
+            return Next::Finish;
+        }
+        // The action may have worked: a missing verdict is no reason to
+        // repeat it, and no reason to report success either.
+        result.set(RunStatus::Unverified, summary);
+        result.error = Some(match sh.decision_error() {
+            Some(e) => format!("model said done but step_done returned no verdict ({e})"),
+            None => "model said done but step_done returned no verdict".to_owned(),
+        });
+        return Next::Finish;
+    };
+    if p < sh.cfg.done_threshold {
+        let dry = !sh.cfg.live;
+        if !dry && turn < sh.cfg.max_turns {
+            sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
+            run.feedback(format!(
+                "Verifier thinks the task is not done yet (p={p:.2}). Check the screen and \
+                 continue."
+            ));
+            return Next::Continue;
+        }
+        let why = if dry {
+            "dry-run: the screen never changes"
+        } else {
+            "no turns left"
+        };
+        result.set(RunStatus::Unverified, summary);
+        result.error = Some(format!(
+            "model said done but step_done p={p:.2} < {:.2} (the latest screenshot does not \
+             show the claimed effect; {why})",
+            sh.cfg.done_threshold
+        ));
+        return Next::Finish;
+    }
+    result.set(RunStatus::Done, summary);
+    Next::Finish
+}
+
+/// Why a `done` is not verified when the decider cannot see.
+const NO_SEEING_DECIDER: &str = "no model that can see the screen checked it";
+
 /// Settle, then ask `step_done` whether `summary` is what the screen shows.
+/// The turn is over, so a fresh element table may be read (no `#N` of it is
+/// pending).
 async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
     // The done turn may have acted: judge the frame that shows it.
     settle(sh, run.last_dispatch_t).await;
@@ -699,7 +817,9 @@ async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
         ));
         return Some(0.0);
     }
-    step_done(sh, &run.task, summary).await
+    let frame = sh.feed.newest()?;
+    let table = read_table(sh, &frame).await;
+    step_done(sh, &run.task, summary, &frame, table.as_deref()).await
 }
 
 fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunResult {
@@ -741,7 +861,7 @@ mod tests {
     use crate::tests::fakes::Harness;
 
     #[test]
-    fn s_m11_stopped_wins_over_any_other_status() {
+    fn stopped_wins_over_any_other_status() {
         let h = Harness::dry(vec![]);
         let brain = h.brain();
         for status in [

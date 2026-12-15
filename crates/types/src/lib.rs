@@ -14,6 +14,7 @@
 //! - [`element`]: accessibility element tables.
 //! - [`present`], [`log`], [`mode`], [`clock`]: presentation, telemetry, modes, time.
 //! - [`limits`]: sizes several crates must agree on.
+//! - [`text`]: the one sanitiser for untrusted text shown to people.
 
 pub mod audio;
 pub mod clock;
@@ -32,6 +33,7 @@ pub mod mode;
 pub mod model;
 pub mod present;
 pub mod safety;
+pub mod text;
 
 pub use audio::{AudioChunk, AudioError, AudioSource, AudioStream, Stt, VoiceEvent};
 pub use clock::SessionClock;
@@ -52,4 +54,4 @@ pub use log::{EventLog, NullLog};
 pub use mode::Mode;
 pub use model::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
 pub use present::{AgentState, Ink, NullPresenter, Presenter};
-pub use safety::{Assessment, Confirmer, SafetyGate, Verdict};
+pub use safety::{AppRef, Assessment, Confirmer, SafetyGate, Situation, Verdict};

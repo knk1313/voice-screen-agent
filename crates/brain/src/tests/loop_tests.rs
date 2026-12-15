@@ -194,9 +194,13 @@ async fn done_without_a_verdict_in_an_acting_mode_is_unverified() {
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Unverified);
     assert_eq!(r.summary, "x");
+    // The decider's own error says why (F11).
     assert_eq!(
         r.error.as_deref(),
-        Some("model said done but step_done returned no verdict")
+        Some(
+            "model said done but step_done returned no verdict \
+             (scripted: unexpected reply: scripted failure)"
+        )
     );
     assert_eq!(h.log.of("decision_error").len(), 1);
 }
@@ -782,16 +786,21 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
         assessed[2].context,
         "Task: find rust\nRecent: press #1 (ok)"
     );
-    // The only table was read before the commands changed the screen: it
-    // could contradict the settled frame, so step_done does not get it.
+    // The turn's table was read before the commands changed the screen:
+    // verification reads a fresh one for the settled frame (L9), once.
     let done = &h.decider.calls_for("step_done")[0];
-    assert!(!done.text.contains("App state"), "{}", done.text);
-    assert_eq!(*lock(&h.element_src.reads), 1, "one tree walk per turn");
+    assert!(done.text.contains("App state"), "{}", done.text);
+    assert_eq!(
+        *lock(&h.element_src.reads),
+        2,
+        "one tree walk per turn, one for verification"
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_m9_step_done_reads_the_latest_table_without_a_second_walk() {
-    // Not live: the screen never changes, so the turn's table is current.
+async fn step_done_reads_a_fresh_table_after_the_turn() {
+    // The turn is over when `done` is verified: no `#N` is pending, so a
+    // fresh table for the settled frame is read (L9).
     let mut h = Harness::with_provider_dry(ScriptedProvider::new(vec![Reply::text(
         "press #1\ndone \"searched\"\n",
     )]))
@@ -806,8 +815,8 @@ async fn a_m9_step_done_reads_the_latest_table_without_a_second_walk() {
     ), "{}", done.text);
     assert_eq!(
         *lock(&h.element_src.reads),
-        1,
-        "step_done never walks the tree"
+        2,
+        "one walk for the turn, one for verification"
     );
 }
 

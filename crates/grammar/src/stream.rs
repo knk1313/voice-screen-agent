@@ -103,8 +103,9 @@ fn is_language_tag(s: &str) -> bool {
         && !VERBS.contains(&s.to_ascii_lowercase().as_str())
 }
 
-/// Parse a whole reply at once.
-pub fn parse_all(text: &str, cfg: &ParserConfig) -> Vec<Parsed> {
+/// Parse a whole reply at once (tests feed whole replies).
+#[cfg(test)]
+pub(crate) fn parse_all(text: &str, cfg: &ParserConfig) -> Vec<Parsed> {
     let mut parser = LineParser::unchecked(cfg.clone());
     let mut out = parser.feed(text);
     out.extend(parser.flush());

@@ -1868,6 +1868,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "image",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-av-foundation",

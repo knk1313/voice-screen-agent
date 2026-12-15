@@ -31,7 +31,7 @@ use vsa_types::{
 
 use crate::exec::{ExecCore, blocking};
 use crate::node::{AttrValue, AxNode, ReadError};
-use crate::table::{SourceCore, WalkLimits, request_full_tree};
+use crate::table::{FullTree, SourceCore, WalkLimits};
 
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;
@@ -436,6 +436,8 @@ fn set_messaging_timeout() {
 pub struct AxElementSource {
     pid: i32,
     core: Arc<SourceCore<AxRef>>,
+    /// Turns `AXManualAccessibility` back off when the source goes.
+    _full_tree: Option<FullTree<AxRef>>,
 }
 
 impl std::fmt::Debug for AxElementSource {
@@ -449,17 +451,17 @@ impl std::fmt::Debug for AxElementSource {
 impl AxElementSource {
     /// Also asks the app to build its full accessibility tree
     /// (`AXManualAccessibility`, for Electron and Chromium apps); see
-    /// `table::request_full_tree`. That write only makes the tree readable
-    /// and is done whether or not the run is live.
+    /// `table::FullTree`. That write only makes the tree readable and is
+    /// done whether or not the run is live; it is undone when the source is
+    /// dropped (unless the app had it on already).
     pub fn new(pid: i32) -> Self {
         set_messaging_timeout();
         let app = AxRef::application(pid);
-        if let Some(a) = &app {
-            let _ = request_full_tree(a);
-        }
+        let full_tree = app.as_ref().map(FullTree::request);
         Self {
             pid,
             core: Arc::new(SourceCore::new(app, WalkLimits::default())),
+            _full_tree: full_tree,
         }
     }
 

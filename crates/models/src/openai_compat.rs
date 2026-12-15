@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use vsa_types::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
 
 use crate::config::{KeySource, ModelConfig};
-use crate::http::{EventHandler, Step, check_status, map_error, sse_events, text_stream};
+use crate::http::{
+    EventHandler, Step, check_status, finished_cleanly, map_error, sse_events, text_stream,
+};
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
 
@@ -226,7 +228,8 @@ impl EventHandler for ChatEvents {
         };
         if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
             self.finished = true;
-            if reason.as_str() == Some("length") {
+            // A reason that is not a string is not a clean stop either.
+            if !reason.as_str().is_some_and(|r| finished_cleanly(Some(r))) {
                 self.truncated = true;
             }
         }

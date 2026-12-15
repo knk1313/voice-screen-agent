@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn s_l8_missing_final_does_not_drop_the_next_instant_command() {
+    fn missing_final_does_not_drop_the_next_instant_command() {
         // The final of an utterance that started a task never comes (its
         // transcription failed and the pipeline sent nothing).
         let mut r = VoiceRouter::new();

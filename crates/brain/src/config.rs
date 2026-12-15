@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vsa_types::{
-    Activity, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog, FrameFeed,
+    Activity, AppRef, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog, FrameFeed,
     GlobalPoint, InterruptFlag, Mode, NullLog, NullPresenter, Presenter, Provider, SafetyGate,
     SessionClock, StopFlag,
 };
@@ -13,6 +13,12 @@ use vsa_types::{
 pub type CursorFn = Arc<dyn Fn() -> Option<GlobalPoint> + Send + Sync>;
 /// The frontmost app's name (`None`: unknown).
 pub type FrontmostAppFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// The app input would reach right now: the frontmost app in Drive, the
+/// target app in Background (`None`: unknown).
+pub type ReceiverFn = Arc<dyn Fn() -> Option<AppRef> + Send + Sync>;
+/// Whether the agent may post input right now; `Err` says why not (e.g.
+/// "Secure Input hides keys from the kill switch").
+pub type CanActFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Limits and behaviour of the planner loop.
 #[derive(Clone, Debug)]
@@ -56,8 +62,9 @@ pub struct BrainConfig {
     /// Command lines that run per planner reply; later lines are ignored
     /// with feedback (a runaway reply cannot act blind for long).
     pub max_commands_per_turn: u32,
-    /// A live run refuses to plan while capture is failing and the newest
-    /// frame (or its last verification) is older than this.
+    /// A live run refuses to plan when the newest frame (or its last
+    /// verification) is older than this, whether or not capture reported an
+    /// error.
     pub stale_frame_limit: Duration,
     /// `needs_replan` at or above this interrupts the streaming turn.
     pub replan_threshold: f64,
@@ -124,6 +131,13 @@ pub struct BrainDeps {
     pub activity: Option<Arc<dyn Activity>>,
     pub cursor: Option<CursorFn>,
     pub frontmost_app: Option<FrontmostAppFn>,
+    /// Read right before every command is finalised, so the gate can refuse
+    /// input that would reach the terminal running the agent.
+    pub receiver: Option<ReceiverFn>,
+    /// Checked right before a command that posts input runs (not before
+    /// `say`, `note`, show commands...). On `Err` held input is released,
+    /// the command is skipped with that reason and the turn ends.
+    pub can_act: Option<CanActFn>,
 }
 
 impl BrainDeps {
@@ -150,6 +164,8 @@ impl BrainDeps {
             activity: None,
             cursor: None,
             frontmost_app: None,
+            receiver: None,
+            can_act: None,
         }
     }
 }

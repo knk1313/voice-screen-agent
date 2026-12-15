@@ -1,38 +1,14 @@
 //! Cleaning untrusted text from accessibility attributes.
 
+use vsa_types::text::is_hidden_or_control;
+
 /// Longest text kept from one attribute, in characters.
 pub(crate) const MAX_TEXT: usize = 200;
 
-/// Invisible format characters that can hide or reorder text (zero-width
-/// spaces, bidi overrides, tag characters...). Treated like control
-/// characters: replaced by a space.
-fn is_format(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE007F
-    )
-}
-
+/// Not a control character and not an invisible format character (the
+/// one list lives in `vsa_types::text`).
 fn is_printable(c: char) -> bool {
-    !c.is_control() && !is_format(c)
+    !is_hidden_or_control(c)
 }
 
 /// One line of printable text: non-printable characters become spaces,

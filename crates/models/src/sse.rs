@@ -255,14 +255,14 @@ mod bound_tests {
     use super::*;
 
     #[test]
-    fn s_l6_a_line_without_newline_is_rejected_at_the_limit() {
+    fn a_line_without_newline_is_rejected_at_the_limit() {
         let mut d = SseDecoder::with_limit(64);
         assert!(d.push(&[b'a'; 60]).unwrap().is_empty());
         assert!(matches!(d.push(&[b'a'; 10]), Err(ModelError::Protocol(_))));
     }
 
     #[test]
-    fn s_l6_a_long_complete_line_and_a_huge_event_are_rejected() {
+    fn a_long_complete_line_and_a_huge_event_are_rejected() {
         let mut d = SseDecoder::with_limit(64);
         let mut line = b"data: ".to_vec();
         line.extend_from_slice(&[b'x'; 100]);
@@ -281,7 +281,7 @@ mod bound_tests {
     }
 
     #[test]
-    fn s_l6_normal_traffic_under_the_limit_still_works() {
+    fn normal_traffic_under_the_limit_still_works() {
         let mut d = SseDecoder::with_limit(64);
         let out = d.push(b"data: ok\n\ndata: two\n\n").unwrap();
         assert_eq!(out.len(), 2);

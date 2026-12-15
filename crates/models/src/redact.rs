@@ -98,7 +98,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_l7_every_scrub_pattern_compiles_without_unicode_tables() {
+    fn every_scrub_pattern_compiles_without_unicode_tables() {
         assert_eq!(patterns().len(), 6);
     }
 

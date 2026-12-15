@@ -10,10 +10,11 @@ mod arbiter;
 mod confirm;
 mod esc;
 mod gate;
+mod keys;
 mod rules;
+mod shell;
 
 pub use arbiter::{InputArbiter, PromptGuard, Takeover};
 pub use confirm::{confirmation_prompt, parse_yes};
-pub use esc::EscDetector;
 pub use gate::{GateConfig, RuleGate};
-pub use rules::{needs_risk_check, rule_check};
+pub use rules::is_terminal_app;

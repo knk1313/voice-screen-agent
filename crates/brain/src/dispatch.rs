@@ -20,17 +20,35 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use vsa_types::{
     AgentState, Assessment, Command, CommandSink, ExecError, ExecOutcome, Ink, Mode, ParsedCommand,
-    TaskOp, Verdict, Via,
+    Situation, TaskOp, Verdict, Via,
 };
 
 use crate::brain::Shared;
 use crate::inspect;
 use crate::log::kinds;
-use crate::run::Run;
+use crate::run::{Approval, Run};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
 use crate::util::{corner, halted, point_label, pointer_target, release};
+
+/// How a command that was handed to the executor (or would have been, in
+/// a dry run) went, in the words the log, the model's context and the
+/// terminal use: `ok`, `ok, simulated`, `error: ...`, `cut short: stopped`
+/// or `cut short: interrupted`, plus `, would ask user` when a run that is
+/// not live could not ask about it.
+pub fn status_text(verdict: &Assessment, outcome: &ExecOutcome) -> String {
+    let mut status = match (&outcome.error, outcome.via) {
+        (Some(e @ (ExecError::Stopped | ExecError::Interrupted)), _) => format!("cut short: {e}"),
+        (Some(e), _) => format!("error: {e}"),
+        (None, Via::DryRun) => "ok, simulated".to_owned(),
+        (None, _) => "ok".to_owned(),
+    };
+    if verdict.verdict == Verdict::Confirm {
+        status.push_str(", would ask user");
+    }
+    status
+}
 
 pub(crate) struct Dispatcher<'a> {
     sh: &'a Shared,
@@ -127,7 +145,7 @@ impl<'a> Dispatcher<'a> {
     /// turn unwinds.
     fn on_halt(&mut self) {
         self.halt_seen = true;
-        release(&mut *self.sink, self.sh.log.as_ref());
+        release(&mut *self.sink, &self.sh.release_report());
     }
 
     fn halt_reason(&self) -> &'static str {
@@ -221,19 +239,30 @@ impl<'a> Dispatcher<'a> {
             self.skip(&cmd, &written);
             return;
         };
+        let assessment = self.reuse_approval(&cmd, assessment);
         let asking = assessment.verdict == Verdict::Confirm;
         if asking {
             sh.presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
         }
         let held = self.sink.held();
+        // Who would receive this input right now: the gate refuses the
+        // terminal that runs the agent.
+        let receiver = sh.receiver.as_ref().and_then(|f| f());
+        let now = Situation {
+            held: &held,
+            receiver: receiver.as_ref(),
+        };
+        // Time at a prompt does not count against the run.
+        let pause = asking.then(|| sh.pauses.begin());
         // A pending confirmation is abandoned (as "no") when the run stops
         // or the user takes over.
         let finalized = tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => None,
-            v = sh.gate.finalize(&cmd, assessment, &held) => Some(v),
+            v = sh.gate.finalize(&cmd, assessment, &now) => Some(v),
         };
+        let waited = pause.map(|p| p.elapsed());
         let Some(mut verdict) = finalized else {
             self.skip(&cmd, &written);
             return;
@@ -252,6 +281,19 @@ impl<'a> Dispatcher<'a> {
         // confirmed: it must not start now.
         if sh.halted() {
             self.skip(&cmd, &written);
+            return;
+        }
+        if verdict.verdict == Verdict::Allow
+            && waited.is_some_and(|w| w > sh.cfg.app_response_timeout)
+            && pointer_target(&cmd.command).is_some()
+        {
+            // Its coordinates come from a frame taken before the user was
+            // asked; the screen may have changed meanwhile.
+            self.stale_after_prompt(&cmd, &written, timing);
+            return;
+        }
+        if let Err(why) = self.can_act(&cmd.command) {
+            self.blocked(&cmd, &written, &why, timing);
             return;
         }
         timing.verdict = Some(verdict.verdict);
@@ -280,7 +322,7 @@ impl<'a> Dispatcher<'a> {
             ExecOutcome::failed(if sh.stop.is_stopped() {
                 ExecError::Stopped
             } else {
-                ExecError::Failed("interrupted: the user took over".to_owned())
+                ExecError::Interrupted
             })
         });
         if cut_short {
@@ -296,15 +338,10 @@ impl<'a> Dispatcher<'a> {
             self.run.last_dispatch_t = Some(dispatched);
             self.turn.mutated = true;
         }
-        let mut status = match (&outcome.error, outcome.via) {
-            _ if cut_short => format!("cut short: {}", self.halt_reason()),
-            (Some(e), _) => format!("error: {e}"),
-            (None, Via::DryRun) => "ok, simulated".to_owned(),
-            (None, _) => "ok".to_owned(),
-        };
+        let status = status_text(&verdict, &outcome);
         if verdict.verdict == Verdict::Confirm {
-            // The gate could not ask (not live): say what a live run would do.
-            status.push_str(", would ask user");
+            // The gate could not ask (not live): the status says what a live
+            // run would do.
             sh.log(
                 kinds::WOULD_ASK,
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": verdict.reason }),
@@ -339,7 +376,10 @@ impl<'a> Dispatcher<'a> {
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": status }),
             );
         }
-        sh.presenter.command(&cmd, &verdict, &outcome);
+        // A `say` line was already shown through `Presenter::say`.
+        if !matches!(cmd.command, Command::Say { .. }) {
+            sh.presenter.command(&cmd, &verdict, &outcome);
+        }
         if outcome.error.is_none() {
             match &cmd.command {
                 Command::Open { name } => self.run.opened = Some(name.clone()),
@@ -353,6 +393,87 @@ impl<'a> Dispatcher<'a> {
                 self.run.feedback(format!("{written} failed: {e}"));
             }
         }
+        self.finish(timing);
+    }
+
+    /// One-shot: the user approved this very line last turn, but it was not
+    /// run then (see [`Dispatcher::stale_after_prompt`]). A `Confirm` for it
+    /// becomes `Allow` once; the gate's own rules in `finalize` still apply.
+    fn reuse_approval(&mut self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment {
+        let matches = self
+            .run
+            .approved
+            .as_ref()
+            .is_some_and(|a| a.turn == self.turn.n && a.line == cmd.line);
+        if !matches || assessment.verdict != Verdict::Confirm {
+            return assessment;
+        }
+        self.run.approved = None;
+        let mut a = assessment;
+        a.verdict = Verdict::Allow;
+        a.unjudged = false;
+        a.reason.push_str(" (approved by the user last turn)");
+        a
+    }
+
+    /// An approved pointer command whose prompt took longer than the app
+    /// response time: not run, and its approval kept for the same line in
+    /// the next turn.
+    fn stale_after_prompt(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        const WHY: &str = "skipped: the screen may have changed while you were asked";
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        self.run.approved = Some(Approval {
+            line: cmd.line.clone(),
+            turn: self.turn.n.saturating_add(1),
+        });
+        self.run.confirm(format!("{written} ({WHY})"));
+        self.run.feedback(format!(
+            "{written} was approved but not run: the screen may have changed while the user \
+             was asked. Check the new screenshot; the same line, if still right, runs without \
+             asking again."
+        ));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": WHY }),
+        );
+        self.sh.presenter.refused(written, WHY);
+        self.finish(timing);
+    }
+
+    /// `Err` when the command would post input and the front end says the
+    /// agent may not act right now (Secure Input hides keys from the kill
+    /// switch). Only checked when the run acts.
+    fn can_act(&self, cmd: &Command) -> Result<(), String> {
+        let posts = !matches!(
+            cmd,
+            Command::Say { .. }
+                | Command::Note { .. }
+                | Command::Task(_)
+                | Command::Done { .. }
+                | Command::Inspect { .. }
+        ) && !cmd.is_show();
+        match &self.sh.can_act {
+            Some(check) if posts && self.sh.cfg.acts() => check(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The agent may not act right now: release held input, skip this
+    /// command and end the turn.
+    fn blocked(&mut self, cmd: &ParsedCommand, written: &str, why: &str, mut timing: ActionTiming) {
+        release(&mut *self.sink, &self.sh.release_report());
+        self.abort.store(true, Ordering::SeqCst);
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        let reason = format!("skipped: {why}");
+        self.run.confirm(format!("{written} ({reason})"));
+        self.run.feedback(format!(
+            "{written} and the rest of that reply were not run: {why}."
+        ));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, &reason);
         self.finish(timing);
     }
 

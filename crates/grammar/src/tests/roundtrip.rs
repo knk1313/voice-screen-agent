@@ -1,11 +1,11 @@
-//! `format_command` must print what `parse_line` reads back unchanged.
+//! `Command`'s `Display` must print what `parse_line` reads back unchanged.
 
 use vsa_types::{
     Command, HoldTarget, Key, MouseButton, Parsed, Point, Rect, ReleaseTarget, TaskOp,
 };
 
 use super::*;
-use crate::{format_command, parse_line};
+use crate::parse_line;
 
 fn key(n: &str) -> Key {
     Key::canonical(n).unwrap()
@@ -158,7 +158,7 @@ fn every_variant() -> Vec<Command> {
 fn every_variant_round_trips_through_parse_line() {
     let cfg = px().with_elements(table_with_ids());
     for original in every_variant() {
-        let line = format_command(&original);
+        let line = original.to_string();
         assert!(!line.contains('\n'), "{line:?} spans lines");
         let parsed = parse_line(&line, 3, &cfg);
         let Some(Parsed::Command(back)) = parsed else {
@@ -258,7 +258,7 @@ fn canonical_lines() {
         (Command::Clear, "clear"),
     ];
     for (c, line) in cases {
-        assert_eq!(format_command(&c), line);
+        assert_eq!(c.to_string(), line);
     }
 }
 

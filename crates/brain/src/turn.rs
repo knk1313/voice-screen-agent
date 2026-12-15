@@ -436,8 +436,15 @@ impl Producer<'_> {
     }
 }
 
-/// Run one planner turn. `hold` must become true before the first command
-/// is dispatched (an overlapped `step_done` may still end the task).
+/// The frame a turn plans on and its element table, read once per turn:
+/// the planner, the early `step_done` and every `#N` use the same pair.
+pub(crate) struct Observed {
+    pub frame: SharedFrame,
+    pub table: Option<Arc<ElementTable>>,
+}
+
+/// Run one planner turn on `seen`. `hold` must become true before the first
+/// command is dispatched (an overlapped `step_done` may still end the task).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn play_turn(
     sh: &Shared,
@@ -446,16 +453,10 @@ pub(crate) async fn play_turn(
     run: &mut Run,
     transcript: &[String],
     n: u32,
+    seen: Observed,
     hold: watch::Receiver<bool>,
 ) -> Result<TurnEnd, String> {
-    sh.presenter
-        .state(AgentState::Thinking, &format!("turn {n}"));
-    let frame = sh
-        .feed
-        .newest()
-        .ok_or_else(|| "no frame to plan on".to_owned())?;
-    sh.presenter.turn(n, frame.seq);
-    let table = read_table(sh, &frame).await;
+    let Observed { frame, table } = seen;
     let request_t = sh.clock.now();
     let obs_t = frame
         .t
@@ -635,18 +636,36 @@ pub(crate) async fn step_turn(
     transcript: &[String],
     n: u32,
 ) -> Step {
+    sh.presenter
+        .state(AgentState::Thinking, &format!("turn {n}"));
+    let Some(frame) = sh.feed.newest() else {
+        return Step::Played(Err("no frame to plan on".to_owned()));
+    };
+    sh.presenter.turn(n, frame.seq);
+    let table = read_table(sh, &frame).await;
+    // A decider that cannot see the screen cannot say the task is done.
     let threshold = sh
         .cfg
         .early_done_threshold
-        .filter(|_| run.turn_mutated && sh.decider.is_some() && sh.cfg.acts());
+        .filter(|_| run.turn_mutated && sh.decider_sees_screen() && sh.cfg.acts());
     run.turn_mutated = false;
+    let seen = Observed {
+        frame: Arc::clone(&frame),
+        table: table.clone(),
+    };
     let Some(threshold) = threshold else {
         let (_hold_tx, hold_rx) = watch::channel(true);
-        return Step::Played(play_turn(sh, sink, tasks, run, transcript, n, hold_rx).await);
+        return Step::Played(play_turn(sh, sink, tasks, run, transcript, n, seen, hold_rx).await);
     };
-    let early = early_done(Arc::clone(sh), run.task.clone(), run.opened.clone());
+    let early = early_done(
+        Arc::clone(sh),
+        run.task.clone(),
+        run.opened.clone(),
+        frame,
+        table,
+    );
     let (hold_tx, hold_rx) = watch::channel(false);
-    let played = play_turn(sh, sink, tasks, run, transcript, n, hold_rx);
+    let played = play_turn(sh, sink, tasks, run, transcript, n, seen, hold_rx);
     tokio::pin!(early, played);
     // Biased toward the turn: its request goes out at once, overlapping
     // the decider, whatever order the two finish in.

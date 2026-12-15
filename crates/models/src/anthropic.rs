@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use vsa_types::{ChatRequest, ModelError, Provider, TextStream};
 
 use crate::config::{KeySource, ModelConfig};
-use crate::http::{EventHandler, Step, check_status, map_error, sse_events, text_stream};
+use crate::http::{
+    EventHandler, Step, check_status, finished_cleanly, map_error, sse_events, text_stream,
+};
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
 
@@ -125,7 +127,8 @@ impl Provider for AnthropicProvider {
 struct AnthropicEvents {
     /// Kept only to scrub error events; never printed.
     key: String,
-    /// `message_delta` reported `stop_reason: max_tokens`.
+    /// `message_delta` reported a stop reason that cut the reply short
+    /// (see [`finished_cleanly`]).
     truncated: bool,
 }
 
@@ -159,7 +162,7 @@ impl EventHandler for AnthropicEvents {
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str);
-                if reason == Some("max_tokens") {
+                if !finished_cleanly(reason) {
                     self.truncated = true;
                 }
                 Step::Skip

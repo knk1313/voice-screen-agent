@@ -124,6 +124,28 @@ const LISTED: [&str; 8] = [
     attr::ENABLED,
 ];
 
+/// What a multi-line text area is read for: like [`LISTED`], with its
+/// character count in place of its value. Review round 2, L5: a document
+/// or a terminal's scrollback is an `AXTextArea`, and copying its whole
+/// text across processes to keep 200 characters is wasteful; the value is
+/// read in a second call only when it is short.
+const LISTED_TEXT_AREA: [&str; 8] = [
+    attr::POSITION,
+    attr::SIZE,
+    attr::TITLE,
+    attr::DESCRIPTION,
+    attr::PLACEHOLDER,
+    attr::IDENTIFIER,
+    attr::NUMBER_OF_CHARACTERS,
+    attr::ENABLED,
+];
+
+/// The longest text-area value that is read at all, in characters.
+pub(crate) const MAX_TEXT_AREA_READ: i64 = 2_000;
+
+/// The role whose value is read only when short.
+const TEXT_AREA: &str = "AXTextArea";
+
 /// What a node that is only passed through is read for: its frame (to skip
 /// subtrees off the display). Children are appended when the walk descends.
 const PASS: [&str; 2] = [attr::POSITION, attr::SIZE];
@@ -312,13 +334,17 @@ struct NodeRead<N> {
 /// plus children when the walk descends. `Ok(None)` when nothing is needed.
 fn read_rest<N: AxNode>(
     n: &N,
+    role: &str,
     listed: bool,
     descend: bool,
 ) -> Result<Option<NodeRead<N>>, ReadError> {
     if !listed && !descend {
         return Ok(None);
     }
-    let mut names: Vec<&str> = if listed {
+    let text_area = listed && role == TEXT_AREA;
+    let mut names: Vec<&str> = if text_area {
+        LISTED_TEXT_AREA.to_vec()
+    } else if listed {
         LISTED.to_vec()
     } else {
         PASS.to_vec()
@@ -333,7 +359,7 @@ fn read_rest<N: AxNode>(
     let frame = frame_from(&pos, &size);
     let listed = listed.then(|| {
         let names = Names::take(&mut next);
-        let value = next().text();
+        let value = next();
         let enabled = next().flag().unwrap_or(true);
         (names, value, enabled)
     });
@@ -342,11 +368,35 @@ fn read_rest<N: AxNode>(
     } else {
         Vec::new()
     };
+    let listed = listed.map(|(names, value, enabled)| {
+        let value = if text_area {
+            short_text_area_value(n, &value)
+        } else {
+            value.text()
+        };
+        (names, value, enabled)
+    });
     Ok(Some(NodeRead {
         frame,
         listed,
         children,
     }))
+}
+
+/// A text area's value, read in its own call only when `count` (its
+/// `AXNumberOfCharacters`) says it is short, or when the area does not
+/// report a count.
+fn short_text_area_value<N: AxNode>(n: &N, count: &AttrValue<N>) -> Option<String> {
+    match count {
+        AttrValue::Int(c) if *c > MAX_TEXT_AREA_READ => None,
+        AttrValue::Int(0) => None,
+        _ => n
+            .read_attrs(&[attr::VALUE])
+            .ok()?
+            .into_iter()
+            .next()
+            .and_then(|v| v.text()),
+    }
 }
 
 /// Turn a read node into a candidate when it should be listed.
@@ -442,7 +492,7 @@ pub(crate) fn walk<N: AxNode>(
             cut_short = true;
             break;
         }
-        let read = match read_rest(&n, listed, descend) {
+        let read = match read_rest(&n, &role, listed, descend) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
@@ -546,7 +596,7 @@ pub(crate) fn build_table<N>(
     }
 }
 
-/// Ask the app to build its full accessibility tree (review X-L8).
+/// Asks the app to build its full accessibility tree (review X-L8).
 ///
 /// Electron apps expose almost nothing until a screen reader is detected;
 /// setting `AXManualAccessibility` to true on the application element is
@@ -556,9 +606,46 @@ pub(crate) fn build_table<N>(
 /// in dry runs as well. `AXEnhancedUserInterface` (the attribute VoiceOver
 /// sets) is deliberately not set: it is known to change app behaviour
 /// (window animations, slower Chrome, window managers misbehaving).
-/// Returns whether the app accepted it.
-pub(crate) fn request_full_tree<N: AxNode>(app: &N) -> bool {
-    app.set_bool(attr::MANUAL_ACCESSIBILITY, true)
+///
+/// Review round 2, L7: Electron apps keep the full tree (more memory and
+/// CPU) for as long as the attribute stays set, so [`FullTree`] sets it
+/// back to false when dropped, unless it was already on before we came.
+pub(crate) struct FullTree<N: AxNode> {
+    /// The app we turned the attribute on for.
+    turned_on: Option<N>,
+}
+
+impl<N: AxNode> FullTree<N> {
+    /// Ask `app` for its full tree (see above).
+    pub fn request(app: &N) -> Self {
+        let already_on = app
+            .read_attrs(&[attr::MANUAL_ACCESSIBILITY])
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .and_then(|v| v.flag())
+            == Some(true);
+        if already_on {
+            return Self { turned_on: None };
+        }
+        let accepted = app.set_bool(attr::MANUAL_ACCESSIBILITY, true);
+        Self {
+            turned_on: accepted.then(|| app.clone()),
+        }
+    }
+
+    /// True when this guard turned the attribute on (and will turn it off).
+    #[cfg(test)]
+    pub fn turned_on(&self) -> bool {
+        self.turned_on.is_some()
+    }
+}
+
+impl<N: AxNode> Drop for FullTree<N> {
+    fn drop(&mut self) {
+        if let Some(app) = self.turned_on.take() {
+            let _ = app.set_bool(attr::MANUAL_ACCESSIBILITY, false);
+        }
+    }
 }
 
 /// Reads tables for one app and remembers the newest, with live handles.
@@ -1293,7 +1380,8 @@ mod tests {
     fn l8_request_full_tree_sets_manual_accessibility() {
         let tree = FakeTree::new();
         let electron = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
-        assert!(request_full_tree(&tree.node(electron)));
+        let guard = FullTree::request(&tree.node(electron));
+        assert!(guard.turned_on());
         assert_eq!(
             tree.sets(),
             vec![(
@@ -1303,6 +1391,74 @@ mod tests {
             )]
         );
         let native = tree.add(NodeSpec::new("AXApplication"));
-        assert!(!request_full_tree(&tree.node(native)));
+        assert!(!FullTree::request(&tree.node(native)).turned_on());
+        drop(guard);
+    }
+
+    #[test]
+    fn r2_l7_manual_accessibility_is_cleared_when_the_source_goes() {
+        let tree = FakeTree::new();
+        let electron = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
+        drop(FullTree::request(&tree.node(electron)));
+        let sets: Vec<String> = tree.sets().into_iter().map(|(_, _, v)| v).collect();
+        assert_eq!(sets, vec!["true".to_owned(), "false".to_owned()]);
+    }
+
+    #[test]
+    fn r2_l7_manual_accessibility_found_on_is_left_on() {
+        let tree = FakeTree::new();
+        let app = tree.add(
+            NodeSpec::new("AXApplication")
+                .settable("AXManualAccessibility")
+                .flag("AXManualAccessibility", true),
+        );
+        let guard = FullTree::request(&tree.node(app));
+        assert!(!guard.turned_on());
+        drop(guard);
+        assert!(tree.sets().is_empty());
+    }
+
+    #[test]
+    fn r2_l5_a_long_text_area_value_is_not_copied() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 1000.0, 800.0));
+        let long = "x".repeat(50_000);
+        let scrollback = tree.add(
+            NodeSpec::new("AXTextArea")
+                .title("shell")
+                .value(&long)
+                .frame(10.0, 10.0, 500.0, 400.0),
+        );
+        let note = tree.add(
+            NodeSpec::new("AXTextArea")
+                .title("note")
+                .value("short note")
+                .frame(10.0, 500.0, 500.0, 100.0),
+        );
+        let field = tree.add(
+            NodeSpec::new("AXTextField")
+                .title("name")
+                .value("Ada")
+                .frame(600.0, 10.0, 200.0, 30.0),
+        );
+        tree.set_windows(app, &[win]);
+        tree.set_children(win, &[scrollback, note, field]);
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let table = core.read(mapping(), 1);
+        assert!(table.is_some());
+        assert!(!tree.value_requested(scrollback));
+        assert!(tree.value_requested(note));
+        assert!(tree.value_requested(field));
+        let latest = core.latest().map(|s| Arc::clone(&s.table));
+        let values: Vec<Option<String>> = latest
+            .map(|t| t.elements.iter().map(|e| e.value.clone()).collect())
+            .unwrap_or_default();
+        assert!(values.contains(&Some("short note".to_owned())));
+        assert!(values.contains(&Some("Ada".to_owned())));
+        assert!(!values.iter().flatten().any(|v| v.starts_with("xxx")));
+        // The short text area takes two calls; a text field still one.
+        assert_eq!(tree.calls_for(note).len(), 3);
+        assert_eq!(tree.calls_for(field).len(), 2);
     }
 }

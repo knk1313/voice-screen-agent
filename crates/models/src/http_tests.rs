@@ -625,7 +625,7 @@ fn finish_chunk(reason: &str) -> String {
 }
 
 #[tokio::test]
-async fn s_m2_anthropic_max_tokens_ends_with_truncated() {
+async fn anthropic_max_tokens_ends_with_truncated() {
     let cut = format!(
         "{MESSAGE_START}{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"max_tokens\"}}}}\n\n{MESSAGE_STOP}",
         anthropic_delta("click 640 8")
@@ -655,7 +655,7 @@ async fn s_m2_anthropic_max_tokens_ends_with_truncated() {
 }
 
 #[tokio::test]
-async fn s_m2_openai_finish_reason_length_ends_with_truncated() {
+async fn openai_finish_reason_length_ends_with_truncated() {
     for tail in ["data: [DONE]\n\n", ""] {
         let body = format!(
             "{}{}{tail}",
@@ -687,7 +687,7 @@ async fn s_m2_openai_finish_reason_length_ends_with_truncated() {
 }
 
 #[tokio::test]
-async fn s_l3_a_redirect_is_not_followed_and_the_key_stays_home() {
+async fn a_redirect_is_not_followed_and_the_key_stays_home() {
     let other = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
     let first = TestServer::start(vec![Canned::redirect(
         302,
@@ -714,7 +714,7 @@ async fn s_l3_a_redirect_is_not_followed_and_the_key_stays_home() {
 }
 
 #[tokio::test]
-async fn a_m11_everything_from_one_config_shares_one_client() {
+async fn everything_from_one_config_shares_one_client() {
     let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
     let c = cfg("anthropic", &server.base);
     let clone = c.clone();
@@ -731,7 +731,7 @@ async fn a_m11_everything_from_one_config_shares_one_client() {
 }
 
 #[tokio::test]
-async fn s_l6_error_body_and_json_body_reads_are_capped() {
+async fn error_body_and_json_body_reads_are_capped() {
     let big = "x".repeat(300_000);
     let server = TestServer::start(vec![Canned::full(200, "text/plain", &big)]).await;
     let client = ModelConfig::default().client().unwrap();
@@ -751,7 +751,7 @@ async fn s_l6_error_body_and_json_body_reads_are_capped() {
 }
 
 #[tokio::test]
-async fn s_l6_a_reply_that_never_stops_is_cut_at_the_size_limit() {
+async fn a_reply_that_never_stops_is_cut_at_the_size_limit() {
     let chunk = anthropic_delta(&"y".repeat(1000));
     let pieces: Vec<Piece> = (0..700).map(|_| Piece::text(&chunk)).collect();
     let server = TestServer::start(vec![Canned::sse(pieces)]).await;
@@ -762,7 +762,7 @@ async fn s_l6_a_reply_that_never_stops_is_cut_at_the_size_limit() {
 }
 
 #[tokio::test]
-async fn s_l6_an_endless_line_is_rejected() {
+async fn an_endless_line_is_rejected() {
     let junk = "z".repeat(crate::sse::MAX_LINE_BYTES + 10);
     let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&format!(
         "data: {junk}"
@@ -852,7 +852,7 @@ mod command_stt {
     }
 
     #[tokio::test]
-    async fn s_l6_command_output_is_bounded_and_the_child_never_blocks() {
+    async fn command_output_is_bounded_and_the_child_never_blocks() {
         let dir = Dir::new("flood");
         // 3 MB on each pipe; a reader that stopped early would deadlock it.
         let ok = dir.script(
@@ -865,5 +865,54 @@ mod command_stt {
         let s = stt(&format!("command:{fail}"), &ModelConfig::default()).unwrap();
         let e = s.transcribe(&wav_pcm(10), 16_000).await.unwrap_err();
         assert!(e.to_string().len() < 400, "{}", e.to_string().len());
+    }
+}
+
+#[tokio::test]
+async fn r2_f14_every_abnormal_stop_reason_is_truncated() {
+    for reason in [
+        "refusal",
+        "pause_turn",
+        "model_context_window_exceeded",
+        "content_filter",
+        "max_tokens",
+    ] {
+        let cut = format!(
+            "{MESSAGE_START}{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}}}}\n\n{MESSAGE_STOP}",
+            anthropic_delta("click 640 8")
+        );
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&cut)])]).await;
+        let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+        let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+        assert_eq!(text, "click 640 8", "{reason}");
+        assert!(
+            matches!(err, Some(ModelError::Truncated)),
+            "{reason}: {err:?}"
+        );
+    }
+    for reason in ["stop_sequence", "end_turn"] {
+        let ok = format!(
+            "{MESSAGE_START}{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}}}}\n\n{MESSAGE_STOP}",
+            anthropic_delta("done\n")
+        );
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&ok)])]).await;
+        let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+        let (_, err) = drain(p.stream(request(false)).await.unwrap()).await;
+        assert!(err.is_none(), "{reason}: {err:?}");
+    }
+    for reason in ["content_filter", "tool_calls", "length"] {
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chat_chunk("press cmd"),
+            finish_chunk(reason)
+        );
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+        let c = cfg("ollama", &format!("{}/v1", server.base));
+        let p = OpenAiCompatProvider::new("ollama", "m", &c).unwrap();
+        let (_, err) = drain(p.stream(request(false)).await.unwrap()).await;
+        assert!(
+            matches!(err, Some(ModelError::Truncated)),
+            "{reason}: {err:?}"
+        );
     }
 }

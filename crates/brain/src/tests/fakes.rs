@@ -16,11 +16,11 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use vsa_types::Command;
 use vsa_types::{
-    Activity, AgentState, Answer, AnswerValue, Assessment, ChatRequest, CommandSink,
+    Activity, AgentState, Answer, AnswerValue, AppRef, Assessment, ChatRequest, CommandSink,
     CoordinateSpace, Decider, Element, ElementSource, ElementTable, EventLog, ExecError,
     ExecOutcome, Frame, FrameFeed, GlobalPoint, HeldState, HoldTarget, Ink, InterruptFlag, Mode,
     ModelError, OsEvent, ParsedCommand, Presenter, Provider, Question, Rect, ReleaseTarget,
-    SafetyGate, SessionClock, SharedFrame, StopFlag, TextStream, Verdict, Via,
+    SafetyGate, SessionClock, SharedFrame, Situation, StopFlag, TextStream, Verdict, Via,
 };
 
 use crate::{Brain, BrainConfig, BrainDeps};
@@ -570,6 +570,8 @@ pub(crate) struct ScriptedGate {
     pub on_finalize: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub assessed: Mutex<Vec<Assessed>>,
     pub finalized: Mutex<Vec<String>>,
+    /// The receiver `finalize` was told about, per call.
+    pub receivers: Mutex<Vec<Option<AppRef>>>,
 }
 
 impl ScriptedGate {
@@ -583,6 +585,7 @@ impl ScriptedGate {
             on_finalize: Mutex::new(None),
             assessed: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
+            receivers: Mutex::new(Vec::new()),
         }
     }
 
@@ -621,8 +624,14 @@ impl SafetyGate for ScriptedGate {
             .map_or_else(Assessment::allow, |(_, a)| a.clone())
     }
 
-    async fn finalize(&self, cmd: &ParsedCommand, a: Assessment, _held: &HeldState) -> Assessment {
+    async fn finalize(
+        &self,
+        cmd: &ParsedCommand,
+        a: Assessment,
+        now: &Situation<'_>,
+    ) -> Assessment {
         lock(&self.finalized).push(cmd.line.clone());
+        lock(&self.receivers).push(now.receiver.cloned());
         if let Some(hook) = lock(&self.on_finalize).as_ref() {
             hook();
         }
@@ -659,6 +668,8 @@ pub(crate) struct Decided {
 #[derive(Default)]
 pub(crate) struct ScriptedDecider {
     answers: Mutex<HashMap<String, VecDeque<Option<f64>>>>,
+    /// Reported as `!sees_screen()` (an offline heuristic).
+    pub blind: AtomicBool,
     pub delay: Mutex<Duration>,
     pub calls: Mutex<Vec<Decided>>,
 }
@@ -681,6 +692,10 @@ impl ScriptedDecider {
 impl Decider for ScriptedDecider {
     fn name(&self) -> &str {
         "scripted"
+    }
+
+    fn sees_screen(&self) -> bool {
+        !self.blind.load(Ordering::SeqCst)
     }
 
     async fn decide(
@@ -735,6 +750,8 @@ pub(crate) enum Shown {
     /// Line, final verdict, ok.
     Command(String, Verdict, bool),
     Refused(String, String),
+    /// Released input, as event lines.
+    Released(Vec<String>),
 }
 
 pub(crate) struct RecordingPresenter {
@@ -794,6 +811,12 @@ impl Presenter for RecordingPresenter {
 
     fn refused(&self, line: &str, reason: &str) {
         lock(&self.shown).push(Shown::Refused(line.to_owned(), reason.to_owned()));
+    }
+
+    fn released(&self, events: &[OsEvent]) {
+        lock(&self.shown).push(Shown::Released(
+            events.iter().map(ToString::to_string).collect(),
+        ));
     }
 }
 
@@ -882,6 +905,10 @@ pub(crate) struct Harness {
     pub frontmost: Option<String>,
     /// What the cursor hook reports (`None`: no hook).
     pub cursor: Option<GlobalPoint>,
+    /// What the receiver hook reports (`None`: no hook).
+    pub receiver: Option<AppRef>,
+    /// The `can_act` hook (`None`: no hook).
+    pub can_act: Option<crate::CanActFn>,
     pub cfg: BrainConfig,
 }
 
@@ -940,6 +967,8 @@ impl Harness {
             event_log: None,
             frontmost: None,
             cursor: None,
+            receiver: None,
+            can_act: None,
             cfg: BrainConfig {
                 mode,
                 live,
@@ -991,6 +1020,10 @@ impl Harness {
         if let Some(a) = &self.activity {
             deps.activity = Some(a.clone());
         }
+        if let Some(app) = self.receiver.clone() {
+            deps.receiver = Some(Arc::new(move || Some(app.clone())));
+        }
+        deps.can_act = self.can_act.clone();
         Brain::new(deps, self.cfg.clone())
     }
 

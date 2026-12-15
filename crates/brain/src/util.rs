@@ -1,16 +1,17 @@
 //! Small helpers: task guards, deadlines, and pure command/element logic.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use vsa_types::limits::MAX_LABEL_CHARS;
 use vsa_types::{
     Command, CommandSink, Element, ElementTable, EventLog, GlobalPoint, InterruptFlag, Mapping,
-    ParsedCommand, Point, StopFlag, quote,
+    ParsedCommand, Point, Presenter, StopFlag, quote,
 };
 
 use crate::log::kinds;
@@ -38,35 +39,171 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Where released input is reported: the log always, the presenter when the
+/// run is live (only then did a release reach the OS).
+#[derive(Clone)]
+pub(crate) struct ReleaseReport {
+    pub log: Arc<dyn EventLog>,
+    pub presenter: Arc<dyn Presenter>,
+    pub live: bool,
+}
+
 /// The run's handle on the sink: releases held keys and buttons however the
 /// run ends, including when the run future is dropped.
 pub(crate) struct SinkGuard<'a> {
     sink: &'a mut dyn CommandSink,
-    log: Arc<dyn EventLog>,
+    report: ReleaseReport,
 }
 
 impl<'a> SinkGuard<'a> {
-    pub(crate) fn new(sink: &'a mut dyn CommandSink, log: Arc<dyn EventLog>) -> Self {
-        Self { sink, log }
+    pub(crate) fn new(sink: &'a mut dyn CommandSink, report: ReleaseReport) -> Self {
+        Self { sink, report }
     }
 
     pub(crate) fn sink(&mut self) -> &mut dyn CommandSink {
         &mut *self.sink
     }
 
-    /// Release everything held; logs what was released.
+    /// Release everything held; reports what was released.
     pub(crate) fn release(&mut self) {
-        release(&mut *self.sink, self.log.as_ref());
+        release(&mut *self.sink, &self.report);
     }
 }
 
-/// Release everything `sink` holds and log what was released (nothing is
-/// logged when nothing was held, so calling it twice is harmless).
-pub(crate) fn release(sink: &mut dyn CommandSink, log: &dyn EventLog) {
+/// Release everything `sink` holds and report what was released (nothing
+/// is reported when nothing was held, so calling it twice is harmless): to
+/// the log, and in a live run to [`Presenter::released`].
+pub(crate) fn release(sink: &mut dyn CommandSink, report: &ReleaseReport) {
     let events = sink.release_all();
     if !events.is_empty() {
         let shown: Vec<String> = events.iter().map(ToString::to_string).collect();
-        log.event(kinds::RELEASED, json!({ "events": shown }));
+        report
+            .log
+            .event(kinds::RELEASED, json!({ "events": shown }));
+        if report.live {
+            report.presenter.released(&events);
+        }
+    }
+}
+
+/// Time spent waiting for the user's answer to a confirmation. It does not
+/// count against the run's time budget: the deadline moves by it, and while
+/// a prompt is open the deadline cannot pass.
+#[derive(Default)]
+pub(crate) struct Pauses {
+    state: Mutex<PauseState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct PauseState {
+    total: Duration,
+    open_since: Option<Instant>,
+}
+
+impl Pauses {
+    fn state(&self) -> MutexGuard<'_, PauseState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forget earlier runs' pauses.
+    pub(crate) fn reset(&self) {
+        *self.state() = PauseState::default();
+        self.changed.notify_waiters();
+    }
+
+    /// A prompt opens; it closes when the guard is dropped (also when the
+    /// prompt is abandoned). Returns how long it was open on close.
+    pub(crate) fn begin(&self) -> PauseGuard<'_> {
+        let now = Instant::now();
+        self.state().open_since = Some(now);
+        self.changed.notify_waiters();
+        PauseGuard {
+            pauses: self,
+            started: now,
+        }
+    }
+
+    /// `base` moved by the pauses so far; `None` while a prompt is open.
+    fn deadline(&self, base: Instant) -> Option<Instant> {
+        let st = self.state();
+        if st.open_since.is_some() {
+            return None;
+        }
+        Some(base.checked_add(st.total).unwrap_or(base))
+    }
+
+    /// `base` moved by the pauses that have ended.
+    pub(crate) fn moved(&self, base: Instant) -> Instant {
+        let total = self.state().total;
+        base.checked_add(total).unwrap_or(base)
+    }
+
+    /// True when the (moved) deadline has passed and no prompt is open.
+    pub(crate) fn passed(&self, base: Instant) -> bool {
+        self.deadline(base).is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+/// An open prompt, from [`Pauses::begin`] until dropped.
+pub(crate) struct PauseGuard<'a> {
+    pauses: &'a Pauses,
+    started: Instant,
+}
+
+impl PauseGuard<'_> {
+    /// How long the prompt has been open.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.pauses.state();
+            if let Some(since) = st.open_since.take() {
+                st.total = st.total.saturating_add(since.elapsed());
+            }
+        }
+        self.pauses.changed.notify_waiters();
+    }
+}
+
+/// `fut`, or `Err(())` once the run's deadline (`base` moved by the time
+/// spent at prompts) has passed. Woken by the deadline and by prompts
+/// opening and closing; no polling.
+pub(crate) async fn until_deadline<F: Future>(
+    pauses: &Pauses,
+    base: Instant,
+    fut: F,
+) -> Result<F::Output, ()> {
+    tokio::pin!(fut);
+    loop {
+        let changed = pauses.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        match pauses.deadline(base) {
+            None => {
+                tokio::select! {
+                    biased;
+                    v = &mut fut => return Ok(v),
+                    () = &mut changed => {}
+                }
+            }
+            Some(end) => {
+                tokio::select! {
+                    biased;
+                    v = &mut fut => return Ok(v),
+                    () = &mut changed => {}
+                    () = sleep_until(end) => {
+                        if pauses.passed(base) {
+                            return Err(());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -316,6 +453,28 @@ mod tests {
         assert!(same_app("Downloads", "Finder"));
         assert!(!same_app("Safari", "Mail"));
         assert!(!same_app("", "Mail"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r2_f9_time_at_a_prompt_moves_the_deadline() {
+        let pauses = Pauses::default();
+        let base = Instant::now() + Duration::from_secs(2);
+        let work = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let guard = pauses.begin();
+            // A prompt open past the deadline does not end the run.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(guard.elapsed() >= Duration::from_secs(5));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            "finished"
+        };
+        assert_eq!(until_deadline(&pauses, base, work).await, Ok("finished"));
+        // The moved deadline still ends work that runs past it.
+        let late = until_deadline(&pauses, base, tokio::time::sleep(Duration::from_secs(60)));
+        assert_eq!(late.await, Err(()));
+        assert!(pauses.passed(base));
+        pauses.reset();
     }
 
     #[test]

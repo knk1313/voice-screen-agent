@@ -17,12 +17,15 @@ image.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 dispatch2 = "0.3"
-objc2 = "0.6"
+# `exception`: AVAudioEngine calls are wrapped in `objc2::exception::catch`.
+objc2 = { version = "0.6", features = ["exception"] }
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSWorkspace", "NSRunningApplication"] }
 objc2-screen-capture-kit = "0.3"
+# proc_pidinfo: the parent-process chain for `host_terminal`.
+libc = "0.2"
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioNode", "AVAudioIONode", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes", "AVAudioTime"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 

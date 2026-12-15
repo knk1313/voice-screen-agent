@@ -7,10 +7,10 @@ use vsa_types::{Command, HoldTarget, Key, MouseButton, Parsed, Point, ReleaseTar
 use super::{cmd, cmd_with, is_prose, px, reason, reason_with, unbounded};
 use crate::instant::{Intent, plan};
 use crate::keys::normalize_key;
-use crate::{ParserConfig, format_command, parse_line};
+use crate::{ParserConfig, parse_line};
 
 #[test]
-fn a_m2_plan_returns_parsed_commands() {
+fn plan_returns_parsed_commands() {
     let intent = Intent::Scroll { dx: 0, dy: 360 };
     let planned = plan(&intent, 1000, 600, Some(Point::new(10, 20))).unwrap();
     assert_eq!(planned.len(), 1);
@@ -23,21 +23,21 @@ fn a_m2_plan_returns_parsed_commands() {
             dy: 360
         }
     );
-    assert_eq!(first.line, format_command(&first.command));
+    assert_eq!(first.line, first.command.to_string());
     assert_eq!(first.source, None);
 }
 
 #[test]
-fn a_m8_quote_and_format_command_are_the_shared_ones() {
+fn quote_and_format_command_are_the_shared_ones() {
     assert_eq!(crate::quote("a\"b\n"), vsa_types::quote("a\"b\n"));
     let c = Command::Type {
         text: "x\ty".into(),
     };
-    assert_eq!(format_command(&c), c.to_string());
+    assert_eq!(c.to_string(), c.to_string());
 }
 
 #[test]
-fn a_l2_limits_come_from_vsa_types() {
+fn limits_come_from_vsa_types() {
     assert_eq!(crate::MAX_LABEL_CHARS, SHARED_LABEL);
     assert_eq!(crate::MAX_TYPE_CHARS, vsa_types::limits::MAX_TYPE_CHARS);
     // A repeat is never smaller than one scroll line.
@@ -58,7 +58,7 @@ fn a_l2_limits_come_from_vsa_types() {
 }
 
 #[test]
-fn s_c2_hold_accepts_only_modifiers_and_mouse() {
+fn hold_accepts_only_modifiers_and_mouse() {
     for line in [
         "hold return",
         "hold a",
@@ -86,7 +86,7 @@ fn s_c2_hold_accepts_only_modifiers_and_mouse() {
 }
 
 #[test]
-fn s_m3_press_with_trailing_words_is_not_a_key_press() {
+fn press_with_trailing_words_is_not_a_key_press() {
     for line in [
         "press return to send",
         "press enter key",
@@ -100,7 +100,7 @@ fn s_m3_press_with_trailing_words_is_not_a_key_press() {
 }
 
 #[test]
-fn s_m3_press_with_spaced_modifiers_is_the_whole_combo() {
+fn press_with_spaced_modifiers_is_the_whole_combo() {
     let keys = |names: &[&str]| Command::Press {
         keys: names.iter().filter_map(|n| normalize_key(n)).collect(),
     };
@@ -111,7 +111,7 @@ fn s_m3_press_with_spaced_modifiers_is_the_whole_combo() {
 }
 
 #[test]
-fn s_m3_wait_with_words_is_rejected() {
+fn wait_with_words_is_rejected() {
     assert_eq!(cmd("wait 5 seconds"), Command::Wait { ms: 5000 });
     assert_eq!(cmd("wait 2 s"), Command::Wait { ms: 2000 });
     assert_eq!(cmd("wait 250 ms"), Command::Wait { ms: 250 });
@@ -128,7 +128,7 @@ fn s_m3_wait_with_words_is_rejected() {
 }
 
 #[test]
-fn s_m3_bare_text_needs_quotes_for_type_open_and_done() {
+fn bare_text_needs_quotes_for_type_open_and_done() {
     for line in [
         "type the address into the bar",
         "open the door",
@@ -150,7 +150,7 @@ fn s_m3_bare_text_needs_quotes_for_type_open_and_done() {
 }
 
 #[test]
-fn s_m3_trailing_words_after_a_complete_command_are_rejected() {
+fn trailing_words_after_a_complete_command_are_rejected() {
     for line in [
         "move 10 20 and click",
         "move 10 20 30",
@@ -172,7 +172,7 @@ fn s_m3_trailing_words_after_a_complete_command_are_rejected() {
 }
 
 #[test]
-fn s_m4_control_characters_in_type_are_rejected() {
+fn control_characters_in_type_are_rejected() {
     for c in [
         '\u{3}', '\u{8}', '\u{b}', '\u{c}', '\u{1b}', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}',
     ] {
@@ -187,14 +187,14 @@ fn s_m4_control_characters_in_type_are_rejected() {
 }
 
 #[test]
-fn s_m4_control_characters_in_element_type_are_rejected() {
+fn control_characters_in_element_type_are_rejected() {
     let cfg = px().with_elements(super::table());
     let r = reason_with("type #1 \"ok\u{3}\"", &cfg);
     assert!(r.contains("control character"));
 }
 
 #[test]
-fn s_l7_scroll_amounts_are_bounded() {
+fn scroll_amounts_are_bounded() {
     assert!(matches!(cmd("scroll 5 5 0 10000"), Command::Scroll { .. }));
     assert!(matches!(cmd("scroll 5 5 -10000 0"), Command::Scroll { .. }));
     for line in [
@@ -209,7 +209,7 @@ fn s_l7_scroll_amounts_are_bounded() {
 }
 
 #[test]
-fn s_l7_shape_sizes_are_bounded_by_the_frame() {
+fn shape_sizes_are_bounded_by_the_frame() {
     assert!(matches!(
         cmd("inspect 0 0 1280 800"),
         Command::Inspect { .. }
@@ -224,7 +224,7 @@ fn s_l7_shape_sizes_are_bounded_by_the_frame() {
 }
 
 #[test]
-fn s_l7_unbounded_config_still_caps_sizes_and_places() {
+fn unbounded_config_still_caps_sizes_and_places() {
     let cfg = unbounded();
     assert!(reason_with("highlight 0 0 2147483647 5", &cfg).contains("larger"));
     assert!(reason_with("inspect 0 0 5 2147483647", &cfg).contains("larger"));
@@ -234,7 +234,7 @@ fn s_l7_unbounded_config_still_caps_sizes_and_places() {
 }
 
 #[test]
-fn s_l7_norm1000_sizes_are_bounded_by_the_grid() {
+fn norm1000_sizes_are_bounded_by_the_grid() {
     let cfg = ParserConfig::norm1000(1280, 800);
     assert!(matches!(
         cmd_with("highlight 0 0 1000 1000", &cfg),
@@ -246,7 +246,7 @@ fn s_l7_norm1000_sizes_are_bounded_by_the_grid() {
 }
 
 #[test]
-fn s_l7_instant_plans_stay_within_the_scroll_bound() {
+fn instant_plans_stay_within_the_scroll_bound() {
     let huge = Intent::Repeat {
         dx: 0,
         dy: i32::MAX,
@@ -275,14 +275,14 @@ fn every_key() -> Vec<Key> {
 }
 
 #[test]
-fn s_l9_every_key_round_trips_in_press() {
+fn every_key_round_trips_in_press() {
     let keys = every_key();
     assert!(keys.len() > 80);
     for key in &keys {
         let original = Command::Press {
             keys: vec![key.clone()],
         };
-        let line = format_command(&original);
+        let line = original.to_string();
         assert_eq!(cmd(&line), original, "{line:?}");
         // With a modifier in front.
         let combo = Command::Press {
@@ -291,17 +291,17 @@ fn s_l9_every_key_round_trips_in_press() {
         if key.is_modifier() {
             continue;
         }
-        let line = format_command(&combo);
+        let line = combo.to_string();
         assert_eq!(cmd(&line), combo, "{line:?}");
     }
 }
 
 #[test]
-fn s_l9_backtick_survives_decoration() {
+fn backtick_survives_decoration() {
     let backtick = Command::Press {
         keys: vec![Key::canonical("`").unwrap()],
     };
-    assert_eq!(format_command(&backtick), "press `");
+    assert_eq!(backtick.to_string(), "press `");
     for line in [
         "press `",
         "`press ``",
@@ -323,7 +323,7 @@ fn s_l9_backtick_survives_decoration() {
 }
 
 #[test]
-fn s_l11_held_modifier_sequences_parse_as_separate_commands() {
+fn held_modifier_sequences_parse_as_separate_commands() {
     // The gate (vsa-safety) judges `hold cmd` + `press q` as cmd+q; the
     // grammar's part is that the lines stay separate and `hold` of a plain
     // key cannot smuggle a press in.

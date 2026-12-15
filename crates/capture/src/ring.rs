@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_last_error_is_set_and_cleared() {
+    fn last_error_is_set_and_cleared() {
         let ring = FrameRing::new(2);
         assert_eq!(FrameFeed::last_error(&ring), None);
         ring.set_error(Some("capture failed: x".into()));
