@@ -18,7 +18,8 @@ use vsa_types::{
 };
 use vsa_voice::{MuteGate, WavFileSource};
 
-use crate::args::{self, DRY_RUN_NOTICE, InputSource, RunArgs};
+use crate::args::{self, CaptureKind, DRY_RUN_NOTICE, InputSource, RunArgs};
+use crate::capture_cmd::{FrameSaving, Saver};
 use crate::confirm::{Return, START_TIMEOUT, TtyConfirmer, is_yes};
 use crate::focus::{self, HostTerminal};
 use crate::input::SharedInput;
@@ -71,6 +72,8 @@ pub struct Session {
     log_path: PathBuf,
     models: Models,
     mute: MuteGate,
+    /// `--save-frames`: the saver and its folder.
+    frames: Option<(FrameSaving, PathBuf)>,
 }
 
 /// The grants a live run needs, all at once.
@@ -220,6 +223,7 @@ impl Session {
             stop.clone(),
             input.clone(),
             printer,
+            overlay.clone(),
         ));
         printer.line(&format!(
             "vsa {} | {}",
@@ -232,7 +236,15 @@ impl Session {
 
         let models = build_models(&args, &source, &plan, &printer)?;
         if plan.acts() && cfg!(target_os = "macos") {
-            let missing = vsa_macos::request_missing(&permission_needs(&source));
+            // ScreenCaptureKit, not the preflight, decides Screen Recording:
+            // a probe grabber (the run's own is made after the countdown, on
+            // the display under the pointer then).
+            let sck = (args.capture == CaptureKind::Sck)
+                .then(|| wiring::grabber(&args.frames, args.capture).is_ok());
+            let missing = wiring::screen_recording_by_capture(
+                vsa_macos::request_missing(&permission_needs(&source)),
+                sck,
+            );
             if !missing.is_empty() {
                 return Err(missing_text(&missing));
             }
@@ -301,6 +313,18 @@ impl Session {
         let display = grab.grabber.display();
         let grabber_name = grab.grabber.name().to_owned();
         let (ring, capturer) = wiring::start_capture(grab.grabber, clock);
+        let frames = match &args.save_frames {
+            Some(dir) => {
+                let saving = FrameSaving::new(Saver::new(dir)?, Arc::clone(&ring));
+                printer.line(&format!(
+                    "saving the frames the planner can see in {} (owner-only)",
+                    shown(&dir.display().to_string())
+                ));
+                teardown.tasks.push(saving.spawn_watch());
+                Some((saving, dir.clone()))
+            }
+            None => None,
+        };
         printer.line(&format!(
             "capture: {grabber_name}, {:.0}x{:.0} pt @{}x",
             display.width_pt, display.height_pt, display.scale
@@ -329,11 +353,19 @@ impl Session {
                 refocus,
             )) as Arc<dyn Confirmer>
         });
-        let own_terminal = plan
-            .acts()
-            .then(|| host.own_pid(args.allow_terminal_focus))
-            .flatten();
-        let gate = wiring::gate(&plan, Arc::clone(&models.decider), confirmer, own_terminal);
+        let own_terminal = if plan.acts() {
+            host.own_pids(args.allow_terminal_focus)
+        } else {
+            Vec::new()
+        };
+        let receiver = wiring::receiver(&plan, target.as_ref());
+        let gate = wiring::gate(
+            &plan,
+            Arc::clone(&models.decider),
+            confirmer,
+            own_terminal,
+            receiver.is_some(),
+        );
 
         // The capturer's ring is the feed, so capture errors reach the brain.
         let feed: Arc<dyn FrameFeed> = ring;
@@ -348,7 +380,7 @@ impl Session {
         deps.activity = Some(Arc::clone(&arbiter) as Arc<dyn Activity>);
         deps.cursor = Some(Arc::new(vsa_macos::cursor_position));
         deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
-        deps.receiver = wiring::receiver(&plan, target.as_ref());
+        deps.receiver = receiver;
         if let (true, Some(tap)) = (plan.acts(), &tap) {
             deps.can_act = Some(killswitch::can_act_now(Arc::clone(tap)));
             teardown.tasks.push(killswitch::watch_health(
@@ -370,6 +402,7 @@ impl Session {
             log_path,
             models,
             mute,
+            frames,
         })
     }
 
@@ -386,6 +419,7 @@ impl Session {
             log_path,
             models,
             mute,
+            frames,
         } = self;
         let status = match source {
             InputSource::Text(text) => {
@@ -403,6 +437,7 @@ impl Session {
                     stt: models.stt,
                     decider: models.decider,
                     mute,
+                    microphone: Some(stop.clone()),
                 };
                 run::voice(&mut brain, &capturer, &printer, audio, "microphone", voice).await?
             }
@@ -414,6 +449,7 @@ impl Session {
                     stt: models.stt,
                     decider: models.decider,
                     mute,
+                    microphone: None,
                 };
                 run::voice(&mut brain, &capturer, &printer, audio, &name, voice).await?
             }
@@ -427,6 +463,8 @@ impl Session {
         // (Teardown), then capture and the tap.
         drop(brain);
         drop(teardown);
+        // Dropping the live backend gives the input source back last.
+        killswitch::report_restore_failure(&printer);
         let stats = capturer.stats();
         let mut cap = format!(
             "capture: {} grabs, {} kept by the change gate, last grab {:.0} ms",
@@ -444,6 +482,12 @@ impl Session {
             "log: {} (holds what the agent read and typed)",
             log_path.display()
         ));
+        if let Some((saving, dir)) = frames {
+            match saving.save_now() {
+                Ok(n) => printer.block(&format!("frames: {n} saved in {}", dir.display())),
+                Err(e) => printer.block(&format!("frames: {e}")),
+            }
+        }
         drop(capturer);
         drop(tap);
         Ok(exit_code(status, stopped))

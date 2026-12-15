@@ -7,6 +7,23 @@
 //! the current ASCII-capable input source and restores the user's source
 //! afterwards. This module holds the platform-free decision.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set when selecting the user's input source again failed.
+static RESTORE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Record that giving the user's input source back failed (the backend
+/// cannot print; the CLI reads this with [`take_restore_failure`]).
+pub(crate) fn note_restore_failure() {
+    RESTORE_FAILED.store(true, Ordering::SeqCst);
+}
+
+/// Whether giving the user's input source back after typed text failed
+/// since the last call (their keyboard may still be on an ASCII layout).
+pub fn take_restore_failure() -> bool {
+    RESTORE_FAILED.swap(false, Ordering::SeqCst)
+}
+
 /// `kTISTypeKeyboardLayout`: a plain keyboard layout (no input method).
 pub const KEYBOARD_LAYOUT_TYPE: &str = "TISTypeKeyboardLayout";
 
@@ -23,10 +40,12 @@ pub struct SourceInfo {
 
 /// True when `current` may compose typed text and `ascii` is a different
 /// source to switch to. Any input method or input mode counts (even an
-/// ASCII-capable one such as a full-width or romaji mode): only a plain
-/// ASCII-capable keyboard layout passes text through unchanged.
+/// ASCII-capable one such as a full-width or romaji mode). A plain keyboard
+/// layout passes text through unchanged whatever its letters (Russian,
+/// Greek, Hebrew...): the posted events carry their own Unicode string, and
+/// a layout has no input method that could take them.
 pub fn needs_ascii_switch(current: &SourceInfo, ascii: &SourceInfo) -> bool {
-    let plain = current.kind == KEYBOARD_LAYOUT_TYPE && current.ascii_capable;
+    let plain = current.kind == KEYBOARD_LAYOUT_TYPE;
     !plain && current.id != ascii.id
 }
 
@@ -34,7 +53,7 @@ pub fn needs_ascii_switch(current: &SourceInfo, ascii: &SourceInfo) -> bool {
 /// and when to give it back. Generic over the saved source so the rules
 /// are tested without TIS.
 ///
-/// Review round 2, H2: the switch must not outlive a command. The backend
+/// The switch must not outlive a command. The backend
 /// gives the source back before its next non-text event, when a command
 /// ends (`settle`), when it is dropped, and, as a backstop that needs no
 /// caller, when nothing was typed for a short idle time.
@@ -94,7 +113,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r2_h2_idle_restore_waits_for_typing_to_stop() {
+    fn a_failed_restore_is_reported_once() {
+        assert!(!take_restore_failure());
+        note_restore_failure();
+        assert!(take_restore_failure());
+        assert!(!take_restore_failure());
+    }
+
+    #[test]
+    fn idle_restore_waits_for_typing_to_stop() {
         let mut slot = SwitchSlot::<&str>::default();
         assert!(!slot.is_switched());
         slot.switched("kotoeri");
@@ -108,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h2_the_source_is_given_back_exactly_once() {
+    fn the_source_is_given_back_exactly_once() {
         let mut slot = SwitchSlot::<&str>::default();
         slot.switched("kotoeri");
         let g = slot.typed();
@@ -126,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_composing_input_methods_switch_to_ascii() {
+    fn composing_input_methods_switch_to_ascii_and_plain_layouts_do_not() {
         let abc = src("com.apple.keylayout.ABC", KEYBOARD_LAYOUT_TYPE, true);
         let hiragana = src(
             "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
@@ -141,7 +168,8 @@ mod tests {
         let russian = src("com.apple.keylayout.Russian", KEYBOARD_LAYOUT_TYPE, false);
         assert!(needs_ascii_switch(&hiragana, &abc));
         assert!(needs_ascii_switch(&romaji, &abc));
-        assert!(needs_ascii_switch(&russian, &abc));
+        // A plain layout that is not ASCII-capable composes nothing.
+        assert!(!needs_ascii_switch(&russian, &abc));
         // Already plain, or nothing else to switch to.
         assert!(!needs_ascii_switch(&abc, &abc));
         assert!(!needs_ascii_switch(

@@ -2,52 +2,11 @@
 //! ask, and the rules that judge a command together with what the agent is
 //! holding (modifiers and the mouse button).
 
-use vsa_types::{Assessment, Command, HeldState, HoldTarget, Key, Modifiers, ReleaseTarget};
+use vsa_types::{
+    Assessment, Command, HeldState, HoldTarget, Key, Modifiers, ReleaseTarget, SAFE_COMBOS,
+};
 
 use crate::rules::backend;
-
-/// Keys that cannot activate, submit or delete anything, so a plain `press`
-/// of them skips the risk check:
-///
-/// - arrows, `pageup`, `pagedown`, `home`, `end`: move the caret, the
-///   selection or the scroll position. At most they change the value of a
-///   focused list or slider, which another arrow undoes.
-/// - `tab`: moves focus to the next control. It does not activate it; the
-///   key that would (`space`, `return`) is checked.
-/// - `escape`: by convention Cancel, the non-destructive choice of a dialog
-///   (macOS binds Escape to Cancel, never to "Don't Save" or Delete). It can
-///   close a sheet with typed input, but sends, deletes and buys nothing.
-///
-/// Never here: `space` (activates the focused button or checkbox, toggles
-/// playback, opens Quick Look), `return` (activates the default button,
-/// submits forms, sends messages), `delete`/`forwarddelete`, function keys.
-pub(crate) const SAFE_KEYS: &[&str] = &[
-    "up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end",
-];
-
-/// Navigation, view and clipboard combos that skip the risk check (matched
-/// as exact key sets with [`Command::is_combo`]). Left out on purpose:
-/// `cmd+a` (select all, after which one ordinary `type` replaces a whole
-/// document), `cmd+r` (Run in Xcode and other IDEs, reload discards form
-/// input) and `cmd+tab`/`cmd+shift+tab` (switch apps: they can bring the
-/// terminal that runs the agent to the front).
-const SAFE_COMBOS: &[&[&str]] = &[
-    &["cmd", "l"],
-    &["cmd", "t"],
-    &["cmd", "f"],
-    &["cmd", "c"],
-    &["cmd", "z"],
-    &["cmd", "space"],
-    &["cmd", "shift", "t"],
-    &["cmd", "["],
-    &["cmd", "]"],
-    &["cmd", "="],
-    &["cmd", "+"],
-    &["cmd", "-"],
-    &["shift", "tab"],
-    &["control", "tab"],
-    &["control", "shift", "tab"],
-];
 
 /// Combos that delete files (Move to Trash, Empty Trash, delete immediately).
 /// A press whose keys, with the held ones, contain all of these asks.
@@ -56,9 +15,6 @@ const CONFIRM_COMBOS: &[&[&str]] = &[
     &["cmd", "shift", "delete"],
     &["cmd", "option", "delete"],
 ];
-
-/// Keys that activate the focused control.
-const ACTIVATING_KEYS: &[&str] = &["return", "space"];
 
 /// Held modifiers that turn keys and typed text into shortcuts.
 const CHORD: Modifiers = Modifiers::CMD
@@ -71,6 +27,7 @@ fn is_subset(combo: &[&str], keys: &[Key]) -> bool {
         .all(|c| keys.iter().any(|k| k.base_name() == *c))
 }
 
+/// Whether `keys` are exactly one of [`vsa_types::SAFE_COMBOS`].
 pub(crate) fn is_safe_combo(keys: &[Key]) -> bool {
     let press = Command::Press {
         keys: keys.to_vec(),
@@ -216,9 +173,4 @@ fn flags(keys: &[Key]) -> Modifiers {
     keys.iter()
         .filter_map(Key::modifier)
         .fold(Modifiers::empty(), |a, m| a | m)
-}
-
-pub(crate) fn has_activating_key(keys: &[Key]) -> bool {
-    keys.iter()
-        .any(|k| ACTIVATING_KEYS.contains(&k.base_name()))
 }

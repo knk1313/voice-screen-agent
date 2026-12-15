@@ -232,10 +232,12 @@ impl CgEventBackend {
 
     /// End of a command: give the user their input source back if typing
     /// switched it (after a short wait for text events still on their way).
-    /// Cheap when nothing was switched. Review round 2, H2.1: the switch
+    /// Cheap when nothing was switched. The switch
     /// must not last while the model thinks or a confirmation waits.
     pub fn settle(&mut self) {
-        self.typing.restore();
+        // A failure is recorded for `take_restore_failure`; the trait's
+        // `settle` has no way to report it.
+        let _ = self.typing.restore();
     }
 
     fn scroll(
@@ -281,7 +283,7 @@ impl InputBackend for CgEventBackend {
 
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
         if !matches!(event, OsEvent::Unicode { .. }) {
-            self.typing.restore();
+            let _ = self.typing.restore();
         }
         match event {
             OsEvent::Sleep { .. } => Err(InputError::Failed(
@@ -328,6 +330,6 @@ impl InputBackend for CgEventBackend {
 
 impl Drop for CgEventBackend {
     fn drop(&mut self) {
-        self.typing.restore();
+        let _ = self.typing.restore();
     }
 }

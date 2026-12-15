@@ -207,7 +207,6 @@ pub struct FakeDecider {
     answers: Vec<(String, AnswerValue)>,
     delay: Duration,
     failure: Option<ModelError>,
-    sees_screen: bool,
     calls: Arc<Mutex<Vec<RecordedDecision>>>,
 }
 
@@ -223,15 +222,8 @@ impl FakeDecider {
             answers: Vec::new(),
             delay: Duration::ZERO,
             failure: None,
-            sees_screen: true,
             calls: Arc::default(),
         }
-    }
-
-    /// What [`Decider::sees_screen`] reports (default true).
-    pub fn with_sees_screen(mut self, sees: bool) -> Self {
-        self.sees_screen = sees;
-        self
     }
 
     fn set(mut self, name: &str, value: AnswerValue) -> Self {
@@ -285,10 +277,6 @@ impl FakeDecider {
 impl Decider for FakeDecider {
     fn name(&self) -> &str {
         "fake"
-    }
-
-    fn sees_screen(&self) -> bool {
-        self.sees_screen
     }
 
     async fn decide(

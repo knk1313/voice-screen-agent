@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l4_only_a_live_drive_run_is_interrupted_by_the_user() {
+    fn only_a_live_drive_run_is_interrupted_by_the_user() {
         assert_eq!(Takeover::for_mode(Mode::Drive, true), Takeover::Interrupt);
         assert_eq!(Takeover::for_mode(Mode::Drive, false), Takeover::Ignore);
         for live in [true, false] {

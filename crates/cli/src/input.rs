@@ -92,10 +92,17 @@ impl SharedInput {
     /// the backend. Waits at most `wait` for the backend (it may be
     /// posting); when it stays busy, posts through the fallback backend.
     /// Never blocks longer, so it is safe from a panic hook. Returns the
-    /// number of events posted.
+    /// number of events posted. With nothing held the backend is still
+    /// settled: a `type` cut short holds no key but may have switched the
+    /// keyboard input source, which settling gives back.
     pub fn release_all(&self, wait: Duration) -> usize {
         let events = releases(&lock(&self.held));
         if events.is_empty() {
+            if let Some(mut slot) = try_lock_for(&self.backend, wait)
+                && let Some(backend) = slot.as_mut()
+            {
+                backend.settle();
+            }
             return 0;
         }
         let posted = match try_lock_for(&self.backend, wait) {
@@ -240,6 +247,16 @@ mod tests {
         assert_eq!(rec.settles(), 1, "the release path settles the backend");
         // Nothing is held any more.
         assert_eq!(shared.release_all(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn release_all_settles_even_when_nothing_is_held() {
+        let rec = RecordingBackend::new();
+        let shared = SharedInput::new();
+        let _handle = shared.install(Box::new(rec.clone()));
+        assert_eq!(shared.release_all(Duration::from_millis(50)), 0);
+        assert!(rec.posted().is_empty());
+        assert_eq!(rec.settles(), 1, "the input source is given back");
     }
 
     #[test]

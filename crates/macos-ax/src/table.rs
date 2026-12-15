@@ -125,7 +125,7 @@ const LISTED: [&str; 8] = [
 ];
 
 /// What a multi-line text area is read for: like [`LISTED`], with its
-/// character count in place of its value. Review round 2, L5: a document
+/// character count in place of its value. A document
 /// or a terminal's scrollback is an `AXTextArea`, and copying its whole
 /// text across processes to keep 200 characters is wasteful; the value is
 /// read in a second call only when it is short.
@@ -596,7 +596,7 @@ pub(crate) fn build_table<N>(
     }
 }
 
-/// Asks the app to build its full accessibility tree (review X-L8).
+/// Asks the app to build its full accessibility tree.
 ///
 /// Electron apps expose almost nothing until a screen reader is detected;
 /// setting `AXManualAccessibility` to true on the application element is
@@ -607,7 +607,7 @@ pub(crate) fn build_table<N>(
 /// sets) is deliberately not set: it is known to change app behaviour
 /// (window animations, slower Chrome, window managers misbehaving).
 ///
-/// Review round 2, L7: Electron apps keep the full tree (more memory and
+/// Electron apps keep the full tree (more memory and
 /// CPU) for as long as the attribute stays set, so [`FullTree`] sets it
 /// back to false when dropped, unless it was already on before we came.
 pub(crate) struct FullTree<N: AxNode> {
@@ -677,7 +677,7 @@ impl<N: AxNode> SourceCore<N> {
     /// A second read for the frame the newest table was read for (same
     /// `frame_seq` and mapping) returns that table without walking again
     /// and without replacing it, so ids already shown to the planner keep
-    /// pointing at the same elements (review A-M9).
+    /// pointing at the same elements.
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
         let app = self.app.as_ref()?;
         if let Some(stored) = self.latest()
@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_batched_reads_cost_one_or_two_calls_per_node() {
+    fn batched_reads_cost_one_or_two_calls_per_node() {
         let (tree, app) = sample();
         let core = SourceCore::new(Some(app), WalkLimits::default());
         assert!(core.read(mapping(), 1).is_some());
@@ -1212,12 +1212,12 @@ mod tests {
     }
 
     #[test]
-    fn h2_default_budget_is_about_one_second() {
+    fn default_budget_is_about_one_second() {
         assert_eq!(WalkLimits::default().max_time, Duration::from_millis(1000));
     }
 
     #[test]
-    fn h2_focused_window_first_then_main_then_others() {
+    fn focused_window_first_then_main_then_others() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let wins: Vec<usize> = (0..3)
@@ -1253,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_subtrees_off_the_display_are_skipped() {
+    fn subtrees_off_the_display_are_skipped() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let here = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 800.0, 600.0));
@@ -1285,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn l7_windows_from_the_focused_element_and_app_children() {
+    fn windows_from_the_focused_element_and_app_children() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let via_focus = tree.add(NodeSpec::new("AXWindow"));
@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_a_hung_app_stops_the_walk_and_marks_the_table_truncated() {
+    fn a_hung_app_stops_the_walk_and_marks_the_table_truncated() {
         let (tree, app) = wide_tree(20);
         // One node not answering is skipped; the walk goes on.
         let b0 = tree.find_by_title("b0");
@@ -1332,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_the_walk_deadline_bounds_slow_nodes() {
+    fn the_walk_deadline_bounds_slow_nodes() {
         let (tree, app) = wide_tree(50);
         for i in 0..50 {
             tree.set_delay(
@@ -1355,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn m9_latest_is_cheap_and_a_reread_of_the_same_frame_keeps_the_table() {
+    fn latest_is_cheap_and_a_reread_of_the_same_frame_keeps_the_table() {
         let (tree, app) = sample();
         let core = SourceCore::new(Some(app), WalkLimits::default());
         assert!(core.latest().is_none());
@@ -1377,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn l8_request_full_tree_sets_manual_accessibility() {
+    fn request_full_tree_sets_manual_accessibility() {
         let tree = FakeTree::new();
         let electron = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
         let guard = FullTree::request(&tree.node(electron));
@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l7_manual_accessibility_is_cleared_when_the_source_goes() {
+    fn manual_accessibility_is_cleared_when_the_source_goes() {
         let tree = FakeTree::new();
         let electron = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
         drop(FullTree::request(&tree.node(electron)));
@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l7_manual_accessibility_found_on_is_left_on() {
+    fn manual_accessibility_found_on_is_left_on() {
         let tree = FakeTree::new();
         let app = tree.add(
             NodeSpec::new("AXApplication")
@@ -1419,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l5_a_long_text_area_value_is_not_copied() {
+    fn a_long_text_area_value_is_not_copied() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 1000.0, 800.0));

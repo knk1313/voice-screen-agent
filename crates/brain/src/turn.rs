@@ -3,8 +3,9 @@
 //!
 //! Two futures run side by side inside the turn (no spawn, so they may
 //! borrow): the producer owns the model stream and the line parser, starts
-//! a safety assessment for each command the moment its line completes, and
-//! queues it; the dispatcher (see `dispatch.rs`) owns the sink and the run
+//! a safety assessment for each command the moment its line completes (up
+//! to the first command that acts; after it, commands judged on the screen
+//! are assessed by the dispatcher on a fresh frame), and queues it; the dispatcher (see `dispatch.rs`) owns the sink and the run
 //! state and runs queued commands strictly in order. Dropping the turn drops
 //! the stream (cancelling the request) and aborts pending assessments.
 //!
@@ -224,6 +225,8 @@ struct Producer<'a> {
     done_queued: bool,
     over_limit: bool,
     first_token_t: Option<f64>,
+    /// A command that acts was queued this turn.
+    acted: bool,
 }
 
 /// How a provider error ends the producer.
@@ -413,7 +416,15 @@ impl Producer<'_> {
             request_t: self.request_t,
             ..ActionTiming::at(self.n, self.commands, cmd.as_written(), self.request_t)
         };
-        let assess = if refused_by_mode(self.sh.cfg.mode, &cmd.command) {
+        let refused = refused_by_mode(self.sh.cfg.mode, &cmd.command);
+        // Once a command that acts is queued, a command judged on the screen
+        // is assessed by the dispatcher on a frame taken after that action
+        // ran: starting it now, on the turn's frame, would be wasted.
+        let after_action = self.acted && self.sh.cfg.acts() && cmd.command.judged_on_screen();
+        if !refused && cmd.command.is_mutating() {
+            self.acted = true;
+        }
+        let assess = if refused || after_action {
             None
         } else {
             let recent = crate::run::Run::recent(&self.view.borrow(), 4);
@@ -540,6 +551,7 @@ pub(crate) async fn play_turn(
         done_queued: false,
         over_limit: false,
         first_token_t: None,
+        acted: false,
     };
     let task = run.task.clone();
     let view = run.view.subscribe();

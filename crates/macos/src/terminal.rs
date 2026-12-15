@@ -141,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h1_terminal_is_matched_by_bundle_id() {
+    fn terminal_is_matched_by_bundle_id() {
         // A Japanese system: the display name is translated, the bundle
         // identifier is not.
         let terminal = app(300, "ターミナル", "com.apple.Terminal");
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h1_term_program_is_only_a_fallback_and_maps_to_bundle_ids() {
+    fn term_program_is_only_a_fallback_and_maps_to_bundle_ids() {
         assert_eq!(
             term_program_bundles("Apple_Terminal"),
             &["com.apple.Terminal"]
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h1_the_ancestor_app_wins_and_ssh_ignores_the_environment() {
+    fn the_ancestor_app_wins_and_ssh_ignores_the_environment() {
         let ghostty = app(40, "Ghostty", "com.mitchellh.ghostty");
         let clues = HostClues {
             ancestor_app: Some(ghostty.clone()),
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h1_ancestor_walk_finds_the_responsible_app_and_stops_safely() {
+    fn ancestor_walk_finds_the_responsible_app_and_stops_safely() {
         // vsa (100) <- zsh (90) <- login (80) <- Terminal (70) <- launchd.
         let parents = |p: i32| match p {
             100 => Some(90),
@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h1_same_bundle_needs_two_identifiers() {
+    fn same_bundle_needs_two_identifiers() {
         assert!(same_bundle(
             Some("com.apple.Terminal"),
             Some("com.apple.terminal")

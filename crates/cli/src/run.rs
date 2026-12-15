@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use vsa_brain::{Brain, RunResult, RunStatus, VoiceNotice, run_voice, timing_table};
 use vsa_capture::Capturer;
 use vsa_overlay::OverlayHandle;
-use vsa_types::{Decider, Mode, Stt, VoiceEvent};
+use vsa_types::{Decider, Mode, StopFlag, Stt, VoiceEvent};
 use vsa_voice::{MuteGate, VoiceConfig, VoicePipeline};
 
 use crate::args::{InputSource, RunArgs};
@@ -150,6 +150,19 @@ pub struct Voice {
     pub stt: Option<Arc<dyn Stt>>,
     pub decider: Arc<dyn Decider>,
     pub mute: MuteGate,
+    /// The audio is the microphone (it should only end on a stop), with the
+    /// run's stop flag.
+    pub microphone: Option<StopFlag>,
+}
+
+/// What to print when the audio stream ended: the microphone ends only on
+/// a stop, so an end without one means it failed (the input device went
+/// away, or restarting after a device change kept failing).
+pub fn audio_end_line(microphone: bool, stopped: bool) -> Option<&'static str> {
+    (microphone && !stopped).then_some(
+        "the microphone stopped: the input device went away or could not be restarted after \
+         a change (check the input device in System Settings > Sound)",
+    )
 }
 
 /// A voice session: route what is heard to the brain until the audio ends.
@@ -161,7 +174,12 @@ pub async fn voice(
     name: &str,
     v: Voice,
 ) -> Result<Option<RunStatus>, String> {
-    let Voice { stt, decider, mute } = v;
+    let Voice {
+        stt,
+        decider,
+        mute,
+        microphone,
+    } = v;
     let stt = stt.ok_or("voice input needs --stt SPEC")?;
     let (tx, rx) = mpsc::channel(32);
     let pipeline =
@@ -182,6 +200,10 @@ pub async fn voice(
     })
     .await;
     task.abort();
+    let stopped = microphone.as_ref().is_some_and(StopFlag::is_stopped);
+    if let Some(line) = audio_end_line(microphone.is_some(), stopped) {
+        printer.line(line);
+    }
     if last.is_none() {
         printer.line("no request addressed to the agent was heard");
     }
@@ -191,6 +213,13 @@ pub async fn voice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_microphone_that_ends_without_a_stop_is_reported() {
+        assert!(audio_end_line(true, false).is_some_and(|l| l.contains("microphone stopped")));
+        assert_eq!(audio_end_line(true, true), None);
+        assert_eq!(audio_end_line(false, false), None, "a WAV file just ends");
+    }
 
     #[test]
     fn exit_codes_and_stop_always_wins() {

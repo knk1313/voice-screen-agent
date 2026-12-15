@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn s_m7_hidden_characters_and_options_never_resolve() {
+    fn hidden_characters_and_options_never_resolve() {
         let (home, f, l) = fake_fs();
         let r = |n: &str| resolve(n, &home, &f, &l);
         assert_eq!(r("Saf\u{202E}ari"), None);

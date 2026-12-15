@@ -20,13 +20,13 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use vsa_types::{
     AgentState, Assessment, Command, CommandSink, ExecError, ExecOutcome, Ink, Mode, ParsedCommand,
-    Situation, TaskOp, Verdict, Via,
+    Point, SharedFrame, Situation, TaskOp, Verdict, Via,
 };
 
 use crate::brain::Shared;
 use crate::inspect;
 use crate::log::kinds;
-use crate::run::{Approval, Run};
+use crate::run::{Run, fresh_frame, settle};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
@@ -214,6 +214,38 @@ impl<'a> Dispatcher<'a> {
         }
 
         let sh = self.sh;
+        // Once this reply has acted, a command judged on the screen is judged
+        // on a frame that shows the result: wait for the screen to settle and
+        // take the newest frame. The assessment started while the model was
+        // writing (on the turn's frame) is dropped.
+        let (assess, judged) = if self.judged_after_action(&cmd.command) {
+            drop(assess);
+            let settled = tokio::select! {
+                biased;
+                () = halted(&sh.stop, &sh.interrupt) => None,
+                () = settle(sh, self.run.last_dispatch_t) => Some(sh.feed.newest()),
+            };
+            let Some(newest) = settled else {
+                self.skip(&cmd, &written);
+                return;
+            };
+            let newest = newest.unwrap_or_else(|| Arc::clone(&self.turn.frame));
+            let same_space = newest.width == self.turn.frame.width
+                && newest.height == self.turn.frame.height
+                && newest.display == self.turn.frame.display;
+            if !same_space {
+                self.drop_rest(
+                    &cmd,
+                    &written,
+                    "the screen changed size or moved to another display",
+                    timing,
+                );
+                return;
+            }
+            (None, newest)
+        } else {
+            (assess, Arc::clone(&self.turn.frame))
+        };
         let assessing = async {
             match assess {
                 Some(handle) => handle
@@ -224,9 +256,7 @@ impl<'a> Dispatcher<'a> {
                     let recent = Run::recent(&self.run.view.borrow(), 4);
                     let ctx =
                         assess_context(&cmd, self.turn.table.as_deref(), &self.run.task, &recent);
-                    sh.gate
-                        .assess(&cmd, Some(Arc::clone(&self.turn.frame)), &ctx)
-                        .await
+                    sh.gate.assess(&cmd, Some(Arc::clone(&judged)), &ctx).await
                 }
             }
         };
@@ -239,9 +269,10 @@ impl<'a> Dispatcher<'a> {
             self.skip(&cmd, &written);
             return;
         };
-        let assessment = self.reuse_approval(&cmd, assessment);
         let asking = assessment.verdict == Verdict::Confirm;
-        if asking {
+        // Only a run that acts can ask; a dry run reports "would ask".
+        let prompting = asking && sh.cfg.acts();
+        if prompting {
             sh.presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
         }
@@ -262,7 +293,8 @@ impl<'a> Dispatcher<'a> {
             () = halted(&sh.stop, &sh.interrupt) => None,
             v = sh.gate.finalize(&cmd, assessment, &now) => Some(v),
         };
-        let waited = pause.map(|p| p.elapsed());
+        drop(pause);
+        let answered_t = sh.clock.now();
         let Some(mut verdict) = finalized else {
             self.skip(&cmd, &written);
             return;
@@ -273,7 +305,7 @@ impl<'a> Dispatcher<'a> {
             verdict.verdict = Verdict::Deny;
             verdict.reason.push_str(" (not confirmed: could not ask)");
         }
-        if asking {
+        if prompting {
             sh.presenter
                 .state(AgentState::Working, &format!("turn {}", self.turn.n));
         }
@@ -283,24 +315,39 @@ impl<'a> Dispatcher<'a> {
             self.skip(&cmd, &written);
             return;
         }
-        if verdict.verdict == Verdict::Allow
-            && waited.is_some_and(|w| w > sh.cfg.app_response_timeout)
-            && pointer_target(&cmd.command).is_some()
-        {
-            // Its coordinates come from a frame taken before the user was
-            // asked; the screen may have changed meanwhile.
-            self.stale_after_prompt(&cmd, &written, timing);
-            return;
-        }
-        if let Err(why) = self.can_act(&cmd.command) {
-            self.blocked(&cmd, &written, &why, timing);
-            return;
-        }
         timing.verdict = Some(verdict.verdict);
         timing.risk = verdict.risk;
         timing.risk_ms = verdict.decision_ms;
         if verdict.risk.is_some() {
             timing.risk_backend = Some(verdict.backend.clone());
+        }
+        if prompting && verdict.verdict == Verdict::Allow {
+            // The user approved what the screen showed when the command was
+            // judged; its coordinates are only right if the screen around
+            // them still shows that.
+            let points = screen_points(&cmd.command);
+            if !points.is_empty() {
+                let recheck = tokio::select! {
+                    biased;
+                    () = halted(&sh.stop, &sh.interrupt) => None,
+                    r = recheck(sh, judged, points, answered_t) => Some(r),
+                };
+                match recheck {
+                    None => {
+                        self.skip(&cmd, &written);
+                        return;
+                    }
+                    Some(Recheck::Same) => {}
+                    Some(other) => {
+                        self.not_run_after_prompt(&cmd, &written, other, timing);
+                        return;
+                    }
+                }
+            }
+        }
+        if let Err(why) = self.can_act(&cmd.command) {
+            self.blocked(&cmd, &written, &why, timing);
+            return;
         }
 
         if verdict.verdict == Verdict::Deny {
@@ -382,7 +429,19 @@ impl<'a> Dispatcher<'a> {
         }
         if outcome.error.is_none() {
             match &cmd.command {
-                Command::Open { name } => self.run.opened = Some(name.clone()),
+                Command::Open { name } => {
+                    self.run.opened = Some(name.clone());
+                    if sh.cfg.mode == Mode::Drive && sh.cfg.acts() {
+                        // The opened app comes to the front some time after
+                        // `open` returns: input written after it in the same
+                        // reply could reach whatever was in front before.
+                        self.abort.store(true, Ordering::SeqCst);
+                        self.run.feedback(format!(
+                            "{written} ran; the rest of that reply was not run. Look at the new \
+                             screenshot before typing or clicking."
+                        ));
+                    }
+                }
                 Command::Scroll { dx, dy, .. } => self.run.scrolled = Some((dispatched, *dx, *dy)),
                 _ => {}
             }
@@ -396,72 +455,56 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// One-shot: the user approved this very line last turn, but it was not
-    /// run then (see [`Dispatcher::stale_after_prompt`]). A `Confirm` for it
-    /// becomes `Allow` once; the gate's own rules in `finalize` still apply.
-    fn reuse_approval(&mut self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment {
-        let matches = self
-            .run
-            .approved
-            .as_ref()
-            .is_some_and(|a| a.turn == self.turn.n && a.line == cmd.line);
-        if !matches || assessment.verdict != Verdict::Confirm {
-            return assessment;
-        }
-        self.run.approved = None;
-        let mut a = assessment;
-        a.verdict = Verdict::Allow;
-        a.unjudged = false;
-        a.reason.push_str(" (approved by the user last turn)");
-        a
+    /// Whether `cmd` must be judged on a frame taken after this reply's
+    /// previous action took effect (see [`Command::judged_on_screen`]).
+    /// Only in a run that acts: otherwise the screen never changes.
+    fn judged_after_action(&self, cmd: &Command) -> bool {
+        self.sh.cfg.acts() && self.turn.mutated && cmd.judged_on_screen()
     }
 
-    /// An approved pointer command whose prompt took longer than the app
-    /// response time: not run, and its approval kept for the same line in
-    /// the next turn.
-    fn stale_after_prompt(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
-        const WHY: &str = "skipped: the screen may have changed while you were asked";
+    /// An approved command that was not run: the screen around its target
+    /// changed while the user was asked, or no fresh frame showed it. No
+    /// approval is kept: written again, it is judged and asked again.
+    fn not_run_after_prompt(
+        &mut self,
+        cmd: &ParsedCommand,
+        written: &str,
+        why: Recheck,
+        mut timing: ActionTiming,
+    ) {
+        let (short, long) = match why {
+            Recheck::Unconfirmed => (
+                "skipped: no new screenshot confirmed the screen after you were asked",
+                "no new screenshot confirmed the screen after the user was asked",
+            ),
+            _ => (
+                "skipped: the screen around it changed while you were asked",
+                "the screen around it changed while the user was asked",
+            ),
+        };
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
-        self.run.approved = Some(Approval {
-            line: cmd.line.clone(),
-            turn: self.turn.n.saturating_add(1),
-        });
-        self.run.confirm(format!("{written} ({WHY})"));
+        self.run.confirm(format!("{written} ({short})"));
         self.run.feedback(format!(
-            "{written} was approved but not run: the screen may have changed while the user \
-             was asked. Check the new screenshot; the same line, if still right, runs without \
-             asking again."
+            "{written} was approved but not run: {long}. Check the new screenshot; if the \
+             line is still right, write it again (the user will be asked again)."
         ));
         self.sh.log(
             kinds::SKIPPED,
-            json!({ "turn": self.turn.n, "line": cmd.line, "reason": WHY }),
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": short }),
         );
-        self.sh.presenter.refused(written, WHY);
+        self.sh.presenter.refused(written, short);
         self.finish(timing);
     }
 
-    /// `Err` when the command would post input and the front end says the
-    /// agent may not act right now (Secure Input hides keys from the kill
-    /// switch). Only checked when the run acts.
-    fn can_act(&self, cmd: &Command) -> Result<(), String> {
-        let posts = !matches!(
-            cmd,
-            Command::Say { .. }
-                | Command::Note { .. }
-                | Command::Task(_)
-                | Command::Done { .. }
-                | Command::Inspect { .. }
-        ) && !cmd.is_show();
-        match &self.sh.can_act {
-            Some(check) if posts && self.sh.cfg.acts() => check(),
-            _ => Ok(()),
-        }
-    }
-
-    /// The agent may not act right now: release held input, skip this
-    /// command and end the turn.
-    fn blocked(&mut self, cmd: &ParsedCommand, written: &str, why: &str, mut timing: ActionTiming) {
-        release(&mut *self.sink, &self.sh.release_report());
+    /// This command and the rest of the reply are not run (the screen
+    /// moved under the reply's coordinates).
+    fn drop_rest(
+        &mut self,
+        cmd: &ParsedCommand,
+        written: &str,
+        why: &str,
+        mut timing: ActionTiming,
+    ) {
         self.abort.store(true, Ordering::SeqCst);
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
         let reason = format!("skipped: {why}");
@@ -475,6 +518,34 @@ impl<'a> Dispatcher<'a> {
         );
         self.sh.presenter.refused(written, &reason);
         self.finish(timing);
+    }
+
+    /// `Err` when the command would post input and the front end says the
+    /// agent may not act right now (Secure Input hides keys from the kill
+    /// switch). Only checked when the run acts. `wait` posts nothing and
+    /// `release` only lets go of what the agent holds.
+    fn can_act(&self, cmd: &Command) -> Result<(), String> {
+        let posts = !matches!(
+            cmd,
+            Command::Say { .. }
+                | Command::Note { .. }
+                | Command::Task(_)
+                | Command::Done { .. }
+                | Command::Inspect { .. }
+                | Command::Wait { .. }
+                | Command::Release(_)
+        ) && !cmd.is_show();
+        match &self.sh.can_act {
+            Some(check) if posts && self.sh.cfg.acts() => check(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The agent may not act right now: release held input, skip this
+    /// command and end the turn.
+    fn blocked(&mut self, cmd: &ParsedCommand, written: &str, why: &str, timing: ActionTiming) {
+        release(&mut *self.sink, &self.sh.release_report());
+        self.drop_rest(cmd, written, why, timing);
     }
 
     fn refuse(&mut self, refusal: Refusal, written: &str, mut timing: ActionTiming) {
@@ -652,5 +723,44 @@ impl<'a> Dispatcher<'a> {
             _ => return noop(),
         }
         overlay()
+    }
+}
+
+/// What the screen shows after a prompt, compared with the frame the
+/// command was judged on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    /// The area around every target point looks the same: run it now.
+    Same,
+    /// It changed: the approval does not hold.
+    Changed,
+    /// No frame confirmed the screen after the answer.
+    Unconfirmed,
+}
+
+/// Points whose surroundings must be unchanged for an approved pointer
+/// command to run: its target, and both ends of a drag.
+fn screen_points(cmd: &Command) -> Vec<Point> {
+    let mut points: Vec<Point> = pointer_target(cmd).into_iter().collect();
+    if let Command::Drag { to, .. } = cmd {
+        points.push(*to);
+    }
+    points
+}
+
+/// Compare the screen after the user's answer (at session time
+/// `answered_t`) with `judged` around `points`.
+async fn recheck(sh: &Shared, judged: SharedFrame, points: Vec<Point>, answered_t: f64) -> Recheck {
+    let Some(now) = fresh_frame(sh, answered_t).await else {
+        return Recheck::Unconfirmed;
+    };
+    let changed =
+        tokio::task::spawn_blocking(move || inspect::region_changed(&judged, &now, &points))
+            .await
+            .unwrap_or(true);
+    if changed {
+        Recheck::Changed
+    } else {
+        Recheck::Same
     }
 }

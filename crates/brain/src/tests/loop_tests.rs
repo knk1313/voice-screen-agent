@@ -194,7 +194,7 @@ async fn done_without_a_verdict_in_an_acting_mode_is_unverified() {
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Unverified);
     assert_eq!(r.summary, "x");
-    // The decider's own error says why (F11).
+    // The decider's own error says why.
     assert_eq!(
         r.error.as_deref(),
         Some(
@@ -234,17 +234,22 @@ async fn not_done_on_the_last_turn_is_unverified() {
 
 #[tokio::test(start_paused = true)]
 async fn done_after_open_checks_the_frontmost_app() {
+    // A live `open` ends its turn; `done` comes in the next one.
     let mut h = Harness::new(
         Mode::Drive,
-        vec![Reply::text("open \"Safari\"\ndone \"opened\"\n")],
+        vec![
+            Reply::text("open \"Safari\"\n"),
+            Reply::text("done \"opened\"\n"),
+            Reply::text("done \"opened\"\n"),
+        ],
     )
     .decide("step_done", &[Some(0.95)]);
-    h.cfg.max_turns = 2;
+    h.cfg.max_turns = 3;
     h.frontmost = Some("Mail".to_owned());
     let r = h.brain().run("open safari").await;
     assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
     assert!(r.error.unwrap_or_default().contains("no turns left"));
-    assert!(h.provider.user(1).contains(
+    assert!(h.provider.user(2).contains(
         "You wrote done, but \"Safari\" is not in front (the frontmost app, as the system \
          names it, untrusted: \"Mail\")."
     ));
@@ -682,9 +687,8 @@ async fn dry_run_confirm_is_reported_and_still_executes() {
             .contains("click 3 3 (ok, simulated, would ask user)")
     );
     assert_eq!(h.log.of("would_ask").len(), 1);
-    let states = h.presenter.states();
-    let paused = states.iter().position(|s| *s == AgentState::Paused);
-    assert!(paused.is_some_and(|i| states.get(i + 1) == Some(&AgentState::Working)));
+    // Nobody is asked in a dry run: the state never says "paused".
+    assert!(!h.presenter.states().contains(&AgentState::Paused));
 }
 
 #[tokio::test(start_paused = true)]
@@ -800,7 +804,7 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
 #[tokio::test(start_paused = true)]
 async fn step_done_reads_a_fresh_table_after_the_turn() {
     // The turn is over when `done` is verified: no `#N` is pending, so a
-    // fresh table for the settled frame is read (L9).
+    // fresh table for the settled frame is read.
     let mut h = Harness::with_provider_dry(ScriptedProvider::new(vec![Reply::text(
         "press #1\ndone \"searched\"\n",
     )]))

@@ -76,6 +76,7 @@ use vsa_types::frame::DisplayGeometry;
 use vsa_types::geometry::GlobalPoint;
 
 pub use cli_grab::CliGrabber;
+pub use ime::take_restore_failure;
 pub use opener::MacOpener;
 pub use permits::{MissingPermission, PermissionKind, PermissionNeeds, missing_permissions};
 pub use platform::{CgEventBackend, InputTap, MicSource, ScreenshotGrabber};
@@ -98,7 +99,7 @@ pub struct AppInfo {
 impl AppInfo {
     /// The same app: the same process, or the same bundle identifier
     /// (case-insensitive). Never compares display names, which are
-    /// translated (review round 2, H1).
+    /// translated.
     pub fn same_app(&self, other: &AppInfo) -> bool {
         self.pid == other.pid
             || terminal::same_bundle(self.bundle_id.as_deref(), other.bundle_id.as_deref())
@@ -203,7 +204,7 @@ pub fn frontmost_app_excluding(skip_pids: &[i32]) -> Option<AppInfo> {
 /// The app Background mode should target when none was named: the
 /// frontmost app that is not the terminal running vsa ([`host_terminal`]),
 /// so typing `vsa run --mode background ...` in a terminal never makes the
-/// terminal the target (review round 2, M2; design review F1). `None` when
+/// terminal the target. `None` when
 /// no other app has a visible window. When the host terminal is unknown
 /// (an unknown terminal, tmux, ssh) this is [`frontmost_app`], which may
 /// then be the terminal: the caller should refuse a host-terminal target
@@ -278,7 +279,7 @@ pub fn request_input_monitoring() -> bool {
 /// Accessibility, Input Monitoring: each shows its prompt or lists the app
 /// in System Settings) and return all that are still missing, so a first
 /// live run can name them together instead of failing at each in turn
-/// (review round 2, L10). A refused microphone is listed, an undecided one
+///. A refused microphone is listed, an undecided one
 /// is not (the voice input asks for it and waits for the answer). Returns
 /// at once.
 pub fn request_missing(needs: &PermissionNeeds) -> Vec<MissingPermission> {
@@ -338,7 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn h1_filter_invalidator_fires_once_per_invalidate() {
+    fn filter_invalidator_fires_once_per_invalidate() {
         let inv = FilterInvalidator::default();
         let shared = inv.clone();
         assert!(!inv.take());

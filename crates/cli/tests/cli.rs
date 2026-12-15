@@ -243,6 +243,30 @@ fn assert_refused(dir: &Path, out: &Output, needles: &[&str]) {
 }
 
 #[test]
+fn a_live_run_refuses_a_scripted_planner() {
+    let dir = temp_dir("live-fake");
+    let out = vsa()
+        .args([
+            "run",
+            "--live",
+            "--text",
+            "open Safari",
+            "--provider",
+            "fake:demo",
+        ])
+        .arg("--log-dir")
+        .arg(dir.join("runs"))
+        .output()
+        .expect("run vsa");
+    assert_refused(
+        &dir,
+        &out,
+        &["fake:demo is a test double", "--allow-fake-live"],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_without_a_terminal_is_refused() {
     let dir = temp_dir("live-notty");
     // stdin is /dev/null: not a terminal.
@@ -255,6 +279,7 @@ fn live_without_a_terminal_is_refused() {
             "open Safari",
             "--provider",
             "fake:demo",
+            "--allow-fake-live",
         ])
         .arg("--log-dir")
         .arg(dir.join("runs"))
@@ -270,6 +295,7 @@ fn live_without_a_terminal_is_refused() {
             "open Safari",
             "--provider",
             "fake:demo",
+            "--allow-fake-live",
         ])
         .arg("--log-dir")
         .arg(dir.join("runs"))
@@ -555,6 +581,51 @@ fn capture_saves_kept_frames_as_jpeg_files() {
         );
         let bytes = std::fs::read(f).expect("read frame");
         assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG file: {name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_saves_the_frames_the_planner_could_see() {
+    let dir = temp_dir("run-save-frames");
+    let saved = dir.join("seen");
+    let out = run_with(
+        &dir,
+        &[
+            "--text",
+            "search for Jev",
+            "--provider",
+            "fake:demo",
+            "--save-frames",
+            saved.to_str().expect("utf-8 path"),
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "{stdout}\n{stderr}"
+    );
+    let files: Vec<PathBuf> = std::fs::read_dir(&saved)
+        .expect("frames folder")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert!(!files.is_empty(), "{stdout}");
+    assert!(files.iter().all(|f| {
+        f.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("frame-") && n.ends_with(".jpg"))
+    }));
+    assert!(
+        stdout.contains("frames:") && stdout.contains("saved in"),
+        "{stdout}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&saved), 0o700);
+        assert!(files.iter().all(|f| mode(f) == 0o600));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

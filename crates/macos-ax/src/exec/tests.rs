@@ -866,7 +866,7 @@ async fn not_live_hands_commands_without_an_ax_route_to_the_fallback() {
 }
 
 #[tokio::test]
-async fn l4_posted_t_is_stamped_after_the_ax_call_returned() {
+async fn posted_t_is_stamped_after_the_ax_call_returned() {
     let r = rig();
     // The button answers slowly: the stamp must come after that.
     r.tree

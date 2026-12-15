@@ -4,6 +4,7 @@
 //! overlay left out, are the colours right).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vsa_capture::{CaptureStats, FrameRing};
@@ -26,16 +27,26 @@ pub fn unsaved(frames: &[SharedFrame], last_saved: u64) -> Vec<&SharedFrame> {
     frames.iter().filter(|f| f.seq > last_saved).collect()
 }
 
-/// Writes kept frames into a folder.
-struct Saver {
+/// Writes kept frames into a folder. Screenshots show whatever was on
+/// screen, so the folder (when created here) and the files are owner-only,
+/// like the run log.
+pub struct Saver {
     dir: PathBuf,
     last: u64,
     saved: usize,
 }
 
 impl Saver {
-    fn new(dir: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(dir)
+    pub fn new(dir: &Path) -> Result<Self, String> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -45,17 +56,78 @@ impl Saver {
     }
 
     /// Save every frame in the ring not saved yet.
-    fn save_new(&mut self, ring: &FrameRing) -> Result<(), String> {
+    pub fn save_new(&mut self, ring: &FrameRing) -> Result<(), String> {
         let frames = ring.latest(usize::MAX);
         for f in unsaved(&frames, self.last) {
             let path = self.dir.join(frame_file_name(f.seq));
-            std::fs::write(&path, &f.jpeg)
+            write_private(&path, &f.jpeg)
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             self.last = f.seq;
             self.saved += 1;
         }
         Ok(())
     }
+
+    /// The folder frames go to.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// How many frames were written so far.
+    pub fn saved(&self) -> usize {
+        self.saved
+    }
+}
+
+/// A [`Saver`] shared by the run session's watch task and its end.
+#[derive(Clone)]
+pub struct FrameSaving {
+    saver: Arc<Mutex<Saver>>,
+    ring: Arc<FrameRing>,
+}
+
+impl FrameSaving {
+    pub fn new(saver: Saver, ring: Arc<FrameRing>) -> Self {
+        Self {
+            saver: Arc::new(Mutex::new(saver)),
+            ring,
+        }
+    }
+
+    /// Save what is new in the ring now.
+    pub fn save_now(&self) -> Result<usize, String> {
+        let mut saver = self.saver.lock().unwrap_or_else(|e| e.into_inner());
+        saver.save_new(&self.ring)?;
+        Ok(saver.saved())
+    }
+
+    /// Save new frames every [`SAVE_POLL`] until aborted. Stops at the
+    /// first write error, which it prints once.
+    pub fn spawn_watch(&self) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = this.save_now() {
+                    errln!("vsa: --save-frames: {e}");
+                    return;
+                }
+                tokio::time::sleep(SAVE_POLL).await;
+            }
+        })
+    }
+}
+
+/// Write `bytes` to a new file only the owner can read.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)
 }
 
 /// One stats line.
@@ -129,7 +201,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
             errln!("vsa: {e}");
             return 1;
         }
-        outln!("saved {} frame(s) in {}", s.saved, s.dir.display());
+        outln!("saved {} frame(s) in {}", s.saved(), s.dir().display());
     }
     outln!("total: {}", stats_line(&stats));
     if let Some(e) = error {
@@ -176,5 +248,31 @@ mod tests {
         assert_eq!(seqs, vec![4, 5]);
         assert!(unsaved(&frames, 5).is_empty());
         assert_eq!(frame_file_name(12), "frame-000012.jpg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_frames_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vsa-saver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut saver = Saver::new(&dir.join("frames")).expect("saver");
+        let ring = FrameRing::new(4);
+        ring.push(vsa_types::Frame {
+            jpeg: b"jpeg".to_vec().into(),
+            ..(*frame(1)).clone()
+        });
+        saver.save_new(&ring).expect("save");
+        assert_eq!(saver.saved(), 1);
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(saver.dir()), 0o700);
+        let file = std::fs::read_dir(saver.dir())
+            .expect("dir")
+            .next()
+            .expect("one file")
+            .expect("entry")
+            .path();
+        assert_eq!(mode(&file), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -197,7 +197,7 @@ mod tests {
     use vsa_types::key::{MODIFIER_KEYS, NAMED_KEYS};
 
     #[test]
-    fn s_c2_text_never_carries_shortcut_modifiers() {
+    fn text_never_carries_shortcut_modifiers() {
         let all = Modifiers::CMD | Modifiers::SHIFT | Modifiers::OPTION | Modifiers::CONTROL;
         assert_eq!(text_flags(all), cg_flag::SHIFT);
         assert_eq!(text_flags(Modifiers::CMD), 0);
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn l5_dead_keys_are_left_out_of_the_table() {
+    fn dead_keys_are_left_out_of_the_table() {
         assert_eq!(unless_dead_key(Some("´".into()), 3), None);
         assert_eq!(unless_dead_key(Some("a".into()), 0), Some("a".into()));
         assert_eq!(unless_dead_key(None, 0), None);

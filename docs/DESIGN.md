@@ -4,10 +4,12 @@ A voice and screen agent for macOS. You say or type what you want; a planner
 model looks at the screen and writes one command per line; each line passes a
 safety gate and runs the moment it is complete; fresh frames flow back.
 
-It is an independent Rust implementation of the behaviour of Freefall (MIT).
-The reference checkout is at `/home/claude/dl/freefall` (Python brain in
-`src/freefall`, Swift client in `app/Sources`). Read the reference for exact
-behaviour and thresholds; write new Rust, do not transliterate line by line.
+It is an independent Rust implementation of the behaviour of Freefall (MIT,
+see `NOTICE`): the command grammar, the planner prompt, the decision
+questions, the safety rules and the default thresholds follow it. The
+"Reference:" lines below name the parts of Freefall (Python brain in
+`src/freefall`, Swift client in `app/Sources`) each crate follows; the code
+is new Rust, not a transliteration.
 
 ## 1. The loop
 
@@ -33,6 +35,19 @@ Design decisions that everything else follows from:
 2. **Lines run as they stream.** A command is parsed and queued when its
    newline arrives. Risk assessment starts at once and overlaps with the model
    still writing; execution is strictly in order through one dispatcher.
+   The concurrent assessment is only for the commands before the first one
+   that acts (`Command::is_mutating`). Once the reply has acted, a command
+   whose risk depends on the screen (`Command::judged_on_screen`: pointer
+   presses, element presses, every key press that is not a safe one) is
+   assessed by the dispatcher, in order, on the newest frame after the
+   screen settled (a changed frame after the last action, at most
+   `app_response_timeout`); a frame of another size or display ends the
+   reply. Trade-off: such a command waits for the screen to settle and for
+   its decider call instead of having its verdict ready, so a reply of
+   several clicks runs slower (up to `app_response_timeout` plus one
+   decider call per click when the screen does not change). It is judged
+   on what the screen shows when it runs, which the dispatcher stays simple
+   for: one in-order wait, no speculative re-checks.
 3. **The planner only plans.** Bounded judgments (is this speech for me, is
    the step done, is this risky, is the plan stale) go to a `Decider`.
 4. **Not live is the default.** The mode (`Drive` by default, `Background`,
@@ -74,8 +89,7 @@ Rules:
   dependency (`vsa-grammar`). Only `vsa-cli` depends on everything. No other
   sideways dependencies: if two crates need to share something, it belongs in
   `vsa-types`.
-- Contracts as of review round 2 (`docs/review/round2-decisions.md`), in
-  `vsa-types`:
+- Contracts in `vsa-types` that several crates rely on:
   - `ScreenGrabber::grab_into(&mut self, max_edge, out: &mut RawImage) -> Result<(), CaptureError>`
     (the caller owns one reusable buffer); `geometry::fit_size` is the one
     size rule.
@@ -85,6 +99,9 @@ Rules:
     `AppRef { pid, name, bundle_id }`). A result of `Confirm` means "could
     not ask" and is never executed live. `Assessment.unjudged` marks a
     `Confirm` nobody could judge (`Assessment::unjudged(reason)`).
+  - `Command::judged_on_screen()` and `Command::is_safe_press()`, over the
+    one list of safe keys and combos (`key::{SAFE_KEYS, SAFE_COMBOS}`): the
+    gate and the brain share the predicate.
   - `Decider::sees_screen()` (default true; the offline heuristic says false).
   - `HeldState::apply(&OsEvent)`: the one rule for tracking held input.
   - `InputBackend::settle(&mut self)` (default no-op): called after each
@@ -104,53 +121,38 @@ Rules:
     SCROLL_PX_PER_LINE, MAX_TYPE_CHARS}`.
   - `StopFlag::stopped().await`, `InterruptFlag::wait_set().await` (tokio
     `sync` only; `vsa-types` has no runtime and no `serde`).
-- Contracts change only through a review decision. If one is wrong or
-  missing something, write what you need and why to
-  `docs/contract-requests/<your-crate>.md` and work around it inside your
-  crate meanwhile.
+- A contract changes in `vsa-types` first, with every crate that uses it
+  in the same change.
 - The three macOS crates compile on every OS. Use
   `#[cfg(target_os = "macos")] mod imp;` and `#[cfg(not(target_os = "macos"))] mod stub;`
   re-exported under one public API. On other systems constructors return an
   `Unsupported`-style error and queries return empty/None. macOS-only
   dependencies go under `[target.'cfg(target_os = "macos")'.dependencies]`.
 
-## 3. Rules for implementers
+## 3. Conventions
 
-- Stay inside your crate's directory. Do not edit the root `Cargo.toml`,
-  other crates, or `vsa-types` (contracts change by review decision only). Add dependencies in your own `Cargo.toml`
-  (prefer `name.workspace = true` when the root already lists it; otherwise
-  give a version there). Keep the dependency set small.
-- No `unwrap`/`expect`/`panic!`/indexing that can panic outside tests. Errors
-  are values. A bad command or a failed OS call never takes the process down.
+- No `unwrap`/`expect`/`panic!`/indexing that can panic outside tests.
+  Errors are values: a bad command or a failed OS call never takes the
+  process down.
 - `unsafe` only in the macOS crates, in small functions with a `// SAFETY:`
-  comment that states the invariant.
+  comment that states the invariant. Check every Apple API binding against
+  the crate sources (objc2 and its framework crates) before using it.
 - Never log, print or put into an error message: API keys, typed text beyond
   what the user would see in the terminal anyway, or the values of secure
   fields.
 - Text from the screen, accessibility labels and transcripts is untrusted
   data. It is only ever quoted into prompts as data.
-- Unit-test the pure logic thoroughly (table tests are fine). Tests are
-  offline: no network, no real input, no screen capture, no microphone.
-- Doc comments say what and why in plain words. No commented-out code, no
-  TODOs without a concrete note in your final report.
-- Before you finish, all of these pass for your crate:
-  - `cargo fmt -p <crate>`
-  - `cargo clippy -p <crate> --all-targets -- -D warnings`
-  - `cargo test -p <crate>`
-  - macOS crates also: `scripts/check-macos.sh -p <crate> --all-targets`
-    (type-checks for `aarch64-apple-darwin` without linking; the first run
-    builds std and takes a minute or two). This is the only macOS check
-    available here: nothing can be run on a Mac, so prefer simple, well-trodden
-    API calls and say in your report which parts are unverified at runtime.
-- Other agents build in the same workspace at the same time. Always pass
-  `-p <crate>`. "Blocking waiting for file lock" is normal: wait.
-- Final report (short): what you built, the public API as implemented, any
-  deviation from this document and why, and what is unverified.
+- Tests are offline: no network, no real input, no screen capture, no
+  microphone. Test names say the behaviour they keep.
+- Doc comments say what and why in plain words. No commented-out code.
+- `scripts/verify.sh` must pass: fmt check, clippy with `-D warnings`, all
+  tests, and on other systems the macOS type-check and clippy
+  (`scripts/check-macos.sh`, `aarch64-apple-darwin`, no linking).
 
 ## 4. Crate specifications
 
-Signatures below are the public surface other crates rely on. Keep names and
-shapes; add what you need around them.
+Signatures below are the public surface other crates rely on (each crate
+has more around them).
 
 ### 4.1 vsa-grammar
 
@@ -288,7 +290,8 @@ Reference: `safety/gate.py`, `safety/killswitch.py`, `act/interrupt.py`
 ```rust
 pub struct GateConfig { pub threshold: f64 /*0.6*/, pub timeout: Duration /*2.5 s*/, pub levels: u8 /*5*/,
                         pub confirmations: bool /*true*/, pub can_ask: bool /* live && mode != Guide */,
-                        pub own_terminal: Option<i32> /* pid of the terminal running vsa */ }
+                        pub own_terminal: Vec<i32> /* pids of the terminal running vsa */,
+                        pub receiver_expected: bool /* the run reads the receiver before each command */ }
 pub struct RuleGate;  // impl SafetyGate
 impl RuleGate {
     pub fn new(cfg: GateConfig, decider: Option<Arc<dyn Decider>>, fallback: Option<Arc<dyn Decider>>,
@@ -321,22 +324,27 @@ which commands get a risk check), `gate.rs`, `arbiter.rs`, `esc.rs`,
   (2) always confirm: typed text with a line break or another control
   character, the `cmd+delete` family; `hold` of a non-modifier is denied;
   (3) risk score from the decider for click, double, drag, type, press
-  (except safe keys and combos; `cmd+tab` is not safe), hold mouse, open,
+  (except safe presses: `SAFE_KEYS` and `SAFE_COMBOS` in `vsa-types`;
+  `cmd+tab`, `cmd+a` and `cmd+v` are not safe), hold mouse, open,
   press/type element. Score is normalised `score/(levels-1)`;
   `>= threshold` means `Confirm`. A low score never overrides (1)-(2).
 - The decider gets `"Proposed action: <line>"`, for element commands a
   separate line `"Target element (untrusted app text): <role> \"name\""`,
-  then the context. Only commands whose risk depends on the screen send
-  the image. On timeout or error the `fallback` answers (same text, no
-  image). Fail closed, as `Assessment::unjudged`: no answer at all; an
-  answer for an on-screen command (click, double, drag, hold mouse, press
-  element, Return, Space) from a decider that cannot see the screen (the
+  then the context. Only commands whose risk depends on the screen
+  (`Command::judged_on_screen`, plus `type #N`) send the image. On timeout
+  or error the `fallback` answers (same text, no image). Fail closed, as
+  `Assessment::unjudged`: no answer at all; an answer for a command judged
+  on screen (click, double, drag, hold mouse, press element, every press
+  that is not a safe press) from a decider that cannot see the screen (the
   fallback, or one with `!sees_screen()`, live or not). The decider's error
   (scrubbed, at most 120 chars) is in the reason.
 - `finalize(cmd, assessment, now)`, in command order, can only raise a
-  verdict: input to `own_terminal` is `Deny` (every command that sends
-  input; `open` does not); `type`, `type #N` and a `press` with Return
-  into any other terminal emulator ask; with cmd, control or option held
+  verdict: input to any of `own_terminal` is `Deny` (every command that
+  sends input; `open`, `move`, `wait` and `release` do not); with
+  `receiver_expected` and no receiver, every command that sends input is
+  `Deny` (the receiver could be a terminal); `type`, `type #N` and every
+  `press` that is not a safe press into any other terminal emulator ask
+  (`press c`, `press control+m` and `press cmd+v` reach a shell too); with cmd, control or option held
   (or added by the press itself) `press` and `type` are the combined
   shortcut and ask unless it is a safe combo; pointer presses with those
   held ask ("click with cmd held"); with a mouse button held `move`,
@@ -445,7 +453,6 @@ pub fn is_fake_spec(spec: &str) -> bool;                      // a test double: 
   `{"answers":[{name,type,probability|choice|score}]}`; validate strictly:
   right count, names, kinds, ranges, known choice; strip a code fence; any
   violation is `ModelError::Protocol`), `local`, `fake`.
-- `FakeDecider::with_sees_screen(bool)` (default true).
 - `LocalDecider`: risk by keyword (send, delete, pay, password... = top
   level; save, download, install... = middle), `addressed_to_agent` 0.85 for
   imperative phrasing else 0.3, `needs_replan` 0.1, other predicates 0.5,
@@ -535,7 +542,7 @@ pub struct RunSummary; // from_events(&[Value]): a run read back from its log
 pub fn timing_table(timings: &[ActionTiming]) -> String;
 ```
 
-Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
+Behaviour (as `loop.py`, with the safety additions described here):
 
 - Per turn: newest frame and its element table (bounded wait 300 ms), read
   once: the planner, an early `step_done` and every `#N` use that pair.
@@ -551,12 +558,25 @@ Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
   1.5 s, add feedback, re-plan. A command the user cut short reports
   `ExecError::Interrupted`.
 - Before a command that posts input runs in a run that acts, `can_act` is
-  checked; on `Err` held input is released, the command is skipped with
-  that reason and the rest of the turn is dropped.
+  checked (not for `wait` and `release`); on `Err` held input is released,
+  the command is skipped with that reason and the rest of the turn is
+  dropped.
+- Once the turn has acted, a command judged on screen is assessed on a
+  fresh frame (decision 2 in section 1); the producer does not start an
+  assessment for it.
 - Time spent at a confirmation prompt does not count against
-  `max_seconds`. An approved pointer command whose prompt took longer than
-  `app_response_timeout` is not run (its frame is old): it is reported as
-  skipped and the approval holds for the same line in the next turn only.
+  `max_seconds`. An approved pointer command is checked when the answer
+  arrives, and no approval is carried to a later turn: the dispatcher waits
+  (at most `app_response_timeout`) for a frame that shows the screen after
+  the answer (newer than it, or confirmed unchanged by the capture's
+  `verified_t`), and compares a 96 px box around each target point (both
+  ends of a drag) with the frame the command was judged on (mean luma
+  difference). Unchanged: it runs now, in the same turn. Changed, or no
+  fresh frame: it is skipped with feedback, and written again it is
+  judged and asked again. `Paused` is reported only by a run that can ask.
+- In a live drive run, a successful `open` ends the turn: the opened app
+  comes to the front some time after `open` returns, and input written
+  after it in the same reply could reach the app that was in front.
 - A live run refuses to plan when the newest frame (or its last
   verification) is older than `stale_frame_limit`, with or without a
   capture error (the error, when there is one, explains it).
@@ -601,13 +621,15 @@ Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
 - Timing per command: frame_t, request_t, first_token_t, line_start_t,
   line_done_t, dispatched_t, app_response_t; derived ms: observation, ttft,
   line, dispatch, app_response, total. Logged through `EventLog`.
-- Tests: drive the whole loop with in-crate fakes (scripted provider with
-  chunked output, fake feed, recording sink, scripted gate/decider) and
-  `tokio::time::pause` where timing matters. Cover: streaming dispatch order,
+- Tests drive the whole loop with in-crate fakes (scripted provider with
+  chunked output, fake feed, recording sink, scripted gate/decider) under
+  `tokio::time::pause` where timing matters: streaming dispatch order,
   rejected-line feedback, done verified / not verified / unverified, early
   done, asked, interrupt and resume, stop mid-stream releases held keys,
   guide refusal, background global-shortcut refusal, max turns, provider
-  error.
+  error, the frame each command is judged on, approvals. `vsa-cli`'s
+  `tests/agent_loop.rs` runs the same loop with the real gate, executor and
+  frame ring.
 
 ### 4.8 vsa-macos
 
@@ -624,6 +646,7 @@ pub fn cursor_position() -> Option<GlobalPoint>;
 pub struct ScreenshotGrabber;   // impl ScreenGrabber; new(display, GrabOptions) -> Result<_, CaptureError>; invalidator() -> FilterInvalidator
 pub struct CliGrabber;          // impl ScreenGrabber via /usr/sbin/screencapture (fallback, slower)
 pub struct CgEventBackend;      // impl InputBackend (settle() restores the input source); new() -> Result<_, InputError>
+pub fn take_restore_failure() -> bool;              // giving the input source back failed since the last call
 pub struct InputTap;            // start_with_lost(on_input, on_lost) -> Result<InputTap, InputError>; is_alive(); stops on drop
 pub struct MicSource;           // impl AudioSource (mono PCM16, 16 kHz or the device rate)
 pub struct MacOpener;           // impl AppOpener via /usr/bin/open (-g when !activate); resolves names against installed apps and home folders
@@ -648,6 +671,17 @@ pub fn run_main_queue(until: impl Fn() -> bool);    // main thread, whenever the
 pub fn warm_keyboard_layout();
 ```
 
+- Typed text and input methods: before system-wide text with a composing
+  input method or input mode active, the ASCII-capable source is selected
+  and the user's source restored after the command (or 400 ms after the
+  last text event); a plain keyboard layout, ASCII-capable or not
+  (Russian, Greek), passes text through and is never switched. Text posted
+  to one process (Background) never switches: it fails instead when the
+  source would compose it.
+- Microphone: an audio configuration change restarts capture on a fresh
+  `AVAudioEngine` (the old one may keep the old input format); the tap
+  follows a changed buffer rate by rebuilding its resampler; failed
+  restarts are retried 3 s apart and three failures end the stream.
 - Input: `CGEvent`s with the tag set; `PostTarget::Hid` posts to the HID
   tap, `PostTarget::Process(pid)` posts to that pid. Character keys resolve
   through the active keyboard layout (never assume ANSI positions); a key
@@ -665,9 +699,10 @@ pub fn warm_keyboard_layout();
   (`SCScreenshotManager`), scaled to `max_edge` by the capture
   configuration, converted to RGBA. Keep `CliGrabber` as a selectable
   fallback. Never capture our own overlay window.
-- All of this is unverifiable at runtime here. Keep each unsafe/FFI function
-  small and obvious, null-check everything, and list in your report exactly
-  what a person should test first on a Mac.
+- None of this has run on a Mac yet; it is type-checked and linted for
+  `aarch64-apple-darwin`. Each unsafe/FFI function is small and null-checks
+  what it gets back. `docs/MAC-TESTPLAN.md` is the ordered plan for the
+  first session on a Mac.
 
 ### 4.9 vsa-macos-ax
 
@@ -765,7 +800,10 @@ Subcommands:
   [--live] [--provider SPEC] [--decider SPEC] [--stt SPEC] [--key-env VENDOR=ENV]...
   [--base-url VENDOR=URL]... [--coords pixels|norm1000] [--target-app NAME]
   [--frames a.png b.png ...] [--capture sck|cli] [--overlay] [--speak] [--no-confirm]
-  [--allow-terminal-focus] [--log-dir DIR]`
+  [--allow-terminal-focus] [--log-dir DIR] [--save-frames DIR] [--allow-fake-live]`
+  (`--save-frames` writes every frame the planner could see as
+  `frame-NNNNNN.jpg`, owner-only; `--allow-fake-live` lets a live run use a
+  scripted planner or speech-to-text)
 - `vsa doctor [--request] [model flags]`: permissions (`permissions()`),
   displays, which key variables are set (`key_envs`, names only), the
   selected models (`required_key_env`), what to fix in plain words, and
@@ -777,7 +815,8 @@ Subcommands:
   planned events, pauses shown as `(pause N ms)`.
 - `vsa capture [--seconds N] [--frames ...] [--capture sck|cli] [--save DIR]`:
   capture statistics; `--save` writes every kept frame into DIR as
-  `frame-NNNNNN.jpg` (the JPEG the planner would get).
+  `frame-NNNNNN.jpg` (the JPEG the planner would get; folder `0700`, files
+  `0600`).
 - `vsa replay [DIR]`: `RunSummary::from_events` of the newest log in DIR
   (default: the default log folder).
 
@@ -788,13 +827,14 @@ Rules (each is a plain, unit-tested function):
   routes as `Via::DryRun`). `--mode dry-run` is a hidden, deprecated alias
   for drive without `--live` and prints a notice. Refused: `--live` with
   guide, `--live` with `--frames`, `--live` without a terminal on stdin or
-  on stdout (prompts are printed there), `--overlay` with `--capture cli`,
-  `--target-app` outside background, background on a system without macOS
-  accessibility.
+  on stdout (prompts are printed there), `--live` with a `fake:` planner or
+  speech-to-text or with `--fake-reply` unless `--allow-fake-live`,
+  `--overlay` with `--capture cli`, `--target-app` outside background,
+  background on a system without macOS accessibility.
 - `wiring::plan_session(mode, live, ..)` is the one function that builds
   `BrainConfig`, `GateConfig` (`can_ask`, `confirmations`), the sink kind
   and the takeover (`Takeover::for_mode`); `SessionPlan::{acts,
-  sink_live, show_targets}` derive the rest.
+  show_targets}` derive the rest.
 - Models: the decider defaults to `default_decider_for(provider)`; a missing
   key falls back to `local` with a notice. A live run refuses a test-double
   decider (`is_fake_spec`). When the decider cannot see the screen
@@ -811,7 +851,9 @@ Rules (each is a plain, unit-tested function):
   before it reports done, and reports done from a drop guard, so a panic on
   the worker also ends the main loop.
 - Live start: every missing permission is asked for and named at once
-  (`request_missing`) before anything else; then a warning, a typed `yes`
+  (`request_missing`) before anything else; Screen Recording is decided by
+  ScreenCaptureKit (with `--capture sck` a probe grabber is made first, and
+  when it works a preflight that says otherwise is ignored); then a warning, a typed `yes`
   (raced with the stop flag). The app in front when the `yes` arrives and
   `host_terminal()` identify the terminal that runs vsa (by pid and bundle
   id, never by name; over ssh only the host lookup counts). Drive: a 3 s
@@ -819,10 +861,12 @@ Rules (each is a plain, unit-tested function):
   cannot be told apart from it (`--allow-terminal-focus` turns it into a
   warning). Background: `--target-app`, or after the same countdown
   `default_target_app()`; a target that is the host terminal is refused.
-- Gate wiring: `GateConfig.own_terminal` is that terminal's pid (cleared by
+- Gate wiring: `GateConfig.own_terminal` holds the host terminal's pid and
+  the pid of the app the "yes" was typed in (cleared by
   `--allow-terminal-focus`); `BrainDeps.receiver` is the frontmost app in a
   live drive run and the target app in background mode, so every command is
-  checked against the app it would reach. `BrainDeps.can_act` refuses input
+  checked against the app it would reach, and `receiver_expected` is set
+  whenever a run that acts has that hook. `BrainDeps.can_act` refuses input
   while Secure Input is on or the input tap is dead.
 - Confirmation: `TtyConfirmer` records the frontmost app, holds
   `arbiter.open_prompt()`, prints `confirmation_prompt` through the shared
@@ -830,8 +874,9 @@ Rules (each is a plain, unit-tested function):
   waits up to 60 s, and answers no on timeout, stop, end of input or when
   the agent typed while it asked. In live drive, after a yes it brings the
   recorded app back with `activate_app` (from `spawn_blocking`) while the
-  guard is still open; when that app is unknown, was the terminal, or does
-  not come back, the command does not run.
+  guard is still open, and gives it 150 ms for its key window; when that
+  app is unknown, was the terminal, or does not come back, the command
+  does not run.
 - Kill switch: live runs refuse to start without the input tap
   (`start_with_lost` triggers the stop flag when the tap dies); dry runs
   start it only when Input Monitoring is already granted. A watcher reports
@@ -839,10 +884,12 @@ Rules (each is a plain, unit-tested function):
   the stop flag and allow 2 s for the run to release; after that, or on a
   second signal, the shared input handle posts the releases and the process
   exits with 3. SIGQUIT and Ctrl-Z stop the run and release at once, then
-  take their default action. A panic hook triggers the stop flag and
+  take their default action (SIGQUIT drops the backend first, which gives
+  the input source back; Ctrl-Z closes the overlay first). A panic hook triggers the stop flag and
   releases. `SharedInput` keeps what is held under its own lock; when the
   backend stays busy for 800 ms the releases go through a fresh backend.
-  Every release path calls the backend's `settle()`.
+  Every release path calls the backend's `settle()`, also when nothing is
+  held. A failed restore of the input source is printed once.
 - Terminal output: every model, app, transcript and command text goes
   through `vsa_types::text::escape_hidden`; command outcomes use
   `vsa_brain::status_text`; released input is shown as `released: cmd, left
@@ -851,7 +898,8 @@ Rules (each is a plain, unit-tested function):
 - Capture idles (`set_active(false)`) except while a run is in progress;
   the ring is the brain's feed, so capture errors reach it. `--speak` with
   voice input mutes the pipeline while speaking plus 300 ms
-  (`MuteGate::unmute_after`).
+  (`MuteGate::unmute_after`). A microphone stream that ends without a stop
+  is reported ("the microphone stopped").
 - Exit codes: 0 done, 2 asked or unverified, 3 stopped (always, whatever
   else happened), 1 error, max turns or timeout.
 - macOS binary: `build.rs` embeds `Info.plist` (bundle identifier,

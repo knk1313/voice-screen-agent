@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_to_rgba_into_reuses_the_allocation_and_writes_in_place() {
+    fn to_rgba_into_reuses_the_allocation_and_writes_in_place() {
         let mut out = Vec::with_capacity(1024);
         let ptr = out.as_ptr();
         let data = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_unusual_layout_goes_through_the_generic_path() {
+    fn unusual_layout_goes_through_the_generic_path() {
         let odd = PixelLayout { r: 1, g: 0, b: 3 };
         let mut out = Vec::new();
         to_rgba_into(&[10, 20, 30, 40], 1, 1, 4, odd, &mut out).unwrap();

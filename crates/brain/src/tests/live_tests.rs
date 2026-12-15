@@ -1,18 +1,19 @@
-//! Regression tests for review round 2 (`docs/review/round2-design-safety.md`),
-//! named after the finding they cover.
+//! Runs that act: the kill switch's `can_act`, stale frames, time at a
+//! prompt, decider errors and blind deciders, outcome wording, the receiver
+//! and released input.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::time::sleep;
-use vsa_types::{AppRef, Assessment, ExecError, ExecOutcome, Mode, OsEvent, Verdict, Via};
+use vsa_types::{AppRef, Assessment, ExecError, ExecOutcome, Mode, OsEvent, Via};
 
 use super::fakes::{FakeFeed, H, Harness, Reply, Shown, W, lock, ms};
 use crate::log::kinds;
 use crate::{RunStatus, status_text};
 
 #[tokio::test(start_paused = true)]
-async fn r2_f5_no_kill_switch_skips_the_command_releases_and_ends_the_turn() {
+async fn no_kill_switch_skips_the_command_releases_and_ends_the_turn() {
     let mut h = Harness::new(
         Mode::Drive,
         vec![
@@ -51,7 +52,7 @@ async fn r2_f5_no_kill_switch_skips_the_command_releases_and_ends_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f5_can_act_is_not_consulted_in_a_dry_run() {
+async fn can_act_is_not_consulted_in_a_dry_run() {
     let mut h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
     h.cfg.verify_done = false;
     h.can_act = Some(Arc::new(|| Err("no".to_owned())));
@@ -61,7 +62,7 @@ async fn r2_f5_can_act_is_not_consulted_in_a_dry_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f6_a_stale_frame_ends_a_live_run_without_a_capture_error() {
+async fn a_stale_frame_ends_a_live_run_without_a_capture_error() {
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("type \"x\"\n")]);
     let feed = FakeFeed::new(h.clock, W, H);
     feed.push_at(-60.0, true, None);
@@ -77,7 +78,7 @@ async fn r2_f6_a_stale_frame_ends_a_live_run_without_a_capture_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f9_time_at_a_prompt_does_not_count_against_the_run() {
+async fn time_at_a_prompt_does_not_count_against_the_run() {
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("type \"a\"\ndone \"x\"\n")]);
     h.cfg.max_seconds = 2.0;
     h.cfg.verify_done = false;
@@ -89,40 +90,7 @@ async fn r2_f9_time_at_a_prompt_does_not_count_against_the_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f9_a_pointer_command_approved_slowly_runs_only_after_a_new_look() {
-    let mut h = Harness::new(
-        Mode::Drive,
-        vec![
-            Reply::text("click 1 1\n"),
-            Reply::text("click 1 1\ndone \"x\"\n"),
-        ],
-    );
-    h.cfg.verify_done = false;
-    h.gate.rule("click", Assessment::confirm("risky"));
-    *lock(&h.gate.ask_delay) = ms(3000);
-    let r = h.brain().run("t").await;
-    assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // Not run on the frame from before the prompt; run once next turn.
-    assert_eq!(h.lines(), ["click 1 1 left"]);
-    let second_request = h.call(1)[1].at;
-    assert!(h.executed()[0].start >= second_request);
-    let next = h.provider.user(1);
-    assert!(
-        next.contains("click 1 1 (skipped: the screen may have changed while you were asked)"),
-        "{next}"
-    );
-    // The approval was used without asking again: the second finalize got
-    // an `Allow`, so the fake gate did not wait another 3 s.
-    let finalized = lock(&h.gate.finalized).clone();
-    assert_eq!(
-        finalized,
-        ["click 1 1 left", "click 1 1 left", "done \"x\""]
-    );
-    assert_eq!(r.timings[1].verdict, Some(Verdict::Allow));
-}
-
-#[tokio::test(start_paused = true)]
-async fn r2_f11_a_decider_error_explains_an_unverified_done() {
+async fn a_decider_error_explains_an_unverified_done() {
     let h = Harness::new(Mode::Drive, vec![Reply::text("click 1 1\ndone \"x\"\n")])
         .decide("step_done", &[Some(0.9)]);
     *lock(&h.decider.delay) = ms(60_000);
@@ -135,7 +103,7 @@ async fn r2_f11_a_decider_error_explains_an_unverified_done() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f12_a_decider_that_cannot_see_never_verifies_a_live_done() {
+async fn a_decider_that_cannot_see_never_verifies_a_live_done() {
     let h = Harness::new(
         Mode::Drive,
         vec![Reply::text("click 1 1\n"), Reply::text("done \"x\"\n")],
@@ -153,7 +121,7 @@ async fn r2_f12_a_decider_that_cannot_see_never_verifies_a_live_done() {
 }
 
 #[test]
-fn r2_f19_one_wording_for_a_command_outcome() {
+fn one_wording_for_a_command_outcome() {
     let allow = Assessment::allow();
     let confirm = Assessment::confirm("x");
     let ok = ExecOutcome::noop(Some(1.0));
@@ -179,7 +147,7 @@ fn r2_f19_one_wording_for_a_command_outcome() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_f19_a_command_cut_short_by_the_user_is_interrupted_not_failed() {
+async fn a_command_cut_short_by_the_user_is_interrupted_not_failed() {
     let mut h = Harness::dry(vec![
         Reply::text("click 5 5\n"),
         Reply::text("done \"ok\"\n"),
@@ -204,7 +172,7 @@ async fn r2_f19_a_command_cut_short_by_the_user_is_interrupted_not_failed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_l5_the_receiver_reaches_the_gate_with_every_command() {
+async fn the_receiver_reaches_the_gate_with_every_command() {
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("type \"a\"\ndone \"x\"\n")]);
     h.cfg.verify_done = false;
     let app = AppRef {
@@ -219,7 +187,7 @@ async fn r2_l5_the_receiver_reaches_the_gate_with_every_command() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_l7_released_input_is_shown_in_a_live_run_only() {
+async fn released_input_is_shown_in_a_live_run_only() {
     for live in [true, false] {
         let mut h = if live {
             Harness::new(Mode::Drive, vec![Reply::text("hold cmd\ndone \"x\"\n")])
@@ -251,7 +219,7 @@ async fn r2_l7_released_input_is_shown_in_a_live_run_only() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn r2_l9_early_done_and_the_turn_share_one_frame_and_table() {
+async fn early_done_and_the_turn_share_one_frame_and_table() {
     let mut h = Harness::new(
         Mode::Background,
         vec![

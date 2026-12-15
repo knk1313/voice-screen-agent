@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn s_l4_private_dir_is_owner_only_unique_and_removed() {
+    fn private_dir_is_owner_only_unique_and_removed() {
         let base = std::env::temp_dir();
         let a = PrivateDir::create_in(&base).unwrap();
         let b = PrivateDir::create_in(&base).unwrap();
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn s_l4_names_are_not_derived_from_the_pid_alone() {
+    fn names_are_not_derived_from_the_pid_alone() {
         assert_ne!(random_u64(0), random_u64(0));
         assert!(PrivateDir::create_in(Path::new("/nonexistent/vsa")).is_err());
     }

@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn m7_dead_tap_is_reported_not_spun_on() {
+    fn dead_tap_is_reported_not_spun_on() {
         let mut n = 0;
         assert!(matches!(
             health(false, false, true).verdict(&mut n),
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn m7_disabled_tap_is_re_enabled_then_given_up() {
+    fn disabled_tap_is_re_enabled_then_given_up() {
         let mut n = 0;
         for _ in 0..MAX_DISABLED_SLICES {
             assert_eq!(

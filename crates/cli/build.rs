@@ -3,7 +3,10 @@
 //! when no terminal app is the responsible process.
 //!
 //! The linker argument is passed as separate words (`-Xlinker` before
-//! each): `-Wl,` would split the path at every comma. Nothing is
+//! each): `-Wl,` would split the path at every comma. `-Xlinker` is a
+//! compiler-driver flag, so this needs the default linker (`cc`, which is
+//! clang on macOS); with `-C linker=ld` or `rust-lld` the link fails on an
+//! unknown argument. Nothing is
 //! weak-linked: ScreenCaptureKit is linked normally, so the binary needs
 //! macOS 14 or later (see `vsa-macos`).
 

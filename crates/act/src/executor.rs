@@ -1003,7 +1003,7 @@ mod tests {
         }
     }
 
-    // ---- review regressions ----
+    // ---- edge cases ----
 
     /// Sleeps in the real world for each post, so `posted_t` can be told
     /// from a stamp taken before posting.
@@ -1052,7 +1052,7 @@ mod tests {
         )
     }
 
-    /// A-M5: every way a command can fail carries a typed `ExecError`.
+    /// Every way a command can fail carries a typed `ExecError`.
     #[tokio::test(start_paused = true)]
     async fn failures_are_typed() {
         let (mut ex, _, stop) = exec(true);
@@ -1085,7 +1085,7 @@ mod tests {
         );
     }
 
-    /// A-M6: a stop ends a wait at the instant it fires, not at the next
+    /// A stop ends a wait at the instant it fires, not at the next
     /// polling slice.
     #[tokio::test(start_paused = true)]
     async fn stop_ends_a_wait_at_once() {
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(out.events.is_empty());
     }
 
-    /// A-M6: the same for the hover pause inside a click.
+    /// The same for the hover pause inside a click.
     #[tokio::test(start_paused = true)]
     async fn stop_during_the_hover_pause_posts_no_press() {
         let (mut ex, backend, stop) = exec(true);
@@ -1117,7 +1117,7 @@ mod tests {
         assert!(matches!(posted[0], OsEvent::MouseMove { .. }));
     }
 
-    /// A-M7: dry run and live show the same events, `Sleep` and the hover
+    /// Dry run and live show the same events, `Sleep` and the hover
     /// pause included.
     #[tokio::test(start_paused = true)]
     async fn dry_run_and_live_report_the_same_events() {
@@ -1144,7 +1144,7 @@ mod tests {
         assert_eq!(out.events[1], OsEvent::Sleep { ms: 15 });
     }
 
-    /// A-L4: `posted_t` is stamped after the last event returned.
+    /// `posted_t` is stamped after the last event returned.
     #[tokio::test(start_paused = true)]
     async fn posted_t_is_stamped_after_posting() {
         let clock = SessionClock::new();
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(posted_t >= before + 0.03, "{before} -> {posted_t}");
     }
 
-    /// A-L4: no-ops have no `posted_t`: commands with nothing to do, a hold
+    /// No-ops have no `posted_t`: commands with nothing to do, a hold
     /// that is already held, a dry-run `open`, and commands that failed
     /// before posting anything.
     #[tokio::test(start_paused = true)]
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(open.posted_t.is_some());
     }
 
-    /// S-H2: a stop during a wait releases what is held at that instant.
+    /// A stop during a wait releases what is held at that instant.
     #[tokio::test(start_paused = true)]
     async fn stop_during_a_wait_releases_held_keys_at_once() {
         let (mut ex, backend, stop) = exec(true);
@@ -1235,7 +1235,7 @@ mod tests {
         assert_eq!(out.events.len(), 2);
     }
 
-    /// S-H2: a command that arrives after the stop still lets go of what an
+    /// A command that arrives after the stop still lets go of what an
     /// earlier command left held.
     #[tokio::test(start_paused = true)]
     async fn command_after_a_stop_releases_what_is_held() {
@@ -1252,7 +1252,7 @@ mod tests {
         ));
     }
 
-    /// S-M12: `hold mouse right` then `click ... left` is refused and the
+    /// `hold mouse right` then `click ... left` is refused and the
     /// executor still knows the right button is down.
     #[tokio::test(start_paused = true)]
     async fn click_while_a_button_is_held_is_refused_and_tracked() {
@@ -1287,7 +1287,7 @@ mod tests {
         }
     }
 
-    /// S-M12: a mouse-up of another button never clears the held one.
+    /// A mouse-up of another button never clears the held one.
     #[tokio::test(start_paused = true)]
     async fn track_clears_the_button_only_when_it_matches() {
         let (mut ex, _, _) = exec(true);
@@ -1313,7 +1313,7 @@ mod tests {
         assert!(ex.held().is_empty());
     }
 
-    /// S-M12 (state must equal what was posted): a release that fails to
+    /// A release that fails to
     /// post stays held, and a later release retries it.
     #[tokio::test(start_paused = true)]
     async fn a_failed_release_stays_held_until_it_goes_out() {
@@ -1333,7 +1333,7 @@ mod tests {
         assert_eq!(backend.posted().len(), 2);
     }
 
-    /// S-M12: a move or scroll while a button is held is posted as a drag
+    /// A move or scroll while a button is held is posted as a drag
     /// with that button, and the held state stays right across commands.
     #[tokio::test(start_paused = true)]
     async fn scroll_while_held_is_a_drag_and_state_survives() {
@@ -1362,7 +1362,7 @@ mod tests {
         assert_eq!(ex.held().button, Some(MouseButton::Middle));
     }
 
-    /// S-M14: the user taking over cuts a long wait short and releases what
+    /// The user taking over cuts a long wait short and releases what
     /// is held.
     #[tokio::test(start_paused = true)]
     async fn interrupt_ends_a_wait_and_releases_held_keys() {
@@ -1383,7 +1383,7 @@ mod tests {
         ));
     }
 
-    /// S-M14: an interrupt between events stops the command there; the
+    /// An interrupt between events stops the command there; the
     /// button the command itself pressed is lifted.
     #[tokio::test(start_paused = true)]
     async fn interrupt_between_events_stops_a_drag_and_lifts_the_button() {
@@ -1417,7 +1417,7 @@ mod tests {
         assert!(ex.held().is_empty());
     }
 
-    /// S-M14: an interrupt that is already set keeps the next command from
+    /// An interrupt that is already set keeps the next command from
     /// posting anything; without one, commands run as before.
     #[tokio::test(start_paused = true)]
     async fn interrupt_set_before_a_command_posts_nothing() {
@@ -1434,7 +1434,7 @@ mod tests {
         assert!(run(&mut dry, click(1, 1)).await.ok());
     }
 
-    /// S-C2 (executor part): text typed while cmd is held is posted without
+    /// Text typed while cmd is held is posted without
     /// the cmd flag.
     #[tokio::test(start_paused = true)]
     async fn typing_with_cmd_held_posts_plain_text() {
@@ -1447,7 +1447,7 @@ mod tests {
         ));
     }
 
-    /// X-M11: a long text is posted in paced chunks.
+    /// A long text is posted in paced chunks.
     #[tokio::test(start_paused = true)]
     async fn long_text_is_paced_between_chunks() {
         let (mut ex, backend, _) = exec(true);

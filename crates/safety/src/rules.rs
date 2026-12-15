@@ -6,7 +6,7 @@
 
 use vsa_types::{AppRef, Assessment, Command, HoldTarget};
 
-use crate::keys::{SAFE_KEYS, confirm_combo, has_activating_key, is_safe_combo};
+use crate::keys::confirm_combo;
 use crate::shell::{shell_assessment, shell_text};
 
 /// Characters that act like a key press when typed: line breaks press
@@ -78,63 +78,83 @@ pub fn is_terminal_app(app: &AppRef) -> bool {
         .is_some_and(|id| TERMINAL_BUNDLE_IDS.contains(&id))
 }
 
-/// Rules for the app that would receive the input. `own_terminal` is the
-/// pid of the terminal that runs the agent: every command that sends input
-/// there is refused (`open` launches through a helper and is not input).
-/// Any other terminal emulator: typed text and a `press` with Return run
-/// as shell, so they ask.
+/// Commands that send input to the app that receives it. `open` launches
+/// through a helper and is not input; `move`, `wait` and `release` change
+/// nothing in the app by themselves (a `release` that drops a drag is
+/// judged by the held-input rules).
+fn sends_input(cmd: &Command) -> bool {
+    cmd.is_mutating() && !matches!(cmd, Command::Open { .. })
+}
+
+/// What the terminal rule asks about: everything that types or presses
+/// keys (`type`, `type #N`, and every `press` that is not a safe press:
+/// `press c`, `press control+m` (a line feed), `press cmd+v` (paste) run as
+/// shell just like `type` and Return). Pointer commands, scrolling and safe
+/// keys (arrows, Tab, Escape, the safe combos) are not covered.
+fn reaches_shell(cmd: &Command) -> bool {
+    match cmd {
+        Command::Type { .. } | Command::TypeElement { .. } => true,
+        Command::Press { .. } => !cmd.is_safe_press(),
+        _ => false,
+    }
+}
+
+/// The app that would receive the input, as far as the gate knows.
+pub(crate) enum Receiver<'a> {
+    /// Known: the app in front (drive) or the target app (background).
+    App(&'a AppRef),
+    /// The run reads the receiver before each command, and this time it
+    /// could not tell: it may be a terminal, even the one that runs vsa.
+    Unknown,
+    /// The run does not read a receiver (not live, or no hook wired).
+    NotChecked,
+}
+
+/// Rules for the app that would receive the input. `own_terminal` holds
+/// the pids of the terminal that runs the agent (the one found from the
+/// process tree or the environment and the one the user typed "yes" in):
+/// every command that sends input there is refused. Any other terminal
+/// emulator: every command that [`reaches_shell`] asks. A receiver the run
+/// could not read fails closed: every command that sends input is refused.
 pub(crate) fn receiver_check(
     cmd: &Command,
-    receiver: Option<&AppRef>,
-    own_terminal: Option<i32>,
+    receiver: Receiver<'_>,
+    own_terminal: &[i32],
 ) -> Option<Assessment> {
-    let app = receiver?;
-    let input = cmd.is_mutating() && !matches!(cmd, Command::Open { .. });
-    if own_terminal == Some(app.pid) && input {
+    let app = match receiver {
+        Receiver::App(app) => app,
+        Receiver::NotChecked => return None,
+        Receiver::Unknown => {
+            return sends_input(cmd).then(|| {
+                backend(Assessment::deny(
+                    "cannot tell which app would receive this (it could be a terminal)",
+                ))
+            });
+        }
+    };
+    if own_terminal.contains(&app.pid) && sends_input(cmd) {
         return Some(backend(Assessment::deny(
             "this would go into the terminal that runs vsa",
         )));
     }
-    if !is_terminal_app(app) {
+    if !is_terminal_app(app) || !reaches_shell(cmd) {
         return None;
     }
-    let runs_shell = match cmd {
-        Command::Type { .. } | Command::TypeElement { .. } => true,
-        Command::Press { keys } => keys.iter().any(|k| k.base_name() == "return"),
-        _ => false,
-    };
-    runs_shell.then(|| {
-        backend(Assessment::confirm(format!(
-            "{} is a terminal: this runs as shell",
-            vsa_types::text::escape_hidden(&app.name)
-        )))
-    })
-}
-
-/// Commands whose risk depends on what is on screen at the target: pointer
-/// commands, element presses and keys that activate the focused control.
-/// A decider without the screen cannot judge them.
-pub(crate) fn judged_on_screen(cmd: &Command) -> bool {
-    match cmd {
-        Command::Click { .. }
-        | Command::Double { .. }
-        | Command::Drag { .. }
-        | Command::Hold(HoldTarget::Mouse(_))
-        | Command::PressElement { .. } => true,
-        Command::Press { keys } => has_activating_key(keys),
-        _ => false,
-    }
+    Some(backend(Assessment::confirm(format!(
+        "{} is a terminal: this runs as shell",
+        vsa_types::text::escape_hidden(&app.name)
+    ))))
 }
 
 /// Commands whose risk question carries the screenshot: those judged on
-/// screen plus `type #N` (an element command). Plain `type`, other `press`
-/// and `open` are judged from their text.
+/// screen ([`Command::judged_on_screen`]) plus `type #N` (an element
+/// command). Plain `type` and `open` are judged from their text.
 pub(crate) fn sends_image(cmd: &Command) -> bool {
-    judged_on_screen(cmd) || matches!(cmd, Command::TypeElement { .. })
+    cmd.judged_on_screen() || matches!(cmd, Command::TypeElement { .. })
 }
 
 /// Whether the command gets a risk score: anything that can click, send,
-/// type or open, except keys and combos known to be safe.
+/// type or open, except safe presses ([`Command::is_safe_press`]).
 pub(crate) fn needs_risk_check(cmd: &Command) -> bool {
     match cmd {
         Command::Click { .. }
@@ -145,11 +165,7 @@ pub(crate) fn needs_risk_check(cmd: &Command) -> bool {
         | Command::PressElement { .. }
         | Command::TypeElement { .. } => true,
         Command::Hold(HoldTarget::Mouse(_)) => true,
-        Command::Press { keys } => {
-            let all_safe =
-                !keys.is_empty() && keys.iter().all(|k| SAFE_KEYS.contains(&k.base_name()));
-            !(all_safe || is_safe_combo(keys))
-        }
+        Command::Press { .. } => !cmd.is_safe_press(),
         _ => false,
     }
 }
@@ -250,7 +266,7 @@ mod tests {
         }
     }
 
-    /// Every string the review found passing `rule_check`.
+    /// Obfuscated and indirect forms of dangerous commands.
     #[test]
     fn dangerous_shell_text_is_denied() {
         let bad = [
@@ -289,8 +305,8 @@ mod tests {
         }
     }
 
-    /// Every string the review found hard-denied although it is ordinary
-    /// text: now asked about (or allowed), never denied.
+    /// Ordinary text that mentions dangerous commands: asked about (or
+    /// allowed), never denied.
     #[test]
     fn benign_text_is_not_denied() {
         let asked = [
@@ -550,8 +566,7 @@ mod tests {
         }
     }
 
-    /// L11: the old test asserted that `hold <key>` skipped every check; a
-    /// held non-modifier is now denied by `rule_check` before this matters.
+    /// A held non-modifier never gets here: `rule_check` denies it first.
     #[test]
     fn commands_that_skip_the_risk_check() {
         let no = [
@@ -578,7 +593,7 @@ mod tests {
         assert!(rule_check(&Command::Hold(HoldTarget::Key(key("return")))).is_some());
     }
 
-    /// L11: the old test asserted that `space` skipped the risk check.
+    /// `space` is not among them: it activates the focused control.
     #[test]
     fn safe_keys_and_combos_skip_the_risk_check() {
         let safe: &[&[&str]] = &[
@@ -646,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_dependent_commands() {
+    fn commands_that_carry_the_screenshot() {
         let click = Command::Click {
             at: pt(),
             button: MouseButton::Left,
@@ -664,21 +679,22 @@ mod tests {
             press(&["return"]),
             press(&["cmd", "return"]),
             press(&["space"]),
+            press(&["cmd", "q"]),
+            press(&["cmd", "shift", "d"]),
+            press(&["delete"]),
+            el_ty("x"),
         ] {
-            assert!(judged_on_screen(&c), "{c:?}");
             assert!(sends_image(&c), "{c:?}");
         }
         for c in [
             ty("x"),
-            press(&["cmd", "q"]),
+            press(&["tab"]),
+            press(&["cmd", "c"]),
             Command::Open {
                 name: "Mail".into(),
             },
         ] {
-            assert!(!judged_on_screen(&c), "{c:?}");
             assert!(!sends_image(&c), "{c:?}");
         }
-        assert!(!judged_on_screen(&el_ty("x")));
-        assert!(sends_image(&el_ty("x")));
     }
 }

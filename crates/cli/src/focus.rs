@@ -58,14 +58,21 @@ impl HostTerminal {
         }
     }
 
-    /// The pid the gate must never send input to (`GateConfig::own_terminal`):
-    /// the host terminal, else the app the "yes" was typed in. `None` with
+    /// The pids the gate must never send input to (`GateConfig::own_terminal`):
+    /// the host terminal and the app the "yes" was typed in (with tmux
+    /// attached from another terminal the two differ). Empty with
     /// `--allow-terminal-focus`.
-    pub fn own_pid(&self, allow_terminal_focus: bool) -> Option<i32> {
+    pub fn own_pids(&self, allow_terminal_focus: bool) -> Vec<i32> {
         if allow_terminal_focus {
-            return None;
+            return Vec::new();
         }
-        self.app.as_ref().map(|a| a.pid).or(self.answered_in)
+        let mut pids: Vec<i32> = self.app.iter().map(|a| a.pid).collect();
+        if let Some(pid) = self.answered_in
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        pids
     }
 
     fn is_host(&self, app: &AppInfo) -> bool {
@@ -225,20 +232,26 @@ mod tests {
         let kitty = app(600, "kitty", "net.kovidgoyal.kitty");
         host.answered(Some(&kitty), false);
         assert_eq!(host.answered_in, Some(600));
-        assert_eq!(host.own_pid(false), Some(600));
+        assert_eq!(host.own_pids(false), vec![600]);
         assert_eq!(host.focus(Some(&kitty)), Focus::Terminal("kitty".into()));
         // Over ssh the local front app says nothing about the user's terminal.
         let mut remote = HostTerminal::default();
         remote.answered(Some(&kitty), true);
-        assert_eq!(remote.own_pid(false), None);
+        assert!(remote.own_pids(false).is_empty());
     }
 
     #[test]
-    fn own_pid_prefers_the_host_and_is_cleared_by_allow_terminal_focus() {
+    fn own_pids_hold_the_host_and_where_the_yes_was_typed() {
+        // tmux attached from another terminal: the environment names one
+        // app, the "yes" was typed in another. Both are guarded.
         let mut host = known_host();
-        host.answered(Some(&textedit()), false);
-        assert_eq!(host.own_pid(false), Some(300));
-        assert_eq!(host.own_pid(true), None);
+        host.answered(Some(&app(600, "kitty", "net.kovidgoyal.kitty")), false);
+        assert_eq!(host.own_pids(false), vec![300, 600]);
+        assert!(host.own_pids(true).is_empty());
+        // The same app is listed once.
+        let mut host = known_host();
+        host.answered(Some(&terminal()), false);
+        assert_eq!(host.own_pids(false), vec![300]);
     }
 
     #[test]

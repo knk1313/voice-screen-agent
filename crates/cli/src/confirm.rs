@@ -36,6 +36,9 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long bringing the previous app back may take
 /// (`vsa_macos::activate_app` gives up after about 3 s).
 const ACTIVATE_WAIT: Duration = Duration::from_millis(3500);
+/// How long an app that came back to the front gets before the approved
+/// command runs, so its key window is ready for typed text.
+const SETTLE_AFTER_RETURN: Duration = Duration::from_millis(150);
 
 /// The start-up answer: only the whole word "yes".
 pub fn is_yes(answer: &str) -> bool {
@@ -120,8 +123,10 @@ impl TtyConfirmer {
                 "(could not return to {}: not run)",
                 shown(&app.name)
             ));
+            return false;
         }
-        back
+        tokio::time::sleep(SETTLE_AFTER_RETURN).await;
+        true
     }
 }
 

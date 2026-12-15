@@ -869,7 +869,7 @@ mod command_stt {
 }
 
 #[tokio::test]
-async fn r2_f14_every_abnormal_stop_reason_is_truncated() {
+async fn every_abnormal_stop_reason_is_truncated() {
     for reason in [
         "refusal",
         "pause_turn",

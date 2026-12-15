@@ -387,8 +387,8 @@ fn composing_sources() -> Option<(CFRetained<CFType>, CFRetained<CFType>)> {
 }
 
 /// On the main thread: select `source` and rebuild the character table for
-/// it at once (review round 2, L4: the first key after a switch must not
-/// use the previous source's table). Returns the TIS status.
+/// it at once (the first key after a switch must not use the previous
+/// source's table). Returns the TIS status.
 fn select_on_main(source: &CFType) -> i32 {
     // SAFETY: `source` is a live input source for the call.
     let err = unsafe { TISSelectInputSource(as_source(source)) };
@@ -412,8 +412,7 @@ fn select_ascii_on_main() -> Result<Option<SavedSource>, String> {
 }
 
 /// How long text events may still be on their way to the app after the
-/// last one was posted: the source is given back only after this (review
-/// round 2, H2.4).
+/// last one was posted: the source is given back only after this.
 const RESTORE_DELAY: Duration = Duration::from_millis(150);
 /// With no explicit restore, the source is given back this long after the
 /// last text event (a backstop so a switch never outlives a command).
@@ -498,24 +497,36 @@ impl TypingSource {
         // through an `extern "C"` trampoline).
         let _ = DispatchQueue::main().after(when, move || {
             let saved = lock_slot(&slot).take_if_idle(generation);
-            if let Some(saved) = saved {
-                let _ = select_on_main(&saved.0);
+            if let Some(saved) = saved
+                && select_on_main(&saved.0) != 0
+            {
+                crate::ime::note_restore_failure();
             }
         });
     }
 
     /// Select the user's source again now, if we switched it: after
     /// [`RESTORE_DELAY`], on the main thread. If the main thread is late,
-    /// the restore still runs there later.
-    pub fn restore(&self) {
+    /// the restore still runs there later (and is taken as done). `Err`
+    /// with the TIS status when selecting failed; the failure is also
+    /// recorded for [`crate::take_restore_failure`].
+    pub fn restore(&self) -> Result<(), i32> {
         let saved = lock_slot(&self.slot).take();
-        if let Some(saved) = saved {
-            std::thread::sleep(RESTORE_DELAY);
-            let _ = super::on_main(SWITCH_WAIT, move || {
-                // Move the whole `SavedSource` (it is `Send`), not its field.
-                let saved = saved;
-                select_on_main(&saved.0)
-            });
+        let Some(saved) = saved else {
+            return Ok(());
+        };
+        std::thread::sleep(RESTORE_DELAY);
+        let status = super::on_main(SWITCH_WAIT, move || {
+            // Move the whole `SavedSource` (it is `Send`), not its field.
+            let saved = saved;
+            select_on_main(&saved.0)
+        });
+        match status {
+            Some(err) if err != 0 => {
+                crate::ime::note_restore_failure();
+                Err(err)
+            }
+            _ => Ok(()),
         }
     }
 }

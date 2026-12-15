@@ -1,6 +1,6 @@
-//! Which privacy grants a run still lacks, all at once (review round 2,
-//! L10: a first live run used to fail at the first missing grant, then at
-//! the next, each time after a terminal restart). Platform-free.
+//! Which privacy grants a run still lacks, all at once (otherwise a first
+//! live run fails at the first missing grant, then at the next, each time
+//! after a terminal restart). Platform-free.
 
 use crate::Permissions;
 
@@ -90,7 +90,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r2_l10_every_missing_grant_is_listed_at_once() {
+    fn every_missing_grant_is_listed_at_once() {
         let have = Permissions::default();
         let all = PermissionNeeds {
             screen_recording: true,
@@ -119,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l10_only_what_the_run_needs_is_listed() {
+    fn only_what_the_run_needs_is_listed() {
         let have = Permissions {
             screen_recording: true,
             accessibility: false,

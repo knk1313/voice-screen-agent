@@ -359,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_l3_only_the_offline_decider_is_blind() {
+    fn only_the_offline_decider_is_blind() {
         let cfg = ModelConfig::default();
         for spec in ["local", "LOCAL", " local", "local:x"] {
             assert!(!decider(spec, &cfg).unwrap().sees_screen(), "{spec:?}");
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_f4_fake_specs_are_recognised_however_spelled() {
+    fn fake_specs_are_recognised_however_spelled() {
         for spec in [
             "fake",
             "FAKE",

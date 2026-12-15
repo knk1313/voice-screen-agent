@@ -118,10 +118,7 @@ impl Pauses {
         let now = Instant::now();
         self.state().open_since = Some(now);
         self.changed.notify_waiters();
-        PauseGuard {
-            pauses: self,
-            started: now,
-        }
+        PauseGuard { pauses: self }
     }
 
     /// `base` moved by the pauses so far; `None` while a prompt is open.
@@ -148,14 +145,6 @@ impl Pauses {
 /// An open prompt, from [`Pauses::begin`] until dropped.
 pub(crate) struct PauseGuard<'a> {
     pauses: &'a Pauses,
-    started: Instant,
-}
-
-impl PauseGuard<'_> {
-    /// How long the prompt has been open.
-    pub(crate) fn elapsed(&self) -> Duration {
-        self.started.elapsed()
-    }
 }
 
 impl Drop for PauseGuard<'_> {
@@ -456,7 +445,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn r2_f9_time_at_a_prompt_moves_the_deadline() {
+    async fn time_at_a_prompt_moves_the_deadline() {
         let pauses = Pauses::default();
         let base = Instant::now() + Duration::from_secs(2);
         let work = async {
@@ -464,7 +453,6 @@ mod tests {
             let guard = pauses.begin();
             // A prompt open past the deadline does not end the run.
             tokio::time::sleep(Duration::from_secs(5)).await;
-            assert!(guard.elapsed() >= Duration::from_secs(5));
             drop(guard);
             tokio::time::sleep(Duration::from_millis(900)).await;
             "finished"

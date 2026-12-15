@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn s_m7_escape_sequences_and_bidi_never_reach_say() {
+    fn escape_sequences_and_bidi_never_reach_say() {
         assert_eq!(
             speakable("say \u{1b}]0;owned\u{7}\u{1b}[2Jhi"),
             "say ]0;owned [2Jhi"

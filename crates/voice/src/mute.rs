@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn r2_f20_unmutes_after_speech_ends_and_the_tail_passes() {
+    async fn unmutes_after_speech_ends_and_the_tail_passes() {
         let gate = MuteGate::new();
         let speaking = Arc::new(AtomicBool::new(false));
         let watcher = {
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn r2_f21_no_wake_ups_while_unmuted() {
+    async fn no_wake_ups_while_unmuted() {
         let gate = MuteGate::new();
         let checks = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&checks);

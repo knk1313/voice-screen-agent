@@ -67,7 +67,7 @@ const OUTBOX_START_LIMIT: usize = 8;
 /// written with spaces) counts every 2 of those characters as one word, so
 /// that a short Japanese request can still be judged early. English and any
 /// other spaced text count exactly as `split_whitespace` does.
-pub fn word_count(text: &str) -> usize {
+pub(crate) fn word_count(text: &str) -> usize {
     let tokens = text.split_whitespace().count();
     if text.chars().any(|c| c.is_ascii_whitespace()) {
         return tokens;
@@ -1178,7 +1178,7 @@ mod tests {
         assert!(matches!(done, Ok(Ok(()))));
     }
 
-    // ---- review round 1 regressions ----
+    // ---- edge cases ----
 
     /// Wraps an audio stream and records when the last chunk was taken.
     fn timed(stream: AudioStream, drained: Arc<Mutex<Option<Instant>>>) -> AudioStream {

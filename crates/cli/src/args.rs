@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use vsa_models::DEFAULT_PROVIDER;
+use vsa_models::{DEFAULT_PROVIDER, is_fake_spec};
 use vsa_types::{CoordinateSpace, Mode};
 
 #[derive(Debug, Parser)]
@@ -140,6 +140,15 @@ pub struct RunArgs {
     /// doctor). Logs hold what the agent typed and read.
     #[arg(long, value_name = "DIR")]
     pub log_dir: Option<PathBuf>,
+    /// Write every frame the planner could see into DIR as a JPEG file
+    /// (`frame-NNNNNN.jpg`, owner-only), to check what the model was shown.
+    #[arg(long, value_name = "DIR")]
+    pub save_frames: Option<PathBuf>,
+    /// Let a live run use a scripted (`fake:`) planner or speech-to-text,
+    /// for testing the input path on a real machine. The scripted lines are
+    /// posted to the app in front like a model's would be.
+    #[arg(long)]
+    pub allow_fake_live: bool,
     /// Test hook: planner replies for a `fake:` provider, one per turn.
     #[arg(long, hide = true, value_name = "TEXT")]
     pub fake_reply: Vec<String>,
@@ -324,6 +333,27 @@ pub fn validate_run(a: &RunArgs, env: Env) -> Result<InputSource, String> {
     }
     if !a.fake_reply.is_empty() && !a.models.provider.trim().starts_with("fake:") {
         return Err("--fake-reply only works with a fake: provider.".to_owned());
+    }
+    if a.live && !a.allow_fake_live {
+        let scripted = if is_fake_spec(&a.models.provider) {
+            Some(format!("the planner {}", a.models.provider.trim()))
+        } else if !a.fake_reply.is_empty() {
+            Some("--fake-reply".to_owned())
+        } else {
+            a.models
+                .stt
+                .as_deref()
+                .filter(|s| is_fake_spec(s))
+                .map(|s| format!("the speech-to-text {}", s.trim()))
+        };
+        if let Some(what) = scripted {
+            return Err(format!(
+                "{} is a test double: a live run would post its scripted commands to the app \
+                 in front. Pick a real model, or add --allow-fake-live if you are testing the \
+                 input path on purpose.",
+                crate::term::shown(&what)
+            ));
+        }
     }
     let text = a.text.as_deref().map(str::trim);
     let source = match (text, a.voice, &a.voice_file) {
@@ -549,6 +579,45 @@ mod tests {
                 ],
                 Ok(()),
             ),
+            (
+                &["--text", "x", "--live", "--provider", "fake:demo"],
+                Err("--allow-fake-live"),
+            ),
+            (
+                &[
+                    "--text",
+                    "x",
+                    "--live",
+                    "--provider",
+                    "fake:t",
+                    "--fake-reply",
+                    "click 1 1",
+                ],
+                Err("the planner fake:t is a test double"),
+            ),
+            (
+                &[
+                    "--voice",
+                    "--live",
+                    "--stt",
+                    "fake:open notes",
+                    "--provider",
+                    "anthropic:m",
+                ],
+                Err("the speech-to-text fake:open notes is a test double"),
+            ),
+            (
+                &[
+                    "--text",
+                    "x",
+                    "--live",
+                    "--provider",
+                    "fake:demo",
+                    "--allow-fake-live",
+                ],
+                Ok(()),
+            ),
+            (&["--text", "x", "--provider", "fake:demo"], Ok(())),
         ];
         for (argv, want) in table {
             let got = check(argv);

@@ -57,8 +57,10 @@ const START_WAIT: Duration = Duration::from_secs(5);
 /// How often the engine thread checks for a stop or a hardware change (and
 /// retries a failed restart).
 const ENGINE_POLL: Duration = Duration::from_millis(200);
-/// How long after a failed restart the next one is tried, seconds.
-const RETRY_AFTER_S: f64 = 1.5;
+/// How long after a failed restart the next one is tried, seconds. Three
+/// failures (the restart policy's limit) then take about 6 s: a Bluetooth
+/// headset switching profiles can take longer than 3 s to become usable.
+const RETRY_AFTER_S: f64 = 3.0;
 
 const PERMISSION_HELP: &str = "grant Microphone access to this app (System Settings > Privacy & \
      Security > Microphone)";
@@ -155,8 +157,8 @@ impl AudioSource for MicSource {
 struct TapState {
     tx: fmpsc::Sender<AudioChunk>,
     resampler: Resampler,
-    /// The input rate the resampler was built for; buffers at another rate
-    /// (the hardware changed under us) are dropped.
+    /// The input rate the resampler was built for; a buffer at another
+    /// rate (the hardware changed under us) rebuilds the resampler.
     device_rate: f64,
 }
 
@@ -173,8 +175,14 @@ impl TapState {
                 format.isInterleaved(),
             )
         };
-        if (rate - self.device_rate).abs() > 0.5 || channels == 0 || channels > MAX_CHANNELS {
+        if !(rate.is_finite() && rate >= 1.0) || channels == 0 || channels > MAX_CHANNELS {
             return;
+        }
+        if (rate - self.device_rate).abs() > 0.5 {
+            // The device changed rate (built-in 48 kHz to a headset's
+            // 24 kHz): follow it instead of dropping every buffer.
+            self.resampler = Resampler::new(rate.round() as u32, self.resampler.output_rate());
+            self.device_rate = rate;
         }
         // SAFETY: as above; null when the format is not float.
         let data = unsafe { buf.floatChannelData() };
@@ -290,8 +298,7 @@ fn start_tap_inner(
     })
 }
 
-/// [`start_tap_inner`] with Objective-C exceptions turned into an error
-/// (review round 2, M5). After an exception the tap is removed if it got
+/// [`start_tap_inner`] with Objective-C exceptions turned into an error. After an exception the tap is removed if it got
 /// installed.
 fn start_tap(
     engine: &AVAudioEngine,
@@ -378,8 +385,8 @@ fn run_engine(
     stop: &mpsc::Receiver<()>,
 ) {
     // SAFETY: plain construction; it raises nothing.
-    let engine = unsafe { AVAudioEngine::new() };
-    let watch = ChangeWatch::new(&engine);
+    let mut engine = unsafe { AVAudioEngine::new() };
+    let mut watch = ChangeWatch::new(&engine);
     let mut running = match start_tap(&engine, rate, &tx) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -406,6 +413,12 @@ fn run_engine(
         if let Some(r) = running.take() {
             stop_tap(&engine, r);
         }
+        // A fresh engine: the old one may keep reporting the input format
+        // from before the change, which the tap then cannot use.
+        drop(watch);
+        // SAFETY: plain construction; it raises nothing.
+        engine = unsafe { AVAudioEngine::new() };
+        watch = ChangeWatch::new(&engine);
         running = start_tap(&engine, rate, &tx).ok();
         let now = super::mono_now();
         retry_at = running.is_none().then_some(now + RETRY_AFTER_S);

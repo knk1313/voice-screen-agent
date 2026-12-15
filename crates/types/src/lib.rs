@@ -49,7 +49,7 @@ pub use frame::{
     CaptureError, DisplayGeometry, Frame, FrameFeed, RawImage, ScreenGrabber, SharedFrame,
 };
 pub use geometry::{GlobalPoint, Mapping, Point, Rect, fit_size};
-pub use key::{Key, Modifiers, MouseButton};
+pub use key::{Key, Modifiers, MouseButton, SAFE_COMBOS, SAFE_KEYS};
 pub use log::{EventLog, NullLog};
 pub use mode::Mode;
 pub use model::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};

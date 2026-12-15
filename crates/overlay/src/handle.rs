@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn h3_pushes_wake_the_main_thread_once_until_it_drains() {
+    fn pushes_wake_the_main_thread_once_until_it_drains() {
         let (h, rx) = channel();
         let wakes = counting_waker(&rx);
         h.say("one");
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn h3_messages_queued_before_the_waker_are_not_lost() {
+    fn messages_queued_before_the_waker_are_not_lost() {
         let (h, rx) = channel();
         h.say("early");
         let wakes = counting_waker(&rx);
@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn h3_wakes_from_many_threads_never_lose_a_message() {
+    fn wakes_from_many_threads_never_lose_a_message() {
         let (h, rx) = channel();
         let wakes = counting_waker(&rx);
         let threads: Vec<_> = (0..4)

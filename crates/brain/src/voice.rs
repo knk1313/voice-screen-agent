@@ -20,7 +20,7 @@
 //!   is one, else a planner task) and goes to the running task's inbox when
 //!   busy.
 //! - A new `Intent` or an `Ignored` closes the previous utterance, so a
-//!   missing final never swallows the next request (safety L8).
+//!   missing final never swallows the next request.
 //! - Transcripts the running task never read (pushed during its last turn)
 //!   are queued and started, oldest first, once it ends. At most
 //!   [`MAX_QUEUED`] wait; older ones are dropped.

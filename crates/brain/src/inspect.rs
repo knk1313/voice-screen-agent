@@ -6,7 +6,7 @@ use bytes::Bytes;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, load_from_memory_with_format};
-use vsa_types::{Frame, Rect};
+use vsa_types::{Frame, Point, Rect};
 
 /// Longest edge the crop is scaled toward.
 const TARGET_EDGE: f64 = 640.0;
@@ -59,10 +59,82 @@ pub(crate) fn crop(frame: &Frame, rect: Rect) -> Result<Frame, String> {
     })
 }
 
+/// Side of the square compared around a target point after a prompt.
+pub(crate) const COMPARE_BOX: i32 = 96;
+/// Mean absolute luma difference (0..=255) above which the box counts as
+/// changed. JPEG noise between two encodings of the same screen and a
+/// blinking caret stay well below it; a new button, dialog or page does not.
+const CHANGED_LUMA: f64 = 4.0;
+
+/// Whether the screen around any of `points` differs between `before` and
+/// `after` (a [`COMPARE_BOX`] square around each, clamped to the frame).
+/// Frames of different sizes, and frames that cannot be decoded, count as
+/// changed. Blocking (decodes JPEGs): call it off the async runtime.
+pub(crate) fn region_changed(before: &Frame, after: &Frame, points: &[Point]) -> bool {
+    if before.seq == after.seq && before.jpeg == after.jpeg {
+        return false;
+    }
+    if (before.width, before.height) != (after.width, after.height) {
+        return true;
+    }
+    let decode = |f: &Frame| {
+        load_from_memory_with_format(&f.jpeg, ImageFormat::Jpeg)
+            .ok()
+            .map(|img| img.to_luma8())
+    };
+    let (Some(a), Some(b)) = (decode(before), decode(after)) else {
+        return true;
+    };
+    if a.dimensions() != b.dimensions() {
+        return true;
+    }
+    let (w, h) = a.dimensions();
+    let half = COMPARE_BOX / 2;
+    points.iter().any(|p| {
+        let clamp = |v: i32, max: u32| u32::try_from(v.max(0)).unwrap_or(0).min(max);
+        let (x0, x1) = (clamp(p.x - half, w), clamp(p.x + half, w));
+        let (y0, y1) = (clamp(p.y - half, h), clamp(p.y + half, h));
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if let (Some(pa), Some(pb)) = (a.get_pixel_checked(x, y), b.get_pixel_checked(x, y))
+                {
+                    sum += f64::from(pa.0[0].abs_diff(pb.0[0]));
+                    n += 1.0;
+                }
+            }
+        }
+        n == 0.0 || sum / n > CHANGED_LUMA
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fakes::jpeg_frame;
+    use crate::tests::fakes::{jpeg_frame, other_jpeg};
+
+    #[test]
+    fn the_same_screen_is_unchanged_and_a_new_one_is_changed() {
+        let before = jpeg_frame(400, 300, 1);
+        let same = jpeg_frame(400, 300, 2);
+        let p = [Point::new(200, 150)];
+        assert!(!region_changed(&before, &before, &p));
+        assert!(!region_changed(&before, &same, &p));
+        let other = Frame {
+            jpeg: other_jpeg(400, 300),
+            ..jpeg_frame(400, 300, 3)
+        };
+        assert!(region_changed(&before, &other, &p));
+        // Points at the edge are clamped; every point counts.
+        assert!(region_changed(&before, &other, &[Point::new(0, 0)]));
+        assert!(region_changed(&before, &jpeg_frame(200, 150, 4), &p));
+        let broken = Frame {
+            jpeg: bytes::Bytes::new(),
+            ..jpeg_frame(400, 300, 5)
+        };
+        assert!(region_changed(&before, &broken, &p));
+    }
 
     #[test]
     fn crops_and_upscales_toward_640() {

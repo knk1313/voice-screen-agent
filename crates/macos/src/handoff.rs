@@ -1,7 +1,7 @@
 //! A result handed from the main thread to a worker that waits for it with
 //! a timeout, where a late job must not run at all.
 //!
-//! Review round 2, H2.5: switching the input source runs on the main queue
+//! Switching the input source runs on the main queue
 //! while a worker waits. When the wait timed out, the job still ran later,
 //! switched the user's keyboard to an ASCII source, and nobody held what
 //! to switch back to. With a [`Handoff`] the job and the waiter's "I gave
@@ -79,7 +79,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn r2_h2_a_job_that_comes_too_late_never_runs() {
+    fn a_job_that_comes_too_late_never_runs() {
         let h = Handoff::<u32>::default();
         assert_eq!(h.wait(Duration::from_millis(1)), None);
         let ran = AtomicBool::new(false);
@@ -91,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h2_a_job_in_time_is_delivered_once() {
+    fn a_job_in_time_is_delivered_once() {
         let h = Handoff::<u32>::default();
         assert!(h.run(|| 7));
         assert!(!h.run(|| 8));
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_h2_a_job_that_started_before_the_timeout_is_still_delivered() {
+    fn a_job_that_started_before_the_timeout_is_still_delivered() {
         let h = Arc::new(Handoff::<u32>::default());
         let job = Arc::clone(&h);
         let (started_tx, started_rx) = std::sync::mpsc::channel();

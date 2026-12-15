@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::geometry::{Point, Rect};
-use crate::key::{Key, MouseButton};
+use crate::key::{Key, MouseButton, SAFE_COMBOS, SAFE_KEYS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -214,6 +214,36 @@ impl Command {
         }
     }
 
+    /// A `press` that cannot activate, submit or delete anything: every key
+    /// is in [`SAFE_KEYS`], or the keys are exactly one of [`SAFE_COMBOS`].
+    pub fn is_safe_press(&self) -> bool {
+        let Self::Press { keys } = self else {
+            return false;
+        };
+        let all_safe = !keys.is_empty() && keys.iter().all(|k| SAFE_KEYS.contains(&k.base_name()));
+        all_safe || SAFE_COMBOS.iter().any(|c| self.is_combo(c))
+    }
+
+    /// Commands whose risk depends on what is on screen when they run:
+    /// pointer presses (`click`, `double`, `drag`, `hold mouse`), element
+    /// presses, and every `press` that is not a safe press (Return on a
+    /// default button, `cmd+shift+d` in Mail, `delete` on a selection). Only
+    /// a decider that sees a screenshot taken after the previous command of
+    /// the same reply took effect can judge them; the gate sends them the
+    /// image and the brain re-assesses them on a fresh frame once the reply
+    /// has acted.
+    pub fn judged_on_screen(&self) -> bool {
+        match self {
+            Self::Click { .. }
+            | Self::Double { .. }
+            | Self::Drag { .. }
+            | Self::Hold(HoldTarget::Mouse(_))
+            | Self::PressElement { .. } => true,
+            Self::Press { .. } => !self.is_safe_press(),
+            _ => false,
+        }
+    }
+
     /// True when this is a `press` of exactly the keys `names`, in any order,
     /// compared by [`Key::base_name`] (`rightcmd` counts as `cmd`).
     /// `press cmd+shift+tab` is the combo `["cmd", "shift", "tab"]`, not
@@ -374,6 +404,85 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<Key> {
         names.iter().map(|n| key(n)).collect()
+    }
+
+    fn press(names: &[&str]) -> Command {
+        Command::Press { keys: keys(names) }
+    }
+
+    #[test]
+    fn safe_presses_are_safe_keys_or_exact_safe_combos() {
+        for names in [
+            &["up"][..],
+            &["tab"],
+            &["escape"],
+            &["up", "down"],
+            &["cmd", "l"],
+            &["shift", "cmd", "t"],
+            &["rightcmd", "c"],
+        ] {
+            assert!(press(names).is_safe_press(), "{names:?}");
+        }
+        for names in [
+            &["return"][..],
+            &["space"],
+            &["delete"],
+            &["c"],
+            &["cmd", "v"],
+            &["cmd", "a"],
+            &["cmd", "shift", "d"],
+            &["control", "m"],
+            &["cmd", "tab"],
+        ] {
+            assert!(!press(names).is_safe_press(), "{names:?}");
+        }
+        assert!(!Command::Type { text: "x".into() }.is_safe_press());
+    }
+
+    #[test]
+    fn commands_judged_on_screen() {
+        let p = Point::new(1, 2);
+        for c in [
+            Command::Click {
+                at: p,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Command::Double { at: p },
+            Command::Drag { from: p, to: p },
+            Command::Hold(HoldTarget::Mouse(MouseButton::Left)),
+            Command::PressElement { id: 2 },
+            press(&["return"]),
+            press(&["space"]),
+            press(&["cmd", "shift", "d"]),
+            press(&["delete"]),
+            press(&["option", "delete"]),
+            press(&["cmd", "v"]),
+            press(&["c"]),
+        ] {
+            assert!(c.judged_on_screen(), "{c:?}");
+        }
+        for c in [
+            Command::Type { text: "x".into() },
+            Command::TypeElement {
+                id: 1,
+                text: "x".into(),
+            },
+            Command::Open {
+                name: "Mail".into(),
+            },
+            Command::Move { at: p },
+            Command::Scroll {
+                at: p,
+                dx: 0,
+                dy: 5,
+            },
+            press(&["tab"]),
+            press(&["cmd", "c"]),
+            Command::Wait { ms: 5 },
+        ] {
+            assert!(!c.judged_on_screen(), "{c:?}");
+        }
     }
 
     #[test]

@@ -58,7 +58,12 @@ fn type_text(target: PostTarget, text: &str) {
             return;
         }
     };
-    println!("typing in 3 s: click the app that should receive it");
+    match target {
+        PostTarget::Process(pid) => println!(
+            "typing in 3 s into pid {pid}: leave another app in front (that app must not get it)"
+        ),
+        PostTarget::Hid => println!("typing in 3 s: click the app that should receive it"),
+    }
     std::thread::sleep(Duration::from_secs(3));
     let units: Vec<char> = text.chars().collect();
     for chunk in units.chunks(10) {
@@ -148,14 +153,24 @@ fn run(args: Vec<String>) {
     }
 }
 
+/// Sets the flag when dropped, so the main loop ends even when the worker
+/// panics.
+struct Done(Arc<AtomicBool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 fn main() {
     vsa_macos::warm_keyboard_layout();
     let done = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&done);
+    let guard = Done(Arc::clone(&done));
     let args: Vec<String> = std::env::args().collect();
     let worker = std::thread::spawn(move || {
+        let _guard = guard;
         run(args);
-        flag.store(true, Ordering::SeqCst);
     });
     vsa_macos::run_main_queue(|| done.load(Ordering::SeqCst));
     let _ = worker.join();

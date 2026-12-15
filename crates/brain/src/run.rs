@@ -26,14 +26,6 @@ pub(crate) struct View {
 
 const VIEW_RECENT: usize = 6;
 
-/// An approval the user gave for `line` that could not be used at once;
-/// valid for that line in turn `turn` only.
-#[derive(Clone, Debug)]
-pub(crate) struct Approval {
-    pub line: String,
-    pub turn: u32,
-}
-
 pub(crate) struct Run {
     pub task: String,
     /// The task came from a partial transcript: the first final one that
@@ -55,8 +47,6 @@ pub(crate) struct Run {
     pub last_dispatch_t: Option<f64>,
     /// The previous turn changed something (an early `step_done` is worth it).
     pub turn_mutated: bool,
-    /// See [`Approval`].
-    pub approved: Option<Approval>,
     pub view: watch::Sender<View>,
 }
 
@@ -74,7 +64,6 @@ impl Run {
             scrolled: None,
             last_dispatch_t: None,
             turn_mutated: false,
-            approved: None,
             view: watch::Sender::new(View::default()),
         }
     }
@@ -162,5 +151,29 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
             .feed
             .wait_change_after(t, sh.cfg.app_response_timeout)
             .await;
+    }
+}
+
+/// How often [`fresh_frame`] looks at the capture's verification time.
+const FRESH_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The newest frame once it is known to show the screen after session time
+/// `t`: a frame taken after `t`, or a newest frame the capture confirmed
+/// unchanged after `t` (`FrameFeed::verified_t`). Waits at most the
+/// app-response timeout; `None` when the capture confirmed nothing in that
+/// time. Callers race it against the stop and interrupt flags.
+pub(crate) async fn fresh_frame(sh: &Shared, t: f64) -> Option<SharedFrame> {
+    let deadline = tokio::time::Instant::now() + sh.cfg.app_response_timeout;
+    loop {
+        if let Some(f) = sh.feed.newest()
+            && (f.t > t || sh.feed.verified_t().is_some_and(|v| v > t))
+        {
+            return Some(f);
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let _ = sh.feed.wait_change_after(t, left.min(FRESH_POLL)).await;
     }
 }

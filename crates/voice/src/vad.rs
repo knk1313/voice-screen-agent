@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use crate::utterance::Utterance;
 
 /// Mean-square level of `pcm` in dB relative to full scale; -120 for silence.
-pub fn rms_dbfs(pcm: &[i16]) -> f64 {
+pub(crate) fn rms_dbfs(pcm: &[i16]) -> f64 {
     if pcm.is_empty() {
         return -120.0;
     }

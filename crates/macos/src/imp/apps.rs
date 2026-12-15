@@ -172,7 +172,7 @@ fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
 
 /// The frontmost app: the system's answer (`NSWorkspace`, current while
 /// the main thread runs its loop, which the CLI always does), else the
-/// owner of the frontmost visible window. Review round 2, M2: the window
+/// owner of the frontmost visible window. The window
 /// list alone let a transparent full-screen helper window "be" in front.
 pub fn frontmost_app() -> Option<AppInfo> {
     autoreleasepool(|_| frontmost(&[]))

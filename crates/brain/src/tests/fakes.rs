@@ -63,6 +63,19 @@ fn encode_jpeg(w: u32, h: u32) -> Bytes {
     Bytes::from(out.into_inner())
 }
 
+/// A JPEG of this size whose pixels differ from [`jpeg`]'s everywhere:
+/// "the screen changed".
+pub(crate) fn other_jpeg(w: u32, h: u32) -> Bytes {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([255 - (x % 251) as u8, 255 - (y % 241) as u8, 40])
+    });
+    let mut out = Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70)
+        .encode_image(&img)
+        .expect("encode test jpeg");
+    Bytes::from(out.into_inner())
+}
+
 /// A real JPEG of this size (cached per size).
 pub(crate) fn jpeg(w: u32, h: u32) -> Bytes {
     static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Bytes>>> = OnceLock::new();
@@ -144,6 +157,11 @@ pub(crate) struct FakeFeed {
     pub error: Mutex<Option<String>>,
     /// Display geometry of frames pushed from now on.
     pub display: Mutex<Option<vsa_types::DisplayGeometry>>,
+    /// `verified_t` reports "now": the capture keeps confirming that the
+    /// newest frame still shows the screen.
+    pub verify_now: AtomicBool,
+    /// Frames pushed from now on show different pixels.
+    pub changed_pixels: AtomicBool,
 }
 
 impl FakeFeed {
@@ -156,6 +174,8 @@ impl FakeFeed {
             seq: watch::Sender::new(0),
             error: Mutex::new(None),
             display: Mutex::new(None),
+            verify_now: AtomicBool::new(false),
+            changed_pixels: AtomicBool::new(false),
         })
     }
 
@@ -163,12 +183,18 @@ impl FakeFeed {
         let mut frames = lock(&self.frames);
         let last = frames.last().map_or(0, |f| f.seq);
         let last_t = frames.last().map_or(f64::MIN, |f| f.t);
+        let jpeg = if self.changed_pixels.load(Ordering::SeqCst) {
+            other_jpeg(self.width, self.height)
+        } else {
+            jpeg(self.width, self.height)
+        };
         let frame = Arc::new(Frame {
             t: t.max(last_t + 1e-6),
             seq: last + 1,
             changed,
             changed_rect: rect,
             display: lock(&self.display).clone(),
+            jpeg,
             ..jpeg_frame(self.width, self.height, last + 1)
         });
         frames.push(Arc::clone(&frame));
@@ -217,7 +243,9 @@ impl FrameFeed for FakeFeed {
     }
 
     fn verified_t(&self) -> Option<f64> {
-        None
+        self.verify_now
+            .load(Ordering::SeqCst)
+            .then(|| self.clock.now())
     }
 
     async fn wait_first(&self, timeout_after: Duration) -> Option<SharedFrame> {
@@ -554,6 +582,8 @@ pub(crate) struct Assessed {
     pub line: String,
     pub context: String,
     pub at: Instant,
+    /// The frame the command was judged on.
+    pub frame_seq: Option<u64>,
 }
 
 /// Allows everything unless a rule (line prefix) says otherwise.
@@ -570,6 +600,8 @@ pub(crate) struct ScriptedGate {
     pub on_finalize: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub assessed: Mutex<Vec<Assessed>>,
     pub finalized: Mutex<Vec<String>>,
+    /// The verdict each `finalize` call was handed.
+    pub finalized_verdicts: Mutex<Vec<Verdict>>,
     /// The receiver `finalize` was told about, per call.
     pub receivers: Mutex<Vec<Option<AppRef>>>,
 }
@@ -585,6 +617,7 @@ impl ScriptedGate {
             on_finalize: Mutex::new(None),
             assessed: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
+            finalized_verdicts: Mutex::new(Vec::new()),
             receivers: Mutex::new(Vec::new()),
         }
     }
@@ -606,13 +639,14 @@ impl SafetyGate for ScriptedGate {
     async fn assess(
         &self,
         cmd: &ParsedCommand,
-        _frame: Option<SharedFrame>,
+        frame: Option<SharedFrame>,
         context: &str,
     ) -> Assessment {
         lock(&self.assessed).push(Assessed {
             line: cmd.line.clone(),
             context: context.to_owned(),
             at: Instant::now(),
+            frame_seq: frame.map(|f| f.seq),
         });
         let delay = *lock(&self.delay);
         if !delay.is_zero() {
@@ -631,6 +665,7 @@ impl SafetyGate for ScriptedGate {
         now: &Situation<'_>,
     ) -> Assessment {
         lock(&self.finalized).push(cmd.line.clone());
+        lock(&self.finalized_verdicts).push(a.verdict);
         lock(&self.receivers).push(now.receiver.cloned());
         if let Some(hook) = lock(&self.on_finalize).as_ref() {
             hook();

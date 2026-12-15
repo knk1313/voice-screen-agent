@@ -111,7 +111,7 @@ pub(crate) enum ClickKind {
 /// walking down. Password fields may be found (their role and frame only
 /// are read) but are never descended into.
 ///
-/// Bounded (review X-M8): at most `max_nodes` nodes, and no node is read
+/// Bounded: at most `max_nodes` nodes, and no node is read
 /// after `deadline`; when a bound is hit the best node so far is returned.
 /// A node costs one call (role, subrole and frame together), plus one for
 /// its children when it holds the point.
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_hit_test_refinement_is_time_bounded() {
+    fn hit_test_refinement_is_time_bounded() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 500.0, 500.0));
@@ -744,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn m8_hit_test_reads_a_node_in_one_call() {
+    fn hit_test_reads_a_node_in_one_call() {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
         let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 500.0, 500.0));

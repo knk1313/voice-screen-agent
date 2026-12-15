@@ -35,7 +35,7 @@ pub(crate) struct ExecConfig {
     pub insert_settle: Duration,
     /// Nodes a hit-test refinement may visit.
     pub hit_nodes: usize,
-    /// How long a hit-test refinement may take (review X-M8); it then
+    /// How long a hit-test refinement may take; it then
     /// answers with the best node found so far.
     pub hit_time: Duration,
 }
@@ -140,7 +140,7 @@ enum AxStep<N> {
 }
 
 /// A successful outcome; `t` is taken after the AX call (or, when not
-/// live, the decision) returned (review A-L4).
+/// live, the decision) returned.
 fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     ExecOutcome {
         via,

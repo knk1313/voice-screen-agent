@@ -1,7 +1,7 @@
 //! When the microphone engine restarts after an audio configuration change
 //! and when it gives up. Platform-free.
 //!
-//! Review round 2, M4: any `AVAudioEngineConfigurationChangeNotification`
+//! Any `AVAudioEngineConfigurationChangeNotification`
 //! ended the stream for good. Starting the engine with Bluetooth
 //! headphones can switch the headset profile and post that notification
 //! within the first second, and plugging in headphones posts it too. The
@@ -50,14 +50,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r2_m4_a_change_restarts_instead_of_ending() {
+    fn a_change_restarts_instead_of_ending() {
         let mut p = RestartPolicy::default();
         assert!(!p.record(0.5, true));
         assert!(!p.record(30.0, true));
     }
 
     #[test]
-    fn r2_m4_three_failures_within_ten_seconds_end_the_stream() {
+    fn three_failures_within_ten_seconds_end_the_stream() {
         let mut p = RestartPolicy::default();
         assert!(!p.record(0.0, false));
         assert!(!p.record(4.0, false));
@@ -70,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_m4_endless_successful_restarts_also_end() {
+    fn endless_successful_restarts_also_end() {
         let mut p = RestartPolicy::default();
         let ends: Vec<bool> = (0..MAX_RESTARTS)
             .map(|i| p.record(i as f64 * 0.5, true))

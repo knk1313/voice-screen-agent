@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use vsa_macos::InputTap;
+use vsa_overlay::OverlayHandle;
 use vsa_types::StopFlag;
 
 use crate::input::SharedInput;
@@ -141,19 +142,40 @@ fn default_action(sig: Sig) {
 #[cfg(not(unix))]
 fn default_action(_sig: Sig) {}
 
+/// How long the overlay gets to close its windows before Ctrl-Z suspends
+/// the process (a suspended process cannot take them down).
+const OVERLAY_CLOSE: Duration = Duration::from_millis(150);
+
 /// Watch for signals until the returned task is aborted (when the run has
-/// ended normally).
-pub fn watch_signals(stop: StopFlag, input: SharedInput, printer: Printer) -> JoinHandle<()> {
+/// ended normally). `overlay`, when shown, is closed before a suspend.
+pub fn watch_signals(
+    stop: StopFlag,
+    input: SharedInput,
+    printer: Printer,
+    overlay: Option<OverlayHandle>,
+) -> JoinHandle<()> {
     let mut signals = Signals::new();
     tokio::spawn(async move {
         let first = signals.next().await;
         stop.trigger(first.name());
         if first.acts_at_once() {
-            input.release_all(RELEASE_WAIT);
+            match first {
+                // Quitting: drop the backend, which also gives the keyboard
+                // input source back (a `type` may have switched it).
+                Sig::Quit => input.shutdown(RELEASE_WAIT),
+                _ => {
+                    input.release_all(RELEASE_WAIT);
+                }
+            }
             printer.line(&format!(
                 "{}: the run is stopped and held input released",
                 first.name()
             ));
+            if let (Sig::Suspend, Some(o)) = (first, &overlay) {
+                // A suspended overlay stays on screen, frozen.
+                o.quit();
+                tokio::time::sleep(OVERLAY_CLOSE).await;
+            }
             default_action(first);
         } else {
             printer.line(&format!(
@@ -169,6 +191,22 @@ pub fn watch_signals(stop: StopFlag, input: SharedInput, printer: Printer) -> Jo
         printer.line("released held input; exiting");
         std::process::exit(i32::from(EXIT_STOPPED));
     })
+}
+
+/// Printed when the keyboard input source could not be given back after
+/// typed text.
+pub const RESTORE_FAILED_LINE: &str = "could not give your input source back after typing: \
+     check the input menu (it may still be on ABC)";
+
+/// Print [`RESTORE_FAILED_LINE`] the first time a restore failed (once per
+/// process).
+pub fn report_restore_failure(printer: &Printer) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if vsa_macos::take_restore_failure()
+        && !REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        printer.line(RESTORE_FAILED_LINE);
+    }
 }
 
 /// On a panic anywhere: trigger the stop flag and release held input, then
@@ -251,6 +289,7 @@ pub fn watch_health(tap: Arc<InputTap>, stop: StopFlag, printer: Printer) -> Joi
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            report_restore_failure(&printer);
             let now_secure = vsa_macos::secure_input_active();
             match health_change(secure, now_secure, tap.is_alive()) {
                 Health::TapDead => {

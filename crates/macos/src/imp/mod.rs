@@ -72,7 +72,7 @@ pub(crate) fn on_main<T: Send + 'static>(
 }
 
 /// Like [`on_main`], except that a late `f` never runs: once the wait
-/// timed out, the job is cancelled (review round 2, H2.5). For jobs whose
+/// timed out, the job is cancelled. For jobs whose
 /// effect someone must undo, such as switching the input source.
 pub(crate) fn on_main_unless_late<T: Send + 'static>(
     timeout: Duration,
@@ -84,7 +84,7 @@ pub(crate) fn on_main_unless_late<T: Send + 'static>(
     let handoff = Arc::new(Handoff::<T>::default());
     let job = Arc::clone(&handoff);
     // Nothing in the job panics: dispatch calls it through an `extern "C"`
-    // trampoline (review round 2, L13).
+    // trampoline.
     DispatchQueue::main().exec_async(move || {
         autoreleasepool(|_| job.run(f));
     });

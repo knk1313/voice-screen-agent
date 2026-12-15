@@ -1,10 +1,9 @@
 //! Behavioural tests for the parser, streaming and round trips.
 
 mod parser;
-mod review;
-mod round2;
 mod roundtrip;
 mod streaming;
+mod strictness;
 
 use std::sync::Arc;
 

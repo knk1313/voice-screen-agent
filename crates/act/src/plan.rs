@@ -7,14 +7,14 @@ use vsa_types::{
 
 pub use vsa_types::limits::SCROLL_PX_PER_LINE;
 /// Most UTF-16 units one `Unicode` event may carry (the OS limit).
-pub const TYPE_CHUNK_UNITS: usize = 20;
+pub(crate) const TYPE_CHUNK_UNITS: usize = 20;
 
 /// Pause between moving the pointer and pressing, so the target sees hover.
 /// Part of the plan so a dry run shows it.
-pub const HOVER_MS: u32 = 15;
+pub(crate) const HOVER_MS: u32 = 15;
 /// Pause between two `Unicode` chunks: some apps drop or reorder text that
 /// arrives at full speed.
-pub const TYPE_PACE_MS: u32 = 4;
+pub(crate) const TYPE_PACE_MS: u32 = 4;
 
 const DRAG_STEPS: u32 = 8;
 const DRAG_SETTLE_MS: u32 = 50;
@@ -993,9 +993,9 @@ mod tests {
         assert_eq!(held, before);
     }
 
-    // ---- review regressions ----
+    // ---- edge cases ----
 
-    /// A-M7: the hover pause is in the plan, between move and press.
+    /// The hover pause is in the plan, between move and press.
     #[test]
     fn hover_pause_is_planned_before_mouse_down() {
         for cmd in [
@@ -1028,7 +1028,7 @@ mod tests {
         }
     }
 
-    /// S-M12: a click, double, drag or second hold while a button is held
+    /// A click, double, drag or second hold while a button is held
     /// would press and release it behind the agent's back: refused.
     #[test]
     fn pointer_commands_are_refused_while_a_button_is_held() {
@@ -1058,7 +1058,7 @@ mod tests {
         assert!(msg.contains("release mouse first"), "{msg}");
     }
 
-    /// S-M12 (found while reasoning through pairs): scroll moves the pointer
+    /// Scroll moves the pointer
     /// first, and with a button held that move is a drag.
     #[test]
     fn scroll_while_a_button_is_held_drags_to_the_spot() {
@@ -1083,7 +1083,7 @@ mod tests {
         ));
     }
 
-    /// S-C2 (executor part): held command, control and option never become
+    /// Held command, control and option never become
     /// flags of typed text; shift still does.
     #[test]
     fn typed_text_never_carries_shortcut_modifiers() {
@@ -1101,7 +1101,7 @@ mod tests {
         );
     }
 
-    /// X-M11: long text is paced, with no pause after the last chunk.
+    /// Long text is paced, with no pause after the last chunk.
     #[test]
     fn text_chunks_are_paced() {
         let ev = plan(&Command::Type {

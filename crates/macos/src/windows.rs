@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_m2_invisible_windows_are_never_frontmost() {
+    fn invisible_windows_are_never_frontmost() {
         let mut clear = win(1, 50, 0, 0.0, 0.0, 1440.0, 900.0);
         clear.alpha = 0.0;
         let list = vec![clear, win(2, 42, 0, 10.0, 10.0, 800.0, 600.0)];
@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_f1_frontmost_can_skip_the_host_terminal() {
+    fn frontmost_can_skip_the_host_terminal() {
         let list = vec![
             win(1, 300, 0, 0.0, 0.0, 800.0, 600.0), // the terminal running vsa
             win(2, 42, 0, 10.0, 10.0, 800.0, 600.0),
@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn h1_own_window_count_counts_every_layer() {
+    fn own_window_count_counts_every_layer() {
         let list = vec![
             win(1, 10, 25, 0.0, 0.0, 1440.0, 900.0),
             win(2, 10, 0, 0.0, 0.0, 4.0, 4.0),

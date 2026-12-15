@@ -67,12 +67,6 @@ impl SessionPlan {
         self.brain.acts()
     }
 
-    /// Whether the sink may post (the executor's `live`): the same as
-    /// [`SessionPlan::acts`].
-    pub fn sink_live(&self) -> bool {
-        self.acts()
-    }
-
     /// Print pointing and ink in the terminal (guide mode's answer).
     pub fn show_targets(&self) -> bool {
         self.brain.mode == Mode::Guide
@@ -182,9 +176,9 @@ pub fn blind_decider_warning(decider: &str, no_confirm: bool) -> String {
     format!(
         "WARNING: live run with a decider that cannot see the screen ({}): risk checks are \
          keyword-only (send, delete, pay, password...). Clicks, drags, double clicks, holding \
-         the mouse, element presses and Return/Enter/Space {judged}. Typing, other keys and \
-         open run unless a keyword or a fixed rule flags them. Set the decider's API key \
-         (see vsa doctor) for screen-aware risk checks.",
+         the mouse, element presses and every key press except arrows, Tab, Escape and a few \
+         safe shortcuts {judged}. Typing and open run unless a keyword or a fixed rule flags \
+         them. Set the decider's API key (see vsa doctor) for screen-aware risk checks.",
         crate::term::shown(decider)
     )
 }
@@ -244,18 +238,22 @@ pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, String> {
 }
 
 /// The rule gate: the chosen decider first, the offline one as fallback,
-/// `confirmer` when the plan can ask, and the pid of the terminal that runs
-/// vsa (input that would reach it is refused). A decider that cannot see
-/// the screen is handled by the gate (`Decider::sees_screen`).
+/// `confirmer` when the plan can ask, the pids of the terminal that runs
+/// vsa (input that would reach it is refused), and whether the brain reads
+/// the receiver before each command (`receiver_expected`: then a receiver
+/// it cannot tell is refused too). A decider that cannot see the screen is
+/// handled by the gate (`Decider::sees_screen`).
 pub fn gate(
     plan: &SessionPlan,
     decider: Arc<dyn Decider>,
     confirmer: Option<Arc<dyn Confirmer>>,
-    own_terminal: Option<i32>,
+    own_terminal: Vec<i32>,
+    receiver_expected: bool,
 ) -> Arc<RuleGate> {
     let confirmer = confirmer.filter(|_| plan.gate.can_ask);
     let cfg = GateConfig {
         own_terminal,
+        receiver_expected: receiver_expected && plan.acts(),
         ..plan.gate.clone()
     };
     Arc::new(RuleGate::new(
@@ -285,6 +283,22 @@ pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<Receiver
 pub struct Grabber {
     pub grabber: Box<dyn ScreenGrabber>,
     pub invalidator: Option<FilterInvalidator>,
+}
+
+/// Screen Recording as ScreenCaptureKit sees it: the preflight
+/// (`CGPreflightScreenCaptureAccess`) may disagree with ScreenCaptureKit
+/// for a tool run under a terminal, so when the ScreenCaptureKit grabber
+/// could be made (`sck_grabber_made`), a missing Screen Recording reported
+/// by the preflight is dropped; when it failed, it stays. `None`: the
+/// screencapture fallback, where the preflight decides.
+pub fn screen_recording_by_capture(
+    mut missing: Vec<vsa_macos::MissingPermission>,
+    sck_grabber_made: Option<bool>,
+) -> Vec<vsa_macos::MissingPermission> {
+    if sck_grabber_made == Some(true) {
+        missing.retain(|m| m.kind != vsa_macos::PermissionKind::ScreenRecording);
+    }
+    missing
 }
 
 /// Replayed images, or the screen under the pointer on macOS.
@@ -426,7 +440,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
         }),
         SinkKind::App => {
             let app = d.target.ok_or("background mode needs a target app")?;
-            let fallback = executor(PostTarget::Process(app.pid), plan.sink_live())?;
+            let fallback = executor(PostTarget::Process(app.pid), plan.acts())?;
             let source = Arc::new(AxElementSource::new(app.pid));
             let exec = BackgroundExecutor::new(
                 app.pid,
@@ -435,7 +449,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
                 Arc::clone(&opener),
                 d.clock,
                 d.stop.clone(),
-                plan.sink_live(),
+                plan.acts(),
             );
             Ok(SinkParts {
                 sink: Box::new(exec),
@@ -474,11 +488,17 @@ mod tests {
             assert_eq!(plan.brain.live, live);
             assert_eq!(plan.brain.acts(), acts, "{mode} live={live}");
             assert_eq!(plan.gate.can_ask, acts, "{mode} live={live}");
-            assert_eq!(plan.sink_live(), acts, "{mode} live={live}");
-            assert_eq!(plan.acts(), acts);
+            assert_eq!(plan.acts(), acts, "{mode} live={live}");
             assert_eq!(plan.takeover, Takeover::for_mode(mode, live));
             assert_eq!(plan.show_targets(), mode == Mode::Guide);
-            assert_eq!(plan.gate.own_terminal, None, "learnt at the start-up yes");
+            assert!(
+                plan.gate.own_terminal.is_empty(),
+                "learnt at the start-up yes"
+            );
+            assert!(
+                !plan.gate.receiver_expected,
+                "set when the receiver is wired"
+            );
             let want_sink = match (mode, live) {
                 (Mode::Drive, true) => SinkKind::Hid,
                 (Mode::Background, _) => SinkKind::App,
@@ -617,7 +637,7 @@ mod tests {
             for live in [true, false] {
                 // A dry run shows what live would do.
                 let plan = plan_session(Mode::Drive, live, PlanOptions::default()).expect("plan");
-                let g = gate(&plan, Arc::clone(&local), None, None);
+                let g = gate(&plan, Arc::clone(&local), None, Vec::new(), false);
                 let v = g.assess(&click(), None, "").await;
                 assert_eq!(v.verdict, Verdict::Confirm, "{spec} live={live}");
                 assert!(v.unjudged, "{spec}");
@@ -639,7 +659,7 @@ mod tests {
         )
         .expect("plan");
         let local = decider("local", &ModelConfig::default()).expect("local");
-        let g = gate(&plan, local, None, None);
+        let g = gate(&plan, local, None, Vec::new(), false);
         let held = HeldState::default();
         let v = g.assess(&click(), None, "").await;
         let v = g.finalize(&click(), v, &Situation::held(&held)).await;
@@ -658,7 +678,7 @@ mod tests {
         use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
         let plan = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
         let screen = Arc::new(vsa_models::FakeDecider::new()) as Arc<dyn Decider>;
-        let g = gate(&plan, screen, None, Some(300));
+        let g = gate(&plan, screen, None, vec![300], true);
         let terminal = AppRef {
             pid: 300,
             name: "ターミナル".into(),
@@ -673,6 +693,44 @@ mod tests {
         let v = g.finalize(&click(), v, &now).await;
         assert_eq!(v.verdict, Verdict::Deny, "{}", v.reason);
         assert!(v.reason.contains("terminal"), "{}", v.reason);
+        // A live run that cannot tell who receives the input refuses it.
+        let unknown = Situation {
+            held: &held,
+            receiver: None,
+        };
+        let v = g.assess(&click(), None, "").await;
+        let v = g.finalize(&click(), v, &unknown).await;
+        assert_eq!(v.verdict, Verdict::Deny, "{}", v.reason);
+        assert!(
+            v.reason.starts_with("cannot tell which app"),
+            "{}",
+            v.reason
+        );
+    }
+
+    #[test]
+    fn screen_capture_kit_decides_screen_recording() {
+        use vsa_macos::{MissingPermission, PermissionKind};
+        let missing = |kind, name| MissingPermission {
+            kind,
+            name,
+            settings_pane: "pane",
+            needs_restart: false,
+        };
+        let both = vec![
+            missing(PermissionKind::ScreenRecording, "Screen Recording"),
+            missing(PermissionKind::Accessibility, "Accessibility"),
+        ];
+        let kinds = |m: Vec<MissingPermission>| m.into_iter().map(|m| m.kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(screen_recording_by_capture(both.clone(), Some(true))),
+            [PermissionKind::Accessibility]
+        );
+        assert_eq!(
+            kinds(screen_recording_by_capture(both.clone(), Some(false))).len(),
+            2
+        );
+        assert_eq!(kinds(screen_recording_by_capture(both, None)).len(), 2);
     }
 
     #[test]

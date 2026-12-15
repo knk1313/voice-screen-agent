@@ -15,9 +15,9 @@ mod vad;
 mod wav;
 
 pub use mute::MuteGate;
-pub use pipeline::{VoiceConfig, VoicePipeline, word_count};
+pub use pipeline::{VoiceConfig, VoicePipeline};
 pub use utterance::Utterance;
-pub use vad::{EnergyVad, VadConfig, VadEvent, rms_dbfs};
+pub use vad::{EnergyVad, VadConfig, VadEvent};
 /// Defined in `vsa-types` so the brain can route it; re-exported here.
 pub use vsa_types::VoiceEvent;
 pub use wav::WavFileSource;

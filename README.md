@@ -54,29 +54,30 @@ timing table and the two closing lines (capture statistics, log path):
 [  0.000] vsa 0.1.0 | mode drive, dry run (nothing reaches the OS; add --live to act)
 [  0.000] planner fake:demo | decider local
 [  0.000] kill switch off in this dry run (there is no input tap on this system; nothing is posted)
-[  0.072] capture: replay, 1280x800 pt @1x
-[  0.072] task: search for Jev
-[  0.430] state: thinking (turn 1)
-[  0.430] turn 1 (frame #1)
-[  0.431] state: working (turn 1)
-[  0.431] say: This is a dry run. I plan every click and key, and post nothing.
-[  0.434] > move 640 360  [allow] ok, simulated
-[  0.434]     would post: mouse_move(640.5,360.5)
-[  0.437] state: paused (confirm: click 640 360 left)
-[  0.437] state: working (turn 1)
-[  0.437] > click 640 360 left  [confirm] ok, simulated, would ask user (risk 0.00)
-[  0.437]     would post: mouse_move(640.5,360.5)
-[  0.437]     would post: mouse_down(640.5,360.5) left
-[  0.437]     would post: mouse_up(640.5,360.5) left
-[  0.454] > type "hello from the demo"  [allow] ok, simulated (risk 0.00)
-[  0.454]     would post: unicode("hello from the demo")
-[  0.454] > done "dry run finished, nothing was sent to your apps"  [allow] ok
-[  0.454] state: done (done: dry run finished, nothing was sent to your apps)
-[  0.454] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
+[  0.038] capture: replay, 1280x800 pt @1x
+[  0.038] task: search for Jev
+[  0.406] state: thinking (turn 1)
+[  0.406] turn 1 (frame #1)
+[  0.407] state: working (turn 1)
+[  0.411] say: This is a dry run. I plan every click and key, and post nothing.
+[  0.411] > move 640 360  [allow] ok, simulated
+[  0.411]     would post: mouse_move(640.5,360.5)
+[  0.411] > click 640 360 left  [confirm] ok, simulated, would ask user (risk 0.00)
+[  0.411]     would post: mouse_move(640.5,360.5)
+[  0.411]     would post: mouse_down(640.5,360.5) left
+[  0.411]     would post: mouse_up(640.5,360.5) left
+[  0.424] > type "hello from the demo"  [allow] ok, simulated (risk 0.00)
+[  0.424]     would post: unicode("hello from the demo")
+[  0.424] > done "dry run finished, nothing was sent to your apps"  [allow] ok
+[  0.425] state: done (done: dry run finished, nothing was sent to your apps)
+[  0.425] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
 ```
 
 The click says `would ask user`: the offline `local` decider cannot see the
 screen, so nobody could judge the click, and a live run would ask you.
+
+Add `--save-frames DIR` to `vsa run` to keep every frame the planner could
+see as a JPEG file (owner-only), to check what the model was shown.
 
 Other tools: `vsa parse` (command lines on stdin -> events),
 `vsa capture --seconds 10` (capture statistics; add `--save frames/` to
@@ -97,6 +98,10 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 - The decision model (risk, "is it done", "is this for me") follows the
   planner (`structured:<planner>`) unless you pass `--decider`. Without its
   key it falls back to the offline keyword heuristic `local`, with a notice.
+  The decider must be a model that accepts images: risk checks for clicks
+  and key presses send it the screenshot, and `vsa` cannot tell whether a
+  model behind `structured:` actually looks at it (only `local` is known
+  to be blind).
 - `--key-env VENDOR=ENV` reads a key from another variable;
   `--base-url VENDOR=URL` points a vendor at another endpoint
   (`openai-compatible:<model>` needs one).
@@ -125,22 +130,36 @@ what it would post. A live run:
   (`ターミナル`) does not fool it;
 - never sends input to the terminal that runs `vsa`: every command is
   checked against the app it would reach, and asks first when that app is
-  another terminal (typed text, Return);
+  another terminal (typed text, and every key press except arrows, Tab,
+  Escape and a few safe shortcuts: `press c` or `press control+m` reach a
+  shell as surely as Return). When it cannot tell which app would receive
+  the input, the command is refused. Apps with a built-in terminal (VS
+  Code, JetBrains IDEs, Zed) are not treated as terminals: listing them
+  would ask on every keystroke in the editor;
+- judges each click or key press on a screenshot taken after the previous
+  command of the same reply took effect (it waits for the screen to settle
+  first), and ends the reply after `open`, so the next command sees the
+  app that opened;
 - asks `[y/N]` in the terminal before risky actions (60 s, default no;
   pending input is discarded before the question and again just after it,
   and an answer is ignored if the agent typed while the question was open).
   In drive mode, after a yes `vsa` brings back the app you were in; if it
-  cannot, the command does not run;
+  cannot, the command does not run. A click you approved runs at once if
+  the screen around its target still looks as it did when it was judged;
+  if it changed while you were asked, it is skipped and asked about again;
 - refuses to start without the kill switch, and posts nothing while the
   kill switch is blind (Secure Input).
 
 `--live` is refused with `guide`, with `--frames` (saved images must never
 drive real input), without a terminal, and with a test-double decider
-(`--decider fake`). When the decider cannot see the screen (the offline
-`local` one, however you spell it), a live run says so: risk checks are
-keyword-only, and clicks, drags, Return/Enter/Space and element presses ask
-you every time. With `--no-confirm` nothing asks: commands a model judged
-run, and commands nobody could judge (those same clicks, or anything while
+(`--decider fake`). A scripted planner or speech-to-text (`fake:`, and the
+hidden `--fake-reply`) is refused too unless you add `--allow-fake-live`,
+for testing the input path on purpose. When the decider cannot see the
+screen (the offline `local` one, however you spell it), a live run says so:
+risk checks are keyword-only, and clicks, drags, element presses and every
+key press except arrows, Tab, Escape and a few safe shortcuts ask you every
+time. With `--no-confirm` nothing asks: commands a model judged run, and
+commands nobody could judge (those same clicks and keys, or anything while
 the decider is down) are refused.
 
 ## The kill switch

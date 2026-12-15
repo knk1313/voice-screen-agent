@@ -1,7 +1,7 @@
 //! How the screenshot filter keeps our own windows (the overlay) out of a
 //! picture, decided from what ScreenCaptureKit lists. Platform-free.
 //!
-//! Review round 2, M3: the filter excluded the `SCWindow`s that list our
+//! The filter excluded the `SCWindow`s that list our
 //! pid as owner. When ScreenCaptureKit lists fewer of our windows than the
 //! window server shows (a window not listed yet right after it appeared,
 //! windows with `sharingType = none` left out of the list, a nil owning
@@ -63,21 +63,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r2_m3_every_window_listed_uses_the_window_form() {
+    fn every_window_listed_uses_the_window_form() {
         assert_eq!(exclusion_form(0, 0, false), ExclusionForm::Windows);
         assert_eq!(exclusion_form(2, 2, false), ExclusionForm::Windows);
         assert_eq!(exclusion_form(2, 3, true), ExclusionForm::Windows);
     }
 
     #[test]
-    fn r2_m3_missing_windows_fall_back_to_the_app_then_to_unsure() {
+    fn missing_windows_fall_back_to_the_app_then_to_unsure() {
         assert_eq!(exclusion_form(2, 1, true), ExclusionForm::Application);
         assert_eq!(exclusion_form(2, 0, true), ExclusionForm::Application);
         assert_eq!(exclusion_form(2, 1, false), ExclusionForm::Unsure);
     }
 
     #[test]
-    fn r2_m3_three_unsure_builds_refuse_only_where_hidden_windows_are_captured() {
+    fn three_unsure_builds_refuse_only_where_hidden_windows_are_captured() {
         let mut c = UnsureCount::default();
         assert!(!c.record(ExclusionForm::Unsure, true));
         assert!(!c.record(ExclusionForm::Unsure, true));

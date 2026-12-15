@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn s_m7_no_control_or_invisible_format_character_reaches_the_overlay() {
+    fn no_control_or_invisible_format_character_reaches_the_overlay() {
         let cases: &[(&str, &str)] = &[
             // Terminal escape sequences: ESC and BEL go, the rest is inert text.
             ("\u{1b}]0;owned\u{7}\u{1b}[2Jhi", "]0;owned [2Jhi"),

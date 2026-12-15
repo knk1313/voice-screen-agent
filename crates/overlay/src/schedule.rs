@@ -32,7 +32,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn h3_idle_loop_sleeps_until_the_screen_check_not_a_tick() {
+    fn idle_loop_sleeps_until_the_screen_check_not_a_tick() {
         // Nothing scheduled in the scene: the only wake-up is the 1 s
         // screen check (before: a 33 ms tick forever).
         assert_eq!(wait_seconds(10.0, None, 11.0), 1.0);

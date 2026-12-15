@@ -93,7 +93,7 @@ pub struct ScreenshotGrabber {
     unsure: UnsureCount,
     /// The Screen Recording preflight said no when the grabber was made:
     /// a ScreenCaptureKit timeout then most likely means its permission
-    /// prompt is open (review round 2, L2).
+    /// prompt is open.
     preflight_denied: bool,
 }
 
@@ -378,7 +378,7 @@ impl ScreenshotGrabber {
             cfg.setShowsCursor(self.options.shows_cursor);
             cfg.setScalesToFit(true);
             cfg.setPixelFormat(PIXEL_FORMAT_BGRA);
-            // L1: sRGB pixels, not the display's own space. The constant is
+            // SRGB pixels, not the display's own space. The constant is
             // a CFString exported by CoreGraphics, alive for the process.
             cfg.setColorSpaceName(kCGColorSpaceSRGB);
         }
