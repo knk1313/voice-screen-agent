@@ -6,8 +6,13 @@ use std::time::Duration;
 use vsa_macos::Permissions;
 use vsa_models::{ModelConfig, key_envs};
 
-use crate::args::DoctorArgs;
+use crate::args::{self, DoctorArgs};
+use crate::term::{errln, outln};
 use crate::wiring;
+
+/// How long `--request` waits for the microphone prompt to be answered:
+/// the prompt goes away when the process that asked has exited.
+const MIC_WAIT: Duration = Duration::from_secs(60);
 
 /// What doctor found, gathered first so the advice is a pure function.
 #[derive(Clone, Debug, Default)]
@@ -110,13 +115,13 @@ pub fn notes(f: &Findings) -> Vec<String> {
 /// in System Settings. Prompts appear at most once per app.
 fn request_permissions() {
     if !cfg!(target_os = "macos") {
-        println!(
+        outln!(
             "--request: nothing to ask for on {}.\n",
             std::env::consts::OS
         );
         return;
     }
-    println!("Asking macOS for permissions (grants take effect after reopening the terminal):");
+    outln!("Asking macOS for permissions (grants take effect after reopening the terminal):");
     let said = |ok: bool| {
         if ok {
             "granted"
@@ -124,24 +129,36 @@ fn request_permissions() {
             "asked: answer in System Settings"
         }
     };
-    println!(
+    outln!(
         "  Screen Recording   {}",
         said(vsa_macos::request_screen_recording())
     );
-    println!(
+    outln!(
         "  Accessibility      {}",
         said(vsa_macos::request_accessibility())
     );
-    println!(
+    outln!(
         "  Input Monitoring   {}",
         said(vsa_macos::request_input_monitoring())
     );
-    let mic = match vsa_macos::request_microphone(Duration::ZERO) {
+    // Last, and waited for: the prompt is withdrawn when this process ends.
+    outln!(
+        "  Microphone         answer the microphone prompt if one appears (waiting up to {} s)",
+        MIC_WAIT.as_secs()
+    );
+    outln!(
+        "  Microphone         {}\n",
+        mic_answer(vsa_macos::request_microphone(MIC_WAIT))
+    );
+}
+
+/// The microphone line after `--request` waited for the answer.
+pub fn mic_answer(answer: Option<bool>) -> &'static str {
+    match answer {
         Some(true) => "granted",
         Some(false) => "denied: turn it on in System Settings > Privacy & Security > Microphone",
-        None => "asked: answer the prompt",
-    };
-    println!("  Microphone         {mic}\n");
+        None => "no answer yet: answer it in System Settings > Privacy & Security > Microphone",
+    }
 }
 
 fn yes_no(v: bool) -> &'static str {
@@ -192,7 +209,7 @@ pub fn run(args: &DoctorArgs) -> u8 {
     let cfg = match wiring::model_config(&args.models) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("vsa: {e}");
+            errln!("vsa: {e}");
             return 1;
         }
     };
@@ -200,71 +217,76 @@ pub fn run(args: &DoctorArgs) -> u8 {
         request_permissions();
     }
     let f = gather(args, &cfg);
-    println!(
+    outln!(
         "vsa {} doctor ({})\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS
     );
 
-    println!("Permissions (granted to the app that runs this terminal):");
+    outln!("Permissions (granted to the app that runs this terminal):");
     if f.macos {
-        println!(
+        outln!(
             "  Screen Recording   {:<8} capture",
             yes_no(f.perms.screen_recording)
         );
-        println!(
+        outln!(
             "  Accessibility      {:<8} live input, background mode",
             yes_no(f.perms.accessibility || f.ax_trusted)
         );
-        println!(
+        outln!(
             "  Input Monitoring   {:<8} Esc twice, stop on touch",
             maybe(f.perms.input_monitoring)
         );
-        println!(
+        outln!(
             "  Microphone         {:<8} --voice",
             maybe(f.perms.microphone)
         );
     } else {
-        println!("  not available: screen capture, input, the input tap, the overlay and the");
-        println!(
+        outln!("  not available: screen capture, input, the input tap, the overlay and the");
+        outln!(
             "  microphone are macOS only (unsupported on {})",
             std::env::consts::OS
         );
     }
 
-    println!("\nDisplays:");
+    outln!("\nDisplays:");
     let displays = vsa_macos::displays();
     if displays.is_empty() {
-        println!(
+        outln!(
             "  none found{}",
             if f.macos { "" } else { " (unsupported here)" }
         );
     }
     for d in &displays {
-        println!(
+        outln!(
             "  id {}: origin ({:.0},{:.0}) {:.0}x{:.0} pt @{}x",
-            d.display_id, d.origin_x, d.origin_y, d.width_pt, d.height_pt, d.scale
+            d.display_id,
+            d.origin_x,
+            d.origin_y,
+            d.width_pt,
+            d.height_pt,
+            d.scale
         );
     }
     if let Some(p) = vsa_macos::cursor_position() {
-        println!("  cursor at ({:.0},{:.0})", p.x, p.y);
+        outln!("  cursor at ({:.0},{:.0})", p.x, p.y);
     }
 
-    println!("\nAPI keys (variable names only; values are never printed):");
+    outln!("\nAPI keys (variable names only; values are never printed):");
     for (vendor, env, set) in &f.keys {
-        println!(
+        outln!(
             "  {vendor:<11} {env:<26} {}",
             if *set { "set" } else { "not set" }
         );
     }
 
-    println!("\nSelected models:");
+    outln!("\nSelected models:");
     let status = |missing: &Option<String>| match missing {
         Some(env) => format!("needs {env} (not set)"),
         None => "ready".to_owned(),
     };
-    println!("  planner  {}  {}", f.provider, status(&f.provider_missing));
-    println!(
+    outln!("  planner  {}  {}", f.provider, status(&f.provider_missing));
+    outln!(
         "  decider  {}  {}",
         f.decider,
         match &f.decider_missing {
@@ -273,26 +295,28 @@ pub fn run(args: &DoctorArgs) -> u8 {
         }
     );
     match &f.stt {
-        Some(s) => println!("  stt      {s}  {}", status(&f.stt_missing)),
-        None => println!("  stt      none (only needed for voice)"),
+        Some(s) => outln!("  stt      {s}  {}", status(&f.stt_missing)),
+        None => outln!("  stt      none (only needed for voice)"),
     }
 
-    println!(
-        "\nRun logs (--log-dir, default ./runs) hold what the agent read on screen and what it \
-         typed. Keep them out of synced or shared folders, and delete them when done."
+    outln!(
+        "\nRun logs (--log-dir, default {}) hold what the agent read on screen and what it \
+         typed. They are readable only by you; keep them out of synced or shared folders, and \
+         delete them when done.",
+        args::log_dir(None).display()
     );
     for n in notes(&f) {
-        println!("\nNote: {n}");
+        outln!("\nNote: {n}");
     }
     let todo = fixes(&f);
     if todo.is_empty() {
-        println!(
+        outln!(
             "\nAll good. Try a dry run first (nothing is posted): vsa run --text \"open the Downloads folder\""
         );
     } else {
-        println!("\nTo fix ({}):", todo.len());
+        outln!("\nTo fix ({}):", todo.len());
         for (i, fix) in todo.iter().enumerate() {
-            println!("  {}. {fix}", i + 1);
+            outln!("  {}. {fix}", i + 1);
         }
     }
     0
@@ -361,6 +385,14 @@ mod tests {
         f.decider_missing = Some("ANTHROPIC_API_KEY".into());
         assert!(fixes(&f).is_empty());
         assert!(notes(&f)[0].contains("'local'"));
+    }
+
+    #[test]
+    fn the_microphone_answer_is_waited_for_and_worded() {
+        assert_eq!(mic_answer(Some(true)), "granted");
+        assert!(mic_answer(Some(false)).contains("denied"));
+        assert!(mic_answer(None).contains("no answer"));
+        assert!(MIC_WAIT >= Duration::from_secs(30));
     }
 
     #[test]

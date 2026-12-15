@@ -1,17 +1,21 @@
 //! `vsa`: the command line of the voice and screen agent. Wiring only: every
 //! piece of agent behaviour lives in the library crates. See `threads.rs`
-//! for the threading model and `run.rs` for a session.
+//! for the threading model and `session.rs` for a run.
 
 mod args;
 mod capture_cmd;
 mod confirm;
 mod doctor;
+mod focus;
 mod input;
 mod killswitch;
+#[cfg(test)]
+mod link_args;
 mod parse_cmd;
 mod presenters;
 mod replay_cmd;
 mod run;
+mod session;
 mod term;
 mod threads;
 mod wiring;
@@ -21,6 +25,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use args::{Cli, Cmd, Env, RunArgs};
+use term::{errln, outln};
 
 fn main() -> ExitCode {
     let code = match Cli::parse().command {
@@ -41,7 +46,7 @@ fn run_cmd(a: RunArgs) -> u8 {
     let source = match args::validate_run(&a, Env::current()) {
         Ok(s) => s,
         Err(msg) => {
-            eprintln!("vsa: {msg}");
+            errln!("vsa: {msg}");
             return run::EXIT_ERROR;
         }
     };
@@ -50,7 +55,7 @@ fn run_cmd(a: RunArgs) -> u8 {
         match vsa_overlay::overlay() {
             Ok((h, app)) => (Some(h), Some(app.on_windows_changed(slot.callback()))),
             Err(e) => {
-                println!("overlay unavailable ({e}); continuing without it");
+                outln!("overlay unavailable ({e}); continuing without it");
                 (None, None)
             }
         }

@@ -47,23 +47,42 @@ vsa run --provider fake:demo --text "search for Jev" --frames a.png b.png
 `fake:demo` is a scripted planner and `--frames` replays saved screenshots
 (any PNG or JPEG, ideally 1280x800), so this works offline and on any OS.
 The output shows each command, its safety verdict and the exact input
-events it *would* post:
+events it *would* post. This is the real output on Linux, without the
+timing table and the two closing lines (capture statistics, log path):
 
 ```
 [  0.000] vsa 0.1.0 | mode drive, dry run (nothing reaches the OS; add --live to act)
 [  0.000] planner fake:demo | decider local
-[  0.465] > move 640 360  [allow] ok, simulated
-[  0.465]     would post: mouse_move(640.5,360.5)
-[  0.471] > click 640 360 left  [allow] ok, simulated (risk 0.00)
-[  0.471]     would post: mouse_down(640.5,360.5) left
-[  0.486] > type "hello from the demo"  [allow] ok, simulated (risk 0.00)
-[  0.486]     would post: unicode("hello from the demo")
-[  0.487] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
+[  0.000] kill switch off in this dry run (there is no input tap on this system; nothing is posted)
+[  0.072] capture: replay, 1280x800 pt @1x
+[  0.072] task: search for Jev
+[  0.430] state: thinking (turn 1)
+[  0.430] turn 1 (frame #1)
+[  0.431] state: working (turn 1)
+[  0.431] say: This is a dry run. I plan every click and key, and post nothing.
+[  0.434] > move 640 360  [allow] ok, simulated
+[  0.434]     would post: mouse_move(640.5,360.5)
+[  0.437] state: paused (confirm: click 640 360 left)
+[  0.437] state: working (turn 1)
+[  0.437] > click 640 360 left  [confirm] ok, simulated, would ask user (risk 0.00)
+[  0.437]     would post: mouse_move(640.5,360.5)
+[  0.437]     would post: mouse_down(640.5,360.5) left
+[  0.437]     would post: mouse_up(640.5,360.5) left
+[  0.454] > type "hello from the demo"  [allow] ok, simulated (risk 0.00)
+[  0.454]     would post: unicode("hello from the demo")
+[  0.454] > done "dry run finished, nothing was sent to your apps"  [allow] ok
+[  0.454] state: done (done: dry run finished, nothing was sent to your apps)
+[  0.454] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
 ```
 
+The click says `would ask user`: the offline `local` decider cannot see the
+screen, so nobody could judge the click, and a live run would ask you.
+
 Other tools: `vsa parse` (command lines on stdin -> events),
-`vsa capture --seconds 10` (capture statistics), `vsa replay runs/`
-(outcome and timing table of the last run).
+`vsa capture --seconds 10` (capture statistics; add `--save frames/` to
+keep every kept frame as a JPEG file and see what the model sees),
+`vsa replay` (outcome and timing table of the last run; pass a folder if
+you used `--log-dir`).
 
 ## Picking models: one string each
 
@@ -90,26 +109,39 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 | Mode | What it does |
 | --- | --- |
 | `drive` (default) | Moves your real pointer and types on your keyboard. |
-| `background` | Works inside one app (`--target-app`, default: the frontmost) through accessibility; your pointer does not move. |
+| `background` | Works inside one app (`--target-app NAME`; without it, the app you bring to the front during a 3 s countdown, never the terminal running `vsa`) through accessibility; your pointer does not move. |
 | `guide` | Only points and draws (`--overlay`); never acts. |
 
 **`--live` is the only switch that lets anything reach the OS.** Without it
 every mode is a dry run of that mode: it plans, asks the safety gate and shows
 what it would post. A live run:
 
-- needs a real terminal on stdin and asks you to type `yes`;
+- needs a real terminal on stdin and stdout, asks for every missing
+  permission at once, and asks you to type `yes`;
 - in drive mode, waits 3 s for you to bring the target app to the front and
-  refuses to start while the terminal running `vsa` is in front
-  (`--allow-terminal-focus` overrides);
+  refuses to start while the terminal running `vsa` is in front, or while
+  it cannot tell (`--allow-terminal-focus` overrides). The terminal is
+  recognised by its process and bundle identifier, so a translated name
+  (`ターミナル`) does not fool it;
+- never sends input to the terminal that runs `vsa`: every command is
+  checked against the app it would reach, and asks first when that app is
+  another terminal (typed text, Return);
 - asks `[y/N]` in the terminal before risky actions (60 s, default no;
-  pending input is discarded first, and an answer is ignored if the agent
-  typed while the question was open);
-- refuses to start without the kill switch.
+  pending input is discarded before the question and again just after it,
+  and an answer is ignored if the agent typed while the question was open).
+  In drive mode, after a yes `vsa` brings back the app you were in; if it
+  cannot, the command does not run;
+- refuses to start without the kill switch, and posts nothing while the
+  kill switch is blind (Secure Input).
 
 `--live` is refused with `guide`, with `--frames` (saved images must never
-drive real input) and without a terminal. With only the offline `local`
-decider, a live run says so: risk checks are keyword-only, and clicks, drags,
-Return/Enter/Space and element presses ask you every time.
+drive real input), without a terminal, and with a test-double decider
+(`--decider fake`). When the decider cannot see the screen (the offline
+`local` one, however you spell it), a live run says so: risk checks are
+keyword-only, and clicks, drags, Return/Enter/Space and element presses ask
+you every time. With `--no-confirm` nothing asks: commands a model judged
+run, and commands nobody could judge (those same clicks, or anything while
+the decider is down) are refused.
 
 ## The kill switch
 
@@ -117,11 +149,13 @@ Return/Enter/Space and element presses ask you every time.
   listen-only input tap (Input Monitoring permission). A live run will not
   start without it, and stops if the tap dies.
 - While a password field or a terminal's Secure Keyboard Entry has focus,
-  macOS hides keys from the tap: `vsa` tells you when that happens. Ctrl-C
-  in the terminal still works.
+  macOS hides keys from the tap: `vsa` tells you, and posts no input until
+  it is off. Ctrl-C in the terminal still works.
 - **Ctrl-C, SIGTERM, SIGHUP** stop the run and give it 2 s to release held
   keys and buttons; after that, or on a second Ctrl-C, `vsa` releases them
-  itself and exits. A crash also releases them.
+  itself and exits. **SIGQUIT and Ctrl-Z** stop the run and release at
+  once, then quit or suspend. A panic releases them too; a hard crash
+  (killed with SIGKILL, a crash in system code) cannot.
 - Exit codes: 0 done, 2 asked a question or not verified, 3 stopped, 1 error,
   out of turns or time.
 
@@ -137,8 +171,10 @@ Return/Enter/Space and element presses ask you every time.
   machine.
 - API keys are read from the environment when a request is made and are
   never printed or logged.
-- **Run logs** (`--log-dir`, default `./runs`, JSON lines) hold what the
-  agent read and typed, including text it typed into fields. Keep them out of
+- **Run logs** (JSON lines) hold what the agent read and typed, including
+  text it typed into fields. They go to a folder only you can read:
+  `~/Library/Logs/vsa` on macOS, `$XDG_STATE_HOME/vsa` or
+  `~/.local/state/vsa` elsewhere, or `--log-dir DIR`. Keep them out of
   synced or shared folders and delete them when you are done.
 
 ## Permissions
@@ -154,7 +190,10 @@ Privacy & Security), then reopen the terminal:
 | Microphone | `--voice` |
 
 `vsa doctor` says what is missing and how to fix it; `vsa doctor --request`
-asks macOS for each one so the terminal shows up in those lists.
+asks macOS for each one so the terminal shows up in those lists (it waits up
+to 60 s for your answer to the microphone prompt). A first live run also
+asks for every missing one at once. Dry runs do not ask for Input
+Monitoring.
 
 ## Verification scripts
 

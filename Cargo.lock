@@ -1835,6 +1835,7 @@ dependencies = [
  "async-trait",
  "clap",
  "image",
+ "libc",
  "serde_json",
  "tokio",
  "vsa-act",

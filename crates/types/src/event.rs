@@ -228,6 +228,11 @@ pub enum InputError {
 pub trait InputBackend: Send {
     fn name(&self) -> &str;
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError>;
+
+    /// Called after each command so a backend can restore state it changed,
+    /// e.g. the keyboard input source. Also called after releases on the
+    /// error and stop paths. Default: nothing to restore.
+    fn settle(&mut self) {}
 }
 
 #[cfg(test)]

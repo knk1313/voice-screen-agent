@@ -205,7 +205,10 @@ impl EventExecutor {
             done.push(event);
         }
         if error.is_some() {
+            // Releases, then settles the backend.
             done.extend(self.release_all());
+        } else {
+            self.backend.settle();
         }
         let injected = done.iter().any(|e| !e.is_sleep());
         self.outcome(done, self.live_via(), injected, error)
@@ -261,8 +264,8 @@ impl CommandSink for EventExecutor {
 
     /// Release everything held. Live, each release is posted and only a
     /// posted one leaves `held`: a failed post keeps the key listed so the
-    /// state never claims more than what went out. Returns the events that
-    /// were posted (dry-run: planned).
+    /// state never claims more than what went out; then the backend is
+    /// settled. Returns the events that were posted (dry-run: planned).
     fn release_all(&mut self) -> Vec<OsEvent> {
         let events = release_all_events(&mut self.held.clone());
         if !self.live {
@@ -277,6 +280,9 @@ impl CommandSink for EventExecutor {
                 posted.push(event);
             }
         }
+        // The end of a command (or of a stop): the backend restores what it
+        // changed, e.g. the input source.
+        self.backend.settle();
         posted
     }
 }
@@ -388,6 +394,49 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    // ---- settling the backend ----
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backend_is_settled_after_each_live_command_and_after_a_stop() {
+        let (mut ex, backend, stop) = exec(true);
+        run(&mut ex, Command::Type { text: "hi".into() }).await;
+        assert_eq!(backend.settles(), 1, "after a command");
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        assert_eq!(backend.settles(), 2);
+        stop.trigger("test");
+        let out = run(&mut ex, click(1, 1)).await;
+        assert!(matches!(out.error, Some(ExecError::Stopped)));
+        // The stop released shift, then settled.
+        assert!(matches!(
+            backend.posted().last(),
+            Some(OsEvent::KeyUp { .. })
+        ));
+        assert_eq!(backend.settles(), 3, "after the releases of a stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_post_releases_then_settles() {
+        let backend = RecordingBackend::new().fail_at(0, "boom");
+        let mut ex = EventExecutor::new(
+            Box::new(backend.clone()),
+            PostTarget::Hid,
+            SessionClock::new(),
+            StopFlag::new(),
+            true,
+        );
+        let out = run(&mut ex, Command::Type { text: "a".into() }).await;
+        assert!(out.error.is_some());
+        assert_eq!(backend.settles(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dry_runs_never_settle_the_backend() {
+        let (mut ex, backend, _) = exec(false);
+        run(&mut ex, Command::Type { text: "hi".into() }).await;
+        ex.release_all();
+        assert_eq!(backend.settles(), 0);
     }
 
     // ---- dry-run ----

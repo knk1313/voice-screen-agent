@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use vsa_brain::{RunSummary, read_log, timing_table};
 
-use crate::args::ReplayArgs;
-use crate::term::shown;
+use crate::args::{self, ReplayArgs};
+use crate::term::{errln, outln, shown};
 
 /// The newest `*.jsonl` file in `dir` (by modification time, then name).
 pub fn newest_log(dir: &Path) -> Result<PathBuf, String> {
@@ -45,24 +45,25 @@ pub fn summary_text(s: &RunSummary) -> String {
 }
 
 pub fn run(args: &ReplayArgs) -> u8 {
-    let path = match newest_log(&args.log_dir) {
+    let dir = args::log_dir(args.log_dir.as_deref());
+    let path = match newest_log(&dir) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("vsa: {e}");
+            errln!("vsa: {e}");
             return 1;
         }
     };
     let events = match read_log(&path) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("vsa: cannot read {}: {e}", path.display());
+            errln!("vsa: cannot read {}: {e}", path.display());
             return 1;
         }
     };
-    println!("log: {}", path.display());
+    outln!("log: {}", path.display());
     match RunSummary::from_events(&events) {
-        Some(s) => println!("{}", summary_text(&s)),
-        None => println!("no run in this log"),
+        Some(s) => outln!("{}", summary_text(&s)),
+        None => outln!("no run in this log"),
     }
     0
 }

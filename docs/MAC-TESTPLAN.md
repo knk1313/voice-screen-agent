@@ -14,13 +14,11 @@ Set-up:
   signature at run time, so a wrong binding panics with a clear message
   instead of misbehaving.
 - `V=./target/debug/vsa`, and `P="cargo run -q -p vsa-macos --example mac_probe --"`
-  for the library probes the CLI cannot show yet (the frontmost app, the
-  host terminal, activation, typing, one saved screenshot).
+  for library probes the CLI does not show (the frontmost app, the host
+  terminal, activation, typing outside a run, one saved screenshot).
 - Use Apple's Terminal on a system whose language is Japanese for at least
   one pass, with the Japanese input method (Kotoeri, hiragana mode)
   installed. Have TextEdit open with an empty document.
-- Some steps depend on CLI changes that a later change makes (marked "CLI").
-  Until then, use the probe line given with them.
 
 ## 1. Link and launch (5 min)
 
@@ -47,19 +45,26 @@ Set-up:
 ## 2. Permissions (10 min)
 
 1. `$V doctor --request`. Expect three system dialogs that name the
-   terminal, not `vsa`. Note whether the microphone prompt stays open after
-   the command returns. If it disappears, the CLI must wait for the answer.
-   [M7, CLI]
+   terminal, not `vsa`, then the microphone prompt; the command waits up
+   to 60 s for that answer and prints it. [M7]
 2. Grant everything, quit and reopen the terminal, and run `$V doctor`.
    Expect every line to be yes.
 3. `$P perms`. Expect `nothing missing`. Revoke Accessibility and Input
    Monitoring and run it again. Expect both to be listed in one go, each
-   with its System Settings pane. [L10]
+   with its System Settings pane. Then start a live run
+   (`$V run --live --provider fake:demo --text t --fake-reply 'done "ok"'`):
+   it must name both at once and stop before "Type yes to start". [L10]
+4. With Input Monitoring revoked, run the dry-run demo of the README
+   (`$V run --provider fake:demo --text t --fake-reply 'done "ok"'`).
+   Expect "kill switch off in this dry run" and no Input Monitoring prompt.
+   [L8]
 
 ## 3. Capture (5 min)
 
-1. `$V capture --seconds 10`. Expect about 4 grabs a second, the last grab
-   under 100 ms, and no errors.
+1. `$V capture --seconds 10 --save /tmp/frames`. Expect about 4 grabs a
+   second, the last grab under 100 ms, no errors, and one
+   `frame-NNNNNN.jpg` per kept frame in `/tmp/frames` (what the planner
+   gets). [L12]
 2. `$P grab /tmp/shot.png` and open it. Expect the display under the
    pointer at 1280 px, with the pointer drawn and correct colours. Compare
    a saturated red or green with the screen. The colours must not be
@@ -88,18 +93,21 @@ Set-up:
    overlay is click-through, sits above a full-screen app and shows on
    every Space. Idle CPU stays under 1 %. The windows close at the end.
    Plug in or unplug a display while it runs. [round 1: H1, H3, M12]
-2. Is the overlay in the frames? There is no `vsa capture --save` yet
-   (L12, CLI). Until there is, run the step-1 command while
-   `$P grab /tmp/o.png` runs from a second terminal. That picture is taken
-   by another process, so it shows whether this macOS captures
-   `sharingType = none` windows at all (expected on 15.4 or later). Our own
-   grabber excludes them by window, by app, or refuses after three
-   attempts with "our own overlay windows are not listed by
-   ScreenCaptureKit". If a guide run with `--overlay` prints that error,
-   M3's fallback fired: note the macOS version. [M3, round 1: H1]
+2. Is the overlay in the frames? While the step-1 command runs, run
+   `$V capture --seconds 5 --save /tmp/o` (or `$P grab /tmp/o.png`) from a
+   second terminal and open the frames. That capture runs in another
+   process, so it shows whether this macOS captures `sharingType = none`
+   windows at all (expected on 15.4 or later). The run's own grabber
+   excludes them by window, by app, or refuses after three attempts with
+   "our own overlay windows are not listed by ScreenCaptureKit". If a
+   guide run with `--overlay` prints that error, M3's fallback fired: note
+   the macOS version. [M3, L12, round 1: H1]
 3. Kill switch. During the `wait 8000`, press Esc twice. Expect
    "stopped" and exit code 3 (`echo $?`). Repeat with Ctrl-C, and with two
-   quick Ctrl-C.
+   quick Ctrl-C. Repeat with Ctrl-Z: expect "Ctrl-Z: the run is stopped and
+   held input released", the shell's job-stopped message, and after `fg`
+   the run ends with exit code 3. Repeat with Ctrl-\ (SIGQUIT): the
+   release line, then the process quits. [F13]
 
 ## 5. Drive mode in TextEdit (15 min)
 
@@ -132,15 +140,26 @@ Start each run, then click TextEdit during the 3 s countdown.
    ABC), check whether the text passes through the IME's Romaji mode
    unchanged, with live conversion and auto-correction on and off. [L6]
 6. Leave the terminal in front (do not click TextEdit). Expect the run to
-   refuse to start. On a Japanese system this is the localized-name case.
-   [H1, CLI: compare `bundle_id`, see `AppInfo::same_app`]
-7. Run `--fake-reply $'wait 10000\npress cmd+a\ndone "ok"'` and switch the
+   refuse to start, naming the terminal. On a Japanese system this is the
+   localized-name case. Inside tmux, expect a refusal too ("cannot tell"
+   counts as the terminal). [H1, F2]
+7. Run `--fake-reply $'press cmd+tab\ntype "y"\npress return\ndone "ok"'`
+   after starting from the terminal (so the terminal is the previous app).
+   Expect `press cmd+tab` to ask or run, and the `type` and `press return`
+   that would land in the terminal to be denied with "this would go into
+   the terminal that runs vsa". [F3, L5]
+8. During `--fake-reply $'wait 10000\ntype "x"\ndone "ok"'`, click into a
+   password field (Safari's login page, or Terminal with Secure Keyboard
+   Entry on) so Secure Input turns on. Expect "Secure Input is on" and the
+   `type` to be skipped with that reason. [F5]
+9. Run `--fake-reply $'wait 10000\npress cmd+a\ndone "ok"'` and switch the
    layout (ABC to French or Dvorak) during the wait. Expect select-all
    anyway. [round 1: M6]
-8. Run `--fake-reply $'hold shift\nwait 10000\nwait 10000\ndone "ok"'`,
-   then press Ctrl-C. Type in TextEdit afterwards. Expect lower-case
-   letters (the hold was released on stop). [round 1: H2]
-9. Click, drag and scroll on a TextEdit document with
+10. Run `--fake-reply $'hold shift\nwait 10000\nwait 10000\ndone "ok"'`,
+   then press Ctrl-C. Expect "released: shift". Type in TextEdit
+   afterwards. Expect lower-case letters (the hold was released on stop).
+   [round 1: H2, L7]
+11. Click, drag and scroll on a TextEdit document with
    `--fake-reply $'click 300 300\ndrag 300 300 500 300\nscroll 300 300 0 3\ndone "ok"'`.
    Expect the selection to follow the drag and the scroll to go down.
    [round 1: drive basics]
@@ -163,10 +182,11 @@ Start each run, then click TextEdit during the 3 s countdown.
 2. The same with `$P type-to <TextEdit pid> "abc"`, hiragana selected.
    Expect "refused: ... would compose this text". With ABC selected,
    expect the text in TextEdit even though it is not in front.
-3. The same as item 1 without `--target-app`, typed in the terminal. Expect
-   the run to name an app other than the terminal, or to refuse and ask
-   for `--target-app`. It must never target the terminal. [F1, M2, CLI:
-   `default_target_app()`]
+3. The same as item 1 without `--target-app`, typed in the terminal, and
+   click TextEdit during the 3 s countdown. Expect "target app: TextEdit".
+   Leave the terminal in front instead: expect the app behind it, or a
+   refusal asking for `--target-app`. It must never target the terminal.
+   [F1, M2]
 4. Run a screen-annotation or recording tool that puts a transparent
    full-screen window up, and run `$P apps 10` while switching apps.
    Expect `frontmost:` to follow the app you click, never the annotation
@@ -190,9 +210,16 @@ Start each run, then click TextEdit during the 3 s countdown.
    only comes forward after the `open` fallback, the first try (the
    activation request) is ignored for a process that is not active. Note
    which one worked. [L6 design decision, F2]
-2. A live drive run with a risky command and no `--no-confirm`. Answer `y`.
-   Expect the previous app to come back by itself and the command to run
-   there, not in the terminal. [F2, CLI]
+2. A live drive run with a risky command and no `--no-confirm`, e.g.
+   `$V run --live --provider fake:demo --text t --fake-reply $'click 300 300\ndone "ok"'`
+   (the offline decider makes every click ask). Click TextEdit during the
+   countdown, switch to the terminal at the question and answer `y`.
+   Expect TextEdit to come back by itself and the click to land there, not
+   in the terminal. Answer `y` once more after closing TextEdit's window
+   meanwhile: expect "could not return to ...: not run". [F2, L6]
+3. `$V run --live --decider fake --provider fake:demo --text t` must be
+   refused before the start, and `$V run --live ... > /tmp/out.txt` must be
+   refused because the prompts would go into the file. [F4, F23]
 
 ## 8. Voice (5 min)
 

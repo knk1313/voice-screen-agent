@@ -10,20 +10,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use vsa_act::{EventExecutor, RecordingBackend};
-use vsa_brain::BrainConfig;
+use vsa_brain::{BrainConfig, ReceiverFn};
 use vsa_capture::{CaptureConfig, Capturer, FrameRing, ReplayGrabber};
 use vsa_macos::{
-    CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener, ScreenshotGrabber,
+    AppInfo, CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener,
+    ScreenshotGrabber,
 };
 use vsa_macos_ax::{AxElementSource, BackgroundExecutor};
-use vsa_models::{FakeProvider, LocalDecider, ModelConfig, default_decider_for, required_key_env};
+use vsa_models::{
+    FakeProvider, LocalDecider, ModelConfig, default_decider_for, is_fake_spec, required_key_env,
+};
 use vsa_safety::{GateConfig, RuleGate, Takeover};
-use vsa_types::decide::{Answer, Decider, Question};
+use vsa_types::decide::Decider;
 use vsa_types::{
-    AppOpener, CommandSink, Confirmer, CoordinateSpace, InterruptFlag, Mode, ModelError,
-    PostTarget, Provider, ScreenGrabber, SessionClock, SharedFrame, StopFlag, Stt,
+    AppOpener, AppRef, CommandSink, Confirmer, CoordinateSpace, InterruptFlag, Mode, PostTarget,
+    Provider, ScreenGrabber, SessionClock, StopFlag, Stt,
 };
 
 use crate::args::{CaptureKind, ModelArgs, parse_base_url, parse_key_env};
@@ -33,7 +35,9 @@ use crate::input::SharedInput;
 const REPLAY_PERIOD: Duration = Duration::from_secs(1);
 /// Frames kept for the planner.
 const RING_SIZE: usize = 8;
-/// The decider spec of the offline keyword heuristic.
+/// The decider spec of the offline keyword heuristic, used when the chosen
+/// decider has no key. (What the gate does with a decider that cannot see
+/// the screen comes from `Decider::sees_screen`, never from this name.)
 pub const LOCAL_DECIDER: &str = "local";
 
 /// Where commands go.
@@ -54,17 +58,24 @@ pub struct SessionPlan {
     pub brain: BrainConfig,
     pub gate: GateConfig,
     pub sink: SinkKind,
-    /// Whether the sink may post (the executor's `live`).
-    pub sink_live: bool,
     pub takeover: Takeover,
-    /// Print pointing and ink in the terminal (guide mode's answer).
-    pub show_targets: bool,
 }
 
 impl SessionPlan {
     /// Commands reach the OS: needs the kill switch, a terminal and a yes.
     pub fn acts(&self) -> bool {
         self.brain.acts()
+    }
+
+    /// Whether the sink may post (the executor's `live`): the same as
+    /// [`SessionPlan::acts`].
+    pub fn sink_live(&self) -> bool {
+        self.acts()
+    }
+
+    /// Print pointing and ink in the terminal (guide mode's answer).
+    pub fn show_targets(&self) -> bool {
+        self.brain.mode == Mode::Guide
     }
 }
 
@@ -81,10 +92,10 @@ pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<Session
     if live && mode == Mode::Guide {
         return Err("guide mode never acts: leave out --live.".to_owned());
     }
-    let (sink, sink_live) = match (mode, live) {
-        (Mode::Guide, _) | (Mode::Drive, false) => (SinkKind::Plan, false),
-        (Mode::Drive, true) => (SinkKind::Hid, true),
-        (Mode::Background, live) => (SinkKind::App, live),
+    let sink = match (mode, live) {
+        (Mode::Guide, _) | (Mode::Drive, false) => SinkKind::Plan,
+        (Mode::Drive, true) => SinkKind::Hid,
+        (Mode::Background, _) => SinkKind::App,
     };
     let brain = BrainConfig {
         mode,
@@ -100,9 +111,7 @@ pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<Session
     Ok(SessionPlan {
         gate,
         sink,
-        sink_live,
         takeover: Takeover::for_mode(mode, live),
-        show_targets: mode == Mode::Guide,
         brain,
     })
 }
@@ -159,15 +168,42 @@ pub fn decider_choice(
     }
 }
 
-/// What a live session with the offline decider means, in plain words. It
-/// describes the gate as wired by [`gate`]: no model can see the screen, so
-/// commands judged on screen ask, the rest is keyword matching.
-pub const LOCAL_LIVE_WARNING: &str = "WARNING: live run with the offline 'local' decider: \
-     risk checks are keyword-only (send, delete, pay, password...). Clicks, drags, \
-     double clicks, holding the mouse, element presses and Return/Enter/Space will ask \
-     you every time, because nothing can judge them from the screen. Typing, other keys \
-     and open run without asking unless a keyword or a fixed rule flags them. Set the \
-     decider's API key (see vsa doctor) for screen-aware risk checks.";
+/// What a live session means when the decider cannot see the screen
+/// (`!Decider::sees_screen()`, e.g. the offline `local` one). It describes
+/// the gate: commands whose risk depends on the screen are unjudged, so
+/// they ask, or with `--no-confirm` are refused.
+pub fn blind_decider_warning(decider: &str, no_confirm: bool) -> String {
+    let judged = if no_confirm {
+        "are refused (nothing can judge them from the screen, and --no-confirm turns \
+         asking off)"
+    } else {
+        "ask you every time (nothing can judge them from the screen)"
+    };
+    format!(
+        "WARNING: live run with a decider that cannot see the screen ({}): risk checks are \
+         keyword-only (send, delete, pay, password...). Clicks, drags, double clicks, holding \
+         the mouse, element presses and Return/Enter/Space {judged}. Typing, other keys and \
+         open run unless a keyword or a fixed rule flags them. Set the decider's API key \
+         (see vsa doctor) for screen-aware risk checks.",
+        crate::term::shown(decider)
+    )
+}
+
+/// The start-up line of a live run with `--no-confirm`.
+pub const NO_CONFIRM_LINE: &str = "--no-confirm: risky commands run without asking when a \
+     model judged them; commands nobody could judge are refused. Deny rules still hold.";
+
+/// Test doubles never judge a live run: a fake decider scores everything 0.
+pub fn check_live_decider(acts: bool, decider_spec: &str) -> Result<(), String> {
+    if acts && is_fake_spec(decider_spec) {
+        return Err(format!(
+            "the decider {} is a test double (it scores every command as safe): a live run \
+             needs a real decider, or leave out --decider.",
+            crate::term::shown(decider_spec)
+        ));
+    }
+    Ok(())
+}
 
 /// The planner. A missing key is an error that names the variable.
 /// `fake_replies` replace the script of a `fake:` planner (tests).
@@ -207,50 +243,41 @@ pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, String> {
     vsa_models::stt(spec, cfg).map_err(|e| format!("speech-to-text {spec}: {e}"))
 }
 
-/// The gate's primary risk model when a live run has only the offline
-/// decider: it never answers, so the gate falls back to the keyword
-/// heuristic and asks about every command it would judge on screen.
-struct NoScreenModel;
-
-#[async_trait]
-impl Decider for NoScreenModel {
-    fn name(&self) -> &str {
-        "no screen-aware model"
-    }
-
-    async fn decide(
-        &self,
-        _questions: &[Question],
-        _text: &str,
-        _images: &[SharedFrame],
-    ) -> Result<Vec<Answer>, ModelError> {
-        Err(ModelError::Unsupported(
-            "no decider that can see the screen".to_owned(),
-        ))
-    }
-}
-
 /// The rule gate: the chosen decider first, the offline one as fallback,
-/// `confirmer` when the plan can ask. In a live run whose decider is the
-/// offline one, the primary is [`NoScreenModel`] (see [`LOCAL_LIVE_WARNING`]).
+/// `confirmer` when the plan can ask, and the pid of the terminal that runs
+/// vsa (input that would reach it is refused). A decider that cannot see
+/// the screen is handled by the gate (`Decider::sees_screen`).
 pub fn gate(
     plan: &SessionPlan,
     decider: Arc<dyn Decider>,
-    decider_spec: &str,
     confirmer: Option<Arc<dyn Confirmer>>,
+    own_terminal: Option<i32>,
 ) -> Arc<RuleGate> {
-    let primary: Arc<dyn Decider> = if plan.acts() && decider_spec == LOCAL_DECIDER {
-        Arc::new(NoScreenModel)
-    } else {
-        decider
-    };
     let confirmer = confirmer.filter(|_| plan.gate.can_ask);
+    let cfg = GateConfig {
+        own_terminal,
+        ..plan.gate.clone()
+    };
     Arc::new(RuleGate::new(
-        plan.gate.clone(),
-        Some(primary),
+        cfg,
+        Some(decider),
         Some(Arc::new(LocalDecider::new())),
         confirmer,
     ))
+}
+
+/// Who receives input right now, for the gate: the frontmost app in a live
+/// drive run, the target app in background mode. `None` in other runs
+/// (nothing reaches an app).
+pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<ReceiverFn> {
+    match (plan.sink, target) {
+        (SinkKind::App, Some(t)) => {
+            let app = AppRef::from(t.clone());
+            Some(Arc::new(move || Some(app.clone())))
+        }
+        (SinkKind::Hid, _) => Some(Arc::new(|| vsa_macos::frontmost_app().map(AppRef::from))),
+        _ => None,
+    }
 }
 
 /// A grabber and, for ScreenCaptureKit, the handle that makes it rebuild
@@ -334,28 +361,22 @@ impl InvalidatorSlot {
     }
 }
 
-/// The process the background mode acts in.
-#[derive(Clone, Debug)]
-pub struct TargetApp {
-    pub pid: i32,
-    pub name: String,
-}
-
-/// `--target-app` (a running app) or the frontmost app.
-pub fn target_app(name: Option<&str>) -> Result<TargetApp, String> {
-    let found = match name {
+/// The app background mode acts in: `--target-app` (a running app), else
+/// the frontmost app that is not the terminal running vsa
+/// (`vsa_macos::default_target_app`).
+pub fn target_app(name: Option<&str>) -> Result<AppInfo, String> {
+    match name {
         Some(n) => vsa_macos::find_app(n).ok_or_else(|| {
             format!(
-                "{n} is not running. Open it first, or leave out --target-app to use the frontmost app."
+                "{} is not running. Open it first, or leave out --target-app to use the app in \
+                 front.",
+                crate::term::shown(n)
             )
-        })?,
-        None => vsa_macos::frontmost_app()
-            .ok_or("no frontmost app found; name one with --target-app")?,
-    };
-    Ok(TargetApp {
-        pid: found.pid,
-        name: found.name,
-    })
+        }),
+        None => vsa_macos::default_target_app().ok_or_else(|| {
+            "no app other than this terminal is in front; name one with --target-app".to_owned()
+        }),
+    }
 }
 
 /// The pieces of the command sink.
@@ -367,7 +388,7 @@ pub struct SinkParts {
 
 /// Everything a sink needs besides the plan.
 pub struct SinkDeps<'a> {
-    pub target: Option<&'a TargetApp>,
+    pub target: Option<&'a AppInfo>,
     pub clock: SessionClock,
     pub stop: &'a StopFlag,
     pub interrupt: &'a InterruptFlag,
@@ -405,7 +426,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
         }),
         SinkKind::App => {
             let app = d.target.ok_or("background mode needs a target app")?;
-            let fallback = executor(PostTarget::Process(app.pid), plan.sink_live)?;
+            let fallback = executor(PostTarget::Process(app.pid), plan.sink_live())?;
             let source = Arc::new(AxElementSource::new(app.pid));
             let exec = BackgroundExecutor::new(
                 app.pid,
@@ -414,7 +435,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
                 Arc::clone(&opener),
                 d.clock,
                 d.stop.clone(),
-                plan.sink_live,
+                plan.sink_live(),
             );
             Ok(SinkParts {
                 sink: Box::new(exec),
@@ -438,7 +459,7 @@ mod tests {
     ];
 
     #[test]
-    fn a_h1_one_function_keeps_the_liveness_flags_in_step() {
+    fn one_function_keeps_the_liveness_flags_in_step() {
         for (mode, live) in ALL {
             let plan = plan_session(mode, live, PlanOptions::default());
             if mode == Mode::Guide && live {
@@ -453,10 +474,11 @@ mod tests {
             assert_eq!(plan.brain.live, live);
             assert_eq!(plan.brain.acts(), acts, "{mode} live={live}");
             assert_eq!(plan.gate.can_ask, acts, "{mode} live={live}");
-            assert_eq!(plan.sink_live, acts, "{mode} live={live}");
+            assert_eq!(plan.sink_live(), acts, "{mode} live={live}");
             assert_eq!(plan.acts(), acts);
             assert_eq!(plan.takeover, Takeover::for_mode(mode, live));
-            assert_eq!(plan.show_targets, mode == Mode::Guide);
+            assert_eq!(plan.show_targets(), mode == Mode::Guide);
+            assert_eq!(plan.gate.own_terminal, None, "learnt at the start-up yes");
             let want_sink = match (mode, live) {
                 (Mode::Drive, true) => SinkKind::Hid,
                 (Mode::Background, _) => SinkKind::App,
@@ -495,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn a_m4_the_decider_follows_the_planner_unless_given() {
+    fn the_decider_follows_the_planner_unless_given() {
         let cfg = ModelConfig::default();
         let all = |_: &str| true;
         let none = |_: &str| false;
@@ -567,33 +589,118 @@ mod tests {
         assert_eq!(p.name(), "fake:t");
     }
 
-    #[tokio::test]
-    async fn s_h6_live_local_gate_asks_about_clicks() {
-        use vsa_types::{Command, MouseButton, ParsedCommand, Point, SafetyGate, Verdict};
-        let click = ParsedCommand::canonical(
+    fn click() -> vsa_types::ParsedCommand {
+        use vsa_types::{Command, MouseButton, ParsedCommand, Point};
+        ParsedCommand::canonical(
             Command::Click {
                 at: Point::new(5, 5),
                 button: MouseButton::Left,
                 count: 1,
             },
             0,
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn a_decider_that_cannot_see_the_screen_asks_about_clicks_however_spelled() {
+        use vsa_types::{Command, ParsedCommand, SafetyGate, Verdict};
         let typed = ParsedCommand::canonical(
             Command::Type {
                 text: "hello".into(),
             },
             0,
         );
-        let local: Arc<dyn Decider> = Arc::new(LocalDecider::new());
-        let live = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
-        let g = gate(&live, Arc::clone(&local), LOCAL_DECIDER, None);
-        assert_eq!(g.assess(&click, None, "").await.verdict, Verdict::Confirm);
-        assert_eq!(g.assess(&typed, None, "").await.verdict, Verdict::Allow);
-        // A dry run keeps the plain keyword score (nothing to protect).
+        let cfg = ModelConfig::default();
+        for spec in ["local", "LOCAL", " local", "local:x"] {
+            let local = decider(spec, &cfg).expect("local decider");
+            assert!(!local.sees_screen(), "{spec}");
+            for live in [true, false] {
+                // A dry run shows what live would do.
+                let plan = plan_session(Mode::Drive, live, PlanOptions::default()).expect("plan");
+                let g = gate(&plan, Arc::clone(&local), None, None);
+                let v = g.assess(&click(), None, "").await;
+                assert_eq!(v.verdict, Verdict::Confirm, "{spec} live={live}");
+                assert!(v.unjudged, "{spec}");
+                assert_eq!(g.assess(&typed, None, "").await.verdict, Verdict::Allow);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_confirm_an_unjudged_click_is_refused_not_run() {
+        use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
+        let plan = plan_session(
+            Mode::Drive,
+            true,
+            PlanOptions {
+                no_confirm: true,
+                coords: None,
+            },
+        )
+        .expect("plan");
+        let local = decider("local", &ModelConfig::default()).expect("local");
+        let g = gate(&plan, local, None, None);
+        let held = HeldState::default();
+        let v = g.assess(&click(), None, "").await;
+        let v = g.finalize(&click(), v, &Situation::held(&held)).await;
+        assert_eq!(v.verdict, Verdict::Deny);
+        let warning = blind_decider_warning("local", true);
+        assert!(
+            warning.contains("are refused") && !warning.contains("ask you"),
+            "{warning}"
+        );
+        assert!(blind_decider_warning("local", false).contains("ask you every time"));
+        assert!(NO_CONFIRM_LINE.contains("refused"));
+    }
+
+    #[tokio::test]
+    async fn the_gate_refuses_input_to_the_terminal_that_runs_vsa() {
+        use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
+        let plan = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
+        let screen = Arc::new(vsa_models::FakeDecider::new()) as Arc<dyn Decider>;
+        let g = gate(&plan, screen, None, Some(300));
+        let terminal = AppRef {
+            pid: 300,
+            name: "ターミナル".into(),
+            bundle_id: Some("com.apple.Terminal".into()),
+        };
+        let held = HeldState::default();
+        let now = Situation {
+            held: &held,
+            receiver: Some(&terminal),
+        };
+        let v = g.assess(&click(), None, "").await;
+        let v = g.finalize(&click(), v, &now).await;
+        assert_eq!(v.verdict, Verdict::Deny, "{}", v.reason);
+        assert!(v.reason.contains("terminal"), "{}", v.reason);
+    }
+
+    #[test]
+    fn fake_deciders_are_refused_for_live_runs_only() {
+        for spec in ["fake", "fake:x", "structured:fake:x", " FAKE "] {
+            assert!(check_live_decider(true, spec).is_err(), "{spec}");
+            assert!(check_live_decider(false, spec).is_ok(), "{spec}");
+        }
+        assert!(check_live_decider(true, "local").is_ok());
+        assert!(check_live_decider(true, "structured:anthropic:m").is_ok());
+    }
+
+    #[test]
+    fn the_receiver_is_the_target_in_background_and_nothing_in_dry_drive_runs() {
+        let target = AppInfo {
+            pid: 42,
+            name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+        };
+        let bg = plan_session(Mode::Background, false, PlanOptions::default()).expect("plan");
+        let r = receiver(&bg, Some(&target)).expect("background receiver");
+        assert_eq!(r().map(|a| a.pid), Some(42));
         let dry = plan_session(Mode::Drive, false, PlanOptions::default()).expect("plan");
-        let g = gate(&dry, local, LOCAL_DECIDER, None);
-        assert_eq!(g.assess(&click, None, "").await.verdict, Verdict::Allow);
-        assert!(LOCAL_LIVE_WARNING.contains("keyword-only"));
+        assert!(receiver(&dry, None).is_none());
+        let guide = plan_session(Mode::Guide, false, PlanOptions::default()).expect("plan");
+        assert!(receiver(&guide, None).is_none());
+        let live = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
+        assert!(receiver(&live, None).is_some());
     }
 
     #[test]

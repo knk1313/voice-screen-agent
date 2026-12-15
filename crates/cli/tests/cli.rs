@@ -118,6 +118,12 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     assert!(stdout.contains("mode drive, dry run"), "{stdout}");
     assert!(stdout.contains("decider local"), "{stdout}");
     assert!(stdout.contains("> click 640 360 left"), "{stdout}");
+    // The offline decider cannot see the screen: the click is unjudged and
+    // would ask, in a dry run as in a live one.
+    assert!(
+        stdout.contains("> click 640 360 left  [confirm]") && stdout.contains("would ask user"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("> type \"hello from the demo\""),
         "{stdout}"
@@ -469,4 +475,86 @@ fn doctor_reports_without_failing() {
         assert!(stdout.contains("unsupported"), "{stdout}");
         assert!(stdout.contains("macOS only"), "{stdout}");
     }
+}
+
+#[test]
+fn logs_go_to_a_per_user_folder_by_default_and_replay_finds_them() {
+    let dir = temp_dir("default-logs");
+    let home = dir.join("home");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (a, b) = frames(&dir);
+    let out = vsa()
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(&work)
+        .args(["run", "--text", "search for Jev", "--provider", "fake:demo"])
+        .arg("--frames")
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .expect("run vsa");
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    let default = if cfg!(target_os = "macos") {
+        home.join("Library/Logs/vsa")
+    } else {
+        home.join(".local/state/vsa")
+    };
+    assert_eq!(logs(&default).len(), 1, "{stdout}");
+    assert!(!work.join("runs").exists(), "nothing in the current folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&default)
+            .expect("log dir")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "owner-only: {mode:o}");
+    }
+    let replay = vsa()
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .current_dir(&work)
+        .arg("replay")
+        .output()
+        .expect("replay");
+    let (stdout, stderr) = text(&replay);
+    assert_eq!(replay.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("task: search for Jev"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_saves_kept_frames_as_jpeg_files() {
+    let dir = temp_dir("capture-save");
+    let (a, b) = frames(&dir);
+    let save = dir.join("saved");
+    let out = vsa()
+        .args(["capture", "--seconds", "2.5", "--frames"])
+        .arg(&a)
+        .arg(&b)
+        .arg("--save")
+        .arg(&save)
+        .output()
+        .expect("capture");
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("saved"), "{stdout}");
+    let files: Vec<PathBuf> = std::fs::read_dir(&save)
+        .expect("saved dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert!(!files.is_empty(), "{stdout}");
+    for f in &files {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        assert!(
+            name.starts_with("frame-") && name.ends_with(".jpg"),
+            "{name}"
+        );
+        let bytes = std::fs::read(f).expect("read frame");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG file: {name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

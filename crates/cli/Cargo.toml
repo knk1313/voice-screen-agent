@@ -26,9 +26,13 @@ clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "time", "macros"] }
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "vsa"
 path = "src/main.rs"
 
 [dev-dependencies]
 image.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

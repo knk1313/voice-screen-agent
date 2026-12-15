@@ -2,15 +2,18 @@
 //! presentation call to the terminal, the overlay and speech at once, and
 //! the speech wrapper that mutes the microphone while the agent talks.
 //!
-//! The brain reports progress through `Presenter::{turn, command, refused}`;
-//! nothing here reads log events. Every value that came from a model, an
-//! app, a transcript or a command goes through [`shown`].
+//! The brain reports progress through `Presenter::{turn, command, refused,
+//! released}`; nothing here reads log events. Every value that came from a
+//! model, an app, a transcript or a command goes through [`shown`]. The
+//! wording of an outcome is `vsa_brain::status_text`, shared with the log.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use vsa_brain::status_text;
 use vsa_types::{
-    AgentState, Assessment, ExecOutcome, GlobalPoint, Ink, ParsedCommand, Presenter, Verdict, Via,
+    AgentState, Assessment, ExecOutcome, GlobalPoint, Ink, OsEvent, ParsedCommand, Presenter,
+    Verdict, Via,
 };
 use vsa_voice::MuteGate;
 
@@ -74,14 +77,7 @@ pub fn command_text(cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOut
     if verdict.verdict == Verdict::Deny {
         return format!("x denied {line}: {}", shown(&verdict.reason));
     }
-    let mut status = match (&outcome.error, outcome.via) {
-        (Some(e), _) => format!("error: {}", shown(&e.to_string())),
-        (None, Via::DryRun) => "ok, simulated".to_owned(),
-        (None, _) => "ok".to_owned(),
-    };
-    if verdict.verdict == Verdict::Confirm {
-        status.push_str(", would ask you");
-    }
+    let status = shown(&status_text(verdict, outcome));
     let mut out = format!("> {line}  [{}] {status}", verdict.verdict.name());
     if let Some(r) = verdict.risk {
         out.push_str(&format!(" (risk {r:.2})"));
@@ -99,6 +95,20 @@ pub fn command_text(cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOut
         }
     }
     out
+}
+
+/// The terminal line for held input that was released: `released: cmd,
+/// left button`. `None` when nothing was released.
+pub fn released_line(events: &[OsEvent]) -> Option<String> {
+    let names: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            OsEvent::KeyUp { key, .. } => Some(key.name().to_owned()),
+            OsEvent::MouseUp { button, .. } => Some(format!("{button} button")),
+            _ => None,
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("released: {}", shown(&names.join(", "))))
 }
 
 /// Prints progress, state changes and `say` lines. Pointing and ink are
@@ -157,6 +167,12 @@ impl Presenter for TerminalPresenter {
         self.printer
             .line(&format!("x {}: {}", shown(line), shown(reason)));
     }
+
+    fn released(&self, events: &[OsEvent]) {
+        if let Some(line) = released_line(events) {
+            self.printer.line(&line);
+        }
+    }
 }
 
 /// Sends every call to each presenter in order.
@@ -210,34 +226,20 @@ impl Presenter for Presenters {
     fn refused(&self, line: &str, reason: &str) {
         self.items.iter().for_each(|p| p.refused(line, reason));
     }
+
+    fn released(&self, events: &[OsEvent]) {
+        self.items.iter().for_each(|p| p.released(events));
+    }
 }
 
 /// How long the microphone stays muted after the agent stops speaking (the
 /// room still echoes, and `say` ends a little after its process).
 pub const MUTE_TAIL: Duration = Duration::from_millis(300);
 
-/// When to let the microphone listen again: muted while the agent speaks
-/// and for [`MUTE_TAIL`] after it stopped.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MuteTail {
-    quiet_since: Option<Instant>,
-}
-
-impl MuteTail {
-    /// Feed whether speech is playing now; true when the gate may open.
-    pub fn may_unmute(&mut self, speaking: bool, now: Instant) -> bool {
-        if speaking {
-            self.quiet_since = None;
-            return false;
-        }
-        let since = *self.quiet_since.get_or_insert(now);
-        now.saturating_duration_since(since) >= MUTE_TAIL
-    }
-}
-
 /// Speech output that mutes the voice pipeline before it speaks. A task
 /// started with [`SpokenWithMute::watch`] opens the gate again once speech
-/// has ended and the tail has passed.
+/// has ended and the tail has passed (`MuteGate::unmute_after`, which
+/// sleeps while nothing is muted).
 pub struct SpokenWithMute {
     speech: Arc<vsa_macos::SpeechPresenter>,
     gate: MuteGate,
@@ -248,24 +250,13 @@ impl SpokenWithMute {
         Self { speech, gate }
     }
 
-    /// Poll speech every 50 ms and unmute after the tail. Abort the task
-    /// when the session ends.
+    /// Unmute after each `say`. Abort the task when the session ends.
     pub fn watch(&self) -> tokio::task::JoinHandle<()> {
         let speech = Arc::clone(&self.speech);
         let gate = self.gate.clone();
         tokio::spawn(async move {
-            let mut tail = MuteTail::default();
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            loop {
-                tick.tick().await;
-                if !gate.is_muted() {
-                    tail = MuteTail::default();
-                    continue;
-                }
-                if tail.may_unmute(speech.is_speaking(), Instant::now()) {
-                    gate.unmute();
-                }
-            }
+            gate.unmute_after(move || speech.is_speaking(), MUTE_TAIL)
+                .await;
         })
     }
 }
@@ -325,6 +316,9 @@ mod tests {
         fn refused(&self, line: &str, reason: &str) {
             self.push(format!("refused {line} {reason}"));
         }
+        fn released(&self, events: &[OsEvent]) {
+            self.push(format!("released {}", events.len()));
+        }
     }
 
     fn click() -> ParsedCommand {
@@ -336,6 +330,13 @@ mod tests {
             },
             0,
         )
+    }
+
+    fn key_up(name: &str) -> OsEvent {
+        OsEvent::KeyUp {
+            key: Key::canonical(name).expect("key"),
+            flags: Modifiers::empty(),
+        }
     }
 
     fn events() -> Vec<OsEvent> {
@@ -362,12 +363,14 @@ mod tests {
         all.turn(2, 7);
         all.command(&click(), &Assessment::allow(), &ExecOutcome::noop(None));
         all.refused("click 1 1", "guide mode never acts");
+        all.released(&[key_up("cmd")]);
         let want = vec![
             "state Thinking turn 1".to_owned(),
             "say hi".to_owned(),
             "turn 2 7".to_owned(),
             "command click 10 20 left".to_owned(),
             "refused click 1 1 guide mode never acts".to_owned(),
+            "released 1".to_owned(),
         ];
         assert_eq!(a.calls(), want);
         assert_eq!(b.calls(), want);
@@ -420,14 +423,36 @@ mod tests {
             &Assessment::confirm("risk 0.8"),
             &ExecOutcome::failed(ExecError::Interrupted),
         );
+        // The wording is the brain's (`status_text`), shared with the log.
+        let status = status_text(
+            &Assessment::confirm("risk 0.8"),
+            &ExecOutcome::failed(ExecError::Interrupted),
+        );
         assert!(
-            failed.contains("[confirm] error: interrupted, would ask you"),
+            failed.starts_with("> click 10 20 left  [confirm] "),
             "{failed}"
         );
+        assert!(failed.ends_with(&status), "{failed}");
     }
 
     #[test]
-    fn s_m7_untrusted_text_is_escaped_in_every_line() {
+    fn released_input_is_named() {
+        let up = OsEvent::MouseUp {
+            at: None,
+            button: vsa_types::MouseButton::Left,
+            click_state: 1,
+            flags: Modifiers::empty(),
+        };
+        assert_eq!(
+            released_line(&[key_up("cmd"), up]).as_deref(),
+            Some("released: cmd, left button")
+        );
+        assert_eq!(released_line(&[OsEvent::Sleep { ms: 1 }]), None);
+        assert_eq!(released_line(&[]), None);
+    }
+
+    #[test]
+    fn untrusted_text_is_escaped_in_every_line() {
         let say = ParsedCommand {
             command: Command::Say { text: "x".into() },
             line: "say \"\u{1b}]0;owned\u{7}\"".into(),
@@ -457,19 +482,5 @@ mod tests {
             }),
             "arrow (0, 0) -> (5, 6)"
         );
-    }
-
-    #[test]
-    fn m13_mute_tail_waits_after_speech_ends() {
-        let t0 = Instant::now();
-        let mut tail = MuteTail::default();
-        assert!(!tail.may_unmute(true, t0));
-        assert!(!tail.may_unmute(false, t0 + Duration::from_millis(100)));
-        assert!(!tail.may_unmute(false, t0 + Duration::from_millis(350)));
-        assert!(tail.may_unmute(false, t0 + Duration::from_millis(400)));
-        // Speaking again restarts the tail.
-        assert!(!tail.may_unmute(true, t0 + Duration::from_millis(500)));
-        assert!(!tail.may_unmute(false, t0 + Duration::from_millis(600)));
-        assert!(tail.may_unmute(false, t0 + Duration::from_millis(900)));
     }
 }

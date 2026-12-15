@@ -9,6 +9,8 @@ struct State {
     posted: Vec<(OsEvent, PostTarget)>,
     /// `(posted count at which to fail, message)`; fires once.
     fail: Option<(usize, String)>,
+    /// How many times [`InputBackend::settle`] was called.
+    settles: usize,
 }
 
 /// Records the events it is asked to post. Clones share one log, so a test
@@ -41,6 +43,11 @@ impl RecordingBackend {
         self.lock().posted.clone()
     }
 
+    /// How many times the backend was settled (end of a command).
+    pub fn settles(&self) -> usize {
+        self.lock().settles
+    }
+
     /// Forget what was recorded.
     pub fn clear(&self) {
         self.lock().posted.clear();
@@ -67,6 +74,10 @@ impl InputBackend for RecordingBackend {
         }
         state.posted.push((event.clone(), target));
         Ok(())
+    }
+
+    fn settle(&mut self) {
+        self.lock().settles += 1;
     }
 }
 

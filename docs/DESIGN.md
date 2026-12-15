@@ -87,6 +87,10 @@ Rules:
     `Confirm` nobody could judge (`Assessment::unjudged(reason)`).
   - `Decider::sees_screen()` (default true; the offline heuristic says false).
   - `HeldState::apply(&OsEvent)`: the one rule for tracking held input.
+  - `InputBackend::settle(&mut self)` (default no-op): called after each
+    command, and after the releases of an error or a stop, so a backend can
+    restore state it changed (the CGEvent backend puts the keyboard input
+    source back after typed text).
   - `text::{is_hidden_format, is_hidden_or_control, escape_hidden}`: the one
     sanitiser for untrusted text shown to people (`\u{..}` escapes).
   - `ExecOutcome.error: Option<ExecError>` (typed; its `Display` is the
@@ -268,8 +272,10 @@ impl EventExecutor {
   `StopFlag` (and the interrupt flag, when given) before every event and
   stops with `ExecError::Stopped` / `Interrupted`; on any error, stop or
   interrupt, releases everything held. Tracks held keys/button from what
-  was actually posted (`HeldState::apply`). `open` uses the opener
-  (`activate: true`).
+  was actually posted (`HeldState::apply`). After each command's events
+  (and after the releases on an error or stop path) it calls the backend's
+  `settle()`; dry runs never do. `open` uses the opener (`activate: true`).
+  `RecordingBackend::settles()` counts the calls for tests.
 - The executor blocks briefly (sleeps, posting): do the posting inside
   `tokio::task::spawn_blocking` or keep sleeps async; never block the runtime
   for the length of a drag.
@@ -615,17 +621,31 @@ pub const AGENT_TAG: i64 = 0x05C7_D1FE;            // kCGEventSourceUserData on 
 pub fn displays() -> Vec<DisplayGeometry>;          // main first
 pub fn display_under_cursor() -> Option<DisplayGeometry>;
 pub fn cursor_position() -> Option<GlobalPoint>;
-pub struct ScreenshotGrabber;   // impl ScreenGrabber; new(display, exclude: GrabOptions) -> Result<_, CaptureError>
+pub struct ScreenshotGrabber;   // impl ScreenGrabber; new(display, GrabOptions) -> Result<_, CaptureError>; invalidator() -> FilterInvalidator
 pub struct CliGrabber;          // impl ScreenGrabber via /usr/sbin/screencapture (fallback, slower)
-pub struct CgEventBackend;      // impl InputBackend; new() -> Result<_, InputError>
-pub struct InputTap;            // start(on_input: Box<dyn Fn(ObservedInput) + Send>) -> Result<InputTap, InputError>; stops on drop
+pub struct CgEventBackend;      // impl InputBackend (settle() restores the input source); new() -> Result<_, InputError>
+pub struct InputTap;            // start_with_lost(on_input, on_lost) -> Result<InputTap, InputError>; is_alive(); stops on drop
 pub struct MicSource;           // impl AudioSource (mono PCM16, 16 kHz or the device rate)
 pub struct MacOpener;           // impl AppOpener via /usr/bin/open (-g when !activate); resolves names against installed apps and home folders
 pub struct SpeechPresenter;     // impl Presenter: say() -> /usr/bin/say (interruptible), others no-op
-pub fn frontmost_app() -> Option<AppInfo>;          // { pid: i32, name: String }
+pub struct AppInfo { pub pid: i32, pub name: String, pub bundle_id: Option<String> } // same_app(): pid or bundle id, never the name
+impl From<AppInfo> for AppRef;
+pub fn frontmost_app() -> Option<AppInfo>;          // NSWorkspace, else the front visible window's owner; may be the terminal
+pub fn frontmost_app_excluding(skip_pids: &[i32]) -> Option<AppInfo>;
+pub fn host_terminal() -> Option<AppInfo>;          // parent chain, then __CFBundleIdentifier, then TERM_PROGRAM
+pub fn default_target_app() -> Option<AppInfo>;     // frontmost, skipping host_terminal()
+pub fn activate_app(pid: i32) -> bool;              // blocks up to ~3 s: call from spawn_blocking
 pub fn find_app(name_or_bundle: &str) -> Option<AppInfo>;
 pub struct Permissions { pub screen_recording: bool, pub accessibility: bool, pub input_monitoring: Option<bool>, pub microphone: Option<bool> }
-pub fn permissions() -> Permissions;
+pub fn permissions() -> Permissions;                // queries only
+pub struct PermissionNeeds { screen_recording, accessibility, input_monitoring, microphone: bool }
+pub fn missing_permissions(&Permissions, &PermissionNeeds) -> Vec<MissingPermission>;
+pub fn request_missing(&PermissionNeeds) -> Vec<MissingPermission>; // asks for each, returns all still missing
+pub fn request_screen_recording() -> bool; pub fn request_accessibility() -> bool;
+pub fn request_input_monitoring() -> bool; pub fn request_microphone(wait: Duration) -> Option<bool>;
+pub fn secure_input_active() -> bool;               // keys are hidden from the tap
+pub fn run_main_queue(until: impl Fn() -> bool);    // main thread, whenever the overlay loop is not running
+pub fn warm_keyboard_layout();
 ```
 
 - Input: `CGEvent`s with the tag set; `PostTarget::Hid` posts to the HID
@@ -701,7 +721,10 @@ Reference: Swift `UI/Overlay.swift`, `UI/BuddyModel.swift`, `UI/Flight.swift`
 pub struct OverlayHandle;   // Clone; impl Presenter; safe to call from any thread
 pub struct OverlayApp;
 pub fn overlay() -> Result<(OverlayHandle, OverlayApp), OverlayError>;
-impl OverlayApp { pub fn run(self) -> !-like; /* must be called on the main thread; runs the AppKit loop until the handle asks it to quit */ }
+impl OverlayApp {
+    pub fn on_windows_changed(self, f: Box<dyn Fn() + Send>) -> Self; // after our windows change (the grabber's FilterInvalidator)
+    pub fn run(self) -> Result<(), OverlayError>; // main thread only; returns when the handle asks it to quit
+}
 impl OverlayHandle { pub fn quit(&self); }
 ```
 
@@ -713,8 +736,11 @@ impl OverlayHandle { pub fn quit(&self); }
   line (text near the marker or a corner), and ink (circle, arrow,
   highlight) until `clear`. Simple vector drawing; no animation is required
   beyond moving the marker.
-- The handle only pushes messages onto a queue and wakes the main thread;
-  it never touches AppKit itself.
+- The handle only pushes messages onto a queue and wakes the main thread
+  (an application-defined event); it never touches AppKit itself. The loop
+  sleeps until the next expiry, a wake-up or the 1 s screen check, and
+  services the main dispatch queue meanwhile (what `run_main_queue` does
+  without the overlay).
 - Keep the drawing model (what is on screen, given the messages so far) in a
   platform-free module with unit tests; the AppKit part only renders it.
 - Non-macOS stub: `overlay()` returns `Err(Unsupported)`.
@@ -722,9 +748,16 @@ impl OverlayHandle { pub fn quit(&self); }
 ### 4.11 vsa-cli
 
 Wiring, the terminal and the process-level parts of the kill switch. Agent
-behaviour (voice routing, instant commands, verification) lives in the
-libraries; the CLI only connects them. Requires macOS 14 or later to act;
-dry runs with `--frames` work on any OS.
+behaviour (voice routing, instant commands, verification, the terminal
+rule of the gate) lives in the libraries; the CLI only connects them.
+Requires macOS 14 or later to act; dry runs with `--frames` work on any OS.
+
+Modules: `args` (flags and their rules), `wiring` (`plan_session`, models,
+gate, sink, receiver), `session` (`Session::build` / `Session::run`),
+`run` (exit codes, report, text and voice runs), `focus` (the host
+terminal), `confirm` (`TtyConfirmer`), `killswitch`, `input`
+(`SharedInput`), `presenters`, `term`, `threads`, and one file per other
+subcommand.
 
 Subcommands:
 
@@ -732,16 +765,21 @@ Subcommands:
   [--live] [--provider SPEC] [--decider SPEC] [--stt SPEC] [--key-env VENDOR=ENV]...
   [--base-url VENDOR=URL]... [--coords pixels|norm1000] [--target-app NAME]
   [--frames a.png b.png ...] [--capture sck|cli] [--overlay] [--speak] [--no-confirm]
-  [--allow-terminal-focus] [--log-dir runs/]`
+  [--allow-terminal-focus] [--log-dir DIR]`
 - `vsa doctor [--request] [model flags]`: permissions (`permissions()`),
   displays, which key variables are set (`key_envs`, names only), the
-  selected models (`required_key_env`), what to fix in plain words, and that
-  run logs hold what the agent read and typed. `--request` calls the
-  `request_*` functions so the terminal is listed in System Settings.
-- `vsa parse`: stdin lines -> canonical line and the planned events,
-  pauses shown as `(pause N ms)`.
-- `vsa capture [--seconds N] [--frames ...]`: capture statistics.
-- `vsa replay <log-dir>`: `RunSummary::from_events` of the newest log.
+  selected models (`required_key_env`), what to fix in plain words, and
+  where run logs go and that they hold what the agent read and typed.
+  `--request` calls the `request_*` functions so the terminal is listed in
+  System Settings, the microphone last, waiting up to 60 s for its answer
+  (the prompt goes away when the process exits).
+- `vsa parse [--width W --height H]`: stdin lines -> canonical line and the
+  planned events, pauses shown as `(pause N ms)`.
+- `vsa capture [--seconds N] [--frames ...] [--capture sck|cli] [--save DIR]`:
+  capture statistics; `--save` writes every kept frame into DIR as
+  `frame-NNNNNN.jpg` (the JPEG the planner would get).
+- `vsa replay [DIR]`: `RunSummary::from_events` of the newest log in DIR
+  (default: the default log folder).
 
 Rules (each is a plain, unit-tested function):
 
@@ -749,44 +787,75 @@ Rules (each is a plain, unit-tested function):
   every mode is a dry run of that mode (Background previews accessibility
   routes as `Via::DryRun`). `--mode dry-run` is a hidden, deprecated alias
   for drive without `--live` and prints a notice. Refused: `--live` with
-  guide, `--live` with `--frames`, `--live` without a terminal on stdin,
-  `--overlay` with `--capture cli`, `--target-app` outside background,
-  background on a system without macOS accessibility.
+  guide, `--live` with `--frames`, `--live` without a terminal on stdin or
+  on stdout (prompts are printed there), `--overlay` with `--capture cli`,
+  `--target-app` outside background, background on a system without macOS
+  accessibility.
 - `wiring::plan_session(mode, live, ..)` is the one function that builds
-  `BrainConfig`, `GateConfig` (`can_ask`), the sink kind and its `live`
-  flag, the takeover (`Takeover::for_mode`) and what the terminal shows.
+  `BrainConfig`, `GateConfig` (`can_ask`, `confirmations`), the sink kind
+  and the takeover (`Takeover::for_mode`); `SessionPlan::{acts,
+  sink_live, show_targets}` derive the rest.
 - Models: the decider defaults to `default_decider_for(provider)`; a missing
-  key falls back to `local` with a notice. A live run with `local` prints
-  that risk checks are keyword-only; its gate's primary is a decider that
-  never answers, so commands judged on screen (clicks, drags, Return, Enter,
-  Space, element presses, holding the mouse) always ask.
+  key falls back to `local` with a notice. A live run refuses a test-double
+  decider (`is_fake_spec`). When the decider cannot see the screen
+  (`!sees_screen()`) a live run prints that risk checks are keyword-only and
+  that commands judged on screen ask (with `--no-confirm`: are refused);
+  the gate does this itself. `--live --no-confirm` prints one start-up line.
+- Default log folder: `~/Library/Logs/vsa` on macOS, `$XDG_STATE_HOME/vsa`
+  or `~/.local/state/vsa` elsewhere (`./runs` only without a home folder),
+  created owner-only; `--log-dir` overrides it, `vsa replay` uses the same
+  default.
 - Threads: the async work always runs on a worker thread with its own
   runtime; the main thread runs `OverlayApp::run` (`--overlay`) or
   `vsa_macos::run_main_queue`. The worker drops the live input backend
-  before it reports done.
-- Live start: a warning, a typed `yes` (through the one shared stdin reader,
-  after discarding pending terminal input), then in drive mode a 3 s delay
-  and a refusal when the frontmost app is the terminal that runs vsa
-  (`TERM_PROGRAM` mapped to app names; unknown terminals get a warning;
-  `--allow-terminal-focus` overrides).
-- Confirmation: `TtyConfirmer` holds `arbiter.open_prompt()`, discards
-  pending input, prints `confirmation_prompt`, reads the shared reader with
-  a 60 s timeout, and answers no on timeout, stop, end of input or when the
-  agent typed while it asked. In live drive, an approved command waits (up
-  to 10 s) until the terminal is no longer the frontmost app.
+  before it reports done, and reports done from a drop guard, so a panic on
+  the worker also ends the main loop.
+- Live start: every missing permission is asked for and named at once
+  (`request_missing`) before anything else; then a warning, a typed `yes`
+  (raced with the stop flag). The app in front when the `yes` arrives and
+  `host_terminal()` identify the terminal that runs vsa (by pid and bundle
+  id, never by name; over ssh only the host lookup counts). Drive: a 3 s
+  countdown, then a refusal when the terminal is in front or the front app
+  cannot be told apart from it (`--allow-terminal-focus` turns it into a
+  warning). Background: `--target-app`, or after the same countdown
+  `default_target_app()`; a target that is the host terminal is refused.
+- Gate wiring: `GateConfig.own_terminal` is that terminal's pid (cleared by
+  `--allow-terminal-focus`); `BrainDeps.receiver` is the frontmost app in a
+  live drive run and the target app in background mode, so every command is
+  checked against the app it would reach. `BrainDeps.can_act` refuses input
+  while Secure Input is on or the input tap is dead.
+- Confirmation: `TtyConfirmer` records the frontmost app, holds
+  `arbiter.open_prompt()`, prints `confirmation_prompt` through the shared
+  reader (pending input discarded before the prompt and again 300 ms after),
+  waits up to 60 s, and answers no on timeout, stop, end of input or when
+  the agent typed while it asked. In live drive, after a yes it brings the
+  recorded app back with `activate_app` (from `spawn_blocking`) while the
+  guard is still open; when that app is unknown, was the terminal, or does
+  not come back, the command does not run.
 - Kill switch: live runs refuse to start without the input tap
-  (`start_with_lost` triggers the stop flag when the tap dies); a watcher
-  reports Secure Input and stops on a dead tap. Ctrl-C, SIGTERM and SIGHUP
-  trigger the stop flag and allow 2 s for the run to release; after that,
-  or on a second signal, a shared input handle posts the releases and the
-  process exits with 3. A panic hook triggers the stop flag and releases.
-- Terminal output: every model, app, transcript and command text is shown
-  with control and format characters escaped; `Sleep` events are not shown
-  as would-post/posted lines.
+  (`start_with_lost` triggers the stop flag when the tap dies); dry runs
+  start it only when Input Monitoring is already granted. A watcher reports
+  Secure Input and stops on a dead tap. Ctrl-C, SIGTERM and SIGHUP trigger
+  the stop flag and allow 2 s for the run to release; after that, or on a
+  second signal, the shared input handle posts the releases and the process
+  exits with 3. SIGQUIT and Ctrl-Z stop the run and release at once, then
+  take their default action. A panic hook triggers the stop flag and
+  releases. `SharedInput` keeps what is held under its own lock; when the
+  backend stays busy for 800 ms the releases go through a fresh backend.
+  Every release path calls the backend's `settle()`.
+- Terminal output: every model, app, transcript and command text goes
+  through `vsa_types::text::escape_hidden`; command outcomes use
+  `vsa_brain::status_text`; released input is shown as `released: cmd, left
+  button`; `Sleep` events are not shown as would-post/posted lines. Writes
+  ignore a closed stdout or stderr (no panic on SIGHUP or a closed pipe).
 - Capture idles (`set_active(false)`) except while a run is in progress;
   the ring is the brain's feed, so capture errors reach it. `--speak` with
-  voice input mutes the pipeline while speaking plus 300 ms.
+  voice input mutes the pipeline while speaking plus 300 ms
+  (`MuteGate::unmute_after`).
 - Exit codes: 0 done, 2 asked or unverified, 3 stopped (always, whatever
   else happened), 1 error, max turns or timeout.
 - macOS binary: `build.rs` embeds `Info.plist` (bundle identifier,
-  `NSMicrophoneUsageDescription`) with `-sectcreate __TEXT __info_plist`.
+  `NSMicrophoneUsageDescription`) with `-sectcreate __TEXT __info_plist`,
+  each word after its own `-Xlinker` (a comma in the path is safe).
+  ScreenCaptureKit is linked normally (not weak), so the binary needs
+  macOS 14.

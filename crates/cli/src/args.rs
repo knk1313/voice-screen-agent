@@ -4,7 +4,7 @@
 //! only read the validated values. Facts about the running process (is
 //! stdin a terminal, is this macOS) come in through [`Env`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use vsa_models::DEFAULT_PROVIDER;
@@ -112,7 +112,8 @@ pub struct RunArgs {
     /// How the planner writes coordinates (default: the model family's convention).
     #[arg(long, value_enum)]
     pub coords: Option<CoordsArg>,
-    /// Background mode: the app to act in (default: the frontmost app).
+    /// Background mode: the app to act in, by name or bundle id (default:
+    /// the app in front after the countdown, never this terminal).
     #[arg(long, value_name = "NAME")]
     pub target_app: Option<String>,
     /// Replay these images instead of capturing the screen (dry runs only).
@@ -131,13 +132,14 @@ pub struct RunArgs {
     /// Do not ask before risky actions (deny rules still hold).
     #[arg(long)]
     pub no_confirm: bool,
-    /// Start a live drive run even when this terminal is the frontmost app
-    /// (the agent's keystrokes would land in your shell).
+    /// Let a live run send input to the terminal that runs vsa (the agent's
+    /// keystrokes would land in your shell).
     #[arg(long)]
     pub allow_terminal_focus: bool,
-    /// Folder for the JSONL run log. Logs hold what the agent typed and read.
-    #[arg(long, default_value = "runs", value_name = "DIR")]
-    pub log_dir: PathBuf,
+    /// Folder for the JSONL run log (default: a per-user folder, see vsa
+    /// doctor). Logs hold what the agent typed and read.
+    #[arg(long, value_name = "DIR")]
+    pub log_dir: Option<PathBuf>,
     /// Test hook: planner replies for a `fake:` provider, one per turn.
     #[arg(long, hide = true, value_name = "TEXT")]
     pub fake_reply: Vec<String>,
@@ -174,13 +176,49 @@ pub struct CaptureArgs {
     /// Screenshot backend on macOS.
     #[arg(long, value_enum, default_value_t = CaptureKind::Sck)]
     pub capture: CaptureKind,
+    /// Write every frame the change gate keeps into DIR as a JPEG file (what
+    /// the planner would see), for debugging.
+    #[arg(long, value_name = "DIR")]
+    pub save: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct ReplayArgs {
-    /// Folder that holds the run logs (`--log-dir` of `vsa run`).
-    #[arg(default_value = "runs")]
-    pub log_dir: PathBuf,
+    /// Folder that holds the run logs (`--log-dir` of `vsa run`; default:
+    /// the same per-user folder).
+    pub log_dir: Option<PathBuf>,
+}
+
+/// The default run-log folder: `~/Library/Logs/vsa` on macOS,
+/// `$XDG_STATE_HOME/vsa` (an absolute path) or `~/.local/state/vsa`
+/// elsewhere, and `./runs` only when there is no home folder. Not the
+/// current folder: it is often a git repository or a synced folder, and the
+/// logs hold typed text.
+pub fn default_log_dir(macos: bool, home: Option<&Path>, xdg_state: Option<&Path>) -> PathBuf {
+    let home = home.filter(|h| h.is_absolute());
+    if macos {
+        return home.map_or_else(
+            || PathBuf::from("runs"),
+            |h| h.join("Library").join("Logs").join("vsa"),
+        );
+    }
+    if let Some(state) = xdg_state.filter(|p| p.is_absolute()) {
+        return state.join("vsa");
+    }
+    home.map_or_else(
+        || PathBuf::from("runs"),
+        |h| h.join(".local").join("state").join("vsa"),
+    )
+}
+
+/// `--log-dir`, else [`default_log_dir`] for this process.
+pub fn log_dir(given: Option<&Path>) -> PathBuf {
+    if let Some(dir) = given {
+        return dir.to_path_buf();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    default_log_dir(cfg!(target_os = "macos"), home.as_deref(), xdg.as_deref())
 }
 
 /// `--mode` as written. `dry-run` is a hidden, deprecated spelling of
@@ -230,6 +268,8 @@ pub enum InputSource {
 pub struct Env {
     /// Standard input is a terminal (not a pipe or a file).
     pub stdin_tty: bool,
+    /// Standard output is a terminal (prompts are printed there).
+    pub stdout_tty: bool,
     pub macos: bool,
 }
 
@@ -237,6 +277,7 @@ impl Env {
     pub fn current() -> Self {
         Self {
             stdin_tty: crate::term::stdin_is_terminal(),
+            stdout_tty: crate::term::stdout_is_terminal(),
             macos: cfg!(target_os = "macos"),
         }
     }
@@ -309,6 +350,13 @@ pub fn validate_run(a: &RunArgs, env: Env) -> Result<InputSource, String> {
                 .to_owned(),
         );
     }
+    if a.live && !env.stdout_tty {
+        return Err(
+            "--live needs the terminal on stdout too: the start-up question and every \
+             confirmation are printed there, and nobody would see them in a file or a pipe."
+                .to_owned(),
+        );
+    }
     Ok(source)
 }
 
@@ -360,6 +408,7 @@ mod tests {
 
     const TTY_MAC: Env = Env {
         stdin_tty: true,
+        stdout_tty: true,
         macos: true,
     };
 
@@ -390,7 +439,7 @@ mod tests {
         assert_eq!(a.models.stt, None);
         assert_eq!(a.coords, None);
         assert_eq!(a.capture, CaptureKind::Sck);
-        assert_eq!(a.log_dir, PathBuf::from("runs"));
+        assert_eq!(a.log_dir, None);
         assert!(!a.allow_terminal_focus);
     }
 
@@ -515,7 +564,7 @@ mod tests {
     fn live_needs_a_terminal_and_dry_runs_do_not() {
         let piped = Env {
             stdin_tty: false,
-            macos: true,
+            ..TTY_MAC
         };
         let err = check_in(piped, &["--text", "x", "--live"]).unwrap_err();
         assert!(err.contains("interactive terminal"), "{err}");
@@ -526,10 +575,71 @@ mod tests {
     }
 
     #[test]
+    fn live_needs_stdout_on_the_terminal_for_its_prompts() {
+        let redirected = Env {
+            stdout_tty: false,
+            ..TTY_MAC
+        };
+        let err = check_in(redirected, &["--text", "x", "--live"]).unwrap_err();
+        assert!(err.contains("stdout"), "{err}");
+        assert!(check_in(redirected, &["--text", "x"]).is_ok());
+    }
+
+    #[test]
+    fn the_default_log_folder_is_per_user_and_never_the_current_folder() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            default_log_dir(true, Some(home), None),
+            PathBuf::from("/Users/me/Library/Logs/vsa")
+        );
+        // XDG_STATE_HOME is for other systems only.
+        assert_eq!(
+            default_log_dir(true, Some(home), Some(Path::new("/x/state"))),
+            PathBuf::from("/Users/me/Library/Logs/vsa")
+        );
+        let home = Path::new("/home/me");
+        assert_eq!(
+            default_log_dir(false, Some(home), Some(Path::new("/x/state"))),
+            PathBuf::from("/x/state/vsa")
+        );
+        assert_eq!(
+            default_log_dir(false, Some(home), None),
+            PathBuf::from("/home/me/.local/state/vsa")
+        );
+        // A relative XDG_STATE_HOME is invalid and ignored.
+        assert_eq!(
+            default_log_dir(false, Some(home), Some(Path::new("rel"))),
+            PathBuf::from("/home/me/.local/state/vsa")
+        );
+        assert_eq!(default_log_dir(false, None, None), PathBuf::from("runs"));
+        assert_eq!(default_log_dir(true, None, None), PathBuf::from("runs"));
+        assert_eq!(
+            log_dir(Some(Path::new("mine"))),
+            PathBuf::from("mine"),
+            "--log-dir wins"
+        );
+    }
+
+    #[test]
+    fn capture_can_save_frames_and_replay_has_an_optional_folder() {
+        let c = Cli::try_parse_from(["vsa", "capture", "--save", "out", "--seconds", "2"])
+            .expect("parses");
+        let Cmd::Capture(c) = c.command else {
+            panic!("capture");
+        };
+        assert_eq!(c.save, Some(PathBuf::from("out")));
+        let r = Cli::try_parse_from(["vsa", "replay"]).expect("parses");
+        let Cmd::Replay(r) = r.command else {
+            panic!("replay");
+        };
+        assert_eq!(r.log_dir, None);
+    }
+
+    #[test]
     fn background_off_macos_is_a_clear_error_even_dry() {
         let linux = Env {
-            stdin_tty: true,
             macos: false,
+            ..TTY_MAC
         };
         let err = check_in(
             linux,

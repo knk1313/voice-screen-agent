@@ -8,7 +8,7 @@ use vsa_grammar::{ParserConfig, parse_line};
 use vsa_types::{HeldState, Mapping, OsEvent, Parsed};
 
 use crate::args::ParseArgs;
-use crate::term::shown;
+use crate::term::{errln, outln, shown};
 
 /// One planned event as shown: pauses in plain words, everything else as
 /// the event prints itself.
@@ -68,29 +68,30 @@ pub fn describe_line(
 
 pub fn run(args: &ParseArgs) -> u8 {
     if args.width == 0 || args.height == 0 {
-        eprintln!("vsa: --width and --height must be positive");
+        errln!("vsa: --width and --height must be positive");
         return 1;
     }
     let cfg = ParserConfig::pixels(args.width, args.height);
     let mapping = assumed_mapping(args.width, args.height);
     let mut held = HeldState::default();
-    println!(
+    outln!(
         "frame {}x{} px (1 px = 1 pt at the screen origin)",
-        args.width, args.height
+        args.width,
+        args.height
     );
     let stdin = std::io::stdin();
     for (i, line) in stdin.lock().lines().enumerate() {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("vsa: cannot read stdin: {e}");
+                errln!("vsa: cannot read stdin: {e}");
                 return 1;
             }
         };
         if line.trim().is_empty() {
             continue;
         }
-        println!("{}", describe_line(&line, i, &cfg, &mapping, &mut held));
+        outln!("{}", describe_line(&line, i, &cfg, &mapping, &mut held));
     }
     0
 }

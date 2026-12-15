@@ -273,6 +273,12 @@ impl InputBackend for CgEventBackend {
         "cgevent"
     }
 
+    /// Puts the input source back after typed text (the inherent
+    /// [`CgEventBackend::settle`]).
+    fn settle(&mut self) {
+        CgEventBackend::settle(self);
+    }
+
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
         if !matches!(event, OsEvent::Unicode { .. }) {
             self.typing.restore();

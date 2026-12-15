@@ -2,33 +2,40 @@
 //! the y/N confirmation of risky commands ([`TtyConfirmer`]).
 //!
 //! The agent must never answer its own question. So every prompt:
-//! - needs a real terminal on stdin (checked before a live run starts),
-//! - discards pending terminal input right before it is printed,
+//! - needs a real terminal on stdin and stdout (checked before a live run
+//!   starts),
+//! - discards pending terminal input right before it is printed and again
+//!   a moment after (`StdinLines::ask`),
 //! - reads through the one shared [`StdinLines`] reader,
 //! - holds the input arbiter's prompt guard and rejects the answer when the
 //!   agent posted a key while it was open (that key may be in the terminal),
 //! - defaults to no on timeout, on end of input and on a stop.
 //!
-//! In a live drive run the agent's keys go to the frontmost app. If that is
-//! the terminal running vsa, they land in the shell; [`focus_check`] tells
-//! the start-up and every approved command to wait for another app.
+//! In a live drive run the user has to come to the terminal to answer. After
+//! a yes the confirmer brings back the app that was in front before the
+//! prompt (`vsa_macos::activate_app`) while the prompt guard is still open,
+//! so the user's own way back cannot interrupt the approved command. When
+//! that app is unknown, was the terminal, or does not come back, the
+//! command does not run.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use vsa_macos::AppInfo;
 use vsa_safety::{InputArbiter, confirmation_prompt, parse_yes};
 use vsa_types::{Assessment, Confirmer, ParsedCommand, StopFlag};
 
+use crate::focus::{HostTerminal, return_target};
 use crate::term::{Printer, StdinLines, shown};
 
 /// How long a confirmation waits for an answer.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the start-up question waits.
 pub const START_TIMEOUT: Duration = Duration::from_secs(120);
-/// After an approval in drive mode, how long to wait for the user to leave
-/// the terminal before the command is dropped.
-pub const REFOCUS_WAIT: Duration = Duration::from_secs(10);
+/// How long bringing the previous app back may take
+/// (`vsa_macos::activate_app` gives up after about 3 s).
+const ACTIVATE_WAIT: Duration = Duration::from_millis(3500);
 
 /// The start-up answer: only the whole word "yes".
 pub fn is_yes(answer: &str) -> bool {
@@ -56,61 +63,10 @@ pub fn decide(answer: Option<&str>, agent_typed: bool) -> Decision {
     }
 }
 
-/// App names for a `TERM_PROGRAM` value, when it is one we know.
-pub fn host_terminal_apps(term_program: Option<&str>) -> Option<&'static [&'static str]> {
-    Some(match term_program?.trim() {
-        "Apple_Terminal" => &["Terminal"],
-        "iTerm.app" => &["iTerm2", "iTerm"],
-        "vscode" => &[
-            "Code",
-            "Visual Studio Code",
-            "Cursor",
-            "VSCodium",
-            "Windsurf",
-        ],
-        "WezTerm" => &["WezTerm"],
-        "ghostty" => &["Ghostty"],
-        "WarpTerminal" => &["Warp"],
-        "Hyper" => &["Hyper"],
-        "Tabby" => &["Tabby"],
-        _ => return None,
-    })
-}
-
-/// Whether the agent's keys would land in the terminal that runs vsa.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Focus {
-    /// Another app is in front.
-    Clear,
-    /// This terminal (by name) is in front.
-    Terminal(String),
-    /// Cannot tell; the reason is for a warning.
-    Unknown(String),
-}
-
-/// Compare the frontmost app with the apps `TERM_PROGRAM` names.
-pub fn focus_check(host: Option<&[&str]>, frontmost: Option<&str>) -> Focus {
-    let Some(front) = frontmost else {
-        return Focus::Unknown("the frontmost app is unknown".to_owned());
-    };
-    let Some(host) = host else {
-        return Focus::Unknown(format!(
-            "cannot tell whether {} is the terminal that runs vsa ($TERM_PROGRAM is not one I know)",
-            shown(front)
-        ));
-    };
-    if host.iter().any(|h| h.eq_ignore_ascii_case(front.trim())) {
-        Focus::Terminal(front.to_owned())
-    } else {
-        Focus::Clear
-    }
-}
-
-/// [`focus_check`] for this process, now.
-pub fn focus_now() -> Focus {
-    let term = std::env::var("TERM_PROGRAM").ok();
-    let front = vsa_macos::frontmost_app().map(|a| a.name);
-    focus_check(host_terminal_apps(term.as_deref()), front.as_deref())
+/// Live drive: what the confirmer needs to bring the app back after a yes.
+#[derive(Clone, Debug)]
+pub struct Return {
+    pub host: HostTerminal,
 }
 
 /// The terminal confirmer: y/N on the terminal with the safeguards in the
@@ -120,8 +76,8 @@ pub struct TtyConfirmer {
     arbiter: Arc<InputArbiter>,
     printer: Printer,
     stop: StopFlag,
-    /// Live drive: after a yes, wait until this terminal is not in front.
-    refocus: bool,
+    /// Live drive: return to the previous app after a yes.
+    refocus: Option<Return>,
 }
 
 impl TtyConfirmer {
@@ -130,7 +86,7 @@ impl TtyConfirmer {
         arbiter: Arc<InputArbiter>,
         printer: Printer,
         stop: StopFlag,
-        refocus: bool,
+        refocus: Option<Return>,
     ) -> Self {
         Self {
             lines,
@@ -141,32 +97,31 @@ impl TtyConfirmer {
         }
     }
 
-    /// Wait (bounded) until the terminal that runs vsa is no longer the
-    /// frontmost app. False when it still is, or on a stop.
-    async fn wait_for_other_app(&self) -> bool {
-        let end = Instant::now() + REFOCUS_WAIT;
-        let mut told = false;
-        loop {
-            match focus_now() {
-                Focus::Terminal(name) => {
-                    if !told {
-                        told = true;
-                        self.printer.line(&format!(
-                            "approved: switch back to the app to work in within {} s; it will \
-                             not run while {} is in front.",
-                            REFOCUS_WAIT.as_secs(),
-                            shown(&name)
-                        ));
-                    }
-                }
-                Focus::Clear | Focus::Unknown(_) => return true,
-            }
-            if Instant::now() >= end || self.stop.is_stopped() {
-                self.printer.line("this terminal stayed in front: not run");
+    /// Bring `before` back to the front. False (and a line saying why)
+    /// when it cannot be the target or does not come back in time.
+    async fn return_to(&self, before: Option<AppInfo>, host: &HostTerminal) -> bool {
+        let app = match return_target(before, host) {
+            Ok(app) => app,
+            Err(why) => {
+                self.printer
+                    .line(&format!("(approved, but {why}: not run)"));
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let pid = app.pid;
+        let activate = tokio::task::spawn_blocking(move || vsa_macos::activate_app(pid));
+        let back = tokio::select! {
+            biased;
+            () = self.stop.stopped() => false,
+            r = tokio::time::timeout(ACTIVATE_WAIT, activate) => matches!(r, Ok(Ok(true))),
+        };
+        if !back {
+            self.printer.line(&format!(
+                "(could not return to {}: not run)",
+                shown(&app.name)
+            ));
         }
+        back
     }
 }
 
@@ -176,6 +131,11 @@ impl Confirmer for TtyConfirmer {
         if self.stop.is_stopped() {
             return false;
         }
+        // The app the user works in, before they come here to answer.
+        let before = match &self.refocus {
+            Some(_) => vsa_macos::frontmost_app(),
+            None => None,
+        };
         let guard = self.arbiter.open_prompt();
         let prompt = confirmation_prompt(cmd, assessment);
         let answer = tokio::select! {
@@ -183,10 +143,17 @@ impl Confirmer for TtyConfirmer {
             () = self.stop.stopped() => None,
             a = self.lines.ask(&self.printer, &prompt, CONFIRM_TIMEOUT) => a,
         };
-        let decision = decide(answer.as_deref(), guard.agent_typed());
-        drop(guard);
-        match decision {
-            Decision::Approved => !self.refocus || self.wait_for_other_app().await,
+        match decide(answer.as_deref(), guard.agent_typed()) {
+            Decision::Approved => match &self.refocus {
+                None => true,
+                // The guard stays open until the app is back: switching
+                // back is not the user taking over.
+                Some(r) => {
+                    let back = self.return_to(before, &r.host).await;
+                    drop(guard);
+                    back
+                }
+            },
             Decision::Declined(why) => {
                 self.printer.line(&format!("({why})"));
                 false
@@ -209,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn s_c1_answers_while_the_agent_typed_are_no() {
+    fn answers_while_the_agent_typed_are_no() {
         assert_eq!(decide(Some("y\n"), false), Decision::Approved);
         assert_eq!(decide(Some("yes\n"), false), Decision::Approved);
         assert!(
@@ -220,50 +187,67 @@ mod tests {
         assert!(matches!(decide(Some("n\n"), false), Decision::Declined(_)));
     }
 
-    #[test]
-    fn known_terminals_and_focus() {
-        let apple = host_terminal_apps(Some("Apple_Terminal"));
-        assert_eq!(apple, Some(&["Terminal"][..]));
-        assert!(host_terminal_apps(Some("tmux")).is_none());
-        assert!(host_terminal_apps(None).is_none());
-        assert_eq!(
-            focus_check(apple, Some("Terminal")),
-            Focus::Terminal("Terminal".into())
-        );
-        assert_eq!(focus_check(apple, Some("TextEdit")), Focus::Clear);
-        assert_eq!(
-            focus_check(host_terminal_apps(Some("iTerm.app")), Some("iTerm2")),
-            Focus::Terminal("iTerm2".into())
-        );
-        assert!(matches!(focus_check(apple, None), Focus::Unknown(_)));
-        let Focus::Unknown(why) = focus_check(None, Some("Ter\u{1b}minal")) else {
-            panic!("unknown host");
-        };
-        assert!(
-            why.contains("TERM_PROGRAM") && !why.contains('\u{1b}'),
-            "{why}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stopped_run_is_never_confirmed() {
+    fn confirmer(
+        stop: &StopFlag,
+        refocus: Option<Return>,
+    ) -> (tokio::sync::mpsc::Sender<String>, TtyConfirmer) {
         use vsa_safety::Takeover;
-        use vsa_types::{Command, InterruptFlag};
-        let stop = StopFlag::new();
+        use vsa_types::InterruptFlag;
         let arbiter = Arc::new(InputArbiter::new(
             stop.clone(),
             InterruptFlag::new(),
             Takeover::Ignore,
         ));
+        let (tx, lines) = StdinLines::from_channel();
         let c = TtyConfirmer::new(
-            Arc::new(StdinLines::spawn()),
+            Arc::new(lines),
             arbiter,
             Printer::new(vsa_types::SessionClock::new()),
             stop.clone(),
-            false,
+            refocus,
         );
+        (tx, c)
+    }
+
+    fn typed() -> ParsedCommand {
+        use vsa_types::Command;
+        ParsedCommand::canonical(Command::Type { text: "x".into() }, 0)
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_is_never_confirmed() {
+        let stop = StopFlag::new();
+        let (_tx, c) = confirmer(&stop, None);
         stop.trigger("test");
-        let cmd = ParsedCommand::canonical(Command::Type { text: "x".into() }, 0);
-        assert!(!c.confirm(&cmd, &Assessment::confirm("risky")).await);
+        assert!(!c.confirm(&typed(), &Assessment::confirm("risky")).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_yes_runs_in_background_mode() {
+        let stop = StopFlag::new();
+        let (tx, c) = confirmer(&stop, None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tx.send("y\n".to_owned()).await;
+        });
+        assert!(c.confirm(&typed(), &Assessment::confirm("risky")).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_drive_mode_a_yes_without_an_app_to_return_to_does_not_run() {
+        // Off macOS the frontmost app is unknown: cannot tell is "no".
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let stop = StopFlag::new();
+        let refocus = Return {
+            host: HostTerminal::default(),
+        };
+        let (tx, c) = confirmer(&stop, Some(refocus));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tx.send("y\n".to_owned()).await;
+        });
+        assert!(!c.confirm(&typed(), &Assessment::confirm("risky")).await);
     }
 }

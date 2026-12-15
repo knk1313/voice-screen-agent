@@ -1,10 +1,16 @@
 //! A process-wide handle on the live input backend, so the kill switch can
 //! release held keys and buttons even when the run is stuck or the process
-//! is about to exit (second Ctrl-C, SIGTERM, SIGHUP, a panic).
+//! is about to exit (second Ctrl-C, SIGTERM, SIGHUP, SIGQUIT, Ctrl-Z, a
+//! panic).
 //!
 //! The executor posts through [`SharedInput::install`]'s handle; every
-//! posted event updates what is held per target. [`SharedInput::release_all`]
-//! posts the releases (`vsa_act::release_all_events`) from any thread, and
+//! posted event updates what is held per target ([`HeldState::apply`]).
+//! What is held lives under its own lock, which is only ever taken to copy
+//! or update it, never while posting. So [`SharedInput::release_all`] can
+//! always see it: when the backend is busy (a post may wait on the main
+//! thread) or its holder panicked, the releases go out through a fresh
+//! backend from the fallback factory instead.
+//!
 //! [`SharedInput::shutdown`] also drops the backend, which on macOS must
 //! happen while the main thread still services its queue.
 
@@ -14,36 +20,43 @@ use std::time::{Duration, Instant};
 use vsa_act::release_all_events;
 use vsa_types::{HeldState, InputBackend, InputError, OsEvent, PostTarget};
 
-#[derive(Default)]
-struct Inner {
-    backend: Option<Box<dyn InputBackend>>,
-    /// What each target holds, from the events that were posted.
-    held: Vec<(PostTarget, HeldState)>,
-}
+/// Makes a fresh backend for releases when the installed one is busy.
+pub type FallbackBackend = Arc<dyn Fn() -> Option<Box<dyn InputBackend>> + Send + Sync>;
+
+/// What each target holds, from the events that were posted.
+type Held = Vec<(PostTarget, HeldState)>;
 
 /// Clone freely: all clones share one backend.
 #[derive(Clone, Default)]
 pub struct SharedInput {
-    inner: Arc<Mutex<Inner>>,
+    backend: Arc<Mutex<Option<Box<dyn InputBackend>>>>,
+    held: Arc<Mutex<Held>>,
+    fallback: Option<FallbackBackend>,
 }
 
-/// Update `held` from one event that was posted.
-pub fn track(held: &mut HeldState, ev: &OsEvent) {
-    match ev {
-        OsEvent::KeyDown { key, .. } => {
-            if !held.keys.contains(key) {
-                held.keys.push(key.clone());
-            }
-        }
-        OsEvent::KeyUp { key, .. } => held.keys.retain(|k| k != key),
-        OsEvent::MouseDown { button, .. } => held.button = Some(*button),
-        OsEvent::MouseUp { button, .. } if held.button == Some(*button) => held.button = None,
-        _ => {}
-    }
-}
-
-fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The releases for everything in `held`, per target.
+fn releases(held: &Held) -> Vec<(OsEvent, PostTarget)> {
+    held.iter()
+        .flat_map(|(target, state)| {
+            release_all_events(&mut state.clone())
+                .into_iter()
+                .map(move |e| (e, *target))
+        })
+        .collect()
+}
+
+/// Post `events`, then settle the backend. The number that went out.
+fn post_all(backend: &mut dyn InputBackend, events: &[(OsEvent, PostTarget)]) -> usize {
+    let posted = events
+        .iter()
+        .filter(|(e, t)| backend.post(e, *t).is_ok())
+        .count();
+    backend.settle();
+    posted
 }
 
 impl SharedInput {
@@ -51,49 +64,64 @@ impl SharedInput {
         Self::default()
     }
 
+    /// Use `fallback` to post releases when the installed backend is busy
+    /// (the CLI passes a fresh `CgEventBackend`).
+    pub fn with_fallback(mut self, fallback: FallbackBackend) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
     /// Hold `backend` and return the handle the executor posts through.
     pub fn install(&self, backend: Box<dyn InputBackend>) -> Box<dyn InputBackend> {
         let name = backend.name().to_owned();
-        lock(&self.inner).backend = Some(backend);
+        *lock(&self.backend) = Some(backend);
         Box::new(Handle {
-            inner: Arc::clone(&self.inner),
+            backend: Arc::clone(&self.backend),
+            held: Arc::clone(&self.held),
             name,
         })
     }
 
-    /// Post the release of everything held, on every target. Waits at most
-    /// `wait` for the backend (it may be posting); never blocks longer, so
-    /// it is safe from a panic hook. Returns the number of events posted.
+    /// What is held now, per target (a copy).
+    #[cfg(test)]
+    pub fn held(&self) -> Held {
+        lock(&self.held).clone()
+    }
+
+    /// Post the release of everything held, on every target, then settle
+    /// the backend. Waits at most `wait` for the backend (it may be
+    /// posting); when it stays busy, posts through the fallback backend.
+    /// Never blocks longer, so it is safe from a panic hook. Returns the
+    /// number of events posted.
     pub fn release_all(&self, wait: Duration) -> usize {
-        let Some(mut inner) = try_lock_for(&self.inner, wait) else {
+        let events = releases(&lock(&self.held));
+        if events.is_empty() {
             return 0;
-        };
-        let Inner { backend, held } = &mut *inner;
-        let Some(backend) = backend.as_mut() else {
-            held.clear();
-            return 0;
-        };
-        let mut posted = 0;
-        for (target, state) in held.iter_mut() {
-            for ev in release_all_events(state) {
-                if backend.post(&ev, *target).is_ok() {
-                    posted += 1;
-                }
-            }
         }
-        held.clear();
+        let posted = match try_lock_for(&self.backend, wait) {
+            Some(mut slot) => match slot.as_mut() {
+                Some(backend) => post_all(backend.as_mut(), &events),
+                None => 0,
+            },
+            None => match self.fallback.as_ref().and_then(|make| make()) {
+                Some(mut backend) => post_all(backend.as_mut(), &events),
+                // Nothing could post: keep the record for a later try.
+                None => return 0,
+            },
+        };
+        lock(&self.held).clear();
         posted
     }
 
     /// Release everything and drop the backend. Later posts fail.
     pub fn shutdown(&self, wait: Duration) {
         self.release_all(wait);
-        let backend = try_lock_for(&self.inner, wait).and_then(|mut i| i.backend.take());
+        let backend = try_lock_for(&self.backend, wait).and_then(|mut b| b.take());
         drop(backend);
     }
 }
 
-fn try_lock_for(m: &Mutex<Inner>, wait: Duration) -> Option<MutexGuard<'_, Inner>> {
+fn try_lock_for<T>(m: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
     let end = Instant::now() + wait;
     loop {
         match m.try_lock() {
@@ -109,7 +137,8 @@ fn try_lock_for(m: &Mutex<Inner>, wait: Duration) -> Option<MutexGuard<'_, Inner
 
 /// What the executor holds: posts through the shared backend.
 struct Handle {
-    inner: Arc<Mutex<Inner>>,
+    backend: Arc<Mutex<Option<Box<dyn InputBackend>>>>,
+    held: Arc<Mutex<Held>>,
     name: String,
 }
 
@@ -119,21 +148,27 @@ impl InputBackend for Handle {
     }
 
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
-        let mut inner = lock(&self.inner);
-        let Inner { backend, held } = &mut *inner;
-        let backend = backend
+        let mut slot = lock(&self.backend);
+        let backend = slot
             .as_mut()
             .ok_or_else(|| InputError::Failed("input is shut down".to_owned()))?;
         backend.post(event, target)?;
+        let mut held = lock(&self.held);
         match held.iter_mut().find(|(t, _)| *t == target) {
-            Some((_, state)) => track(state, event),
+            Some((_, state)) => state.apply(event),
             None => {
                 let mut state = HeldState::default();
-                track(&mut state, event);
+                state.apply(event);
                 held.push((target, state));
             }
         }
         Ok(())
+    }
+
+    fn settle(&mut self) {
+        if let Some(backend) = lock(&self.backend).as_mut() {
+            backend.settle();
+        }
     }
 }
 
@@ -155,57 +190,38 @@ mod tests {
         }
     }
 
-    fn mouse(down: bool, button: MouseButton) -> OsEvent {
-        let at = Some(GlobalPoint::new(1.0, 1.0));
-        let flags = Modifiers::empty();
-        if down {
-            OsEvent::MouseDown {
-                at,
-                button,
-                click_state: 1,
-                flags,
-            }
-        } else {
-            OsEvent::MouseUp {
-                at,
-                button,
-                click_state: 1,
-                flags,
-            }
+    fn mouse_down(button: MouseButton) -> OsEvent {
+        OsEvent::MouseDown {
+            at: Some(GlobalPoint::new(1.0, 1.0)),
+            button,
+            click_state: 1,
+            flags: Modifiers::empty(),
         }
     }
 
     #[test]
-    fn tracking_follows_posted_events() {
-        let mut h = HeldState::default();
-        track(&mut h, &down("cmd"));
-        track(&mut h, &down("shift"));
-        track(&mut h, &down("cmd"));
-        track(&mut h, &mouse(true, MouseButton::Right));
-        assert_eq!(h.keys, vec![key("cmd"), key("shift")]);
-        // A left up does not release the held right button.
-        track(&mut h, &mouse(false, MouseButton::Left));
-        assert_eq!(h.button, Some(MouseButton::Right));
-        track(
-            &mut h,
-            &OsEvent::KeyUp {
-                key: key("cmd"),
-                flags: Modifiers::empty(),
-            },
-        );
-        track(&mut h, &mouse(false, MouseButton::Right));
-        assert_eq!(h.keys, vec![key("shift")]);
-        assert_eq!(h.button, None);
+    fn held_input_follows_posted_events_per_target() {
+        let shared = SharedInput::new();
+        let mut handle = shared.install(Box::new(RecordingBackend::new()));
+        handle.post(&down("cmd"), PostTarget::Hid).expect("post");
+        handle.post(&down("cmd"), PostTarget::Hid).expect("post");
+        handle
+            .post(&mouse_down(MouseButton::Right), PostTarget::Process(7))
+            .expect("post");
+        let held = shared.held();
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].1.keys, vec![key("cmd")]);
+        assert_eq!(held[1].1.button, Some(MouseButton::Right));
     }
 
     #[test]
-    fn h3_release_all_posts_the_releases_per_target_from_outside() {
+    fn release_all_posts_the_releases_per_target_from_outside_and_settles() {
         let rec = RecordingBackend::new();
         let shared = SharedInput::new();
         let mut handle = shared.install(Box::new(rec.clone()));
         handle.post(&down("cmd"), PostTarget::Hid).expect("post");
         handle
-            .post(&mouse(true, MouseButton::Left), PostTarget::Process(7))
+            .post(&mouse_down(MouseButton::Left), PostTarget::Process(7))
             .expect("post");
         rec.clear();
         let n = shared.clone().release_all(Duration::from_millis(50));
@@ -221,8 +237,18 @@ mod tests {
                 .iter()
                 .any(|(e, t)| matches!(e, OsEvent::MouseUp { .. }) && *t == PostTarget::Process(7))
         );
+        assert_eq!(rec.settles(), 1, "the release path settles the backend");
         // Nothing is held any more.
         assert_eq!(shared.release_all(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn the_handle_passes_settle_on_to_the_backend() {
+        let rec = RecordingBackend::new();
+        let shared = SharedInput::new();
+        let mut handle = shared.install(Box::new(rec.clone()));
+        handle.settle();
+        assert_eq!(rec.settles(), 1);
     }
 
     #[test]
@@ -238,13 +264,34 @@ mod tests {
     }
 
     #[test]
-    fn release_gives_up_when_the_backend_is_busy() {
+    fn a_busy_backend_is_bypassed_through_the_fallback() {
+        let fresh = RecordingBackend::new();
+        let made = fresh.clone();
+        let shared = SharedInput::new().with_fallback(Arc::new(move || {
+            Some(Box::new(made.clone()) as Box<dyn InputBackend>)
+        }));
+        let mut handle = shared.install(Box::new(RecordingBackend::new()));
+        handle.post(&down("shift"), PostTarget::Hid).expect("post");
+        // The executor is stuck inside a post: the backend lock is taken.
+        let busy = lock(&shared.backend);
+        let t = Instant::now();
+        assert_eq!(shared.release_all(Duration::from_millis(30)), 1);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        drop(busy);
+        assert!(matches!(fresh.posted().as_slice(), [OsEvent::KeyUp { .. }]));
+        assert_eq!(fresh.settles(), 1);
+        assert!(shared.held().is_empty());
+    }
+
+    #[test]
+    fn without_a_fallback_a_busy_backend_releases_nothing_and_does_not_block() {
         let shared = SharedInput::new();
-        let _h = shared.install(Box::new(RecordingBackend::new()));
-        let guard = lock(&shared.inner);
+        let mut handle = shared.install(Box::new(RecordingBackend::new()));
+        handle.post(&down("cmd"), PostTarget::Hid).expect("post");
+        let busy = lock(&shared.backend);
         let t = Instant::now();
         assert_eq!(shared.release_all(Duration::from_millis(30)), 0);
         assert!(t.elapsed() < Duration::from_secs(1));
-        drop(guard);
+        drop(busy);
     }
 }
