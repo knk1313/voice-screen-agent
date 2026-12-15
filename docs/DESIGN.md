@@ -541,7 +541,9 @@ Reference: `act/ax.py`, `elements.py`; Swift `AX.swift`, `Executor.swift`
 pub struct AxElementSource;      // impl ElementSource; new(pid: i32) -> Self
 pub struct BackgroundExecutor;   // impl CommandSink
 impl BackgroundExecutor {
-    pub fn new(pid: i32, backend: Box<dyn InputBackend>, source: Arc<AxElementSource>,
+    // `fallback` runs whatever accessibility cannot: an event executor that
+    // posts to PostTarget::Process(pid). The background executor is a decorator.
+    pub fn new(pid: i32, fallback: Box<dyn CommandSink>, source: Arc<AxElementSource>,
                opener: Arc<dyn AppOpener>, clock: SessionClock, stop: StopFlag) -> Self;
 }
 pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
@@ -559,8 +561,8 @@ pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
 - Background execution order for pixel commands: AX first (left single click
   on a pressable element -> `AXPress`, on a text element -> focus; `type` ->
   set selected text on the focused field and confirm the value changed;
-  single non-modified key presses that have an AX equivalent), else post
-  the planned events to `PostTarget::Process(pid)`. The real pointer never
+  single non-modified key presses that have an AX equivalent), else hand
+  the command to the fallback sink unchanged. The real pointer never
   moves. Element commands: `press #N` -> `AXPress` (or focus for text
   fields), `type #N` -> focus then insert, `focus #N` -> focus.
 - `open` goes to the opener with `activate: false`.

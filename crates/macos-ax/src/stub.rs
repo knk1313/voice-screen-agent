@@ -4,11 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vsa_types::{
-    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState,
-    InputBackend, OsEvent, ParsedCommand, SessionClock, StopFlag,
+    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState, OsEvent,
+    ParsedCommand, SessionClock, StopFlag,
 };
-
-use crate::EventPlanner;
 
 /// Reads nothing on this OS: every `table_for` is `None`.
 #[derive(Debug)]
@@ -33,25 +31,23 @@ impl ElementSource for AxElementSource {
     }
 }
 
-/// Runs nothing on this OS: every command fails with `unsupported`.
+/// Runs nothing on this OS: every command fails with `unsupported`. The
+/// fallback is kept so `held` and `release_all` still reach it.
 pub struct BackgroundExecutor {
     pid: i32,
+    fallback: Box<dyn CommandSink>,
 }
 
 impl BackgroundExecutor {
     pub fn new(
         pid: i32,
-        _backend: Box<dyn InputBackend>,
+        fallback: Box<dyn CommandSink>,
         _source: Arc<AxElementSource>,
         _opener: Arc<dyn AppOpener>,
         _clock: SessionClock,
         _stop: StopFlag,
     ) -> Self {
-        Self { pid }
-    }
-
-    pub fn with_planner(self, _planner: EventPlanner) -> Self {
-        self
+        Self { pid, fallback }
     }
 
     pub fn pid(&self) -> i32 {
@@ -66,11 +62,11 @@ impl CommandSink for BackgroundExecutor {
     }
 
     fn held(&self) -> HeldState {
-        HeldState::default()
+        self.fallback.held()
     }
 
     fn release_all(&mut self) -> Vec<OsEvent> {
-        Vec::new()
+        self.fallback.release_all()
     }
 }
 
@@ -84,17 +80,24 @@ mod tests {
     use super::*;
     use vsa_types::Command;
 
-    struct NoBackend;
-    impl InputBackend for NoBackend {
-        fn name(&self) -> &str {
-            "none"
+    /// A fallback that would succeed: the stub must not call it.
+    struct NoSink;
+    #[async_trait]
+    impl CommandSink for NoSink {
+        async fn execute(&mut self, _: &ParsedCommand, _: Option<&Frame>) -> ExecOutcome {
+            ExecOutcome {
+                events: Vec::new(),
+                posted_t: None,
+                injected: false,
+                via: vsa_types::Via::Noop,
+                error: None,
+            }
         }
-        fn post(
-            &mut self,
-            _event: &OsEvent,
-            _target: vsa_types::PostTarget,
-        ) -> Result<(), vsa_types::InputError> {
-            Ok(())
+        fn held(&self) -> HeldState {
+            HeldState::default()
+        }
+        fn release_all(&mut self) -> Vec<OsEvent> {
+            Vec::new()
         }
     }
 
@@ -123,13 +126,12 @@ mod tests {
         assert!(source.table_for(&frame).await.is_none());
         let mut exec = BackgroundExecutor::new(
             7,
-            Box::new(NoBackend),
+            Box::new(NoSink),
             Arc::clone(&source),
             Arc::new(NoOpener),
             SessionClock::new(),
             StopFlag::new(),
-        )
-        .with_planner(Arc::new(|_, _, _| Ok(Vec::new())));
+        );
         let cmd = ParsedCommand {
             command: Command::Say { text: "hi".into() },
             line: "say \"hi\"".into(),

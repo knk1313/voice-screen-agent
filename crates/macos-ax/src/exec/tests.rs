@@ -1,44 +1,103 @@
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use vsa_types::{
-    AppOpener, Command, Frame, HeldState, HoldTarget, InputBackend, InputError, Key, Mapping,
-    MouseButton, OsEvent, ParsedCommand, Point, PostTarget, SessionClock, StopFlag, Via,
+    AppOpener, Command, CommandSink, ExecOutcome, Frame, HeldState, HoldTarget, Key, Mapping,
+    MouseButton, OsEvent, ParsedCommand, Point, SessionClock, StopFlag, Via,
 };
 
 use super::{ExecConfig, ExecCore};
-use crate::EventPlanner;
 use crate::fake::{FakeNode, FakeTree, NodeSpec};
 use crate::node::AxNode;
 use crate::table::{SourceCore, WalkLimits};
 
-const PID: i32 = 4242;
+/// What the recording fallback was asked to do.
+#[derive(Default)]
+struct Log {
+    executed: Vec<(ParsedCommand, Option<u64>)>,
+    releases: usize,
+}
 
+/// The fallback sink: records every command (with the frame's seq), holds
+/// what it is told to, and answers with `outcome`.
 #[derive(Clone, Default)]
-struct Recorder {
-    posted: Arc<Mutex<Vec<(OsEvent, PostTarget)>>>,
-    fail_after: Option<usize>,
+struct Sink {
+    log: Arc<Mutex<Log>>,
+    held: Arc<Mutex<HeldState>>,
+    /// Fail commands whose verb is this.
+    fail_verb: Option<&'static str>,
 }
 
-impl Recorder {
-    fn posted(&self) -> Vec<(OsEvent, PostTarget)> {
-        self.posted.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-}
-
-impl InputBackend for Recorder {
-    fn name(&self) -> &str {
-        "recorder"
-    }
-    fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
-        let mut g = self
-            .posted
+impl Sink {
+    fn executed(&self) -> Vec<ParsedCommand> {
+        self.log
             .lock()
-            .map_err(|_| InputError::Failed("poisoned".into()))?;
-        if self.fail_after.is_some_and(|n| g.len() >= n) {
-            return Err(InputError::Failed("backend refused".into()));
+            .map(|g| g.executed.iter().map(|(c, _)| c.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn frames(&self) -> Vec<Option<u64>> {
+        self.log
+            .lock()
+            .map(|g| g.executed.iter().map(|(_, f)| *f).collect())
+            .unwrap_or_default()
+    }
+
+    fn releases(&self) -> usize {
+        self.log.lock().map(|g| g.releases).unwrap_or_default()
+    }
+
+    fn hold(&self, k: Key) {
+        if let Ok(mut g) = self.held.lock() {
+            g.keys.push(k);
         }
-        g.push((event.clone(), target));
-        Ok(())
+    }
+}
+
+/// One marker event per delegated command, so concatenation is visible.
+fn marker(cmd: &ParsedCommand) -> OsEvent {
+    OsEvent::Unicode {
+        text: cmd.line.clone(),
+        flags: vsa_types::Modifiers::empty(),
+    }
+}
+
+#[async_trait]
+impl CommandSink for Sink {
+    async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
+        if let Ok(mut g) = self.log.lock() {
+            g.executed.push((cmd.clone(), frame.map(|f| f.seq)));
+        }
+        if self.fail_verb == Some(cmd.command.verb()) {
+            return ExecOutcome::failed("fallback_failed");
+        }
+        ExecOutcome {
+            events: vec![marker(cmd)],
+            posted_t: Some(1.5),
+            injected: true,
+            via: Via::PidEvents,
+            error: None,
+        }
+    }
+
+    fn held(&self) -> HeldState {
+        self.held.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn release_all(&mut self) -> Vec<OsEvent> {
+        let mut out = Vec::new();
+        if let Ok(mut g) = self.held.lock() {
+            while let Some(key) = g.keys.pop() {
+                out.push(OsEvent::KeyUp {
+                    key,
+                    flags: vsa_types::Modifiers::empty(),
+                });
+            }
+        }
+        if let Ok(mut g) = self.log.lock() {
+            g.releases += 1;
+        }
+        out
     }
 }
 
@@ -64,68 +123,6 @@ fn key(k: &str) -> Key {
     Key::canonical(k).unwrap_or_else(|| panic!("bad key {k}"))
 }
 
-/// A tiny stand-in for `vsa_act::plan_events`.
-fn planner() -> EventPlanner {
-    Arc::new(
-        |cmd: &Command,
-         m: Option<&Mapping>,
-         held: &mut HeldState|
-         -> Result<Vec<OsEvent>, String> {
-            let flags = held.flags();
-            match cmd {
-                Command::Click { at, button, .. } => {
-                    let m = m.ok_or("pointer command without a frame mapping")?;
-                    let g = m.to_global(*at);
-                    Ok(vec![
-                        OsEvent::MouseMove { at: g, flags },
-                        OsEvent::MouseDown {
-                            at: Some(g),
-                            button: *button,
-                            click_state: 1,
-                            flags,
-                        },
-                        OsEvent::MouseUp {
-                            at: Some(g),
-                            button: *button,
-                            click_state: 1,
-                            flags,
-                        },
-                    ])
-                }
-                Command::Type { text } => Ok(vec![OsEvent::Unicode {
-                    text: text.clone(),
-                    flags,
-                }]),
-                Command::Press { keys } => {
-                    let mut v = Vec::new();
-                    for k in keys {
-                        v.push(OsEvent::KeyDown {
-                            key: k.clone(),
-                            flags,
-                        });
-                    }
-                    for k in keys.iter().rev() {
-                        v.push(OsEvent::KeyUp {
-                            key: k.clone(),
-                            flags,
-                        });
-                    }
-                    Ok(v)
-                }
-                Command::Hold(HoldTarget::Key(k)) => {
-                    held.keys.push(k.clone());
-                    Ok(vec![OsEvent::KeyDown {
-                        key: k.clone(),
-                        flags,
-                    }])
-                }
-                Command::Wait { ms } => Ok(vec![OsEvent::Sleep { ms: *ms }]),
-                _ => Ok(Vec::new()),
-            }
-        },
-    )
-}
-
 fn frame() -> Frame {
     Frame {
         jpeg: bytes::Bytes::new(),
@@ -146,7 +143,7 @@ fn pc(command: Command) -> ParsedCommand {
         line: format!("{command:?}"),
         command,
         source: None,
-        index: 0,
+        index: 7,
     }
 }
 
@@ -216,13 +213,13 @@ struct Rig {
     tree: FakeTree,
     ids: Ids,
     source: Arc<SourceCore<FakeNode>>,
-    rec: Recorder,
+    sink: Sink,
     opener: Arc<Opener>,
     stop: StopFlag,
     exec: ExecCore<FakeNode>,
 }
 
-fn rig_with(rec: Recorder, with_planner: bool) -> Rig {
+fn rig_with(sink: Sink) -> Rig {
     let (tree, ids) = world();
     let source = Arc::new(SourceCore::new(
         Some(tree.node(ids.app)),
@@ -231,9 +228,8 @@ fn rig_with(rec: Recorder, with_planner: bool) -> Rig {
     let opener = Arc::new(Opener::default());
     let stop = StopFlag::new();
     let mut exec = ExecCore::new(
-        PID,
         Arc::clone(&source),
-        Box::new(rec.clone()),
+        Box::new(sink.clone()),
         Arc::clone(&opener) as Arc<dyn AppOpener>,
         SessionClock::new(),
         stop.clone(),
@@ -242,14 +238,11 @@ fn rig_with(rec: Recorder, with_planner: bool) -> Rig {
         insert_settle: std::time::Duration::from_millis(20),
         ..ExecConfig::default()
     });
-    if with_planner {
-        exec.set_planner(planner());
-    }
     Rig {
         tree,
         ids,
         source,
-        rec,
+        sink,
         opener,
         stop,
         exec,
@@ -257,7 +250,16 @@ fn rig_with(rec: Recorder, with_planner: bool) -> Rig {
 }
 
 fn rig() -> Rig {
-    rig_with(Recorder::default(), true)
+    rig_with(Sink::default())
+}
+
+/// The delegated outcome, as the recording sink returns it.
+fn assert_delegated(out: &ExecOutcome, cmd: &ParsedCommand) {
+    assert_eq!(out.error, None);
+    assert_eq!(out.via, Via::PidEvents);
+    assert_eq!(out.posted_t, Some(1.5));
+    assert!(out.injected);
+    assert_eq!(out.events, vec![marker(cmd)]);
 }
 
 fn click(x: i32, y: i32) -> ParsedCommand {
@@ -288,7 +290,7 @@ async fn left_click_on_a_button_presses_it_through_ax() {
     assert_eq!(out.error, None);
     assert_eq!(out.via, Via::AxPress);
     assert!(out.injected);
-    assert!(r.rec.posted().is_empty());
+    assert!(r.sink.executed().is_empty());
     assert_eq!(r.tree.performed(), vec![(r.ids.send, "AXPress".to_owned())]);
 }
 
@@ -308,65 +310,77 @@ async fn click_focuses_a_field_and_type_inserts_into_it() {
         r.tree.string(r.ids.field, "AXValue").as_deref(),
         Some("ada")
     );
-    assert!(r.rec.posted().is_empty());
+    assert!(r.sink.executed().is_empty());
 }
 
 #[tokio::test]
-async fn click_without_an_ax_target_posts_to_the_process() {
+async fn click_without_an_ax_target_is_delegated_unchanged() {
     let mut r = rig();
     let f = frame();
-    let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
-    assert_eq!(out.error, None);
-    assert_eq!(out.via, Via::PidEvents);
-    let posted = r.rec.posted();
-    assert_eq!(posted.len(), 3);
-    assert!(posted.iter().all(|(_, t)| *t == PostTarget::Process(PID)));
-    assert_eq!(out.events.len(), 3);
-    assert!(r.exec.held().is_empty());
-}
-
-#[tokio::test]
-async fn right_click_and_modified_click_skip_ax() {
-    let mut r = rig();
-    let f = frame();
-    let out = r
-        .exec
-        .execute(
-            &pc(Command::Click {
-                at: Point::new(120, 110),
-                button: MouseButton::Right,
-                count: 1,
-            }),
-            Some(&f),
-        )
-        .await;
-    assert_eq!(out.via, Via::PidEvents);
+    let cmd = click(1500, 800);
+    let out = r.exec.execute(&cmd, Some(&f)).await;
+    assert_delegated(&out, &cmd);
+    assert_eq!(r.sink.executed(), vec![cmd]);
+    assert_eq!(r.sink.frames(), vec![Some(f.seq)]);
     assert!(r.tree.performed().is_empty());
 }
 
 #[tokio::test]
-async fn without_a_planner_the_event_path_reports_it() {
-    let mut r = rig_with(Recorder::default(), false);
+async fn commands_without_an_ax_route_are_delegated() {
+    let mut r = rig();
     let f = frame();
-    let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
-    assert_eq!(out.error.as_deref(), Some("no_event_planner"));
-    // The AX path still works without one.
-    let out = r.exec.execute(&click(120, 110), Some(&f)).await;
-    assert_eq!(out.via, Via::AxPress);
+    let cmds = vec![
+        pc(Command::Click {
+            at: Point::new(120, 110),
+            button: MouseButton::Right,
+            count: 1,
+        }),
+        pc(Command::Double {
+            at: Point::new(120, 110),
+        }),
+        pc(Command::Press {
+            keys: vec![key("tab")],
+        }),
+        pc(Command::Hold(HoldTarget::Key(key("shift")))),
+        pc(Command::Say { text: "hi".into() }),
+        pc(Command::Note { text: "n".into() }),
+        pc(Command::Done {
+            summary: "ok".into(),
+        }),
+        pc(Command::Wait { ms: 10 }),
+        pc(Command::Inspect {
+            rect: vsa_types::Rect::new(0, 0, 10, 10),
+        }),
+    ];
+    for cmd in &cmds {
+        let out = r.exec.execute(cmd, Some(&f)).await;
+        assert_delegated(&out, cmd);
+    }
+    assert_eq!(r.sink.executed(), cmds);
+    assert!(r.tree.performed().is_empty());
 }
 
 #[tokio::test]
-async fn typing_into_a_password_field_uses_events_and_never_reads_it() {
+async fn a_failed_fallback_outcome_is_returned_unchanged() {
+    let mut r = rig_with(Sink {
+        fail_verb: Some("click"),
+        ..Sink::default()
+    });
+    let f = frame();
+    let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
+    assert_eq!(out.error.as_deref(), Some("fallback_failed"));
+    assert_eq!(out.via, Via::Noop);
+}
+
+#[tokio::test]
+async fn typing_into_a_password_field_is_delegated_and_never_reads_it() {
     let mut r = rig();
     let f = frame();
     let out = r.exec.execute(&click(150, 310), Some(&f)).await;
     assert_eq!(out.via, Via::AxFocus);
-    let out = r
-        .exec
-        .execute(&pc(Command::Type { text: "pw".into() }), Some(&f))
-        .await;
-    assert_eq!(out.error, None);
-    assert_eq!(out.via, Via::PidEvents);
+    let cmd = pc(Command::Type { text: "pw".into() });
+    let out = r.exec.execute(&cmd, Some(&f)).await;
+    assert_delegated(&out, &cmd);
     assert!(!r.tree.value_requested(r.ids.pw));
     assert_eq!(
         r.tree.string(r.ids.pw, "AXValue").as_deref(),
@@ -390,7 +404,7 @@ async fn an_unconfirmed_insert_is_an_error_not_a_second_typing() {
         .execute(&pc(Command::Type { text: "x".into() }), Some(&f))
         .await;
     assert_eq!(out.error.as_deref(), Some("ax_insert_unconfirmed"));
-    assert!(r.rec.posted().is_empty());
+    assert!(r.sink.executed().is_empty());
 }
 
 #[tokio::test]
@@ -405,18 +419,52 @@ async fn return_confirms_through_ax_when_supported() {
     let out = r.exec.execute(&ret, Some(&f)).await;
     assert_eq!(out.via, Via::AxPress);
     assert_eq!(r.tree.performed(), vec![(field, "AXConfirm".to_owned())]);
-    let tab = pc(Command::Press {
-        keys: vec![key("tab")],
-    });
-    let out = r.exec.execute(&tab, Some(&f)).await;
-    assert_eq!(out.via, Via::PidEvents);
-    assert_eq!(r.rec.posted().len(), 2);
-    // Escape without AXCancel: events.
+    assert!(r.sink.executed().is_empty());
+    // Escape without AXCancel: delegated.
     let esc = pc(Command::Press {
         keys: vec![key("escape")],
     });
     let out = r.exec.execute(&esc, Some(&f)).await;
-    assert_eq!(out.via, Via::PidEvents);
+    assert_delegated(&out, &esc);
+    assert_eq!(r.sink.executed(), vec![esc]);
+}
+
+#[tokio::test]
+async fn anything_held_by_the_fallback_skips_ax() {
+    let mut r = rig();
+    r.sink.hold(key("shift"));
+    let f = frame();
+    let cmds = vec![
+        click(120, 110),
+        pc(Command::Type { text: "x".into() }),
+        pc(Command::Press {
+            keys: vec![key("return")],
+        }),
+    ];
+    for cmd in &cmds {
+        let out = r.exec.execute(cmd, Some(&f)).await;
+        assert_delegated(&out, cmd);
+    }
+    assert_eq!(r.sink.executed(), cmds);
+    assert!(r.tree.performed().is_empty());
+}
+
+#[tokio::test]
+async fn held_and_release_all_are_the_fallbacks() {
+    let mut r = rig();
+    assert!(r.exec.held().is_empty());
+    r.sink.hold(key("cmd"));
+    assert_eq!(r.exec.held().keys, vec![key("cmd")]);
+    let released = r.exec.release_all();
+    assert_eq!(
+        released,
+        vec![OsEvent::KeyUp {
+            key: key("cmd"),
+            flags: vsa_types::Modifiers::empty(),
+        }]
+    );
+    assert_eq!(r.sink.releases(), 1);
+    assert!(r.exec.held().is_empty());
 }
 
 #[tokio::test]
@@ -460,7 +508,7 @@ async fn element_commands_act_through_ax_after_a_recheck() {
         .execute(&pc(Command::FocusElement { id: to }), Some(&f))
         .await;
     assert_eq!(out.via, Via::AxFocus);
-    assert!(r.rec.posted().is_empty());
+    assert!(r.sink.executed().is_empty());
     // The secure field was never listed or read.
     assert!(!r.tree.value_requested(r.ids.pw));
 }
@@ -491,6 +539,7 @@ async fn a_changed_element_is_stale() {
         .await;
     assert_eq!(out.error.as_deref(), Some("stale_target"));
     assert!(r.tree.performed().is_empty());
+    assert!(r.sink.executed().is_empty());
 }
 
 #[tokio::test]
@@ -514,6 +563,7 @@ async fn element_errors() {
         .execute(&pc(Command::PressElement { id: archive }), Some(&f))
         .await;
     assert_eq!(out.error.as_deref(), Some("element_disabled"));
+    assert!(r.sink.executed().is_empty());
     let _ = r.ids.off;
 }
 
@@ -527,20 +577,26 @@ async fn an_element_without_its_ax_action_is_clicked_at_its_centre() {
         .exec
         .execute(&pc(Command::PressElement { id: custom }), Some(&f))
         .await;
-    assert_eq!((out.via, out.error.clone()), (Via::PidEvents, None));
-    let posted = r.rec.posted();
-    let Some((OsEvent::MouseMove { at, .. }, PostTarget::Process(PID))) = posted.first() else {
-        panic!("expected a move to the process, got {posted:?}");
-    };
     // Centre of 500,100 100x40 (frame pixels == points here).
-    assert_eq!((at.x, at.y), (550.5, 120.5));
+    let want = ParsedCommand {
+        command: Command::Click {
+            at: Point::new(550, 120),
+            button: MouseButton::Left,
+            count: 1,
+        },
+        line: "click 550 120 left".into(),
+        source: None,
+        index: 7,
+    };
+    assert_delegated(&out, &want);
+    assert_eq!(r.sink.executed(), vec![want]);
+    assert_eq!(r.sink.frames(), vec![Some(f.seq)]);
+    assert!(r.tree.performed().is_empty());
     let _ = r.ids.plain;
 }
 
-#[tokio::test]
-async fn type_element_falls_back_to_click_and_keys() {
-    let mut r = rig();
-    // A field that cannot take focus or AX writes.
+/// Adds a text field that can neither take focus nor AX writes.
+fn add_stiff_field(r: &Rig) -> usize {
     let stiff = r.tree.add(
         NodeSpec::new("AXTextField")
             .title("Stiff")
@@ -562,6 +618,53 @@ async fn type_element_falls_back_to_click_and_keys() {
         stiff,
     ];
     r.tree.set_children(win, &kids);
+    stiff
+}
+
+#[tokio::test]
+async fn type_element_falls_back_to_a_click_then_type() {
+    let mut r = rig();
+    add_stiff_field(&r);
+    let f = frame();
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let id = element_id(&r, "Stiff");
+    let text = "say \"hi\"\\\nnext";
+    let out = r
+        .exec
+        .execute(
+            &pc(Command::TypeElement {
+                id,
+                text: text.into(),
+            }),
+            Some(&f),
+        )
+        .await;
+    let executed = r.sink.executed();
+    let lines: Vec<&str> = executed.iter().map(|c| c.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        vec!["click 250 620 left", r#"type "say \"hi\"\\\nnext""#]
+    );
+    assert_eq!(
+        executed.get(1).map(|c| &c.command),
+        Some(&Command::Type { text: text.into() })
+    );
+    assert!(executed.iter().all(|c| c.index == 7 && c.source.is_none()));
+    assert_eq!(out.error, None);
+    assert_eq!(out.via, Via::PidEvents);
+    assert!(out.injected);
+    // Both delegated outcomes' events, in order.
+    let events: Vec<OsEvent> = executed.iter().map(marker).collect();
+    assert_eq!(out.events, events);
+}
+
+#[tokio::test]
+async fn type_element_stops_when_the_fallback_click_fails() {
+    let mut r = rig_with(Sink {
+        fail_verb: Some("click"),
+        ..Sink::default()
+    });
+    add_stiff_field(&r);
     let f = frame();
     assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
     let id = element_id(&r, "Stiff");
@@ -575,17 +678,8 @@ async fn type_element_falls_back_to_click_and_keys() {
             Some(&f),
         )
         .await;
-    assert_eq!(out.error, None);
-    assert_eq!(out.via, Via::PidEvents);
-    let kinds: Vec<_> = out
-        .events
-        .iter()
-        .map(|e| e.to_string().split('(').next().unwrap_or("").to_owned())
-        .collect();
-    assert_eq!(
-        kinds,
-        vec!["mouse_move", "mouse_down", "mouse_up", "unicode"]
-    );
+    assert_eq!(out.error.as_deref(), Some("fallback_failed"));
+    assert_eq!(r.sink.executed().len(), 1);
 }
 
 #[tokio::test]
@@ -621,96 +715,51 @@ async fn open_never_activates_and_guide_is_refused() {
     );
     let out = r.exec.execute(&pc(Command::Clear), None).await;
     assert_eq!(out.error.as_deref(), Some("guide commands need an overlay"));
-    let out = r
-        .exec
-        .execute(&pc(Command::Say { text: "hi".into() }), None)
-        .await;
-    assert_eq!((out.via, out.error), (Via::Noop, None));
+    assert!(r.sink.executed().is_empty());
 }
 
 #[tokio::test]
-async fn held_keys_are_tracked_and_released_to_the_process() {
+async fn stop_refuses_every_ax_action() {
     let mut r = rig();
-    let out = r
-        .exec
-        .execute(&pc(Command::Hold(HoldTarget::Key(key("shift")))), None)
-        .await;
-    assert_eq!(out.error, None);
-    assert_eq!(r.exec.held().keys, vec![key("shift")]);
-    // A held modifier makes a click skip AX.
     let f = frame();
-    let out = r.exec.execute(&click(120, 110), Some(&f)).await;
-    assert_eq!(out.via, Via::PidEvents);
-    let released = r.exec.release_all();
-    assert_eq!(
-        released,
-        vec![OsEvent::KeyUp {
-            key: key("shift"),
-            flags: vsa_types::Modifiers::empty(),
-        }]
-    );
-    assert!(r.exec.held().is_empty());
-    assert_eq!(
-        r.rec.posted().last(),
-        Some(&(released[0].clone(), PostTarget::Process(PID)))
-    );
-}
-
-#[tokio::test]
-async fn stop_refuses_and_backend_errors_release_held_input() {
-    let rec = Recorder {
-        fail_after: Some(1),
-        ..Recorder::default()
-    };
-    let mut r = rig_with(rec, true);
-    let out = r
-        .exec
-        .execute(&pc(Command::Hold(HoldTarget::Key(key("cmd")))), None)
-        .await;
-    assert_eq!(out.error, None);
-    let out = r
-        .exec
-        .execute(
-            &pc(Command::Press {
-                keys: vec![key("a")],
-            }),
-            None,
-        )
-        .await;
-    assert_eq!(out.error.as_deref(), Some("input failed: backend refused"));
-    assert!(r.exec.held().is_empty());
-
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let send = element_id(&r, "Send");
     r.stop.trigger("test");
-    let out = r.exec.execute(&click(120, 110), Some(&frame())).await;
-    assert_eq!(out.error.as_deref(), Some("stopped"));
+    let cmds = vec![
+        click(120, 110),
+        pc(Command::Type { text: "x".into() }),
+        pc(Command::Press {
+            keys: vec![key("return")],
+        }),
+        pc(Command::PressElement { id: send }),
+        pc(Command::Open {
+            name: "Notes".into(),
+        }),
+    ];
+    for cmd in &cmds {
+        let out = r.exec.execute(cmd, Some(&f)).await;
+        assert_eq!(out.error.as_deref(), Some("stopped"), "{cmd:?}");
+    }
     assert!(r.tree.performed().is_empty());
-}
-
-#[tokio::test]
-async fn wait_sleeps_and_stops_early() {
-    let mut r = rig();
-    let out = r.exec.execute(&pc(Command::Wait { ms: 10 }), None).await;
-    assert_eq!((out.via, out.error), (Via::Noop, None));
-    r.stop.trigger("test");
-    let out = r.exec.execute(&pc(Command::Wait { ms: 10 }), None).await;
-    assert_eq!(out.error.as_deref(), Some("stopped"));
+    assert!(r.sink.executed().is_empty());
+    assert!(
+        r.opener
+            .calls
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or_default()
+    );
 }
 
 #[test]
-fn release_events_let_go_of_the_button_then_keys_in_reverse() {
-    let mut held = HeldState {
-        keys: vec![key("cmd"), key("shift")],
-        button: Some(MouseButton::Left),
-    };
-    let ev = super::release_events(&mut held);
-    assert!(held.is_empty());
-    let shown: Vec<String> = ev.iter().map(ToString::to_string).collect();
+fn fallback_lines_are_canonical() {
     assert_eq!(
-        shown,
-        vec![
-            "mouse_up(cursor) left flags=Modifiers(CMD | SHIFT)",
-            "key_up(shift) flags=Modifiers(CMD)",
-            "key_up(cmd)",
-        ]
+        super::click_command(Point::new(-3, 40), 2).line,
+        "click -3 40 left"
+    );
+    assert_eq!(super::type_command("plain", 0).line, r#"type "plain""#);
+    assert_eq!(
+        super::type_command("a\"b\\c\nd\re\tf", 0).line,
+        r#"type "a\"b\\c\nd\re\tf""#
     );
 }

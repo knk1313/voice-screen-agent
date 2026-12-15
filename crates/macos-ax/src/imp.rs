@@ -19,11 +19,10 @@ use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use vsa_types::{
-    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState,
-    InputBackend, Mapping, OsEvent, ParsedCommand, SessionClock, StopFlag,
+    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState, Mapping,
+    OsEvent, ParsedCommand, SessionClock, StopFlag,
 };
 
-use crate::EventPlanner;
 use crate::exec::{ExecCore, blocking};
 use crate::node::{AxNode, GlobalRect};
 use crate::table::{SourceCore, WalkLimits};
@@ -371,17 +370,20 @@ impl ElementSource for AxElementSource {
 }
 
 /// Background mode: acts on the target app without moving the user's
-/// pointer or taking focus. See the crate docs for the order of attempts.
+/// pointer or taking focus. Accessibility first; whatever it cannot do goes
+/// to the `fallback` sink. See the crate docs.
 pub struct BackgroundExecutor {
+    pid: i32,
     core: ExecCore<AxRef>,
 }
 
 impl BackgroundExecutor {
-    /// `pid` is where fallback events are posted; `source` must read the
-    /// same app (its newest table resolves `#N`).
+    /// `fallback` runs whatever accessibility cannot: the CLI passes an
+    /// event executor that posts to `PostTarget::Process(pid)`. `source`
+    /// must read the same app (its newest table resolves `#N`).
     pub fn new(
         pid: i32,
-        backend: Box<dyn InputBackend>,
+        fallback: Box<dyn CommandSink>,
         source: Arc<AxElementSource>,
         opener: Arc<dyn AppOpener>,
         clock: SessionClock,
@@ -389,15 +391,14 @@ impl BackgroundExecutor {
     ) -> Self {
         set_messaging_timeout();
         Self {
-            core: ExecCore::new(pid, Arc::clone(&source.core), backend, opener, clock, stop),
+            pid,
+            core: ExecCore::new(Arc::clone(&source.core), fallback, opener, clock, stop),
         }
     }
 
-    /// The command -> events planner for the fallback path (the CLI passes
-    /// `vsa_act::plan_events`).
-    pub fn with_planner(mut self, planner: EventPlanner) -> Self {
-        self.core.set_planner(planner);
-        self
+    /// The target app's process id.
+    pub fn pid(&self) -> i32 {
+        self.pid
     }
 }
 

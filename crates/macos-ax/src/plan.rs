@@ -11,16 +11,17 @@ use crate::table::app_windows;
 /// How one command is carried out.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Route {
-    /// Nothing to do on the OS (say, note, task, done, inspect).
-    Noop,
-    Wait(u32),
+    /// Not an accessibility job: hand the command to the fallback sink as
+    /// it is (say, note, task, done, inspect, wait, and pointer or keyboard
+    /// commands without an AX equivalent).
+    Delegate,
     Open(String),
     /// Guide-mode drawing: not this executor's.
     Guide,
     Element(ElementOp),
-    /// A pixel or keyboard command: try `ax` first (when set), else post the
-    /// planned events to the process.
-    Pixel(Option<AxAttempt>),
+    /// A pixel or keyboard command with an AX shortcut: try it first, else
+    /// hand the command to the fallback.
+    Pixel(AxAttempt),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +58,8 @@ pub(crate) fn route(cmd: &Command, held: &HeldState) -> Route {
         | Command::Note { .. }
         | Command::Task(_)
         | Command::Done { .. }
-        | Command::Inspect { .. } => Route::Noop,
-        Command::Wait { ms } => Route::Wait(*ms),
+        | Command::Inspect { .. }
+        | Command::Wait { .. } => Route::Delegate,
         Command::Open { name } => Route::Open(name.clone()),
         Command::PointAt { .. }
         | Command::PointElement { .. }
@@ -73,13 +74,15 @@ pub(crate) fn route(cmd: &Command, held: &HeldState) -> Route {
             at,
             button: vsa_types::MouseButton::Left,
             count: 1,
-        } if plain => Route::Pixel(Some(AxAttempt::Click(*at))),
+        } if plain => Route::Pixel(AxAttempt::Click(*at)),
         Command::Type { text } if plain && !text.is_empty() => {
-            Route::Pixel(Some(AxAttempt::Insert(text.clone())))
+            Route::Pixel(AxAttempt::Insert(text.clone()))
         }
         Command::Press { keys } if plain => match keys.as_slice() {
-            [k] => Route::Pixel(key_action(k.name()).map(AxAttempt::KeyAction)),
-            _ => Route::Pixel(None),
+            [k] => key_action(k.name())
+                .map(|a| Route::Pixel(AxAttempt::KeyAction(a)))
+                .unwrap_or(Route::Delegate),
+            _ => Route::Delegate,
         },
         Command::Move { .. }
         | Command::Click { .. }
@@ -89,7 +92,7 @@ pub(crate) fn route(cmd: &Command, held: &HeldState) -> Route {
         | Command::Type { .. }
         | Command::Press { .. }
         | Command::Hold(_)
-        | Command::Release(_) => Route::Pixel(None),
+        | Command::Release(_) => Route::Delegate,
     }
 }
 
@@ -298,22 +301,22 @@ mod tests {
         };
         let p = Point::new(3, 4);
         let cases: Vec<(Command, &HeldState, Route)> = vec![
-            (Command::Say { text: "hi".into() }, &free, Route::Noop),
+            (Command::Say { text: "hi".into() }, &free, Route::Delegate),
             (
                 Command::Done {
                     summary: "x".into(),
                 },
                 &free,
-                Route::Noop,
+                Route::Delegate,
             ),
             (
                 Command::Inspect {
                     rect: vsa_types::Rect::new(0, 0, 1, 1),
                 },
                 &free,
-                Route::Noop,
+                Route::Delegate,
             ),
-            (Command::Wait { ms: 50 }, &free, Route::Wait(50)),
+            (Command::Wait { ms: 50 }, &free, Route::Delegate),
             (
                 Command::Open {
                     name: "Notes".into(),
@@ -348,7 +351,7 @@ mod tests {
                     count: 1,
                 },
                 &free,
-                Route::Pixel(Some(AxAttempt::Click(p))),
+                Route::Pixel(AxAttempt::Click(p)),
             ),
             (
                 Command::Click {
@@ -357,7 +360,7 @@ mod tests {
                     count: 1,
                 },
                 &shift,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Click {
@@ -366,7 +369,7 @@ mod tests {
                     count: 1,
                 },
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Click {
@@ -375,64 +378,60 @@ mod tests {
                     count: 2,
                 },
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
-            (Command::Double { at: p }, &free, Route::Pixel(None)),
+            (Command::Double { at: p }, &free, Route::Delegate),
             (
                 Command::Type { text: "hey".into() },
                 &free,
-                Route::Pixel(Some(AxAttempt::Insert("hey".into()))),
+                Route::Pixel(AxAttempt::Insert("hey".into())),
             ),
             (
                 Command::Type { text: "hey".into() },
                 &shift,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Press {
                     keys: vec![key("return")],
                 },
                 &free,
-                Route::Pixel(Some(AxAttempt::KeyAction("AXConfirm"))),
+                Route::Pixel(AxAttempt::KeyAction("AXConfirm")),
             ),
             (
                 Command::Press {
                     keys: vec![key("escape")],
                 },
                 &free,
-                Route::Pixel(Some(AxAttempt::KeyAction("AXCancel"))),
+                Route::Pixel(AxAttempt::KeyAction("AXCancel")),
             ),
             (
                 Command::Press {
                     keys: vec![key("tab")],
                 },
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Press {
                     keys: vec![key("cmd"), key("return")],
                 },
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Press {
                     keys: vec![key("return")],
                 },
                 &shift,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
             (
                 Command::Hold(HoldTarget::Key(key("shift"))),
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
-            (
-                Command::Release(ReleaseTarget::All),
-                &free,
-                Route::Pixel(None),
-            ),
+            (Command::Release(ReleaseTarget::All), &free, Route::Delegate),
             (
                 Command::Scroll {
                     at: p,
@@ -440,7 +439,7 @@ mod tests {
                     dy: 5,
                 },
                 &free,
-                Route::Pixel(None),
+                Route::Delegate,
             ),
         ];
         for (cmd, held, want) in cases {
