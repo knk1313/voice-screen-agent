@@ -1798,7 +1798,7 @@ name = "vsa-brain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "futures-core",
+ "bytes",
  "futures-util",
  "image",
  "serde_json",

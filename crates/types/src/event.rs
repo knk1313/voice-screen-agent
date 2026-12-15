@@ -184,7 +184,7 @@ impl HeldState {
 }
 
 /// Where posted events go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PostTarget {
     /// The system event stream: the real pointer and keyboard (Drive mode).
     Hid,

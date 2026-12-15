@@ -12,8 +12,11 @@ workspace = true
 vsa-types.workspace = true
 vsa-grammar.workspace = true
 async-trait.workspace = true
-futures-core.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
