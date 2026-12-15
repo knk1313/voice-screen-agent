@@ -1,0 +1,155 @@
+//! Non-macOS stand-ins: constructors fail with a clear error, queries return
+//! nothing.
+
+use std::path::PathBuf;
+
+use vsa_types::audio::{AudioError, AudioSource, AudioStream};
+use vsa_types::control::ObservedInput;
+use vsa_types::event::{InputBackend, InputError, OsEvent, PostTarget};
+use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
+use vsa_types::geometry::GlobalPoint;
+
+use crate::{AppInfo, GrabOptions, Permissions};
+
+const UNSUPPORTED: &str = "unsupported: vsa-macos needs macOS";
+
+pub fn displays() -> Vec<DisplayGeometry> {
+    Vec::new()
+}
+
+pub fn cursor_position() -> Option<GlobalPoint> {
+    None
+}
+
+pub fn frontmost_app() -> Option<AppInfo> {
+    None
+}
+
+pub fn find_app(_name_or_bundle: &str) -> Option<AppInfo> {
+    None
+}
+
+pub fn running_app_bundle(_name_or_bundle: &str) -> Option<PathBuf> {
+    None
+}
+
+pub fn permissions() -> Permissions {
+    Permissions::default()
+}
+
+pub fn warm_keyboard_layout() {}
+
+/// ScreenCaptureKit grabber (macOS only).
+#[derive(Debug)]
+pub struct ScreenshotGrabber {
+    display: DisplayGeometry,
+}
+
+impl ScreenshotGrabber {
+    pub fn new(display: DisplayGeometry, exclude: GrabOptions) -> Result<Self, CaptureError> {
+        let _ = (display, exclude);
+        Err(CaptureError::Failed(UNSUPPORTED.to_owned()))
+    }
+}
+
+impl ScreenGrabber for ScreenshotGrabber {
+    fn name(&self) -> &str {
+        "screencapturekit"
+    }
+
+    fn display(&self) -> DisplayGeometry {
+        self.display.clone()
+    }
+
+    fn grab(&mut self, _max_edge: u32) -> Result<RawImage, CaptureError> {
+        Err(CaptureError::Failed(UNSUPPORTED.to_owned()))
+    }
+}
+
+/// CGEvent input backend (macOS only).
+#[derive(Debug)]
+pub struct CgEventBackend {
+    _private: (),
+}
+
+impl CgEventBackend {
+    pub fn new() -> Result<Self, InputError> {
+        Err(InputError::Failed(UNSUPPORTED.to_owned()))
+    }
+}
+
+impl InputBackend for CgEventBackend {
+    fn name(&self) -> &str {
+        "cgevent"
+    }
+
+    fn post(&mut self, _event: &OsEvent, _target: PostTarget) -> Result<(), InputError> {
+        Err(InputError::Failed(UNSUPPORTED.to_owned()))
+    }
+}
+
+/// Listen-only input tap (macOS only).
+#[derive(Debug)]
+pub struct InputTap {
+    _private: (),
+}
+
+impl InputTap {
+    pub fn start(on_input: Box<dyn Fn(ObservedInput) + Send>) -> Result<InputTap, InputError> {
+        drop(on_input);
+        Err(InputError::Failed(UNSUPPORTED.to_owned()))
+    }
+}
+
+/// Microphone (macOS only).
+#[derive(Debug)]
+pub struct MicSource {
+    _private: (),
+}
+
+impl MicSource {
+    pub fn new() -> Result<Self, AudioError> {
+        Err(AudioError::NoDevice(UNSUPPORTED.to_owned()))
+    }
+
+    pub fn with_rate(rate: u32) -> Result<Self, AudioError> {
+        let _ = rate;
+        Self::new()
+    }
+}
+
+impl AudioSource for MicSource {
+    fn name(&self) -> &str {
+        "microphone"
+    }
+
+    fn start(self: Box<Self>) -> Result<AudioStream, AudioError> {
+        Err(AudioError::NoDevice(UNSUPPORTED.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructors_fail_and_queries_are_empty() {
+        let d = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 10.0,
+            height_pt: 10.0,
+            scale: 1.0,
+        };
+        assert!(ScreenshotGrabber::new(d, GrabOptions::default()).is_err());
+        assert!(CgEventBackend::new().is_err());
+        assert!(InputTap::start(Box::new(|_| {})).is_err());
+        assert!(MicSource::new().is_err());
+        assert!(crate::displays().is_empty());
+        assert!(crate::display_under_cursor().is_none());
+        assert!(crate::frontmost_app().is_none());
+        assert!(crate::find_app("Safari").is_none());
+        assert_eq!(crate::permissions(), Permissions::default());
+    }
+}

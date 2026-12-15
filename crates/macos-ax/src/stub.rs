@@ -1,0 +1,146 @@
+//! Non-macOS stand-ins: the same public API, doing nothing.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use vsa_types::{
+    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState,
+    InputBackend, OsEvent, ParsedCommand, SessionClock, StopFlag,
+};
+
+use crate::EventPlanner;
+
+/// Reads nothing on this OS: every `table_for` is `None`.
+#[derive(Debug)]
+pub struct AxElementSource {
+    pid: i32,
+}
+
+impl AxElementSource {
+    pub fn new(pid: i32) -> Self {
+        Self { pid }
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+}
+
+#[async_trait]
+impl ElementSource for AxElementSource {
+    async fn table_for(&self, _frame: &Frame) -> Option<Arc<ElementTable>> {
+        None
+    }
+}
+
+/// Runs nothing on this OS: every command fails with `unsupported`.
+pub struct BackgroundExecutor {
+    pid: i32,
+}
+
+impl BackgroundExecutor {
+    pub fn new(
+        pid: i32,
+        _backend: Box<dyn InputBackend>,
+        _source: Arc<AxElementSource>,
+        _opener: Arc<dyn AppOpener>,
+        _clock: SessionClock,
+        _stop: StopFlag,
+    ) -> Self {
+        Self { pid }
+    }
+
+    pub fn with_planner(self, _planner: EventPlanner) -> Self {
+        self
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+}
+
+#[async_trait]
+impl CommandSink for BackgroundExecutor {
+    async fn execute(&mut self, _cmd: &ParsedCommand, _frame: Option<&Frame>) -> ExecOutcome {
+        ExecOutcome::failed("unsupported")
+    }
+
+    fn held(&self) -> HeldState {
+        HeldState::default()
+    }
+
+    fn release_all(&mut self) -> Vec<OsEvent> {
+        Vec::new()
+    }
+}
+
+/// Accessibility is a macOS permission; elsewhere it is never granted.
+pub fn is_trusted(_prompt: bool) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vsa_types::Command;
+
+    struct NoBackend;
+    impl InputBackend for NoBackend {
+        fn name(&self) -> &str {
+            "none"
+        }
+        fn post(
+            &mut self,
+            _event: &OsEvent,
+            _target: vsa_types::PostTarget,
+        ) -> Result<(), vsa_types::InputError> {
+            Ok(())
+        }
+    }
+
+    struct NoOpener;
+    impl AppOpener for NoOpener {
+        fn open(&self, _: &str, _: bool, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stub_reads_nothing_and_runs_nothing() {
+        let source = Arc::new(AxElementSource::new(7));
+        let frame = Frame {
+            jpeg: bytes::Bytes::new(),
+            width: 10,
+            height: 10,
+            t: 0.0,
+            seq: 1,
+            display: None,
+            changed: true,
+            diff: 0.0,
+            changed_rect: None,
+            label: String::new(),
+        };
+        assert!(source.table_for(&frame).await.is_none());
+        let mut exec = BackgroundExecutor::new(
+            7,
+            Box::new(NoBackend),
+            Arc::clone(&source),
+            Arc::new(NoOpener),
+            SessionClock::new(),
+            StopFlag::new(),
+        )
+        .with_planner(Arc::new(|_, _, _| Ok(Vec::new())));
+        let cmd = ParsedCommand {
+            command: Command::Say { text: "hi".into() },
+            line: "say \"hi\"".into(),
+            source: None,
+            index: 0,
+        };
+        let out = exec.execute(&cmd, Some(&frame)).await;
+        assert_eq!(out.error.as_deref(), Some("unsupported"));
+        assert!(exec.held().is_empty());
+        assert!(exec.release_all().is_empty());
+        assert!(!is_trusted(false));
+        assert_eq!((source.pid(), exec.pid()), (7, 7));
+    }
+}

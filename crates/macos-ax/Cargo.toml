@@ -11,3 +11,13 @@ workspace = true
 [dependencies]
 vsa-types.workspace = true
 async-trait.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Retain/release-correct wrappers for CFString, CFArray, CFBoolean, CFNumber
+# and CFDictionary. Pure Rust bindings: no C compiler, no SDK headers. The
+# Accessibility functions themselves are declared by hand in `imp.rs`.
+core-foundation = "0.10"
+
+[dev-dependencies]
+bytes.workspace = true
