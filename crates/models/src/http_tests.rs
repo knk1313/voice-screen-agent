@@ -1,0 +1,696 @@
+//! Offline tests against a local HTTP server: providers, speech-to-text and
+//! the key-handling rules.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::sync::Notify;
+use vsa_types::{ChatRequest, Frame, ModelError, Provider, SharedFrame, Stt, TextStream};
+
+use crate::testutil::{Canned, Piece, TestServer};
+use crate::{
+    AnthropicProvider, CommandStt, HttpStt, ModelConfig, OpenAiCompatProvider, provider, stt,
+};
+
+const KEY: &str = "test-secret-key-123";
+const KEY_ENV: &str = "VSA_TEST_KEY";
+
+fn cfg(vendor: &str, base: &str) -> ModelConfig {
+    ModelConfig::default()
+        .with_base_url(vendor, base)
+        .with_key_env(vendor, KEY_ENV)
+        .with_key_lookup(|name| (name == KEY_ENV).then(|| KEY.to_owned()))
+}
+
+fn frame(bytes: &[u8]) -> SharedFrame {
+    Arc::new(Frame {
+        jpeg: bytes::Bytes::copy_from_slice(bytes),
+        width: 10,
+        height: 10,
+        t: 0.0,
+        seq: 1,
+        display: None,
+        changed: true,
+        diff: 0.0,
+        changed_rect: None,
+        label: String::new(),
+    })
+}
+
+fn request(with_image: bool) -> ChatRequest {
+    ChatRequest {
+        system: "You are the planner.".into(),
+        user: "task: open Safari".into(),
+        images: if with_image {
+            vec![frame(b"\xff\xd8jpeg-bytes")]
+        } else {
+            vec![]
+        },
+        max_tokens: 321,
+    }
+}
+
+async fn next(stream: &mut TextStream) -> Option<Result<String, ModelError>> {
+    tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("stream stalled: deltas are not delivered incrementally")
+}
+
+/// Everything the stream yields: the text and the first error, if any.
+async fn drain(mut stream: TextStream) -> (String, Option<ModelError>) {
+    let mut text = String::new();
+    while let Some(item) = next(&mut stream).await {
+        match item {
+            Ok(t) => text.push_str(&t),
+            Err(e) => return (text, Some(e)),
+        }
+    }
+    (text, None)
+}
+
+async fn start_err(p: &dyn Provider, req: ChatRequest) -> ModelError {
+    match p.stream(req).await {
+        Err(e) => e,
+        Ok(_) => panic!("expected the request to fail"),
+    }
+}
+
+fn anthropic_delta(text: &str) -> String {
+    format!(
+        "event: content_block_delta\ndata: {}\n\n",
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})
+    )
+}
+
+const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: ping\ndata: {\"type\":\"ping\"}\n\n";
+const MESSAGE_STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+#[tokio::test]
+async fn anthropic_streams_deltas_incrementally_and_sends_the_right_request() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(MESSAGE_START),
+        Piece::text(&anthropic_delta("open \"Saf")),
+        Piece::Wait(gate.clone()),
+        Piece::text(&anthropic_delta("ari\"\n")),
+        Piece::text(&anthropic_delta("done \"ok\"\n")),
+        Piece::text(MESSAGE_STOP),
+    ])])
+    .await;
+    let p = AnthropicProvider::new("claude-haiku-5-5", &cfg("anthropic", &server.base)).unwrap();
+    assert_eq!(p.name(), "anthropic:claude-haiku-5-5");
+    let mut stream = p.stream(request(true)).await.unwrap();
+
+    // The first delta arrives while the server is still holding the rest back.
+    assert_eq!(next(&mut stream).await.unwrap().unwrap(), "open \"Saf");
+    gate.notify_one();
+    let (rest, err) = drain(stream).await;
+    assert_eq!(rest, "ari\"\ndone \"ok\"\n");
+    assert!(err.is_none());
+
+    let seen = server.captured();
+    assert_eq!(seen.len(), 1);
+    let r = &seen[0];
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/messages")
+    );
+    assert_eq!(r.header("x-api-key"), Some(KEY));
+    assert_eq!(r.header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let body = r.json();
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["max_tokens"], 321);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["system"], "You are the planner.");
+    let content = &body["messages"][0]["content"];
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["source"]["type"], "base64");
+    assert_eq!(content[0]["source"]["media_type"], "image/jpeg");
+    assert_eq!(content[0]["source"]["data"], "/9hqcGVnLWJ5dGVz");
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(content[1]["text"], "task: open Safari");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_without_images_or_system_has_only_text() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let mut req = request(false);
+    req.system.clear();
+    let (text, err) = drain(p.stream(req).await.unwrap()).await;
+    assert!(text.is_empty() && err.is_none());
+    let body = server.captured()[0].json();
+    assert!(body.get("system").is_none());
+    assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_accepts_a_base_url_that_already_ends_in_v1() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let c = cfg("anthropic", &format!("{}/v1/", server.base));
+    let p = AnthropicProvider::new("m", &c).unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(server.captured()[0].path, "/v1/messages");
+}
+
+#[tokio::test]
+async fn http_errors_map_to_scrubbed_messages() {
+    for (status, body, expect) in [
+        (
+            401u16,
+            format!(
+                r#"{{"type":"error","error":{{"type":"authentication_error","message":"invalid x-api-key {KEY}"}}}}"#
+            ),
+            "invalid x-api-key",
+        ),
+        (
+            429,
+            format!(
+                r#"{{"type":"error","error":{{"type":"rate_limit_error","message":"slow down; Authorization: Bearer {KEY}"}}}}"#
+            ),
+            "slow down",
+        ),
+        (
+            500,
+            format!("upstream exploded, saw key {KEY} and sk-live-ABCDEFGH123"),
+            "upstream exploded",
+        ),
+    ] {
+        let server = TestServer::start(vec![Canned::json(status, &body)]).await;
+        let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+        let e = start_err(&p, request(false)).await;
+        match &e {
+            ModelError::Http {
+                vendor,
+                status: s,
+                message,
+            } => {
+                assert_eq!(vendor, "anthropic");
+                assert_eq!(*s, status);
+                assert!(message.contains(expect), "{message}");
+            }
+            other => panic!("wrong error {other:?}"),
+        }
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(!shown.contains("ABCDEFGH123"), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn empty_error_body_falls_back_to_the_status_reason() {
+    let server = TestServer::start(vec![Canned::full(500, "text/plain", "")]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    match start_err(&p, request(false)).await {
+        ModelError::Http {
+            status: 500,
+            message,
+            ..
+        } => assert_eq!(message, "Internal Server Error"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anthropic_error_event_mid_stream_is_an_error_item() {
+    let err_event = format!(
+        "event: error\ndata: {}\n\n",
+        serde_json::json!({"type":"error","error":{"type":"overloaded_error","message":format!("Overloaded {KEY}")}})
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&anthropic_delta("partial\n")),
+        Piece::text(&err_event),
+        Piece::text(&anthropic_delta("never seen\n")),
+    ])])
+    .await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let mut stream = p.stream(request(false)).await.unwrap();
+    assert_eq!(next(&mut stream).await.unwrap().unwrap(), "partial\n");
+    let e = next(&mut stream).await.unwrap().unwrap_err();
+    let shown = e.to_string();
+    assert!(matches!(e, ModelError::Protocol(_)));
+    assert!(
+        shown.contains("overloaded_error") && shown.contains("Overloaded"),
+        "{shown}"
+    );
+    assert!(!shown.contains(KEY), "{shown}");
+    assert!(
+        next(&mut stream).await.is_none(),
+        "stream must end after an error"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_stream_cut_short_is_an_error() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&anthropic_delta(
+        "half",
+    ))])])
+    .await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(text, "half");
+    assert!(matches!(err, Some(ModelError::Protocol(m)) if m.contains("message_stop")));
+}
+
+#[tokio::test]
+async fn missing_key_names_the_variable_and_sends_nothing() {
+    let server = TestServer::start(vec![Canned::json(200, "{}")]).await;
+    let c = ModelConfig::default()
+        .with_base_url("anthropic", &server.base)
+        .with_key_env("anthropic", "VSA_TEST_DEFINITELY_UNSET_KEY");
+    let p = AnthropicProvider::new("m", &c).unwrap();
+    let e = start_err(&p, request(false)).await;
+    assert!(matches!(&e, ModelError::MissingKey { vendor, env }
+        if vendor == "anthropic" && env == "VSA_TEST_DEFINITELY_UNSET_KEY"));
+    assert!(e.to_string().contains("VSA_TEST_DEFINITELY_UNSET_KEY"));
+    assert!(server.captured().is_empty());
+
+    // A blank value counts as missing.
+    let c = cfg("anthropic", &server.base).with_key_lookup(|_| Some("  \n".into()));
+    let p = AnthropicProvider::new("m", &c).unwrap();
+    assert!(matches!(
+        start_err(&p, request(false)).await,
+        ModelError::MissingKey { .. }
+    ));
+}
+
+#[tokio::test]
+async fn key_is_read_at_call_time() {
+    use std::sync::Mutex;
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let slot: Arc<Mutex<Option<String>>> = Arc::default();
+    let reader = slot.clone();
+    let c = cfg("anthropic", &server.base).with_key_lookup(move |_| reader.lock().unwrap().clone());
+    let p = AnthropicProvider::new("m", &c).unwrap();
+    assert!(matches!(
+        start_err(&p, request(false)).await,
+        ModelError::MissingKey { .. }
+    ));
+    *slot.lock().unwrap() = Some("late-key-99999".into());
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(
+        server.captured()[0].header("x-api-key"),
+        Some("late-key-99999")
+    );
+}
+
+#[tokio::test]
+async fn debug_output_never_contains_a_key() {
+    let p = AnthropicProvider::new("m", &cfg("anthropic", "http://127.0.0.1:9")).unwrap();
+    let shown = format!("{p:?} {:?}", cfg("anthropic", "http://x"));
+    assert!(!shown.contains(KEY), "{shown}");
+    assert!(shown.contains(KEY_ENV));
+}
+
+#[tokio::test]
+async fn connection_failure_is_a_transport_error_without_the_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &base)).unwrap();
+    match start_err(&p, request(false)).await {
+        ModelError::Transport(m) => assert!(!m.contains("127.0.0.1"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stalled_stream_times_out() {
+    let never = Arc::new(Notify::new());
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&anthropic_delta("a")),
+        Piece::Wait(never),
+    ])])
+    .await;
+    let c = cfg("anthropic", &server.base).with_timeout(Duration::from_millis(200));
+    let p = AnthropicProvider::new("m", &c).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(text, "a");
+    assert!(matches!(err, Some(ModelError::Timeout(200))), "{err:?}");
+}
+
+fn chat_chunk(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+    )
+}
+
+#[tokio::test]
+async fn openai_streams_and_sends_chat_completions() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(": OPENROUTER PROCESSING\n\n"),
+        Piece::text("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
+        Piece::text(&chat_chunk("click 10")),
+        Piece::Wait(gate.clone()),
+        Piece::text(&chat_chunk(" 20\n")),
+        Piece::text("data:{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n"),
+        Piece::text("data: [DONE]\n\n"),
+    ])])
+    .await;
+    let p = OpenAiCompatProvider::new(
+        "openai",
+        "gpt-x",
+        &cfg("openai", &format!("{}/v1", server.base)),
+    )
+    .unwrap();
+    assert_eq!(p.name(), "openai:gpt-x");
+    let mut stream = p.stream(request(true)).await.unwrap();
+    assert_eq!(next(&mut stream).await.unwrap().unwrap(), "click 10");
+    gate.notify_one();
+    let (rest, err) = drain(stream).await;
+    assert_eq!(rest, " 20\n");
+    assert!(err.is_none());
+
+    let r = &server.captured()[0];
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert_eq!(
+        r.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    let body = r.json();
+    assert_eq!(body["model"], "gpt-x");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["max_completion_tokens"], 321);
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "You are the planner.");
+    let user = &body["messages"][1];
+    assert_eq!(user["role"], "user");
+    assert_eq!(user["content"][0]["type"], "image_url");
+    assert_eq!(
+        user["content"][0]["image_url"]["url"],
+        "data:image/jpeg;base64,/9hqcGVnLWJ5dGVz"
+    );
+    assert_eq!(user["content"][1]["type"], "text");
+    assert_eq!(user["content"][1]["text"], "task: open Safari");
+}
+
+#[tokio::test]
+async fn local_vendors_need_no_key_and_send_none() {
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&chat_chunk("hi")),
+        Piece::text("data: [DONE]\n\n"),
+    ])])
+    .await;
+    // Defaults would read OLLAMA-less env; only the base URL is overridden.
+    let c = ModelConfig::default().with_base_url("ollama", &format!("{}/v1", server.base));
+    let p = OpenAiCompatProvider::new("ollama", "llama3.2:3b", &c).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(text, "hi");
+    assert!(err.is_none());
+    let r = &server.captured()[0];
+    assert!(r.header("authorization").is_none());
+    let body = r.json();
+    assert_eq!(body["max_tokens"], 321);
+    assert_eq!(body["messages"][1]["content"], "task: open Safari");
+    assert_eq!(body["model"], "llama3.2:3b");
+}
+
+#[tokio::test]
+async fn openrouter_requires_a_key_and_disables_reasoning() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text("data: [DONE]\n\n")])]).await;
+    let base = format!("{}/api/v1", server.base);
+    let no_key = ModelConfig::default()
+        .with_base_url("openrouter", &base)
+        .with_key_env("openrouter", "VSA_TEST_DEFINITELY_UNSET_KEY");
+    let p = OpenAiCompatProvider::new("openrouter", "google/gemini-x", &no_key).unwrap();
+    assert!(matches!(start_err(&p, request(false)).await,
+        ModelError::MissingKey { vendor, env } if vendor == "openrouter" && env == "VSA_TEST_DEFINITELY_UNSET_KEY"));
+
+    let p = OpenAiCompatProvider::new("openrouter", "google/gemini-x", &cfg("openrouter", &base))
+        .unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    let r = &server.captured()[0];
+    assert_eq!(r.path, "/api/v1/chat/completions");
+    assert_eq!(r.json()["reasoning"]["enabled"], false);
+    assert!(r.header("x-title").is_some());
+}
+
+#[tokio::test]
+async fn openai_compatible_key_is_optional_but_used_when_present() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text("data: [DONE]\n\n")])]).await;
+    let base = format!("{}/v1", server.base);
+    let p = OpenAiCompatProvider::new("openai-compatible", "m", &cfg("openai-compatible", &base))
+        .unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(
+        server.captured()[0].header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn openai_http_error_and_error_chunk() {
+    let server = TestServer::start(vec![Canned::json(
+        429,
+        &format!(r#"{{"error":{{"message":"Rate limit reached for key {KEY}.","type":"requests","code":"rate_limit"}}}}"#),
+    )])
+    .await;
+    let p = OpenAiCompatProvider::new(
+        "openai",
+        "m",
+        &cfg("openai", &format!("{}/v1", server.base)),
+    )
+    .unwrap();
+    let e = start_err(&p, request(false)).await;
+    match &e {
+        ModelError::Http {
+            vendor,
+            status: 429,
+            message,
+        } => {
+            assert_eq!(vendor, "openai");
+            assert!(message.starts_with("Rate limit reached"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!format!("{e}").contains(KEY));
+
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&chat_chunk("ok\n")),
+        Piece::text(&format!(
+            "data: {{\"error\":{{\"message\":\"boom {KEY}\"}}}}\n\n"
+        )),
+    ])])
+    .await;
+    let p = OpenAiCompatProvider::new(
+        "openai",
+        "m",
+        &cfg("openai", &format!("{}/v1", server.base)),
+    )
+    .unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(text, "ok\n");
+    let msg = err.unwrap().to_string();
+    assert!(msg.contains("boom") && !msg.contains(KEY), "{msg}");
+}
+
+#[tokio::test]
+async fn openai_stream_end_without_done() {
+    let finished = format!(
+        "{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n",
+        chat_chunk("fine\n")
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&finished)])]).await;
+    let c = cfg("openai", &format!("{}/v1", server.base));
+    let p = OpenAiCompatProvider::new("openai", "m", &c).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!((text.as_str(), err.is_none()), ("fine\n", true));
+
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&chat_chunk("cut"))])]).await;
+    let c = cfg("openai", &format!("{}/v1", server.base));
+    let p = OpenAiCompatProvider::new("openai", "m", &c).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(text, "cut");
+    assert!(matches!(err, Some(ModelError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn factory_providers_reach_the_server_through_with_base_url() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = provider(
+        "anthropic:claude-haiku-5-5",
+        &cfg("anthropic", &server.base),
+    )
+    .unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(server.captured()[0].path, "/v1/messages");
+}
+
+fn wav_pcm(n: usize) -> Vec<i16> {
+    (0..n).map(|i| (i % 100) as i16).collect()
+}
+
+#[tokio::test]
+async fn http_stt_sends_a_multipart_wav() {
+    let server = TestServer::start(vec![Canned::json(
+        200,
+        r#"{"text":"  open safari please \n"}"#,
+    )])
+    .await;
+    let c = cfg("openai", &format!("{}/v1", server.base));
+    let s = stt("openai:gpt-4o-mini-transcribe", &c).unwrap();
+    assert_eq!(s.name(), "openai:gpt-4o-mini-transcribe");
+    let text = s.transcribe(&wav_pcm(1600), 16_000).await.unwrap();
+    assert_eq!(text, "open safari please");
+
+    let r = &server.captured()[0];
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/audio/transcriptions")
+    );
+    assert_eq!(
+        r.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    let ctype = r.header("content-type").unwrap();
+    assert!(
+        ctype.starts_with("multipart/form-data; boundary="),
+        "{ctype}"
+    );
+    let body = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(
+        body.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"),
+        "{body}"
+    );
+    assert!(body.contains("name=\"response_format\"\r\n\r\njson"));
+    assert!(body.contains("name=\"file\"; filename=\"audio.wav\""));
+    assert!(body.contains("Content-Type: audio/wav"));
+    let riff = r
+        .body
+        .windows(4)
+        .position(|w| w == b"RIFF")
+        .expect("wav payload");
+    assert_eq!(&r.body[riff + 8..riff + 12], b"WAVE");
+    // Header plus 1600 samples of 2 bytes.
+    let data_len = u32::from_le_bytes(r.body[riff + 40..riff + 44].try_into().unwrap());
+    assert_eq!(data_len, 3200);
+}
+
+#[tokio::test]
+async fn http_stt_errors_and_edge_cases() {
+    let server = TestServer::start(vec![Canned::json(
+        401,
+        &format!(r#"{{"error":{{"message":"Incorrect API key provided: {KEY}"}}}}"#),
+    )])
+    .await;
+    let c = cfg("groq", &format!("{}/openai/v1", server.base));
+    let s = HttpStt::new("groq", "whisper-large-v3", &c).unwrap();
+    let e = s.transcribe(&wav_pcm(100), 16_000).await.unwrap_err();
+    assert!(matches!(&e, ModelError::Http { status: 401, vendor, .. } if vendor == "groq"));
+    assert!(!e.to_string().contains(KEY));
+    assert_eq!(server.captured()[0].path, "/openai/v1/audio/transcriptions");
+
+    // Empty audio: no request at all.
+    let before = server.captured().len();
+    assert_eq!(s.transcribe(&[], 16_000).await.unwrap(), "");
+    assert_eq!(server.captured().len(), before);
+
+    // Missing key.
+    let c = ModelConfig::default()
+        .with_base_url("openai", &server.base)
+        .with_key_env("openai", "VSA_TEST_DEFINITELY_UNSET_KEY");
+    let s = HttpStt::new("openai", "m", &c).unwrap();
+    let e = s.transcribe(&wav_pcm(100), 16_000).await.unwrap_err();
+    assert!(
+        matches!(e, ModelError::MissingKey { ref env, .. } if env == "VSA_TEST_DEFINITELY_UNSET_KEY")
+    );
+}
+
+#[tokio::test]
+async fn http_stt_non_json_reply_is_a_protocol_error() {
+    let server = TestServer::start(vec![Canned::full(200, "text/plain", "hello")]).await;
+    let c = cfg("openai-compatible", &format!("{}/v1", server.base));
+    let s = HttpStt::new("openai-compatible", "m", &c).unwrap();
+    assert!(matches!(
+        s.transcribe(&wav_pcm(10), 16_000).await,
+        Err(ModelError::Protocol(_))
+    ));
+}
+
+#[cfg(unix)]
+mod command_stt {
+    use super::*;
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let p =
+                std::env::temp_dir().join(format!("vsa-models-test-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+
+        fn script(&self, body: &str) -> String {
+            let path = self.0.join("stt.sh");
+            std::fs::write(&path, body).unwrap();
+            // Run through `sh` so the file needs no exec bit.
+            format!("sh {}", path.display())
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_the_program_with_the_wav_path_last_and_cleans_up() {
+        let dir = Dir::new("ok");
+        // Prints: the first arg, the wav magic and size, then the path itself.
+        let line = dir.script(
+            "for last; do :; done\n\
+             printf '  %s|%s|%s|%s \\n' \"$1\" \"$(head -c 4 \"$last\")\" \"$(wc -c < \"$last\" | tr -d ' ')\" \"$last\"\n",
+        );
+        let s = stt(&format!("command:{line} --flag"), &ModelConfig::default()).unwrap();
+        let out = s.transcribe(&wav_pcm(800), 16_000).await.unwrap();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts[0], "--flag");
+        assert_eq!(parts[1], "RIFF");
+        assert_eq!(parts[2], "1644");
+        let tmp = std::path::Path::new(parts[3]);
+        assert!(tmp.to_string_lossy().contains("vsa-stt-"));
+        assert!(!tmp.exists(), "the temp WAV must be removed after the run");
+    }
+
+    #[tokio::test]
+    async fn failure_timeout_and_missing_program() {
+        let dir = Dir::new("fail");
+        let fail = dir.script("echo 'model file missing' >&2\nexit 3\n");
+        let s = stt(&format!("command:{fail}"), &ModelConfig::default()).unwrap();
+        let e = s.transcribe(&wav_pcm(10), 16_000).await.unwrap_err();
+        let msg = e.to_string();
+        assert!(matches!(e, ModelError::Protocol(_)));
+        assert!(
+            msg.contains("status 3") && msg.contains("model file missing"),
+            "{msg}"
+        );
+
+        let slow = dir.script("sleep 5\n");
+        let c = ModelConfig::default().with_timeout(Duration::from_millis(150));
+        let s = stt(&format!("command:{slow}"), &c).unwrap();
+        assert!(matches!(
+            s.transcribe(&wav_pcm(10), 16_000).await,
+            Err(ModelError::Timeout(150))
+        ));
+
+        let s = CommandStt::new("/nonexistent/whisper-xyz", Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            s.transcribe(&wav_pcm(10), 16_000).await,
+            Err(ModelError::Protocol(m)) if m.contains("cannot run")
+        ));
+
+        // Silence: nothing is run.
+        assert_eq!(s.transcribe(&[], 16_000).await.unwrap(), "");
+    }
+}

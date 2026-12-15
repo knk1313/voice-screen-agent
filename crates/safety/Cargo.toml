@@ -13,3 +13,6 @@ vsa-types.workspace = true
 async-trait.workspace = true
 regex.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

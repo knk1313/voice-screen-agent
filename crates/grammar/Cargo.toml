@@ -10,4 +10,4 @@ workspace = true
 
 [dependencies]
 vsa-types.workspace = true
-regex.workspace = true
+thiserror.workspace = true

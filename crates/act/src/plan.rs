@@ -1,0 +1,934 @@
+//! Pure planning: one command -> the OS events it stands for.
+
+use vsa_types::{
+    Command, GlobalPoint, HeldState, HoldTarget, Key, Mapping, Modifiers, MouseButton, OsEvent,
+    Point, ReleaseTarget,
+};
+
+/// Screenshot pixels that make one scroll "line".
+pub const SCROLL_PX_PER_LINE: i32 = 40;
+/// Most UTF-16 units one `Unicode` event may carry (the OS limit).
+pub const TYPE_CHUNK_UNITS: usize = 20;
+
+const DRAG_STEPS: u32 = 8;
+const DRAG_SETTLE_MS: u32 = 50;
+const DRAG_STEP_MS: u32 = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    #[error("pointer command needs a frame to map screenshot pixels to the screen")]
+    NoMapping,
+}
+
+/// Translate one command into OS events. Mutates `held` only for
+/// `hold` / `release`; everything else reads it (held modifiers become the
+/// flags of every event).
+///
+/// Element, guide, `open` and non-input commands plan to nothing: other
+/// executors own them.
+pub fn plan_events(
+    cmd: &Command,
+    mapping: Option<&Mapping>,
+    held: &mut HeldState,
+) -> Result<Vec<OsEvent>, PlanError> {
+    let flags = held.flags();
+    let global = |p: Point| -> Result<GlobalPoint, PlanError> {
+        mapping.map(|m| m.to_global(p)).ok_or(PlanError::NoMapping)
+    };
+
+    match cmd {
+        Command::Move { at } => {
+            let at = global(*at)?;
+            Ok(vec![match held.button {
+                Some(button) => OsEvent::MouseDrag { at, button, flags },
+                None => OsEvent::MouseMove { at, flags },
+            }])
+        }
+        Command::Click { at, button, count } => {
+            Ok(click(global(*at)?, *button, (*count).clamp(1, 3), flags))
+        }
+        Command::Double { at } => Ok(click(global(*at)?, MouseButton::Left, 2, flags)),
+        Command::Drag { from, to } => Ok(drag(global(*from)?, global(*to)?, flags)),
+        Command::Scroll { at, dx, dy } => {
+            let at = global(*at)?;
+            Ok(vec![
+                OsEvent::MouseMove { at, flags },
+                OsEvent::Scroll {
+                    at,
+                    dx: scroll_lines(*dx),
+                    dy: scroll_lines(*dy),
+                    flags,
+                },
+            ])
+        }
+        Command::Type { text } => Ok(type_events(text, flags)),
+        Command::Press { keys } => Ok(press(keys, held)),
+        Command::Hold(HoldTarget::Mouse(button)) => {
+            if held.button.is_some() {
+                return Ok(Vec::new());
+            }
+            held.button = Some(*button);
+            Ok(vec![OsEvent::MouseDown {
+                at: None,
+                button: *button,
+                click_state: 1,
+                flags,
+            }])
+        }
+        Command::Hold(HoldTarget::Key(key)) => {
+            if held.keys.contains(key) {
+                return Ok(Vec::new());
+            }
+            held.keys.push(key.clone());
+            Ok(vec![OsEvent::KeyDown {
+                key: key.clone(),
+                flags: held.flags(),
+            }])
+        }
+        Command::Release(ReleaseTarget::Mouse) => Ok(match held.button.take() {
+            Some(button) => vec![OsEvent::MouseUp {
+                at: None,
+                button,
+                click_state: 1,
+                flags,
+            }],
+            None => Vec::new(),
+        }),
+        Command::Release(ReleaseTarget::Key(key)) => {
+            let Some(i) = held.keys.iter().position(|k| k == key) else {
+                return Ok(Vec::new());
+            };
+            let key = held.keys.remove(i);
+            Ok(vec![OsEvent::KeyUp {
+                key,
+                flags: held.flags(),
+            }])
+        }
+        Command::Release(ReleaseTarget::All) => Ok(release_all_events(held)),
+        Command::Wait { ms } => Ok(vec![OsEvent::Sleep { ms: *ms }]),
+        Command::Open { .. }
+        | Command::PressElement { .. }
+        | Command::TypeElement { .. }
+        | Command::FocusElement { .. }
+        | Command::Inspect { .. }
+        | Command::Say { .. }
+        | Command::Note { .. }
+        | Command::Task(_)
+        | Command::Done { .. }
+        | Command::PointAt { .. }
+        | Command::PointElement { .. }
+        | Command::Circle { .. }
+        | Command::Arrow { .. }
+        | Command::Highlight { .. }
+        | Command::Clear => Ok(Vec::new()),
+    }
+}
+
+/// Release everything held: the mouse button first, then keys in reverse
+/// press order. Leaves `held` empty.
+pub fn release_all_events(held: &mut HeldState) -> Vec<OsEvent> {
+    let mut events = Vec::new();
+    if let Some(button) = held.button.take() {
+        events.push(OsEvent::MouseUp {
+            at: None,
+            button,
+            click_state: 1,
+            flags: Modifiers::empty(),
+        });
+    }
+    while let Some(key) = held.keys.pop() {
+        events.push(OsEvent::KeyUp {
+            key,
+            flags: held.flags(),
+        });
+    }
+    events
+}
+
+fn click(at: GlobalPoint, button: MouseButton, count: u8, flags: Modifiers) -> Vec<OsEvent> {
+    let mut events = vec![OsEvent::MouseMove { at, flags }];
+    for n in 1..=count {
+        events.push(OsEvent::MouseDown {
+            at: Some(at),
+            button,
+            click_state: n,
+            flags,
+        });
+        events.push(OsEvent::MouseUp {
+            at: Some(at),
+            button,
+            click_state: n,
+            flags,
+        });
+    }
+    events
+}
+
+fn drag(from: GlobalPoint, to: GlobalPoint, flags: Modifiers) -> Vec<OsEvent> {
+    let button = MouseButton::Left;
+    let mut events = vec![
+        OsEvent::MouseMove { at: from, flags },
+        OsEvent::MouseDown {
+            at: Some(from),
+            button,
+            click_state: 1,
+            flags,
+        },
+        OsEvent::Sleep { ms: DRAG_SETTLE_MS },
+    ];
+    for i in 1..=DRAG_STEPS {
+        let t = f64::from(i) / f64::from(DRAG_STEPS);
+        // `a*(1-t) + b*t` lands exactly on `b` at t == 1.
+        events.push(OsEvent::MouseDrag {
+            at: GlobalPoint::new(from.x * (1.0 - t) + to.x * t, from.y * (1.0 - t) + to.y * t),
+            button,
+            flags,
+        });
+        events.push(OsEvent::Sleep { ms: DRAG_STEP_MS });
+    }
+    events.push(OsEvent::MouseUp {
+        at: Some(to),
+        button,
+        click_state: 1,
+        flags,
+    });
+    events
+}
+
+/// Screenshot pixels -> OS scroll lines. The OS counts content moving down
+/// as positive, so "scroll down" (positive pixels) flips sign. A non-zero
+/// amount is never lost to rounding: it is at least one line.
+fn scroll_lines(px: i32) -> i32 {
+    if px == 0 {
+        return 0;
+    }
+    let lines = -((f64::from(px) / f64::from(SCROLL_PX_PER_LINE)).round() as i32);
+    if lines != 0 {
+        lines
+    } else if px > 0 {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Split text into `Unicode` events of at most [`TYPE_CHUNK_UNITS`] UTF-16
+/// units. Cuts fall between `char`s, so a surrogate pair never splits.
+fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
+    let mut events = Vec::new();
+    let mut chunk = String::new();
+    let mut units = 0;
+    for ch in text.chars() {
+        let n = ch.len_utf16();
+        if units + n > TYPE_CHUNK_UNITS {
+            events.push(OsEvent::Unicode {
+                text: std::mem::take(&mut chunk),
+                flags,
+            });
+            units = 0;
+        }
+        chunk.push(ch);
+        units += n;
+    }
+    if !chunk.is_empty() {
+        events.push(OsEvent::Unicode { text: chunk, flags });
+    }
+    events
+}
+
+/// Modifiers down in order, each main key down/up, modifiers up in reverse.
+/// Flags accumulate as modifiers go down and unwind as they come up.
+/// A modifier that is already held is not pressed or released again (that
+/// would drop the user's hold); its flag is simply part of every event.
+fn press(keys: &[Key], held: &HeldState) -> Vec<OsEvent> {
+    let base = held.flags();
+    let mods: Vec<(&Key, Modifiers)> = keys
+        .iter()
+        .filter_map(|k| k.modifier().map(|m| (k, m)))
+        .filter(|(k, _)| !held.keys.contains(k))
+        .collect();
+    let all = keys
+        .iter()
+        .filter_map(Key::modifier)
+        .fold(base, |acc, m| acc | m);
+
+    let mut events = Vec::new();
+    let mut acc = base;
+    for (key, flag) in &mods {
+        acc |= *flag;
+        events.push(OsEvent::KeyDown {
+            key: (*key).clone(),
+            flags: acc,
+        });
+    }
+    for key in keys.iter().filter(|k| !k.is_modifier()) {
+        events.push(OsEvent::KeyDown {
+            key: key.clone(),
+            flags: all,
+        });
+        events.push(OsEvent::KeyUp {
+            key: key.clone(),
+            flags: all,
+        });
+    }
+    for (key, flag) in mods.iter().rev() {
+        acc = (acc - *flag) | (base & *flag);
+        events.push(OsEvent::KeyUp {
+            key: (*key).clone(),
+            flags: acc,
+        });
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vsa_types::{Rect, TaskOp};
+
+    fn m() -> Mapping {
+        Mapping {
+            shot_w: 1000,
+            shot_h: 1000,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 1000.0,
+            height_pt: 1000.0,
+        }
+    }
+
+    /// Global point of the centre of pixel (x, y) under the 1:1 mapping.
+    fn g(x: f64, y: f64) -> GlobalPoint {
+        GlobalPoint::new(x + 0.5, y + 0.5)
+    }
+
+    fn k(name: &str) -> Key {
+        Key::canonical(name).expect("canonical key")
+    }
+
+    fn plan(cmd: &Command) -> Vec<OsEvent> {
+        plan_events(cmd, Some(&m()), &mut HeldState::default()).expect("plan")
+    }
+
+    fn plan_held(cmd: &Command, held: &mut HeldState) -> Vec<OsEvent> {
+        plan_events(cmd, Some(&m()), held).expect("plan")
+    }
+
+    #[test]
+    fn move_is_a_single_mouse_move() {
+        let ev = plan(&Command::Move {
+            at: Point::new(10, 20),
+        });
+        assert_eq!(
+            ev,
+            vec![OsEvent::MouseMove {
+                at: g(10.0, 20.0),
+                flags: Modifiers::empty()
+            }]
+        );
+    }
+
+    #[test]
+    fn move_while_button_held_is_a_drag() {
+        let mut held = HeldState {
+            button: Some(MouseButton::Right),
+            ..HeldState::default()
+        };
+        let ev = plan_held(
+            &Command::Move {
+                at: Point::new(5, 6),
+            },
+            &mut held,
+        );
+        assert_eq!(
+            ev,
+            vec![OsEvent::MouseDrag {
+                at: g(5.0, 6.0),
+                button: MouseButton::Right,
+                flags: Modifiers::empty()
+            }]
+        );
+    }
+
+    #[test]
+    fn click_moves_then_presses_and_releases() {
+        let ev = plan(&Command::Click {
+            at: Point::new(100, 50),
+            button: MouseButton::Right,
+            count: 1,
+        });
+        let at = g(100.0, 50.0);
+        let f = Modifiers::empty();
+        assert_eq!(
+            ev,
+            vec![
+                OsEvent::MouseMove { at, flags: f },
+                OsEvent::MouseDown {
+                    at: Some(at),
+                    button: MouseButton::Right,
+                    click_state: 1,
+                    flags: f
+                },
+                OsEvent::MouseUp {
+                    at: Some(at),
+                    button: MouseButton::Right,
+                    click_state: 1,
+                    flags: f
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn triple_click_counts_click_state_up() {
+        let ev = plan(&Command::Click {
+            at: Point::new(1, 1),
+            button: MouseButton::Left,
+            count: 3,
+        });
+        assert_eq!(ev.len(), 7);
+        let states: Vec<u8> = ev
+            .iter()
+            .filter_map(|e| match e {
+                OsEvent::MouseDown { click_state, .. } => Some(*click_state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(states, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn double_is_a_two_press_left_click() {
+        let double = plan(&Command::Double {
+            at: Point::new(7, 8),
+        });
+        let click2 = plan(&Command::Click {
+            at: Point::new(7, 8),
+            button: MouseButton::Left,
+            count: 2,
+        });
+        assert_eq!(double, click2);
+        assert_eq!(double.len(), 5);
+    }
+
+    #[test]
+    fn held_modifiers_become_flags_on_pointer_events() {
+        let mut held = HeldState {
+            keys: vec![k("shift"), k("cmd")],
+            button: None,
+        };
+        let ev = plan_held(
+            &Command::Click {
+                at: Point::new(3, 3),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            &mut held,
+        );
+        let want = Modifiers::SHIFT | Modifiers::CMD;
+        assert_eq!(ev.len(), 3);
+        for e in &ev {
+            let flags = match e {
+                OsEvent::MouseMove { flags, .. }
+                | OsEvent::MouseDown { flags, .. }
+                | OsEvent::MouseUp { flags, .. } => *flags,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(flags, want);
+        }
+    }
+
+    #[test]
+    fn pointer_commands_need_a_mapping() {
+        let at = Point::new(1, 1);
+        let cmds = [
+            Command::Move { at },
+            Command::Click {
+                at,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Command::Double { at },
+            Command::Drag { from: at, to: at },
+            Command::Scroll { at, dx: 0, dy: 10 },
+        ];
+        for c in cmds {
+            assert_eq!(
+                plan_events(&c, None, &mut HeldState::default()),
+                Err(PlanError::NoMapping),
+                "{c:?}"
+            );
+        }
+        // Keyboard commands do not.
+        assert!(
+            plan_events(
+                &Command::Type { text: "x".into() },
+                None,
+                &mut HeldState::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn drag_interpolates_in_eight_steps_with_pauses() {
+        let ev = plan(&Command::Drag {
+            from: Point::new(0, 0),
+            to: Point::new(80, 160),
+        });
+        let f = Modifiers::empty();
+        let a = g(0.0, 0.0);
+        let b = g(80.0, 160.0);
+        assert_eq!(ev[0], OsEvent::MouseMove { at: a, flags: f });
+        assert_eq!(
+            ev[1],
+            OsEvent::MouseDown {
+                at: Some(a),
+                button: MouseButton::Left,
+                click_state: 1,
+                flags: f
+            }
+        );
+        assert_eq!(ev[2], OsEvent::Sleep { ms: 50 });
+        // 3 setup + 8 * (drag, sleep) + up.
+        assert_eq!(ev.len(), 3 + 16 + 1);
+        for i in 1..=8usize {
+            let want = g(10.0 * i as f64, 20.0 * i as f64);
+            match &ev[3 + (i - 1) * 2] {
+                OsEvent::MouseDrag { at, button, .. } => {
+                    assert!((at.x - want.x).abs() < 1e-9, "step {i}: {at:?}");
+                    assert!((at.y - want.y).abs() < 1e-9, "step {i}: {at:?}");
+                    assert_eq!(*button, MouseButton::Left);
+                }
+                other => panic!("step {i}: {other:?}"),
+            }
+            assert_eq!(ev[4 + (i - 1) * 2], OsEvent::Sleep { ms: 12 });
+        }
+        // The last drag lands exactly on the end point, then the button lifts.
+        assert_eq!(
+            ev[17],
+            OsEvent::MouseDrag {
+                at: b,
+                button: MouseButton::Left,
+                flags: f
+            }
+        );
+        assert_eq!(
+            ev[19],
+            OsEvent::MouseUp {
+                at: Some(b),
+                button: MouseButton::Left,
+                click_state: 1,
+                flags: f
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_converts_pixels_to_lines_and_flips_sign() {
+        let scroll = |dx, dy| match plan(&Command::Scroll {
+            at: Point::new(10, 10),
+            dx,
+            dy,
+        })
+        .pop()
+        {
+            Some(OsEvent::Scroll { dx, dy, .. }) => (dx, dy),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(scroll(0, 400), (0, -10));
+        assert_eq!(scroll(0, -400), (0, 10));
+        assert_eq!(scroll(120, 0), (-3, 0));
+        assert_eq!(scroll(-80, 0), (2, 0));
+        // Small but non-zero amounts still move one line.
+        assert_eq!(scroll(0, 5), (0, -1));
+        assert_eq!(scroll(0, -5), (0, 1));
+        assert_eq!(scroll(3, -3), (-1, 1));
+        assert_eq!(scroll(0, 0), (0, 0));
+        // Rounding is to the nearest line, halves away from zero.
+        assert_eq!(scroll(0, 60), (0, -2));
+        assert_eq!(scroll(0, 59), (0, -1));
+    }
+
+    #[test]
+    fn scroll_moves_the_pointer_first() {
+        let ev = plan(&Command::Scroll {
+            at: Point::new(10, 20),
+            dx: 0,
+            dy: 40,
+        });
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(&ev[0], OsEvent::MouseMove { at, .. } if *at == g(10.0, 20.0)));
+        assert!(matches!(&ev[1], OsEvent::Scroll { at, .. } if *at == g(10.0, 20.0)));
+    }
+
+    fn texts(events: &[OsEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                OsEvent::Unicode { text, .. } => text.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_text_is_one_event() {
+        let ev = plan(&Command::Type {
+            text: "hello".into(),
+        });
+        assert_eq!(texts(&ev), vec!["hello"]);
+    }
+
+    #[test]
+    fn empty_text_plans_nothing() {
+        assert!(plan(&Command::Type { text: "".into() }).is_empty());
+    }
+
+    #[test]
+    fn long_ascii_splits_at_twenty_units() {
+        let text = "a".repeat(45);
+        let chunks = texts(&plan(&Command::Type { text: text.clone() }));
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            [20, 20, 5]
+        );
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn emoji_never_split_across_chunks() {
+        // 19 units, then a 2-unit emoji: it must start the next chunk.
+        let text = format!("{}😀tail", "a".repeat(19));
+        let chunks = texts(&plan(&Command::Type { text: text.clone() }));
+        assert_eq!(chunks[0], "a".repeat(19));
+        assert!(chunks[1].starts_with('😀'));
+        assert_eq!(chunks.concat(), text);
+        for c in &chunks {
+            assert!(c.encode_utf16().count() <= 20);
+        }
+    }
+
+    #[test]
+    fn emoji_run_fills_chunks_exactly() {
+        let text = "😀".repeat(25); // 50 units
+        let chunks = texts(&plan(&Command::Type { text: text.clone() }));
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.encode_utf16().count()).collect();
+        assert_eq!(sizes, [20, 20, 10]);
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn japanese_text_chunks_by_utf16_units() {
+        // BMP kana/kanji are one unit each: 25 chars -> 20 + 5.
+        let text = "こんにちは世界、今日はいい天気ですね。散歩に行きましょう";
+        let n = text.chars().count();
+        let chunks = texts(&plan(&Command::Type { text: text.into() }));
+        assert_eq!(chunks.concat(), text);
+        assert_eq!(chunks[0].chars().count(), 20);
+        assert_eq!(chunks.iter().map(|c| c.chars().count()).sum::<usize>(), n);
+        // Supplementary-plane kanji (2 units each) mixed in.
+        let mixed = "𠮷野家で𩸽を食べる、𠮟られた。";
+        let chunks = texts(&plan(&Command::Type { text: mixed.into() }));
+        assert_eq!(chunks.concat(), mixed);
+        for c in &chunks {
+            assert!(c.encode_utf16().count() <= 20);
+        }
+    }
+
+    #[test]
+    fn type_carries_held_modifier_flags() {
+        let mut held = HeldState {
+            keys: vec![k("shift")],
+            button: None,
+        };
+        let ev = plan_held(&Command::Type { text: "A".into() }, &mut held);
+        assert_eq!(
+            ev,
+            vec![OsEvent::Unicode {
+                text: "A".into(),
+                flags: Modifiers::SHIFT
+            }]
+        );
+    }
+
+    fn down(key: &str, flags: Modifiers) -> OsEvent {
+        OsEvent::KeyDown { key: k(key), flags }
+    }
+    fn up(key: &str, flags: Modifiers) -> OsEvent {
+        OsEvent::KeyUp { key: k(key), flags }
+    }
+
+    #[test]
+    fn plain_key_press_has_no_flags() {
+        let ev = plan(&Command::Press {
+            keys: vec![k("return")],
+        });
+        assert_eq!(
+            ev,
+            vec![
+                down("return", Modifiers::empty()),
+                up("return", Modifiers::empty())
+            ]
+        );
+    }
+
+    #[test]
+    fn combo_presses_modifiers_in_order_and_releases_in_reverse() {
+        let ev = plan(&Command::Press {
+            keys: vec![k("cmd"), k("shift"), k("t")],
+        });
+        let c = Modifiers::CMD;
+        let cs = Modifiers::CMD | Modifiers::SHIFT;
+        assert_eq!(
+            ev,
+            vec![
+                down("cmd", c),
+                down("shift", cs),
+                down("t", cs),
+                up("t", cs),
+                up("shift", c),
+                up("cmd", Modifiers::empty()),
+            ]
+        );
+    }
+
+    #[test]
+    fn modifier_only_press_taps_the_modifier() {
+        let ev = plan(&Command::Press {
+            keys: vec![k("shift")],
+        });
+        assert_eq!(
+            ev,
+            vec![
+                down("shift", Modifiers::SHIFT),
+                up("shift", Modifiers::empty())
+            ]
+        );
+    }
+
+    #[test]
+    fn press_adds_to_held_modifier_flags_without_retapping_them() {
+        let mut held = HeldState {
+            keys: vec![k("cmd")],
+            button: None,
+        };
+        let ev = plan_held(
+            &Command::Press {
+                keys: vec![k("cmd"), k("shift"), k("4")],
+            },
+            &mut held,
+        );
+        let cs = Modifiers::CMD | Modifiers::SHIFT;
+        assert_eq!(
+            ev,
+            vec![
+                down("shift", cs),
+                down("4", cs),
+                up("4", cs),
+                up("shift", Modifiers::CMD),
+            ]
+        );
+        // The held key is untouched by planning.
+        assert_eq!(held.keys, vec![k("cmd")]);
+    }
+
+    #[test]
+    fn press_with_held_shift_flags_plain_key() {
+        let mut held = HeldState {
+            keys: vec![k("shift")],
+            button: None,
+        };
+        let ev = plan_held(
+            &Command::Press {
+                keys: vec![k("left")],
+            },
+            &mut held,
+        );
+        assert_eq!(
+            ev,
+            vec![down("left", Modifiers::SHIFT), up("left", Modifiers::SHIFT)]
+        );
+    }
+
+    #[test]
+    fn right_modifier_sets_the_shared_flag() {
+        let ev = plan(&Command::Press {
+            keys: vec![k("rightcmd"), k("c")],
+        });
+        assert_eq!(ev[0], down("rightcmd", Modifiers::CMD));
+        assert_eq!(ev[1], down("c", Modifiers::CMD));
+    }
+
+    #[test]
+    fn hold_key_updates_held_and_flags() {
+        let mut held = HeldState::default();
+        let ev = plan_held(&Command::Hold(HoldTarget::Key(k("shift"))), &mut held);
+        assert_eq!(ev, vec![down("shift", Modifiers::SHIFT)]);
+        assert_eq!(held.keys, vec![k("shift")]);
+        let ev = plan_held(&Command::Hold(HoldTarget::Key(k("cmd"))), &mut held);
+        assert_eq!(ev, vec![down("cmd", Modifiers::SHIFT | Modifiers::CMD)]);
+        // Holding again is a no-op.
+        assert!(plan_held(&Command::Hold(HoldTarget::Key(k("cmd"))), &mut held).is_empty());
+        assert_eq!(held.keys.len(), 2);
+    }
+
+    #[test]
+    fn hold_non_modifier_key_has_no_flags() {
+        let mut held = HeldState::default();
+        let ev = plan_held(&Command::Hold(HoldTarget::Key(k("down"))), &mut held);
+        assert_eq!(ev, vec![down("down", Modifiers::empty())]);
+    }
+
+    #[test]
+    fn release_key_removes_it_and_reports_remaining_flags() {
+        let mut held = HeldState {
+            keys: vec![k("shift"), k("cmd")],
+            button: None,
+        };
+        let ev = plan_held(&Command::Release(ReleaseTarget::Key(k("cmd"))), &mut held);
+        assert_eq!(ev, vec![up("cmd", Modifiers::SHIFT)]);
+        assert_eq!(held.keys, vec![k("shift")]);
+        // Releasing something not held does nothing.
+        assert!(plan_held(&Command::Release(ReleaseTarget::Key(k("cmd"))), &mut held).is_empty());
+    }
+
+    #[test]
+    fn hold_and_release_mouse() {
+        let mut held = HeldState::default();
+        let ev = plan_held(
+            &Command::Hold(HoldTarget::Mouse(MouseButton::Middle)),
+            &mut held,
+        );
+        assert_eq!(
+            ev,
+            vec![OsEvent::MouseDown {
+                at: None,
+                button: MouseButton::Middle,
+                click_state: 1,
+                flags: Modifiers::empty()
+            }]
+        );
+        assert_eq!(held.button, Some(MouseButton::Middle));
+        // A second hold changes nothing.
+        assert!(
+            plan_held(
+                &Command::Hold(HoldTarget::Mouse(MouseButton::Left)),
+                &mut held
+            )
+            .is_empty()
+        );
+        assert_eq!(held.button, Some(MouseButton::Middle));
+
+        let ev = plan_held(&Command::Release(ReleaseTarget::Mouse), &mut held);
+        assert_eq!(
+            ev,
+            vec![OsEvent::MouseUp {
+                at: None,
+                button: MouseButton::Middle,
+                click_state: 1,
+                flags: Modifiers::empty()
+            }]
+        );
+        assert_eq!(held.button, None);
+        assert!(plan_held(&Command::Release(ReleaseTarget::Mouse), &mut held).is_empty());
+    }
+
+    #[test]
+    fn release_all_lifts_button_then_keys_in_reverse() {
+        let mut held = HeldState {
+            keys: vec![k("shift"), k("cmd")],
+            button: Some(MouseButton::Left),
+        };
+        let ev = plan_held(&Command::Release(ReleaseTarget::All), &mut held);
+        assert_eq!(
+            ev,
+            vec![
+                OsEvent::MouseUp {
+                    at: None,
+                    button: MouseButton::Left,
+                    click_state: 1,
+                    flags: Modifiers::empty()
+                },
+                up("cmd", Modifiers::SHIFT),
+                up("shift", Modifiers::empty()),
+            ]
+        );
+        assert!(held.is_empty());
+        assert!(release_all_events(&mut held).is_empty());
+    }
+
+    #[test]
+    fn wait_is_a_sleep() {
+        assert_eq!(
+            plan(&Command::Wait { ms: 750 }),
+            vec![OsEvent::Sleep { ms: 750 }]
+        );
+    }
+
+    #[test]
+    fn non_input_commands_plan_to_nothing() {
+        let at = Point::new(1, 1);
+        let cmds = vec![
+            Command::Say { text: "hi".into() },
+            Command::Note { text: "n".into() },
+            Command::Done {
+                summary: "ok".into(),
+            },
+            Command::Task(TaskOp::Add { text: "t".into() }),
+            Command::Task(TaskOp::Done { id: 1 }),
+            Command::Inspect {
+                rect: Rect::new(0, 0, 10, 10),
+            },
+            Command::Open {
+                name: "Safari".into(),
+            },
+            Command::PressElement { id: 1 },
+            Command::TypeElement {
+                id: 1,
+                text: "x".into(),
+            },
+            Command::FocusElement { id: 1 },
+            Command::PointAt { at, label: None },
+            Command::PointElement { id: 2, label: None },
+            Command::Circle {
+                center: at,
+                radius: 4,
+            },
+            Command::Arrow { from: at, to: at },
+            Command::Highlight {
+                rect: Rect::new(0, 0, 1, 1),
+            },
+            Command::Clear,
+        ];
+        for c in cmds {
+            let mut held = HeldState::default();
+            assert!(
+                plan_events(&c, Some(&m()), &mut held)
+                    .expect("plan")
+                    .is_empty(),
+                "{c:?}"
+            );
+            assert!(held.is_empty());
+        }
+    }
+
+    #[test]
+    fn non_hold_commands_leave_held_alone() {
+        let mut held = HeldState {
+            keys: vec![k("shift")],
+            button: Some(MouseButton::Left),
+        };
+        let before = held.clone();
+        plan_held(&Command::Press { keys: vec![k("a")] }, &mut held);
+        plan_held(
+            &Command::Click {
+                at: Point::new(1, 1),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            &mut held,
+        );
+        assert_eq!(held, before);
+    }
+}
