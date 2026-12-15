@@ -14,3 +14,6 @@ async-trait.workspace = true
 image.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

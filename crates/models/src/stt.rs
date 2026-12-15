@@ -17,13 +17,13 @@ use reqwest::multipart::{Form, Part};
 use vsa_types::{ModelError, Stt};
 
 use crate::config::{KeySource, ModelConfig};
-use crate::http::{build_client, check_status, map_error};
+use crate::http::{MAX_JSON_BODY, check_status, map_error, read_capped};
 use crate::redact::{error_text, truncate_chars};
 use crate::wav::encode_wav;
 
 /// Multipart transcription over HTTP.
 #[derive(Debug)]
-pub struct HttpStt {
+pub(crate) struct HttpStt {
     name: String,
     vendor: String,
     model: String,
@@ -37,7 +37,7 @@ pub struct HttpStt {
 
 impl HttpStt {
     /// `vendor` is `openai`, `groq` or `openai-compatible`.
-    pub fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
+    pub(crate) fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let base = cfg.base_url(vendor).ok_or_else(|| {
             ModelError::Unsupported(format!(
                 "{vendor} needs a base URL: use ModelConfig::with_base_url(\"{vendor}\", \"http://host:port/v1\")"
@@ -51,7 +51,7 @@ impl HttpStt {
             key_env: cfg.key_env(vendor),
             key_required: vendor != "openai-compatible",
             keys: cfg.key_source(),
-            client: build_client(cfg.timeout())?,
+            client: cfg.client()?,
             timeout: cfg.timeout(),
         })
     }
@@ -93,10 +93,9 @@ impl Stt for HttpStt {
             .map_err(|_| ModelError::Timeout(ms))?
             .map_err(|e| map_error(&e, self.timeout, &secrets))?;
         let resp = check_status(&self.vendor, resp, self.timeout, &secrets).await?;
-        let body = tokio::time::timeout(self.timeout, resp.bytes())
+        let body = read_capped(resp, MAX_JSON_BODY, self.timeout)
             .await
-            .map_err(|_| ModelError::Timeout(ms))?
-            .map_err(|e| map_error(&e, self.timeout, &secrets))?;
+            .map_err(|()| ModelError::Timeout(ms))?;
         let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
             ModelError::Protocol(format!("{} returned a non-JSON transcript", self.vendor))
         })?;
@@ -175,12 +174,38 @@ fn unterminated() -> ModelError {
     ModelError::Unsupported("unterminated quote in command: spec".into())
 }
 
+/// Most stdout bytes kept from a transcription program (the transcript is cut
+/// to 4000 characters anyway).
+const MAX_STDOUT_BYTES: usize = 64 * 1024;
+/// Most stderr bytes kept, for the failure message.
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+/// Read a child's pipe to the end, keeping the first `cap` bytes and
+/// discarding the rest.
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+            }
+        }
+    }
+}
+
 /// Runs a local program on a temporary WAV file.
 ///
 /// The program gets the WAV path as its last argument and prints the
 /// transcript on stdout. A non-zero exit is an error.
 #[derive(Debug, Clone)]
-pub struct CommandStt {
+pub(crate) struct CommandStt {
     name: String,
     program: String,
     args: Vec<String>,
@@ -189,7 +214,7 @@ pub struct CommandStt {
 
 impl CommandStt {
     /// `command_line` is the program and its arguments, e.g. `whisper-cli -m model.bin -nt -f`.
-    pub fn new(command_line: &str, timeout: Duration) -> Result<Self, ModelError> {
+    pub(crate) fn new(command_line: &str, timeout: Duration) -> Result<Self, ModelError> {
         let mut words = split_command(command_line)?.into_iter();
         let program = words
             .next()
@@ -252,25 +277,38 @@ impl Stt for CommandStt {
             return Ok(String::new());
         }
         let wav = write_temp_wav(&encode_wav(pcm, rate)).await?;
-        let run = tokio::process::Command::new(&self.program)
+        let mut child = tokio::process::Command::new(&self.program)
             .args(&self.args)
             .arg(&wav.0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(self.timeout, run)
+            .spawn()
+            .map_err(|e| ModelError::Protocol(format!("cannot run '{}': {e}", self.program)))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // Read both pipes while waiting, keeping only a bounded prefix, so a
+        // chatty program neither fills memory nor blocks on a full pipe.
+        let run = async {
+            let (status, out, err) = futures_util::future::join3(
+                child.wait(),
+                read_pipe(stdout, MAX_STDOUT_BYTES),
+                read_pipe(stderr, MAX_STDERR_BYTES),
+            )
+            .await;
+            status.map(|s| (s, out, err))
+        };
+        let (status, stdout, stderr) = tokio::time::timeout(self.timeout, run)
             .await
             .map_err(|_| {
                 ModelError::Timeout(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX))
             })?
             .map_err(|e| ModelError::Protocol(format!("cannot run '{}': {e}", self.program)))?;
         drop(wav);
-        if !output.status.success() {
-            let detail = error_text(&output.stderr, &[], 200);
-            let code = output
-                .status
+        if !status.success() {
+            let detail = error_text(&stderr, &[], 200);
+            let code = status
                 .code()
                 .map_or_else(|| "a signal".to_owned(), |c| format!("status {c}"));
             return Err(ModelError::Protocol(format!(
@@ -278,7 +316,7 @@ impl Stt for CommandStt {
                 self.program
             )));
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         Ok(truncate_chars(text.trim(), 4000))
     }
 }

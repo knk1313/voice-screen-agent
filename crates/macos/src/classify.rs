@@ -17,6 +17,7 @@ pub mod event_type {
     pub const LEFT_MOUSE_DRAGGED: u32 = 6;
     pub const RIGHT_MOUSE_DRAGGED: u32 = 7;
     pub const KEY_DOWN: u32 = 10;
+    #[cfg(test)]
     pub const KEY_UP: u32 = 11;
     pub const SCROLL_WHEEL: u32 = 22;
     pub const OTHER_MOUSE_DOWN: u32 = 25;
@@ -120,6 +121,49 @@ pub fn move_type(held: Option<MouseButton>) -> (u32, u32) {
     }
 }
 
+/// Consecutive slices the tap may stay disabled (after our re-enable)
+/// before it counts as lost.
+pub const MAX_DISABLED_SLICES: u32 = 3;
+
+/// What the tap loop saw after one slice.
+pub struct TapHealth {
+    pub port_valid: bool,
+    /// The run loop returned "finished" at once: the tap's source is gone.
+    pub mode_empty: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TapVerdict {
+    Fine,
+    ReEnable,
+    Lost(&'static str),
+}
+
+impl TapHealth {
+    /// Decide what to do; `disabled_slices` counts consecutive slices the
+    /// tap was found disabled.
+    pub fn verdict(&self, disabled_slices: &mut u32) -> TapVerdict {
+        if !self.port_valid || self.mode_empty {
+            return TapVerdict::Lost(
+                "the input tap was invalidated (window server restart or Input Monitoring \
+                 revoked); Esc twice no longer works",
+            );
+        }
+        if self.enabled {
+            *disabled_slices = 0;
+            return TapVerdict::Fine;
+        }
+        *disabled_slices += 1;
+        if *disabled_slices > MAX_DISABLED_SLICES {
+            return TapVerdict::Lost(
+                "the system keeps disabling the input tap; Esc twice no longer works",
+            );
+        }
+        TapVerdict::ReEnable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +227,50 @@ mod tests {
         assert_eq!(mouse_types(MouseButton::Middle), (25, 26, 27, 2));
         assert_eq!(move_type(None), (event_type::MOUSE_MOVED, 0));
         assert_eq!(move_type(Some(MouseButton::Right)), (7, 1));
+    }
+
+    fn health(port_valid: bool, mode_empty: bool, enabled: bool) -> TapHealth {
+        TapHealth {
+            port_valid,
+            mode_empty,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn m7_dead_tap_is_reported_not_spun_on() {
+        let mut n = 0;
+        assert!(matches!(
+            health(false, false, true).verdict(&mut n),
+            TapVerdict::Lost(_)
+        ));
+        assert!(matches!(
+            health(true, true, true).verdict(&mut n),
+            TapVerdict::Lost(_)
+        ));
+        assert_eq!(health(true, false, true).verdict(&mut n), TapVerdict::Fine);
+    }
+
+    #[test]
+    fn m7_disabled_tap_is_re_enabled_then_given_up() {
+        let mut n = 0;
+        for _ in 0..MAX_DISABLED_SLICES {
+            assert_eq!(
+                health(true, false, false).verdict(&mut n),
+                TapVerdict::ReEnable
+            );
+        }
+        assert!(matches!(
+            health(true, false, false).verdict(&mut n),
+            TapVerdict::Lost(_)
+        ));
+        // A tap that recovers resets the count.
+        let mut n = 0;
+        assert_eq!(
+            health(true, false, false).verdict(&mut n),
+            TapVerdict::ReEnable
+        );
+        assert_eq!(health(true, false, true).verdict(&mut n), TapVerdict::Fine);
+        assert_eq!(n, 0);
     }
 }

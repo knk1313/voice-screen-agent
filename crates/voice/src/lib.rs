@@ -8,12 +8,14 @@
 //! - [`WavFileSource`] feeds a recorded file through the same path as a
 //!   microphone would.
 
+mod mute;
 mod pipeline;
 mod utterance;
 mod vad;
 mod wav;
 
-pub use pipeline::{VoiceConfig, VoicePipeline};
+pub use mute::MuteGate;
+pub use pipeline::{VoiceConfig, VoicePipeline, word_count};
 pub use utterance::Utterance;
 pub use vad::{EnergyVad, VadConfig, VadEvent, rms_dbfs};
 /// Defined in `vsa-types` so the brain can route it; re-exported here.

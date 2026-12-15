@@ -2,7 +2,7 @@
 
 /// Encode mono PCM16 samples as an in-memory WAV file (44-byte header,
 /// little-endian samples).
-pub fn encode_wav(pcm: &[i16], rate: u32) -> Vec<u8> {
+pub(crate) fn encode_wav(pcm: &[i16], rate: u32) -> Vec<u8> {
     const CHANNELS: u16 = 1;
     const BITS: u16 = 16;
     let data_len = u32::try_from(pcm.len().saturating_mul(2)).unwrap_or(u32::MAX - 36);

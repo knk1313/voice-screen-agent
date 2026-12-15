@@ -22,7 +22,7 @@ add \"choice\" (exactly one of the options). For a score add \"score\" (a number
 levels minus 1).";
 
 /// Backend that asks `provider` and validates the JSON it returns.
-pub struct StructuredDecider {
+pub(crate) struct StructuredDecider {
     provider: Arc<dyn Provider>,
     name: String,
 }
@@ -36,7 +36,7 @@ impl std::fmt::Debug for StructuredDecider {
 }
 
 impl StructuredDecider {
-    pub fn new(provider: Arc<dyn Provider>) -> Self {
+    pub(crate) fn new(provider: Arc<dyn Provider>) -> Self {
         let name = format!("structured:{}", provider.name());
         Self { provider, name }
     }

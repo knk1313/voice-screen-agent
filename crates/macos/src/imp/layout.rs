@@ -1,28 +1,48 @@
-//! Character -> key stroke table for the active keyboard layout.
+//! Character -> key stroke table for the active keyboard layout, and the
+//! input-source switch around typed text.
 //!
 //! The Text Input Sources API (TIS) asserts that it runs on the main thread
 //! on recent macOS, while input is posted from worker threads. So the table
 //! is built on the main thread (directly when we are on it, else through
-//! the main dispatch queue) and cached; workers only read the cache. If the
-//! main thread never services its queue (no Cocoa loop), a degraded table
-//! is built from `CGEvent`'s own key translation (plain layer only).
+//! the main dispatch queue) and cached; workers only read the cache. The
+//! main thread must service its queue ([`super::run_main_queue`] or the
+//! overlay loop): without it, a worker that finds no table fails with a
+//! clear error after a short wait instead of guessing.
+//!
+//! The table is rebuilt when the system announces a layout switch
+//! (`kTISNotifySelectedKeyboardInputSourceChanged`, delivered through the
+//! main run loop) and, as a backstop, when it is older than [`MAX_AGE`].
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
-use objc2_core_foundation::{CFData, CFRetained, CFType};
-use objc2_core_graphics::{CGEvent, CGEventSource, CGEventSourceStateID};
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFDictionary, CFNotificationCenter, CFNotificationName,
+    CFNotificationSuspensionBehavior, CFRetained, CFString, CFType,
+};
 
-use crate::keycodes::{Stroke, build_layout_table};
+use crate::ime::{SourceInfo, needs_ascii_switch};
+use crate::keycodes::{Stroke, build_layout_table, unless_dead_key};
 
-/// How long a built table is trusted before it is rebuilt (layout switches).
+/// How long a built table is trusted before it is rebuilt, in case a
+/// layout-switch notification was missed.
 const MAX_AGE: Duration = Duration::from_secs(2);
 /// How long a worker waits for the main thread to build the first table.
-const MAIN_WAIT: Duration = Duration::from_millis(1500);
+const FIRST_WAIT: Duration = Duration::from_millis(250);
+/// How long a worker waits for a requested rebuild of a stale table before
+/// it answers from the old one.
+const STALE_WAIT: Duration = Duration::from_millis(100);
+/// How long a worker waits for the main thread to switch input sources.
+const SWITCH_WAIT: Duration = Duration::from_millis(500);
+
+const NO_MAIN_LOOP: &str = "the keyboard layout is not available: the main thread is not \
+     servicing its queue (run vsa_macos::run_main_queue or the overlay on the main thread)";
 
 #[derive(Default)]
 struct Cache {
@@ -30,8 +50,6 @@ struct Cache {
     built: Option<Instant>,
     /// A rebuild was queued on the main thread and has not run yet.
     pending: bool,
-    /// The table came from the CGEvent fallback, not from TIS.
-    degraded: bool,
 }
 
 struct Shared {
@@ -39,22 +57,27 @@ struct Shared {
     ready: Condvar,
 }
 
-fn shared() -> &'static Arc<Shared> {
-    static S: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        Arc::new(Shared {
-            cache: Mutex::new(Cache::default()),
-            ready: Condvar::new(),
-        })
+fn shared() -> &'static Shared {
+    static S: OnceLock<Shared> = OnceLock::new();
+    S.get_or_init(|| Shared {
+        cache: Mutex::new(Cache::default()),
+        ready: Condvar::new(),
     })
 }
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    fn TISCopyCurrentKeyboardInputSource() -> *mut c_void;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+    fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut c_void;
     fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *mut c_void;
     fn TISGetInputSourceProperty(source: *mut c_void, key: *const c_void) -> *mut c_void;
+    fn TISSelectInputSource(source: *mut c_void) -> i32;
     static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    static kTISPropertyInputSourceID: *const c_void;
+    static kTISPropertyInputSourceType: *const c_void;
+    static kTISPropertyInputSourceIsASCIICapable: *const c_void;
+    static kTISNotifySelectedKeyboardInputSourceChanged: *const c_void;
     fn LMGetKbdType() -> u8;
 }
 
@@ -85,23 +108,37 @@ fn owned(ptr: *mut c_void) -> Option<CFRetained<CFType>> {
     Some(unsafe { CFRetained::from_raw(nn) })
 }
 
+fn as_source(source: &CFType) -> *mut c_void {
+    (source as *const CFType).cast_mut().cast()
+}
+
+/// A property of an input source, borrowed from it (Get rule).
+fn property(source: &CFType, key: *const c_void) -> Option<&CFType> {
+    // SAFETY: `source` is a live TISInputSourceRef and `key` one of the TIS
+    // property-name constants. The result is not retained and stays valid
+    // while `source` lives, which the returned lifetime enforces.
+    let value = unsafe { TISGetInputSourceProperty(as_source(source), key) };
+    // SAFETY: a non-null property value is a live CF object.
+    NonNull::new(value.cast::<CFType>()).map(|p| unsafe { p.as_ref() })
+}
+
 /// The `uchr` layout bytes of an input source (copied out).
 fn layout_bytes(source: &CFType) -> Option<Vec<u8>> {
-    let src = (source as *const CFType).cast_mut().cast::<c_void>();
-    // SAFETY: `src` is a live TISInputSourceRef; the property key is a
-    // constant CFString. The result is not retained (Get rule) and stays
-    // valid while `source` lives, which outlasts this function's use of it.
-    let data = unsafe { TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) };
-    let data = NonNull::new(data.cast::<CFData>())?;
-    // SAFETY: the property value is a CFData (documented type); we only read
-    // it while `source` is alive.
-    let data = unsafe { data.as_ref() };
+    // SAFETY: a constant CFString exported by Carbon.
+    let key = unsafe { kTISPropertyUnicodeKeyLayoutData };
+    let data = property(source, key)?.downcast_ref::<CFData>()?;
     let v = data.to_vec();
     (!v.is_empty()).then_some(v)
 }
 
-/// What `code` types with `uc_mod` on the layout in `uchr` (no dead keys).
-fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<String> {
+/// One `UCKeyTranslate` call: the typed text and the dead-key state after it.
+fn uc_translate(
+    uchr: &[u32],
+    code: u16,
+    uc_mod: u32,
+    kbd_type: u32,
+    options: u32,
+) -> (Option<String>, u32) {
     let mut dead: u32 = 0;
     let mut chars = [0u16; 4];
     let mut len: usize = 0;
@@ -114,7 +151,7 @@ fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<Stri
             K_UC_KEY_ACTION_DOWN,
             uc_mod,
             kbd_type,
-            K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+            options,
             &mut dead,
             chars.len(),
             &mut len,
@@ -122,9 +159,25 @@ fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<Stri
         )
     };
     if err != 0 || len == 0 || len > chars.len() {
-        return None;
+        return (None, dead);
     }
-    String::from_utf16(chars.get(..len)?).ok()
+    let text = chars.get(..len).and_then(|u| String::from_utf16(u).ok());
+    (text, dead)
+}
+
+/// What `code` types with `uc_mod` on the layout in `uchr`; `None` for a
+/// dead key (it would start an accent sequence instead of typing).
+fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<String> {
+    let (text, _) = uc_translate(
+        uchr,
+        code,
+        uc_mod,
+        kbd_type,
+        K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+    );
+    text.as_ref()?;
+    let (_, dead) = uc_translate(uchr, code, uc_mod, kbd_type, 0);
+    unless_dead_key(text, dead)
 }
 
 /// Bytes -> u32 words so the `uchr` structure is suitably aligned.
@@ -169,50 +222,79 @@ fn build_with_tis() -> HashMap<char, Stroke> {
     table
 }
 
-/// Degraded table from CGEvent's own translation (plain layer only).
-fn build_with_cgevent() -> HashMap<char, Stroke> {
-    let source = CGEventSource::new(CGEventSourceStateID::Private);
-    build_layout_table(|code, m| {
-        if m != 0 {
-            return None;
-        }
-        let ev = CGEvent::new_keyboard_event(source.as_deref(), code, true)?;
-        let mut chars = [0u16; 4];
-        let mut len: std::ffi::c_ulong = 0;
-        // SAFETY: `chars` has room for 4 units and `len` is a valid out-pointer.
-        unsafe {
-            CGEvent::keyboard_get_unicode_string(
-                Some(&ev),
-                chars.len() as _,
-                &mut len,
-                chars.as_mut_ptr(),
-            );
-        }
-        let len = usize::try_from(len).ok()?;
-        String::from_utf16(chars.get(..len.min(chars.len()))?).ok()
-    })
-}
-
-fn store(table: HashMap<char, Stroke>, degraded: bool) {
+fn store(table: HashMap<char, Stroke>) {
     let s = shared();
     let mut c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
-    // A real table is never replaced by a degraded one.
-    if degraded && c.table.is_some() && !c.degraded {
-        return;
-    }
     c.table = Some(table);
     c.built = Some(Instant::now());
-    c.degraded = degraded;
-    if !degraded {
-        c.pending = false;
-    }
+    c.pending = false;
     s.ready.notify_all();
 }
 
-/// Build now if on the main thread. See [`crate::warm_keyboard_layout`].
+/// Called by CoreFoundation (through the main run loop) when the user
+/// switches keyboard layout or input source.
+unsafe extern "C-unwind" fn layout_changed(
+    _center: *mut CFNotificationCenter,
+    _observer: *mut c_void,
+    _name: *const CFNotificationName,
+    _object: *const c_void,
+    _info: *const CFDictionary,
+) {
+    // Never unwind into CoreFoundation.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if super::is_main_thread() {
+            store(build_with_tis());
+        } else {
+            let mut c = shared().cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.built = None;
+            request_main_rebuild(&mut c);
+        }
+    }));
+}
+
+/// Register [`layout_changed`] once (on the main thread, so delivery goes
+/// through the main run loop).
+fn watch_layout_changes() {
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(center) = CFNotificationCenter::distributed_center() else {
+        WATCHING.store(false, Ordering::Release);
+        return;
+    };
+    // SAFETY: a constant CFString exported by Carbon, valid for the life of
+    // the process.
+    let name = unsafe { kTISNotifySelectedKeyboardInputSourceChanged };
+    // SAFETY: as above; a non-null constant is a live CFString.
+    let name = NonNull::new(name.cast_mut().cast::<CFString>()).map(|p| unsafe { p.as_ref() });
+    if name.is_none() {
+        WATCHING.store(false, Ordering::Release);
+        return;
+    }
+    // The observer is only a token for removal (never removed: the watch
+    // lasts for the process); the address of a static is unique and stable.
+    let token: *const c_void = (&WATCHING as *const AtomicBool).cast();
+    // SAFETY: `layout_changed` matches CFNotificationCallback and touches
+    // only process-wide state; the name is a valid CFString; a null object
+    // matches any sender.
+    unsafe {
+        center.add_observer(
+            token,
+            Some(layout_changed),
+            name,
+            std::ptr::null(),
+            CFNotificationSuspensionBehavior::DeliverImmediately,
+        );
+    }
+}
+
+/// Build now and watch for layout switches, if on the main thread. See
+/// [`crate::warm_keyboard_layout`].
 pub fn warm_keyboard_layout() {
     if super::is_main_thread() {
-        store(build_with_tis(), false);
+        watch_layout_changes();
+        store(build_with_tis());
     }
 }
 
@@ -222,41 +304,122 @@ fn request_main_rebuild(c: &mut Cache) {
         return;
     }
     c.pending = true;
-    DispatchQueue::main().exec_async(|| store(build_with_tis(), false));
+    DispatchQueue::main().exec_async(|| store(build_with_tis()));
 }
 
-/// The stroke that types `ch` (lower-cased) on the active layout.
-pub fn stroke_for(ch: char) -> Option<Stroke> {
+/// The stroke that types `ch` (lower-cased) on the active layout. `Ok(None)`
+/// when the layout has no key for it. Fails when no table exists and the
+/// main thread did not build one within [`FIRST_WAIT`].
+pub fn stroke_for(ch: char) -> Result<Option<Stroke>, String> {
     let ch = ch.to_lowercase().next().unwrap_or(ch);
+    let s = shared();
     if super::is_main_thread() {
         let fresh = {
-            let c = shared().cache.lock().unwrap_or_else(|e| e.into_inner());
-            !c.degraded && c.built.is_some_and(|t| t.elapsed() < MAX_AGE)
+            let c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.built.is_some_and(|t| t.elapsed() < MAX_AGE)
         };
         if !fresh {
-            store(build_with_tis(), false);
+            store(build_with_tis());
         }
-    } else {
-        let s = shared();
-        let mut c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = c.degraded || c.built.is_none_or(|t| t.elapsed() >= MAX_AGE);
-        if stale {
-            request_main_rebuild(&mut c);
-        }
-        if c.table.is_none() {
-            let (guard, _) = s
-                .ready
-                .wait_timeout_while(c, MAIN_WAIT, |c| c.table.is_none())
-                .unwrap_or_else(|e| e.into_inner());
-            c = guard;
-            if c.table.is_none() {
-                drop(c);
-                store(build_with_cgevent(), true);
-                c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
-            }
-        }
-        return c.table.as_ref().and_then(|t| t.get(&ch)).copied();
+        let c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(c.table.as_ref().and_then(|t| t.get(&ch)).copied());
     }
-    let c = shared().cache.lock().unwrap_or_else(|e| e.into_inner());
-    c.table.as_ref().and_then(|t| t.get(&ch)).copied()
+    let mut c = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = c.built.is_none_or(|t| t.elapsed() >= MAX_AGE);
+    if stale {
+        request_main_rebuild(&mut c);
+        let wait = if c.table.is_none() {
+            FIRST_WAIT
+        } else {
+            STALE_WAIT
+        };
+        let (guard, _) = s
+            .ready
+            .wait_timeout_while(c, wait, |c| c.pending)
+            .unwrap_or_else(|e| e.into_inner());
+        c = guard;
+    }
+    match c.table.as_ref() {
+        Some(t) => Ok(t.get(&ch).copied()),
+        None => Err(NO_MAIN_LOOP.to_owned()),
+    }
+}
+
+/// An input source selected before typing, to select again afterwards.
+pub struct SavedSource(CFRetained<CFType>);
+
+// SAFETY: a TISInputSourceRef is an immutable CF object with thread-safe
+// reference counting; it is only passed to TIS on the main thread.
+unsafe impl Send for SavedSource {}
+
+fn source_info(source: &CFType) -> SourceInfo {
+    // SAFETY: constant CFStrings exported by Carbon.
+    let (k_id, k_type, k_ascii) = unsafe {
+        (
+            kTISPropertyInputSourceID,
+            kTISPropertyInputSourceType,
+            kTISPropertyInputSourceIsASCIICapable,
+        )
+    };
+    let text = |key| {
+        property(source, key)
+            .and_then(|v| v.downcast_ref::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    SourceInfo {
+        id: text(k_id),
+        kind: text(k_type),
+        ascii_capable: property(source, k_ascii)
+            .and_then(|v| v.downcast_ref::<CFBoolean>())
+            .is_some_and(|b| b.as_bool()),
+    }
+}
+
+/// On the main thread: select the ASCII-capable source when the current one
+/// may compose text. Returns the source to restore.
+fn select_ascii_on_main() -> Result<Option<SavedSource>, String> {
+    // SAFETY: plain Copy functions; ownership handled by `owned`.
+    let Some(current) = owned(unsafe { TISCopyCurrentKeyboardInputSource() }) else {
+        return Ok(None);
+    };
+    // SAFETY: as above.
+    let Some(ascii) = owned(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() }) else {
+        return Ok(None);
+    };
+    if !needs_ascii_switch(&source_info(&current), &source_info(&ascii)) {
+        return Ok(None);
+    }
+    // SAFETY: `ascii` is a live input source owned by this function.
+    let err = unsafe { TISSelectInputSource(as_source(&ascii)) };
+    if err != 0 {
+        return Err(format!(
+            "cannot switch to an ASCII input source before typing (error {err})"
+        ));
+    }
+    store(build_with_tis());
+    Ok(Some(SavedSource(current)))
+}
+
+/// Make typed text bypass a composing input method: select the current
+/// ASCII-capable input source if the active one is an input method or a
+/// non-ASCII layout. `Ok(Some(saved))` when a switch happened; hand `saved`
+/// to [`restore_input_source`] after typing.
+pub fn select_ascii_for_typing() -> Result<Option<SavedSource>, String> {
+    super::on_main(SWITCH_WAIT, select_ascii_on_main).unwrap_or_else(|| {
+        Err(
+            "cannot check the input method before typing: the main thread is not servicing \
+             its queue"
+                .to_owned(),
+        )
+    })
+}
+
+/// Select `saved` again (best effort; runs on the main thread).
+pub fn restore_input_source(saved: SavedSource) {
+    let _ = super::on_main(SWITCH_WAIT, move || {
+        let saved = saved;
+        // SAFETY: `saved.0` is a live input source we own.
+        unsafe { TISSelectInputSource(as_source(&saved.0)) }
+    });
 }

@@ -9,9 +9,11 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use vsa_types::limits::MAX_LABEL_CHARS;
 use vsa_types::{
-    Command, CommandSink, Element, ElementTable, EventLog, GlobalPoint, Mapping, ParsedCommand,
-    Point, quote,
+    Command, CommandSink, Element, ElementTable, EventLog, GlobalPoint, InterruptFlag, Mapping,
+    ParsedCommand, Point, StopFlag, quote,
 };
+
+use crate::log::kinds;
 
 /// A spawned task that is aborted when its handle is dropped, so a cancelled
 /// turn never leaves assessments running behind it.
@@ -54,12 +56,45 @@ impl<'a> SinkGuard<'a> {
 
     /// Release everything held; logs what was released.
     pub(crate) fn release(&mut self) {
-        let events = self.sink.release_all();
-        if !events.is_empty() {
-            let shown: Vec<String> = events.iter().map(ToString::to_string).collect();
-            self.log.event("released", json!({ "events": shown }));
-        }
+        release(&mut *self.sink, self.log.as_ref());
     }
+}
+
+/// Release everything `sink` holds and log what was released (nothing is
+/// logged when nothing was held, so calling it twice is harmless).
+pub(crate) fn release(sink: &mut dyn CommandSink, log: &dyn EventLog) {
+    let events = sink.release_all();
+    if !events.is_empty() {
+        let shown: Vec<String> = events.iter().map(ToString::to_string).collect();
+        log.event(kinds::RELEASED, json!({ "events": shown }));
+    }
+}
+
+/// Resolves once the kill switch fires or the user takes over. Woken by the
+/// flags themselves: no polling.
+pub(crate) async fn halted(stop: &StopFlag, interrupt: &InterruptFlag) {
+    tokio::select! {
+        () = stop.stopped() => {}
+        () = interrupt.wait_set() => {}
+    }
+}
+
+/// Push `item`, keeping only the newest `cap` items.
+pub(crate) fn push_capped<T>(items: &mut Vec<T>, item: T, cap: usize) {
+    items.push(item);
+    if items.len() > cap {
+        let extra = items.len() - cap;
+        items.drain(..extra);
+    }
+}
+
+/// `text` on one line: line breaks and other control characters become
+/// spaces, so text from the screen or a model cannot start a new prompt
+/// line (e.g. forge a `Feedback:` line).
+pub(crate) fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 impl Drop for SinkGuard<'_> {

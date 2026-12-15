@@ -284,12 +284,7 @@ fn string_escapes_and_bare_text() {
             text: "a\nb\t\"c\" \\".into()
         }
     );
-    assert_eq!(
-        cmd("type hello"),
-        Command::Type {
-            text: "hello".into()
-        }
-    );
+    assert!(reason("type hello").contains("double quotes"));
     assert_eq!(cmd("type: \"x\""), Command::Type { text: "x".into() });
     assert_eq!(
         cmd("say hello there"),
@@ -586,12 +581,7 @@ fn element_line_syntax_errors() {
 
 #[test]
 fn type_hash_text_is_plain_typing() {
-    assert_eq!(
-        cmd("type #hashtag"),
-        Command::Type {
-            text: "#hashtag".into()
-        }
-    );
+    assert!(reason("type #hashtag").contains("double quotes"));
     assert_eq!(cmd(r##"type "#3""##), Command::Type { text: "#3".into() });
 }
 

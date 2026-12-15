@@ -13,11 +13,10 @@
 //! Anna") is not matched and goes to the model.
 
 use vsa_types::limits::SCROLL_PX_PER_LINE;
-use vsa_types::{Command, Key, MouseButton, Point};
+use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
 
-use crate::format::format_command;
 use crate::keys::{normalize_key, parse_combo};
-use crate::parse::{MAX_OPEN_CHARS, MAX_TYPE_CHARS};
+use crate::parse::{MAX_OPEN_CHARS, MAX_SCROLL_PX, MAX_TYPE_CHARS};
 
 /// "again" and "a little more" only count this long after a scroll.
 pub const REPEAT_WINDOW_S: f64 = 15.0;
@@ -389,7 +388,7 @@ fn scaled(v: i32, k: f64) -> i32 {
     }
     let magnitude = (f64::from(v.unsigned_abs()) * k)
         .round()
-        .clamp(f64::from(MIN_REPEAT_PX), f64::from(i32::MAX));
+        .clamp(f64::from(MIN_REPEAT_PX), f64::from(MAX_SCROLL_PX));
     v.signum() * magnitude as i32
 }
 
@@ -403,7 +402,7 @@ pub fn plan(
     width: u32,
     height: u32,
     pointer: Option<Point>,
-) -> Result<Vec<String>, InstantError> {
+) -> Result<Vec<ParsedCommand>, InstantError> {
     let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
         return Err(InstantError::NoFrame);
     };
@@ -415,8 +414,8 @@ pub fn plan(
     let command = match intent {
         Intent::Scroll { dx, dy } => Command::Scroll {
             at,
-            dx: *dx,
-            dy: *dy,
+            dx: (*dx).clamp(-MAX_SCROLL_PX, MAX_SCROLL_PX),
+            dy: (*dy).clamp(-MAX_SCROLL_PX, MAX_SCROLL_PX),
         },
         Intent::Repeat { dx, dy, half } => {
             let k = if *half { 0.5 } else { 1.0 };
@@ -442,7 +441,7 @@ pub fn plan(
             }
         }
     };
-    Ok(vec![format_command(&command)])
+    Ok(vec![ParsedCommand::canonical(command, 0)])
 }
 
 #[cfg(test)]
@@ -457,6 +456,10 @@ mod tests {
         Intent::Press {
             keys: chord(names).unwrap(),
         }
+    }
+
+    fn lines(planned: Result<Vec<ParsedCommand>, InstantError>) -> Vec<String> {
+        planned.unwrap().into_iter().map(|c| c.line).collect()
     }
 
     fn scroll(dy: i32) -> Intent {
@@ -715,17 +718,17 @@ mod tests {
     fn plan_scroll_lands_at_pointer_or_centre() {
         let i = scroll(360);
         assert_eq!(
-            plan(&i, 1000, 600, Some(Point::new(10, 20))).unwrap(),
+            lines(plan(&i, 1000, 600, Some(Point::new(10, 20)))),
             ["scroll 10 20 0 360"]
         );
-        assert_eq!(plan(&i, 1000, 600, None).unwrap(), ["scroll 500 300 0 360"]);
+        assert_eq!(lines(plan(&i, 1000, 600, None)), ["scroll 500 300 0 360"]);
         // A pointer outside the frame is treated as unknown.
         assert_eq!(
-            plan(&i, 1000, 600, Some(Point::new(1000, 5))).unwrap(),
+            lines(plan(&i, 1000, 600, Some(Point::new(1000, 5)))),
             ["scroll 500 300 0 360"]
         );
         assert_eq!(
-            plan(&i, 1000, 600, Some(Point::new(-1, 5))).unwrap(),
+            lines(plan(&i, 1000, 600, Some(Point::new(-1, 5)))),
             ["scroll 500 300 0 360"]
         );
     }
@@ -752,24 +755,18 @@ mod tests {
             dy: 0,
             half: true,
         };
+        assert_eq!(lines(plan(&full, 100, 100, None)), ["scroll 50 50 0 -360"]);
+        assert_eq!(lines(plan(&half, 100, 100, None)), ["scroll 50 50 0 -180"]);
+        assert_eq!(lines(plan(&tiny, 100, 100, None)), ["scroll 50 50 0 40"]);
         assert_eq!(
-            plan(&full, 100, 100, None).unwrap(),
-            ["scroll 50 50 0 -360"]
-        );
-        assert_eq!(
-            plan(&half, 100, 100, None).unwrap(),
-            ["scroll 50 50 0 -180"]
-        );
-        assert_eq!(plan(&tiny, 100, 100, None).unwrap(), ["scroll 50 50 0 40"]);
-        assert_eq!(
-            plan(&sideways, 100, 100, None).unwrap(),
+            lines(plan(&sideways, 100, 100, None)),
             ["scroll 50 50 50 0"]
         );
     }
 
     #[test]
     fn plan_other_intents() {
-        let p = |i: &Intent| plan(i, 800, 600, Some(Point::new(7, 8))).unwrap();
+        let p = |i: &Intent| lines(plan(i, 800, 600, Some(Point::new(7, 8))));
         assert_eq!(p(&keys(&["cmd", "shift", "t"])), ["press cmd+shift+t"]);
         assert_eq!(
             p(&Intent::Type {
@@ -840,8 +837,14 @@ mod tests {
             "right click",
         ] {
             let intent = m(text).unwrap_or_else(|| panic!("{text}"));
-            for line in plan(&intent, 800, 600, Some(Point::new(100, 100))).unwrap() {
+            for planned in plan(&intent, 800, 600, Some(Point::new(100, 100))).unwrap() {
+                let line = planned.line.clone();
                 let out = parse_all(&line, &cfg);
+                assert!(planned.source.is_none());
+                assert!(
+                    matches!(out.as_slice(), [vsa_types::Parsed::Command(c)] if c.command == planned.command),
+                    "{text:?}"
+                );
                 assert!(
                     matches!(out.as_slice(), [vsa_types::Parsed::Command(_)]),
                     "{text:?} -> {line:?} -> {out:?}"
@@ -852,8 +855,8 @@ mod tests {
 
     #[test]
     fn scaled_never_overflows() {
-        assert_eq!(scaled(i32::MIN, 2.0), -i32::MAX);
-        assert_eq!(scaled(i32::MAX, 2.0), i32::MAX);
+        assert_eq!(scaled(i32::MIN, 2.0), -MAX_SCROLL_PX);
+        assert_eq!(scaled(i32::MAX, 2.0), MAX_SCROLL_PX);
         assert_eq!(scaled(0, 2.0), 0);
     }
 }

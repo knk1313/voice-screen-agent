@@ -14,6 +14,12 @@ pub fn overlay() -> Result<(OverlayHandle, OverlayApp), OverlayError> {
 }
 
 impl OverlayApp {
+    /// Off macOS there are no windows, so `f` is never called.
+    pub fn on_windows_changed(self, f: Box<dyn Fn() + Send>) -> Self {
+        drop(f);
+        self
+    }
+
     /// Off macOS there is nothing to run.
     pub fn run(self) -> Result<(), OverlayError> {
         Err(OverlayError::Unsupported)

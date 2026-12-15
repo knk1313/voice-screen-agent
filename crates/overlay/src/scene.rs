@@ -96,6 +96,7 @@ impl Scene {
     }
 
     /// True when nothing would be drawn.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.marker.is_none() && self.state.is_none() && self.ink.is_empty() && self.said.is_none()
     }
@@ -139,6 +140,17 @@ impl Scene {
             Message::Quit => self.quit = true,
         }
         *self != before
+    }
+
+    /// The earliest scene time at which [`Scene::tick`] will change
+    /// something (the said text or a final state line expiring), or `None`
+    /// when nothing is scheduled.
+    pub fn next_expiry(&self) -> Option<f64> {
+        let said = self.said.as_ref().map(|s| s.until);
+        match (said, self.state_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Expire timed parts (the said text, a final state line). Returns true
@@ -196,9 +208,12 @@ fn say_seconds(text: &str) -> f64 {
     (3.0 + 0.3 * words).min(12.0)
 }
 
-/// One printable line of at most `max_chars` characters: control and
-/// bidirectional-override characters become spaces, whitespace runs collapse,
-/// and a cut line ends with an ellipsis.
+/// One printable line of at most `max_chars` characters: control characters
+/// (C0, DEL, C1, so no escape sequence survives) and invisible format
+/// characters (bidi overrides, zero-width and tag characters) become spaces,
+/// whitespace runs collapse, and a cut line ends with an ellipsis. Text on the
+/// overlay comes from the model, the screen and speech, so it must not be
+/// able to reorder or hide what is shown.
 pub fn clean_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
@@ -236,12 +251,34 @@ pub fn clean_line(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Characters that change how surrounding text is ordered or shown without
-/// being visible themselves (bidi overrides, isolates, zero-width marks).
+/// Invisible format characters that can hide or reorder text without being
+/// visible themselves: soft hyphen, Arabic and Syriac format marks,
+/// zero-width spaces and joiners, bidi marks, embeddings, overrides and
+/// isolates, word joiners, the byte-order mark, interlinear annotation marks,
+/// Egyptian and shorthand format controls, musical formatting and tag
+/// characters. Same list as `vsa-macos-ax` uses for accessibility text.
 fn is_format_override(c: char) -> bool {
     matches!(
-        c,
-        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE007F
     )
 }
 
@@ -332,6 +369,52 @@ mod tests {
             assert_eq!(&got, want, "input {input:?} max {max}");
             assert!(got.chars().count() <= *max, "{got:?} longer than {max}");
         }
+    }
+
+    #[test]
+    fn s_m7_no_control_or_invisible_format_character_reaches_the_overlay() {
+        let cases: &[(&str, &str)] = &[
+            // Terminal escape sequences: ESC and BEL go, the rest is inert text.
+            ("\u{1b}]0;owned\u{7}\u{1b}[2Jhi", "]0;owned [2Jhi"),
+            // C1 controls (CSI as one code point) and DEL.
+            ("a\u{9b}31mb\u{7f}c", "a 31mb c"),
+            // Bidi override, isolate and pop: shown order equals stored order.
+            ("pay \u{202E}cod.exe\u{202C}", "pay cod.exe"),
+            ("x\u{2067}y\u{2069}z", "x y z"),
+            // Zero-width, word joiner, soft hyphen, BOM, tag characters.
+            ("de\u{200B}l\u{2060}e\u{AD}t\u{FEFF}e", "de l e t e"),
+            ("ok\u{E0041}\u{E007F}", "ok"),
+            // Line and paragraph separators are not line breaks on the overlay.
+            ("one\u{2028}two\u{2029}three", "one two three"),
+            // Ordinary non-ASCII text is kept.
+            ("Café — 東京", "Café — 東京"),
+        ];
+        for (input, want) in cases {
+            let got = clean_line(input, 80);
+            assert_eq!(&got, want, "input {input:?}");
+            assert!(
+                !got.chars().any(|c| c.is_control() || is_format_override(c)),
+                "{got:?} still has a control or format character"
+            );
+        }
+    }
+
+    #[test]
+    fn next_expiry_is_the_earliest_timed_part() {
+        let mut s = Scene::new();
+        assert_eq!(s.next_expiry(), None);
+        s.apply(state(AgentState::Working, ""), 0.0);
+        assert_eq!(s.next_expiry(), None, "a working state never expires");
+        s.apply(Message::Say("hi".into()), 1.0);
+        let said_until = s.said().map(|x| x.until);
+        assert_eq!(s.next_expiry(), said_until);
+        s.apply(state(AgentState::Done, ""), 2.0);
+        // said ends at 1 + 3.3 = 4.3, done at 2 + 4 = 6.
+        assert_eq!(s.next_expiry(), said_until);
+        s.tick(5.0);
+        assert_eq!(s.next_expiry(), Some(2.0 + FINAL_STATE_SECONDS));
+        s.tick(10.0);
+        assert_eq!(s.next_expiry(), None);
     }
 
     #[test]

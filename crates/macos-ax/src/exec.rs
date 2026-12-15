@@ -7,7 +7,7 @@
 //! lives in that executor, not here.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vsa_types::{
     AppOpener, Command, CommandSink, ExecError, ExecOutcome, Frame, GlobalPoint, HeldState,
@@ -35,6 +35,9 @@ pub(crate) struct ExecConfig {
     pub insert_settle: Duration,
     /// Nodes a hit-test refinement may visit.
     pub hit_nodes: usize,
+    /// How long a hit-test refinement may take (review X-M8); it then
+    /// answers with the best node found so far.
+    pub hit_time: Duration,
 }
 
 impl Default for ExecConfig {
@@ -42,6 +45,30 @@ impl Default for ExecConfig {
         Self {
             insert_settle: Duration::from_millis(200),
             hit_nodes: 3000,
+            hit_time: Duration::from_millis(300),
+        }
+    }
+}
+
+/// Whether the blocking AX step may act. Asked right before every AX
+/// action (press, focus, write), so a stop that arrives while the step is
+/// reading still prevents the action, and a run that is not live never
+/// acts at all.
+#[derive(Clone, Debug)]
+pub(crate) struct Acting {
+    /// `false`: decide from reads only and assume the action succeeds.
+    pub live: bool,
+    pub stop: StopFlag,
+}
+
+impl Acting {
+    /// `Err(Stopped)` when the kill switch is set; else whether to really
+    /// perform the next action (`false` when not live).
+    fn next(&self) -> Result<bool, ExecError> {
+        if self.stop.is_stopped() {
+            Err(ExecError::Stopped)
+        } else {
+            Ok(self.live)
         }
     }
 }
@@ -112,6 +139,8 @@ enum AxStep<N> {
     },
 }
 
+/// A successful outcome; `t` is taken after the AX call (or, when not
+/// live, the decision) returned (review A-L4).
 fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     ExecOutcome {
         via,
@@ -120,16 +149,16 @@ fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     }
 }
 
-/// Blocking: try the AX route for a pixel command. With `perform == false`
-/// the route is decided from reads only (hit test, roles, available
-/// actions) and the action itself is assumed to succeed.
+/// Blocking: try the AX route for a pixel command. When not live the
+/// route is decided from reads only (hit test, roles, available actions)
+/// and the action itself is assumed to succeed.
 fn try_pixel_ax<N: AxNode>(
     app: &N,
     attempt: AxAttempt,
     mapping: Option<Mapping>,
     last_focused: Option<N>,
     cfg: ExecConfig,
-    perform: bool,
+    acting: &Acting,
 ) -> AxStep<N> {
     match attempt {
         AxAttempt::Click(p) => {
@@ -137,15 +166,23 @@ fn try_pixel_ax<N: AxNode>(
                 return AxStep::Fallback;
             };
             let g = m.to_global(p);
-            let Some(hit) = deepest_at(app, g.x, g.y, cfg.hit_nodes) else {
+            let deadline = Instant::now() + cfg.hit_time;
+            let Some(hit) = deepest_at(app, g.x, g.y, cfg.hit_nodes, deadline) else {
                 return AxStep::Fallback;
             };
-            match click_target(&hit) {
-                Some((n, ClickKind::Focus)) if !perform || focus(&n) => AxStep::Done {
+            let Some((n, kind)) = click_target(&hit) else {
+                return AxStep::Fallback;
+            };
+            let perform = match acting.next() {
+                Ok(p) => p,
+                Err(e) => return AxStep::Failed(e),
+            };
+            match kind {
+                ClickKind::Focus if !perform || focus(&n) => AxStep::Done {
                     via: Via::AxFocus,
                     focused: Some(n),
                 },
-                Some((n, ClickKind::Press)) if !perform || n.perform(attr::PRESS) => AxStep::Done {
+                ClickKind::Press if !perform || n.perform(attr::PRESS) => AxStep::Done {
                     via: Via::AxPress,
                     focused: None,
                 },
@@ -156,34 +193,54 @@ fn try_pixel_ax<N: AxNode>(
             let Some(field) = typing_target(app, last_focused.as_ref()) else {
                 return AxStep::Fallback;
             };
-            if !perform {
-                return AxStep::Done {
-                    via: Via::AxInsert,
-                    focused: Some(field),
-                };
-            }
-            match ax_insert(&field, &text, cfg.insert_settle) {
-                Insert::Verified => AxStep::Done {
-                    via: Via::AxInsert,
-                    focused: Some(field),
-                },
-                Insert::Unconfirmed => AxStep::Failed(unconfirmed()),
-                Insert::NotPossible => AxStep::Fallback,
-            }
+            insert_step(&field, &text, cfg, acting, AxStep::Fallback)
         }
         AxAttempt::KeyAction(action) => {
             let Some(f) = app.node_attr(attr::FOCUSED_ELEMENT) else {
                 return AxStep::Fallback;
             };
-            if f.actions().iter().any(|a| a == action) && (!perform || f.perform(action)) {
-                AxStep::Done {
+            if !f.actions().iter().any(|a| a == action) {
+                return AxStep::Fallback;
+            }
+            match acting.next() {
+                Err(e) => AxStep::Failed(e),
+                Ok(perform) if !perform || f.perform(action) => AxStep::Done {
                     via: Via::AxPress,
                     focused: None,
-                }
-            } else {
-                AxStep::Fallback
+                },
+                Ok(_) => AxStep::Fallback,
             }
         }
+    }
+}
+
+/// Insert `text` into `field` through AX (when live), mapping the result
+/// to a step; `not_possible` is the step when no AX write was accepted.
+fn insert_step<N: AxNode>(
+    field: &N,
+    text: &str,
+    cfg: ExecConfig,
+    acting: &Acting,
+    not_possible: AxStep<N>,
+) -> AxStep<N> {
+    match acting.next() {
+        Err(e) => return AxStep::Failed(e),
+        Ok(false) => {
+            return AxStep::Done {
+                via: Via::AxInsert,
+                focused: Some(field.clone()),
+            };
+        }
+        Ok(true) => {}
+    }
+    match ax_insert(field, text, cfg.insert_settle, &acting.stop) {
+        Insert::Verified => AxStep::Done {
+            via: Via::AxInsert,
+            focused: Some(field.clone()),
+        },
+        Insert::Unconfirmed => AxStep::Failed(unconfirmed()),
+        Insert::Stopped => AxStep::Failed(ExecError::Stopped),
+        Insert::NotPossible => not_possible,
     }
 }
 
@@ -191,16 +248,16 @@ fn unconfirmed() -> ExecError {
     ExecError::Failed(reason::INSERT_UNCONFIRMED.to_owned())
 }
 
-/// Blocking: re-check a listed element and act on it through AX. With
-/// `perform == false` the checks run (stale, disabled, available actions)
-/// and the action itself is assumed to succeed.
+/// Blocking: re-check a listed element and act on it through AX. When not
+/// live the checks run (stale, disabled, available actions) and the action
+/// itself is assumed to succeed.
 fn try_element_ax<N: AxNode>(
     app: Option<&N>,
     node: &N,
     then: &crate::table::Snapshot,
     op: &ElementOp,
     cfg: ExecConfig,
-    perform: bool,
+    acting: &Acting,
 ) -> AxStep<N> {
     let now = snapshot_of(node);
     if let Err(why) = check_stale(then, now.as_ref()) {
@@ -213,44 +270,41 @@ fn try_element_ax<N: AxNode>(
     if !is_focus && !now.enabled {
         return AxStep::Failed(ExecError::ElementDisabled);
     }
-    let focus_ok = |n: &N| !perform || focus(n);
+    // Focus `n` (when live): Ok(true) when focused or assumed focused.
+    let try_focus = |n: &N| acting.next().map(|perform| !perform || focus(n));
+    let focused = |n: &N| AxStep::Done {
+        via: Via::AxFocus,
+        focused: Some(n.clone()),
+    };
     let text_field = is_text_role(&now.role);
     match op {
-        ElementOp::Press(_) if text_field => {
-            if focus_ok(node) {
-                AxStep::Done {
-                    via: Via::AxFocus,
-                    focused: Some(node.clone()),
-                }
-            } else {
-                AxStep::ClickCenter
+        ElementOp::Press(_) | ElementOp::Focus(_)
+            if text_field || matches!(op, ElementOp::Focus(_)) =>
+        {
+            match try_focus(node) {
+                Err(e) => AxStep::Failed(e),
+                Ok(true) => focused(node),
+                Ok(false) => AxStep::ClickCenter,
             }
         }
-        ElementOp::Press(_) => {
-            if node.actions().iter().any(|a| a == attr::PRESS)
-                && (!perform || node.perform(attr::PRESS))
-            {
-                AxStep::Done {
+        ElementOp::Press(_) | ElementOp::Focus(_) => {
+            if !node.actions().iter().any(|a| a == attr::PRESS) {
+                return AxStep::ClickCenter;
+            }
+            match acting.next() {
+                Err(e) => AxStep::Failed(e),
+                Ok(perform) if !perform || node.perform(attr::PRESS) => AxStep::Done {
                     via: Via::AxPress,
                     focused: None,
-                }
-            } else {
-                AxStep::ClickCenter
-            }
-        }
-        ElementOp::Focus(_) => {
-            if focus_ok(node) {
-                AxStep::Done {
-                    via: Via::AxFocus,
-                    focused: Some(node.clone()),
-                }
-            } else {
-                AxStep::ClickCenter
+                },
+                Ok(_) => AxStep::ClickCenter,
             }
         }
         ElementOp::Type(_, text) => {
-            if !focus_ok(node) {
-                return AxStep::TypeKeys { click_first: true };
+            match try_focus(node) {
+                Err(e) => return AxStep::Failed(e),
+                Ok(false) => return AxStep::TypeKeys { click_first: true },
+                Ok(true) => {}
             }
             let field = if text_field {
                 Some(node.clone())
@@ -260,20 +314,13 @@ fn try_element_ax<N: AxNode>(
             let Some(field) = field else {
                 return AxStep::TypeKeys { click_first: false };
             };
-            if !perform {
-                return AxStep::Done {
-                    via: Via::AxInsert,
-                    focused: Some(field),
-                };
-            }
-            match ax_insert(&field, text, cfg.insert_settle) {
-                Insert::Verified => AxStep::Done {
-                    via: Via::AxInsert,
-                    focused: Some(field),
-                },
-                Insert::Unconfirmed => AxStep::Failed(unconfirmed()),
-                Insert::NotPossible => AxStep::TypeKeys { click_first: false },
-            }
+            insert_step(
+                &field,
+                text,
+                cfg,
+                acting,
+                AxStep::TypeKeys { click_first: false },
+            )
         }
     }
 }
@@ -318,6 +365,13 @@ impl<N: AxNode> ExecCore<N> {
         }
     }
 
+    fn acting(&self) -> Acting {
+        Acting {
+            live: self.live,
+            stop: self.stop.clone(),
+        }
+    }
+
     #[cfg(test)]
     pub fn set_config(&mut self, cfg: ExecConfig) {
         self.cfg = cfg;
@@ -359,9 +413,10 @@ impl<N: AxNode> ExecCore<N> {
 
     async fn open(&mut self, name: String) -> ExecOutcome {
         let opener = Arc::clone(&self.opener);
-        let t = self.clock.now();
         let check_only = !self.live;
-        match blocking(move || opener.open(&name, false, check_only)).await {
+        let result = blocking(move || opener.open(&name, false, check_only)).await;
+        let t = self.clock.now();
+        match result {
             Some(Ok(())) if check_only => ok(Via::DryRun, t, false),
             Some(Ok(())) => ok(Via::Subprocess, t, true),
             Some(Err(e)) => ExecOutcome::failed(ExecError::Failed(e)),
@@ -370,7 +425,9 @@ impl<N: AxNode> ExecCore<N> {
     }
 
     /// Record a successful AX step (when not live: one that would be taken).
-    fn ax_done(&mut self, via: Via, focused: Option<N>, t: f64) -> ExecOutcome {
+    /// Stamped now, after the AX call returned.
+    fn ax_done(&mut self, via: Via, focused: Option<N>) -> ExecOutcome {
+        let t = self.clock.now();
         if !self.live {
             return ok(Via::DryRun, t, false);
         }
@@ -392,12 +449,11 @@ impl<N: AxNode> ExecCore<N> {
             let mapping = frame.map(Mapping::for_frame);
             let last = self.last_focused.clone();
             let cfg = self.cfg;
-            let t = self.clock.now();
-            let perform = self.live;
+            let acting = self.acting();
             let step =
-                blocking(move || try_pixel_ax(&app, attempt, mapping, last, cfg, perform)).await;
+                blocking(move || try_pixel_ax(&app, attempt, mapping, last, cfg, &acting)).await;
             match step {
-                Some(AxStep::Done { via, focused }) => return self.ax_done(via, focused, t),
+                Some(AxStep::Done { via, focused }) => return self.ax_done(via, focused),
                 Some(AxStep::Failed(why)) => return ExecOutcome::failed(why),
                 None => return ExecOutcome::failed(ax_failed()),
                 Some(_) => {}
@@ -418,12 +474,11 @@ impl<N: AxNode> ExecCore<N> {
         };
         let app = self.source.app().cloned();
         let cfg = self.cfg;
-        let t = self.clock.now();
         let op_for_ax = op.clone();
         let then_for_ax = then.clone();
-        let perform = self.live;
+        let acting = self.acting();
         let step = blocking(move || {
-            try_element_ax(app.as_ref(), &node, &then_for_ax, &op_for_ax, cfg, perform)
+            try_element_ax(app.as_ref(), &node, &then_for_ax, &op_for_ax, cfg, &acting)
         })
         .await;
         // The element's centre in the pixels of the frame the fallback gets
@@ -435,7 +490,7 @@ impl<N: AxNode> ExecCore<N> {
         };
         match step {
             None => ExecOutcome::failed(ax_failed()),
-            Some(AxStep::Done { via, focused }) => self.ax_done(via, focused, t),
+            Some(AxStep::Done { via, focused }) => self.ax_done(via, focused),
             Some(AxStep::Failed(why)) => ExecOutcome::failed(why),
             Some(AxStep::Fallback) | Some(AxStep::ClickCenter) => match center {
                 Some(at) => {

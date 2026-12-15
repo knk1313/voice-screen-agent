@@ -9,16 +9,40 @@
 //! The crate builds everywhere. On other systems the constructors return an
 //! error and the queries return nothing; the platform-free parts (key codes,
 //! event classification, pixel conversion, `open` resolution, audio
-//! resampling) live in their own modules and are tested on every OS.
+//! resampling) live in private modules and are tested on every OS.
+//!
+//! Requirements and threading:
+//!
+//! - macOS 14 or later. ScreenCaptureKit is linked normally, so the binary
+//!   does not start before macOS 12.3, and [`ScreenshotGrabber`] needs
+//!   `SCScreenshotManager` (14). Weak-linking would be the binary's job
+//!   (`-Wl,-weak_framework,ScreenCaptureKit`).
+//! - The main thread must run [`run_main_queue`] (or the overlay's loop)
+//!   while the agent works on other threads: the keyboard-layout and
+//!   input-source calls run there.
+//! - Privacy prompts go to the "responsible" app: the terminal when run from
+//!   one. Started another way (launchd, some editors), a bare binary has no
+//!   `NSMicrophoneUsageDescription` and macOS kills it at the first
+//!   microphone use; the binary must then embed an Info.plist.
 
-pub mod classify;
-pub mod cli_grab;
-pub mod dsp;
-pub mod keycodes;
-pub mod opener;
-pub mod pixels;
-pub mod speech;
-pub mod windows;
+// Platform-free helpers: private, tested in place. Most are only used by
+// the macOS implementation, so they look unused elsewhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod classify;
+mod cli_grab;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod dsp;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod ime;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod keycodes;
+mod opener;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod pixels;
+mod speech;
+mod untrusted;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod windows;
 
 #[cfg(target_os = "macos")]
 mod imp;
@@ -31,6 +55,9 @@ use imp as platform;
 use stub as platform;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use vsa_types::frame::DisplayGeometry;
 use vsa_types::geometry::GlobalPoint;
@@ -49,6 +76,26 @@ pub const AGENT_TAG: i64 = 0x05C7_D1FE;
 pub struct AppInfo {
     pub pid: i32,
     pub name: String,
+}
+
+/// A handle that makes a [`ScreenshotGrabber`] rebuild its content filter
+/// before its next grab. Cheap to clone and usable from any thread after the
+/// grabber has moved to the capture thread. The grabber already rebuilds
+/// when our own on-screen window count changes; call this after creating or
+/// re-arranging our own windows in a way the count does not show.
+#[derive(Clone, Debug, Default)]
+pub struct FilterInvalidator(Arc<AtomicBool>);
+
+impl FilterInvalidator {
+    pub fn invalidate(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// True once after each [`FilterInvalidator::invalidate`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
 }
 
 /// What a [`ScreenshotGrabber`] leaves out of its pictures.
@@ -116,14 +163,81 @@ pub(crate) fn running_app_bundle(name_or_bundle: &str) -> Option<PathBuf> {
     platform::running_app_bundle(name_or_bundle)
 }
 
+/// The current permission state. Queries only: nothing is prompted.
 pub fn permissions() -> Permissions {
     platform::permissions()
 }
 
-/// Build the character table for the active keyboard layout now. Call this
-/// once from the main thread at startup when the main thread will not run
-/// a Cocoa/dispatch loop later (the layout APIs must run on the main
-/// thread; see [`CgEventBackend`]). Harmless anywhere else.
+/// Ask for Screen Recording: true when already granted. Otherwise the
+/// system lists this app (or the terminal it runs in) in System Settings and
+/// may show its prompt once; the grant takes effect after a restart.
+/// Returns at once.
+pub fn request_screen_recording() -> bool {
+    platform::request_screen_recording()
+}
+
+/// Ask for Accessibility (posting input, reading other apps' UI): true when
+/// already trusted. Otherwise the system shows its prompt and lists the app
+/// in System Settings. Returns at once.
+pub fn request_accessibility() -> bool {
+    platform::request_accessibility()
+}
+
+/// Ask for Input Monitoring (the listen-only tap behind the kill switch):
+/// true when already granted. Returns at once.
+pub fn request_input_monitoring() -> bool {
+    platform::request_input_monitoring()
+}
+
+/// Ask for the microphone. `Some(true)`/`Some(false)` when the answer is
+/// known (already decided, or the user answered the prompt within `wait`);
+/// `None` when the prompt is still open after `wait` (pass
+/// `Duration::ZERO` to only show it) or the check is unavailable.
+pub fn request_microphone(wait: Duration) -> Option<bool> {
+    platform::request_microphone(wait)
+}
+
+/// True while Secure Event Input is on (a password field or a terminal's
+/// Secure Keyboard Entry has focus). Event taps then receive no key events,
+/// so Esc twice cannot stop the agent: acting modes should pause or warn.
+pub fn secure_input_active() -> bool {
+    platform::secure_input_active()
+}
+
+/// Service the main thread until `until()` returns true: run the main run
+/// loop (which drains the main dispatch queue) in short slices, checking
+/// `until` between them. Call it on the main thread whenever the overlay's
+/// loop is not running there, with the async work on a worker thread.
+///
+/// The keyboard-layout table is built here on the main thread and rebuilt
+/// when the user switches layouts, and the running-app list stays current.
+/// Without it, typing a character key fails with a clear error instead of
+/// using a stale layout. Called off the main thread it only waits for
+/// `until`.
+pub fn run_main_queue(until: impl Fn() -> bool) {
+    platform::run_main_queue(until);
+}
+
+/// Build the character table for the active keyboard layout now and start
+/// watching for layout switches. Call it once from the main thread at
+/// startup (the layout APIs must run there; see [`CgEventBackend`]); the
+/// rebuilds after a switch need the main thread to keep running its loop
+/// ([`run_main_queue`] or the overlay). Does nothing off the main thread.
 pub fn warm_keyboard_layout() {
     platform::warm_keyboard_layout();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h1_filter_invalidator_fires_once_per_invalidate() {
+        let inv = FilterInvalidator::default();
+        let shared = inv.clone();
+        assert!(!inv.take());
+        shared.invalidate();
+        assert!(inv.take());
+        assert!(!inv.take());
+    }
 }

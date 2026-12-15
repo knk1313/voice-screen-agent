@@ -8,10 +8,11 @@ use futures_util::StreamExt;
 use tokio::sync::Notify;
 use vsa_types::{ChatRequest, Frame, ModelError, Provider, SharedFrame, Stt, TextStream};
 
+use crate::anthropic::AnthropicProvider;
+use crate::openai_compat::OpenAiCompatProvider;
+use crate::stt::{CommandStt, HttpStt};
 use crate::testutil::{Canned, Piece, TestServer};
-use crate::{
-    AnthropicProvider, CommandStt, HttpStt, ModelConfig, OpenAiCompatProvider, provider, stt,
-};
+use crate::{ModelConfig, provider, stt};
 
 const KEY: &str = "test-secret-key-123";
 const KEY_ENV: &str = "VSA_TEST_KEY";
@@ -616,6 +617,162 @@ async fn http_stt_non_json_reply_is_a_protocol_error() {
     ));
 }
 
+fn finish_chunk(reason: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]})
+    )
+}
+
+#[tokio::test]
+async fn s_m2_anthropic_max_tokens_ends_with_truncated() {
+    let cut = format!(
+        "{MESSAGE_START}{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"max_tokens\"}}}}\n\n{MESSAGE_STOP}",
+        anthropic_delta("click 640 8")
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&cut)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let mut stream = p.stream(request(false)).await.unwrap();
+    assert_eq!(next(&mut stream).await.unwrap().unwrap(), "click 640 8");
+    assert!(matches!(
+        next(&mut stream).await,
+        Some(Err(ModelError::Truncated))
+    ));
+    assert!(
+        next(&mut stream).await.is_none(),
+        "Truncated is the last item"
+    );
+
+    // A normal stop stays a clean end.
+    let ok = format!(
+        "{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n{MESSAGE_STOP}",
+        anthropic_delta("done\n")
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&ok)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!((text.as_str(), err.is_none()), ("done\n", true));
+}
+
+#[tokio::test]
+async fn s_m2_openai_finish_reason_length_ends_with_truncated() {
+    for tail in ["data: [DONE]\n\n", ""] {
+        let body = format!(
+            "{}{}{tail}",
+            chat_chunk("press cmd"),
+            finish_chunk("length")
+        );
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+        let c = cfg("ollama", &format!("{}/v1", server.base));
+        let p = OpenAiCompatProvider::new("ollama", "m", &c).unwrap();
+        let mut stream = p.stream(request(false)).await.unwrap();
+        assert_eq!(next(&mut stream).await.unwrap().unwrap(), "press cmd");
+        assert!(
+            matches!(next(&mut stream).await, Some(Err(ModelError::Truncated))),
+            "tail {tail:?}"
+        );
+        assert!(next(&mut stream).await.is_none());
+    }
+    // finish_reason stop with [DONE] is a clean end.
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        chat_chunk("ok"),
+        finish_chunk("stop")
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+    let c = cfg("ollama", &format!("{}/v1", server.base));
+    let p = OpenAiCompatProvider::new("ollama", "m", &c).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!((text.as_str(), err.is_none()), ("ok", true));
+}
+
+#[tokio::test]
+async fn s_l3_a_redirect_is_not_followed_and_the_key_stays_home() {
+    let other = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let first = TestServer::start(vec![Canned::redirect(
+        302,
+        &format!("{}/v1/messages", other.base),
+    )])
+    .await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &first.base)).unwrap();
+    let e = start_err(&p, request(false)).await;
+    match &e {
+        ModelError::Http {
+            status, message, ..
+        } => {
+            assert_eq!(*status, 302);
+            assert!(message.contains("redirect"), "{message}");
+            assert!(!message.contains(&other.base), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(first.captured().len(), 1);
+    assert!(
+        other.captured().is_empty(),
+        "the redirect target was contacted"
+    );
+}
+
+#[tokio::test]
+async fn a_m11_everything_from_one_config_shares_one_client() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let c = cfg("anthropic", &server.base);
+    let clone = c.clone();
+    assert!(!c.client_built(), "built lazily");
+    // A provider and a decider built from different clones fill one cell.
+    let _p = provider("anthropic:m", &clone).unwrap();
+    assert!(c.client_built(), "the clone built the shared client");
+    let _d = crate::decider("structured:anthropic:m", &c).unwrap();
+    assert!(c.shares_client_with(&clone));
+    // A changed timeout is a new config with its own client.
+    let slower = c.clone().with_timeout(Duration::from_secs(5));
+    assert!(!slower.client_built());
+    assert!(c.client_built());
+}
+
+#[tokio::test]
+async fn s_l6_error_body_and_json_body_reads_are_capped() {
+    let big = "x".repeat(300_000);
+    let server = TestServer::start(vec![Canned::full(200, "text/plain", &big)]).await;
+    let client = ModelConfig::default().client().unwrap();
+    let resp = client.get(&server.base).send().await.unwrap();
+    let got = crate::http::read_capped(resp, 1000, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1000);
+
+    // An error status with a huge body still maps to a short message.
+    let server = TestServer::start(vec![Canned::full(500, "text/plain", &big)]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    match start_err(&p, request(false)).await {
+        ModelError::Http { message, .. } => assert!(message.chars().count() <= 301),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn s_l6_a_reply_that_never_stops_is_cut_at_the_size_limit() {
+    let chunk = anthropic_delta(&"y".repeat(1000));
+    let pieces: Vec<Piece> = (0..700).map(|_| Piece::text(&chunk)).collect();
+    let server = TestServer::start(vec![Canned::sse(pieces)]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert!(text.len() <= crate::http::MAX_REPLY_BYTES, "{}", text.len());
+    assert!(matches!(err, Some(ModelError::Protocol(m)) if m.contains("longer")));
+}
+
+#[tokio::test]
+async fn s_l6_an_endless_line_is_rejected() {
+    let junk = "z".repeat(crate::sse::MAX_LINE_BYTES + 10);
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&format!(
+        "data: {junk}"
+    ))])])
+    .await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let (_, err) = drain(p.stream(request(false)).await.unwrap()).await;
+    assert!(matches!(err, Some(ModelError::Protocol(m)) if m.contains("line")));
+}
+
 #[cfg(unix)]
 mod command_stt {
     use super::*;
@@ -692,5 +849,21 @@ mod command_stt {
 
         // Silence: nothing is run.
         assert_eq!(s.transcribe(&[], 16_000).await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn s_l6_command_output_is_bounded_and_the_child_never_blocks() {
+        let dir = Dir::new("flood");
+        // 3 MB on each pipe; a reader that stopped early would deadlock it.
+        let ok = dir.script(
+            "head -c 3000000 /dev/zero | tr '\\0' 'a'\nhead -c 3000000 /dev/zero | tr '\\0' 'e' >&2\n",
+        );
+        let s = stt(&format!("command:{ok}"), &ModelConfig::default()).unwrap();
+        let out = s.transcribe(&wav_pcm(10), 16_000).await.unwrap();
+        assert_eq!(out.chars().count(), 4001, "cut to the transcript limit");
+        let fail = dir.script("head -c 3000000 /dev/zero | tr '\\0' 'e' >&2\nexit 2\n");
+        let s = stt(&format!("command:{fail}"), &ModelConfig::default()).unwrap();
+        let e = s.transcribe(&wav_pcm(10), 16_000).await.unwrap_err();
+        assert!(e.to_string().len() < 400, "{}", e.to_string().len());
     }
 }

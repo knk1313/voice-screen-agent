@@ -206,6 +206,13 @@ impl EnergyVad {
         Vec::new()
     }
 
+    /// Throw away the open utterance and the pre-roll without emitting
+    /// anything. Used when the microphone is muted: what was heard so far is
+    /// not wanted. The noise floor is kept.
+    pub fn discard(&mut self) {
+        self.reset_utterance();
+    }
+
     fn reset_utterance(&mut self) {
         self.active = false;
         self.voiced = 0;

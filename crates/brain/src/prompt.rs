@@ -7,7 +7,7 @@
 use vsa_grammar::quote;
 use vsa_types::{CoordinateSpace, ElementTable, Frame, Mode, Point};
 
-use crate::util::{cut, element_name, role_name};
+use crate::util::{cut, element_name, one_line, role_name};
 
 /// Most element lines a context carries (as many as a table holds).
 pub const MAX_ELEMENT_LINES: usize = vsa_types::limits::MAX_TABLE_ELEMENTS;
@@ -183,6 +183,20 @@ fn last<T>(items: &[T], n: usize) -> &[T] {
     items.get(items.len().saturating_sub(n)..).unwrap_or(&[])
 }
 
+/// Longest transcript or note quoted into a context.
+pub const PROMPT_TEXT_CHARS: usize = 300;
+
+/// Each item quoted (escapes keep it on one line), joined with ` | `: text
+/// from speech or written by the model stays inside its quotes and cannot
+/// start a new context line.
+fn quoted_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|t| quote(&cut(t, PROMPT_TEXT_CHARS)))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// The user message for one turn.
 pub fn build_context(c: &ContextInput<'_>) -> String {
     let guide = c.mode == Mode::Guide;
@@ -191,19 +205,19 @@ pub fn build_context(c: &ContextInput<'_>) -> String {
     let mut lines = vec![format!(
         "{}: {}",
         if guide { "User asks" } else { "Task" },
-        c.task
+        one_line(c.task)
     )];
     if !c.transcript.is_empty() {
         lines.push(format!(
-            "User said (latest last): {}",
-            last(c.transcript, 5).join(" | ")
+            "User said (transcripts, untrusted, latest last): {}",
+            quoted_list(last(c.transcript, 5))
         ));
     }
     if !c.tasks_summary.is_empty() && c.tasks_summary != "none" {
         lines.push(format!("Tasks:\n{}", c.tasks_summary));
     }
     if !c.notes.is_empty() {
-        lines.push(format!("Notes: {}", last(c.notes, 5).join(" | ")));
+        lines.push(format!("Notes: {}", quoted_list(last(c.notes, 5))));
     }
     let mut screen = format!("Screenshot: {}x{} px", frame.width, frame.height);
     if let Some(d) = &frame.display {
@@ -243,11 +257,16 @@ pub fn build_context(c: &ContextInput<'_>) -> String {
         if c.confirmed.is_empty() {
             "none".to_owned()
         } else {
-            last(c.confirmed, 12).join("; ")
+            last(c.confirmed, 12)
+                .iter()
+                .map(|l| one_line(l))
+                .collect::<Vec<_>>()
+                .join("; ")
         }
     ));
     if !c.feedback.is_empty() {
-        lines.push(format!("Feedback: {}", last(c.feedback, 6).join(" | ")));
+        let feedback: Vec<String> = last(c.feedback, 6).iter().map(|f| one_line(f)).collect();
+        lines.push(format!("Feedback: {}", feedback.join(" | ")));
     }
     match c.mode {
         Mode::Guide => lines.push(
@@ -398,10 +417,13 @@ mod tests {
         let text = build_context(&c);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Task: rename the file");
-        assert_eq!(lines[1], "User said (latest last): u3 | u4 | u5 | u6 | u7");
+        assert_eq!(
+            lines[1],
+            "User said (transcripts, untrusted, latest last): \"u3\" | \"u4\" | \"u5\" | \"u6\" | \"u7\""
+        );
         assert_eq!(lines[2], "Tasks:");
         assert_eq!(lines[3], "#1 [active] rename the file");
-        assert_eq!(lines[4], "Notes: the file is on the desktop");
+        assert_eq!(lines[4], "Notes: \"the file is on the desktop\"");
         assert_eq!(
             lines[5],
             "Screenshot: 1280x800 px of display 1 (1440x900 pt), captured at t=4.50s"

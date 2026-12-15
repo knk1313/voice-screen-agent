@@ -24,7 +24,7 @@ const STT_VENDORS: &str = "openai, groq, openai-compatible, command, fake";
 
 /// Split `vendor:rest` at the first colon (model names may contain more, as
 /// in `ollama:llama3.2:3b`). The vendor is trimmed and lowercased.
-pub fn split_spec(spec: &str) -> (String, &str) {
+pub(crate) fn split_spec(spec: &str) -> (String, &str) {
     match spec.trim().split_once(':') {
         Some((vendor, rest)) => (vendor.trim().to_ascii_lowercase(), rest.trim()),
         None => (spec.trim().to_ascii_lowercase(), ""),
@@ -40,6 +40,56 @@ fn need_model(spec: &str, vendor: &str, rest: &str) -> Result<(), ModelError> {
         Ok(())
     }
 }
+
+/// The environment variable whose value `spec` needs as an API key, or `None`
+/// when it needs none (local servers, `fake:`, `local`, `command:`, and
+/// `openai-compatible:` whose key is optional).
+///
+/// Works for provider, decider and speech-to-text specs and looks through
+/// `structured:<provider spec>`. Honours `cfg`'s key-variable overrides. An
+/// unknown vendor is `None`; the factories report it. Callers use this to
+/// fail early with a clear message, so they never need to know a vendor name.
+pub fn required_key_env(spec: &str, cfg: &ModelConfig) -> Option<String> {
+    let (vendor, rest) = split_spec(spec);
+    match vendor.as_str() {
+        "structured" => required_key_env(rest, cfg),
+        v if KEYED_VENDORS.contains(&v) && !KEY_OPTIONAL.contains(&v) => cfg.key_env(v),
+        _ => None,
+    }
+}
+
+/// `(vendor, environment variable)` for every vendor that uses an API key,
+/// in a stable order, with `cfg`'s overrides applied. For the doctor command.
+/// The `openai-compatible` key is optional: it is sent when set.
+pub fn key_envs(cfg: &ModelConfig) -> Vec<(String, String)> {
+    KEYED_VENDORS
+        .iter()
+        .filter_map(|v| cfg.key_env(v).map(|env| ((*v).to_owned(), env)))
+        .collect()
+}
+
+/// The decider that goes with a planner spec: `structured:<provider spec>`,
+/// so one `--provider` choice also picks the decider's vendor and key, or
+/// `local` for a `fake:` planner (which has no model to ask).
+pub fn default_decider_for(provider_spec: &str) -> String {
+    let spec = provider_spec.trim();
+    if split_spec(spec).0 == "fake" {
+        "local".to_owned()
+    } else {
+        format!("structured:{spec}")
+    }
+}
+
+/// Vendors that send an API key, for providers and speech-to-text.
+const KEYED_VENDORS: [&str; 5] = [
+    "anthropic",
+    "openai",
+    "openrouter",
+    "groq",
+    "openai-compatible",
+];
+/// Of those, vendors whose key is optional.
+const KEY_OPTIONAL: [&str; 1] = ["openai-compatible"];
 
 /// Build a planner provider from a spec such as `anthropic:claude-haiku-5-5`.
 ///
@@ -113,6 +163,79 @@ mod tests {
             Err(ModelError::Unsupported(m)) => m,
             Err(other) => panic!("wrong error {other:?}"),
             Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn a_m3_required_key_env_covers_providers_deciders_and_stt() {
+        let cfg = ModelConfig::default();
+        let key = |s: &str| required_key_env(s, &cfg);
+        assert_eq!(key("anthropic:m").as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key("openai:m").as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(key("openrouter:x/y").as_deref(), Some("OPENROUTER_API_KEY"));
+        assert_eq!(key("groq:whisper").as_deref(), Some("GROQ_API_KEY"));
+        assert_eq!(
+            key("structured:openrouter:x").as_deref(),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert_eq!(
+            key(" Structured : Anthropic:m ").as_deref(),
+            Some("ANTHROPIC_API_KEY")
+        );
+        for none in [
+            "ollama:m",
+            "lmstudio:m",
+            "openai-compatible:m",
+            "fake:demo",
+            "local",
+            "command:whisper -f",
+            "structured:ollama:m",
+            "structured:fake:x",
+            "structured",
+            "nonsense:m",
+            "",
+        ] {
+            assert_eq!(key(none), None, "{none}");
+        }
+        let cfg = ModelConfig::default().with_key_env("anthropic", "MY_KEY");
+        assert_eq!(
+            required_key_env("structured:anthropic:m", &cfg).as_deref(),
+            Some("MY_KEY")
+        );
+    }
+
+    #[test]
+    fn a_m3_key_envs_lists_every_keyed_vendor_with_overrides() {
+        let cfg = ModelConfig::default().with_key_env("openai", "MY_OPENAI");
+        let got = key_envs(&cfg);
+        let names: Vec<&str> = got.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "anthropic",
+                "openai",
+                "openrouter",
+                "groq",
+                "openai-compatible"
+            ]
+        );
+        assert!(got.contains(&("openai".to_owned(), "MY_OPENAI".to_owned())));
+        assert!(got.contains(&("anthropic".to_owned(), "ANTHROPIC_API_KEY".to_owned())));
+    }
+
+    #[test]
+    fn a_m4_default_decider_follows_the_planner() {
+        assert_eq!(
+            default_decider_for("ollama:llama3.2:3b"),
+            "structured:ollama:llama3.2:3b"
+        );
+        assert_eq!(default_decider_for(DEFAULT_PROVIDER), DEFAULT_DECIDER);
+        assert_eq!(default_decider_for("fake:demo"), "local");
+        assert_eq!(default_decider_for(" Fake:x "), "local");
+        // The result is always buildable.
+        let cfg = ModelConfig::default();
+        for p in ["ollama:m", "openai:m", "fake:demo"] {
+            assert!(decider(&default_decider_for(p), &cfg).is_ok(), "{p}");
         }
     }
 

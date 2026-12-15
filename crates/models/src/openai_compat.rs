@@ -13,9 +13,7 @@ use serde_json::{Value, json};
 use vsa_types::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
 
 use crate::config::{KeySource, ModelConfig};
-use crate::http::{
-    EventHandler, Step, build_client, check_status, map_error, sse_events, text_stream,
-};
+use crate::http::{EventHandler, Step, check_status, map_error, sse_events, text_stream};
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
 
@@ -33,7 +31,7 @@ enum Flavor {
 
 /// Talks to `POST {base}/chat/completions` with `stream: true`.
 #[derive(Debug)]
-pub struct OpenAiCompatProvider {
+pub(crate) struct OpenAiCompatProvider {
     name: String,
     vendor: String,
     model: String,
@@ -49,7 +47,7 @@ pub struct OpenAiCompatProvider {
 impl OpenAiCompatProvider {
     /// A provider for `vendor` (`openai`, `openrouter`, `ollama`, `lmstudio`
     /// or `openai-compatible`) serving `model`.
-    pub fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
+    pub(crate) fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let (flavor, key_required) = match vendor {
             "openai" => (Flavor::OpenAi, true),
             "openrouter" => (Flavor::OpenRouter, true),
@@ -74,7 +72,7 @@ impl OpenAiCompatProvider {
             key_required,
             flavor,
             keys: cfg.key_source(),
-            client: build_client(cfg.timeout())?,
+            client: cfg.client()?,
             timeout: cfg.timeout(),
         })
     }
@@ -125,6 +123,9 @@ impl Provider for OpenAiCompatProvider {
         &self.name
     }
 
+    /// The model family's default. The caller may override it (the brain's
+    /// `BrainConfig.coordinate_space`), for example for a gateway whose
+    /// model name does not say which family it serves.
     fn coordinate_space(&self) -> CoordinateSpace {
         // One endpoint serves many vendors' models; Gemini models point on a
         // 0-1000 grid, the rest in pixels.
@@ -166,6 +167,7 @@ impl Provider for OpenAiCompatProvider {
             vendor: self.vendor.clone(),
             key: key.unwrap_or_default(),
             finished: false,
+            truncated: false,
         };
         Ok(text_stream(sse_events(resp, self.timeout), handler))
     }
@@ -179,13 +181,19 @@ struct ChatEvents {
     /// A `finish_reason` was seen: the model completed even if the server
     /// never sends `[DONE]`.
     finished: bool,
+    /// `finish_reason` was `length`: the reply stopped at the token limit.
+    truncated: bool,
 }
 
 impl EventHandler for ChatEvents {
     fn handle(&mut self, event: &SseEvent) -> Step {
         let data = event.data.trim();
         if data == "[DONE]" {
-            return Step::Done;
+            return if self.truncated {
+                Step::Truncated
+            } else {
+                Step::Done
+            };
         }
         let value: Value = match serde_json::from_str(data) {
             Ok(v) => v,
@@ -216,8 +224,11 @@ impl EventHandler for ChatEvents {
         let Some(choice) = choice else {
             return Step::Skip;
         };
-        if choice.get("finish_reason").is_some_and(|r| !r.is_null()) {
+        if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
             self.finished = true;
+            if reason.as_str() == Some("length") {
+                self.truncated = true;
+            }
         }
         match choice
             .get("delta")
@@ -230,7 +241,9 @@ impl EventHandler for ChatEvents {
     }
 
     fn end_of_stream(&mut self) -> Option<ModelError> {
-        if self.finished {
+        if self.truncated {
+            Some(ModelError::Truncated)
+        } else if self.finished {
             None
         } else {
             Some(ModelError::Protocol(format!(

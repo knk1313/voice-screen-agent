@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use vsa_types::{
-    Command, CoordinateSpace, ElementTable, HoldTarget, MouseButton, Parsed, ParsedCommand, Point,
-    Rect, Rejected, ReleaseTarget, TaskOp,
+    Command, CoordinateSpace, ElementTable, HoldTarget, Key, MouseButton, Parsed, ParsedCommand,
+    Point, Rect, Rejected, ReleaseTarget, TaskOp,
 };
 
 use crate::clean::{Str, clean_line, read_string, split_verb};
@@ -18,6 +18,11 @@ pub const MAX_OPEN_CHARS: usize = 60;
 pub const MAX_ELEMENT_ID: u32 = 9999;
 /// Longest `wait`, in milliseconds.
 pub const MAX_WAIT_MS: u32 = 10_000;
+
+/// Largest `scroll` DX or DY (absolute), in screenshot pixels: a few screens.
+pub const MAX_SCROLL_PX: i32 = 10_000;
+/// Largest coordinate or size when no frame size is known.
+const MAX_UNBOUNDED_PX: i32 = 100_000;
 
 /// The grid size of [`CoordinateSpace::Norm1000`]: numbers run 0..=1000.
 const GRID: i32 = 1000;
@@ -137,6 +142,9 @@ fn reject_or_prose(capital: bool, reason: impl Into<String>) -> Out {
 struct Ctx<'a> {
     /// Exclusive upper bounds for points; `None` only checks `>= 0`.
     bounds: Option<(i32, i32)>,
+    /// Largest width and height of an inspect/highlight rect, and largest
+    /// circle radius: the frame (or the grid) itself.
+    extent: (i32, i32),
     elements: Option<&'a ElementTable>,
 }
 
@@ -144,8 +152,12 @@ impl Ctx<'_> {
     fn in_bounds(&self, p: Point) -> bool {
         match self.bounds {
             Some((w, h)) => (0..w).contains(&p.x) && (0..h).contains(&p.y),
-            None => p.x >= 0 && p.y >= 0,
+            None => (0..=MAX_UNBOUNDED_PX).contains(&p.x) && (0..=MAX_UNBOUNDED_PX).contains(&p.y),
         }
+    }
+
+    fn size_ok(&self, w: i32, h: i32) -> bool {
+        w <= self.extent.0 && h <= self.extent.1
     }
 }
 
@@ -171,6 +183,12 @@ pub fn parse_line(line: &str, index: usize, cfg: &ParserConfig) -> Option<Parsed
             Some((GRID + 1, GRID + 1))
         } else {
             cfg.frame_size()
+        },
+        extent: if grid {
+            (GRID, GRID)
+        } else {
+            cfg.frame_size()
+                .unwrap_or((MAX_UNBOUNDED_PX, MAX_UNBOUNDED_PX))
         },
         elements: cfg.elements.as_deref(),
     };
@@ -328,7 +346,7 @@ fn move_line(verb: &str, rest: &str, cx: &Ctx) -> Out {
     if !first_is_numeric(&toks) {
         return Out::Prose;
     }
-    let Some([x, y]) = ints::<2>(&toks) else {
+    let (Some([x, y]), 2) = (ints::<2>(&toks), toks.len()) else {
         return reject(format!("{verb} needs X Y"));
     };
     let at = Point::new(x, y);
@@ -381,7 +399,7 @@ fn drag_line(capital: bool, rest: &str, cx: &Ctx) -> Out {
     if !first_is_numeric(&toks) && capital {
         return Out::Prose;
     }
-    let Some([x1, y1, x2, y2]) = ints::<4>(&toks) else {
+    let (Some([x1, y1, x2, y2]), 4) = (ints::<4>(&toks), toks.len()) else {
         return reject("drag needs X1 Y1 X2 Y2");
     };
     let (from, to) = (Point::new(x1, y1), Point::new(x2, y2));
@@ -396,12 +414,15 @@ fn scroll_line(capital: bool, rest: &str, cx: &Ctx) -> Out {
     if !first_is_numeric(&toks) && capital {
         return Out::Prose;
     }
-    let Some([x, y, dx, dy]) = ints::<4>(&toks) else {
+    let (Some([x, y, dx, dy]), 4) = (ints::<4>(&toks), toks.len()) else {
         return reject("scroll needs X Y DX DY");
     };
     let at = Point::new(x, y);
     if !cx.in_bounds(at) {
         return reject("scroll point outside screenshot");
+    }
+    if dx.unsigned_abs() > MAX_SCROLL_PX as u32 || dy.unsigned_abs() > MAX_SCROLL_PX as u32 {
+        return reject(format!("scroll amounts must be within {MAX_SCROLL_PX}"));
     }
     Out::Command(Command::Scroll { at, dx, dy })
 }
@@ -411,11 +432,14 @@ fn inspect_line(capital: bool, rest: &str, cx: &Ctx) -> Out {
     if !first_is_numeric(&toks) && capital {
         return Out::Prose;
     }
-    let Some([x, y, w, h]) = ints::<4>(&toks) else {
+    let (Some([x, y, w, h]), 4) = (ints::<4>(&toks), toks.len()) else {
         return reject("inspect needs X Y W H");
     };
     if w <= 0 || h <= 0 {
         return reject("inspect needs positive W H");
+    }
+    if !cx.size_ok(w, h) {
+        return reject("inspect W H larger than the screenshot");
     }
     let origin = Point::new(x, y);
     if !cx.in_bounds(origin) {
@@ -427,14 +451,27 @@ fn inspect_line(capital: bool, rest: &str, cx: &Ctx) -> Out {
 }
 
 fn wait_line(capital: bool, rest: &str) -> Out {
-    let first = rest.split_whitespace().next().unwrap_or("");
-    let Some((value, unit)) = take_num(first) else {
-        return reject_or_prose(capital, "wait needs MS");
+    const USAGE: &str = "wait needs MS";
+    let mut words = rest.split_whitespace();
+    let Some(first) = words.next() else {
+        return reject_or_prose(capital, USAGE);
     };
+    let Some((value, glued)) = take_num(first) else {
+        return reject_or_prose(capital, USAGE);
+    };
+    // The unit is glued to the number (`2s`) or the next word (`2 s`).
+    let (unit, extra) = if glued.is_empty() {
+        (words.next().unwrap_or(""), words.next())
+    } else {
+        (glued, words.next())
+    };
+    if extra.is_some() {
+        return reject_or_prose(capital, USAGE);
+    }
     let ms = match unit.to_ascii_lowercase().as_str() {
         "" | "ms" => value,
         "s" | "sec" | "secs" | "second" | "seconds" => value * 1000.0,
-        _ => return reject("wait needs MS"),
+        _ => return reject_or_prose(capital, USAGE),
     };
     match to_i32(ms) {
         Some(v) if (0..=MAX_WAIT_MS as i32).contains(&v) => {
@@ -447,19 +484,35 @@ fn wait_line(capital: bool, rest: &str) -> Out {
 // --------------------------------------------------------------- keyboard
 
 fn press_line(capital: bool, rest: &str) -> Out {
-    let first = rest.split_whitespace().next();
-    let Some(first) = first else {
+    const USAGE: &str = "press takes one key or a combo like cmd+shift+t; \
+                         write one press line per key press";
+    if rest.is_empty() {
         return reject_or_prose(capital, "press needs KEY[+KEY]");
-    };
+    }
     let combo = if rest.contains('+') {
         parse_combo(rest)
     } else {
-        parse_combo(first)
+        spaced_combo(rest)
     };
     match combo {
         Some(keys) => Out::Command(Command::Press { keys }),
+        None if rest.split_whitespace().count() > 1 && !rest.contains('+') => {
+            reject_or_prose(capital, format!("{USAGE} (got {rest:?})"))
+        }
         None => reject_or_prose(capital, format!("unknown key in {rest:?}")),
     }
+}
+
+/// `return` or `cmd q`: one key, or modifiers followed by one key. Anything
+/// else (`return to send`) is not a key press.
+fn spaced_combo(rest: &str) -> Option<Vec<Key>> {
+    let keys: Option<Vec<Key>> = rest.split_whitespace().map(normalize_key).collect();
+    let keys = keys?;
+    let (_, mods) = keys.split_last()?;
+    if !mods.iter().all(Key::is_modifier) {
+        return None;
+    }
+    parse_combo(&keys.iter().map(Key::name).collect::<Vec<_>>().join("+"))
 }
 
 fn mouse_button(name: &str) -> Option<MouseButton> {
@@ -485,29 +538,52 @@ fn hold_line(verb: &str, capital: bool, rest: &str) -> Out {
                 None => return reject(format!("unknown mouse button {name:?}")),
             },
         };
+        if toks.len() > 2 {
+            return reject(format!("{verb} mouse takes at most a button name"));
+        }
         return Out::Command(if holding {
             Command::Hold(HoldTarget::Mouse(button))
         } else {
             Command::Release(ReleaseTarget::Mouse)
         });
     }
-    match normalize_key(first) {
-        Some(key) => Out::Command(if holding {
-            Command::Hold(HoldTarget::Key(key))
-        } else {
-            Command::Release(ReleaseTarget::Key(key))
-        }),
-        None if !holding && first.eq_ignore_ascii_case("all") => {
-            Out::Command(Command::Release(ReleaseTarget::All))
-        }
-        None => reject_or_prose(capital, format!("unknown key {first:?}")),
+    if !holding && first.eq_ignore_ascii_case("all") && toks.len() == 1 {
+        return Out::Command(Command::Release(ReleaseTarget::All));
     }
+    let Some(key) = normalize_key(first) else {
+        return reject_or_prose(capital, format!("unknown key {first:?}"));
+    };
+    if capital && toks.len() > 1 {
+        return Out::Prose;
+    }
+    if toks.len() > 1 {
+        return reject(format!("{verb} takes one key: {verb} cmd"));
+    }
+    if !key.is_modifier() {
+        return reject(format!(
+            "{verb} works only with modifier keys (cmd, shift, option, control, fn) and mouse; \
+             to press {first:?} use press {first}"
+        ));
+    }
+    Out::Command(if holding {
+        Command::Hold(HoldTarget::Key(key))
+    } else {
+        Command::Release(ReleaseTarget::Key(key))
+    })
 }
 
 // ---------------------------------------------------------------- strings
 
 fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
+}
+
+/// Control characters (and Unicode line separators) that act as keys when
+/// typed: everything except `\n`, `\r` and `\t`, which the gate knows about.
+fn has_bad_control(s: &str) -> bool {
+    s.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+    })
 }
 
 fn string_line(verb: &str, capital: bool, rest: &str) -> Out {
@@ -519,12 +595,25 @@ fn string_line(verb: &str, capital: bool, rest: &str) -> Out {
         Str::Quoted(t) => t,
         Str::Bare(_) | Str::Unterminated if capital => return Out::Prose,
         Str::Unterminated => return reject("unterminated quoted string"),
-        Str::Bare(t) => t,
+        // Text that is not in quotes is taken as written only where it
+        // cannot do harm: a reader would not call `type the address into
+        // the bar` or `done with step 1` a command.
+        Str::Bare(t) if matches!(verb, "say" | "note") || (verb == "done" && t.is_empty()) => t,
+        Str::Bare(t) if verb == "type" && t.is_empty() => return reject("type needs text"),
+        Str::Bare(_) => {
+            return reject(format!(
+                "{verb} needs its text in double quotes: {verb} \"text\" \
+                 (with nothing after the closing quote)"
+            ));
+        }
     };
     match verb {
         "type" => {
             if text.is_empty() {
                 return reject("type needs text");
+            }
+            if has_bad_control(&text) {
+                return reject("type text has a control character; send Return or Tab with press");
             }
             if text.chars().count() > MAX_TYPE_CHARS {
                 return reject(format!("type text longer than {MAX_TYPE_CHARS} chars"));
@@ -667,6 +756,9 @@ fn element_line(verb: &str, written: &str, capital: bool, rest: &str, cx: &Ctx) 
             if text.is_empty() {
                 return reject("type needs text");
             }
+            if has_bad_control(&text) {
+                return reject("type text has a control character; send Return or Tab with press");
+            }
             if text.chars().count() > MAX_TYPE_CHARS {
                 return reject(format!("type text longer than {MAX_TYPE_CHARS} chars"));
             }
@@ -744,6 +836,9 @@ fn ink_line(verb: &str, rest: &str, cx: &Ctx) -> Out {
             if r <= 0 {
                 return reject("circle needs a positive R");
             }
+            if r > cx.extent.0.max(cx.extent.1) {
+                return reject("circle R larger than the screenshot");
+            }
             Out::Command(Command::Circle { center, radius: r })
         }
         "arrow" => {
@@ -768,6 +863,9 @@ fn ink_line(verb: &str, rest: &str, cx: &Ctx) -> Out {
             }
             if w <= 0 || h <= 0 {
                 return reject("highlight needs positive W H");
+            }
+            if !cx.size_ok(w, h) {
+                return reject("highlight W H larger than the screenshot");
             }
             Out::Command(Command::Highlight {
                 rect: Rect::new(x, y, w, h),

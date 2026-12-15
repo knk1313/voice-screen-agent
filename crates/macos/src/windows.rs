@@ -47,6 +47,13 @@ pub fn window_for(windows: &[WinInfo], pid: i32, p: GlobalPoint) -> Option<u32> 
     fallback
 }
 
+/// How many on-screen windows `pid` owns. The screenshot grabber rebuilds
+/// its content filter when our own count changes (an overlay window was
+/// created or closed), so our windows never stay in a picture.
+pub fn window_count(windows: &[WinInfo], pid: i32) -> usize {
+    windows.iter().filter(|w| w.pid == pid).count()
+}
+
 /// The display containing `p`, if any.
 pub fn display_at(displays: &[DisplayGeometry], p: GlobalPoint) -> Option<&DisplayGeometry> {
     displays.iter().find(|d| {
@@ -104,6 +111,17 @@ mod tests {
             Some(1)
         );
         assert_eq!(window_for(&list, 8, GlobalPoint::new(5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn h1_own_window_count_counts_every_layer() {
+        let list = vec![
+            win(1, 10, 25, 0.0, 0.0, 1440.0, 900.0),
+            win(2, 10, 0, 0.0, 0.0, 4.0, 4.0),
+            win(3, 7, 0, 0.0, 0.0, 800.0, 600.0),
+        ];
+        assert_eq!(window_count(&list, 10), 2);
+        assert_eq!(window_count(&list, 99), 0);
     }
 
     #[test]

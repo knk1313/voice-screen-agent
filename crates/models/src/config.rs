@@ -7,8 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use vsa_types::ModelError;
 
 type KeyFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 
@@ -18,21 +20,21 @@ type KeyFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 /// another source with [`ModelConfig::with_key_lookup`]; this is the only way
 /// a key value enters this crate. It prints as `KeySource(..)`.
 #[derive(Clone)]
-pub struct KeySource(Arc<KeyFn>);
+pub(crate) struct KeySource(Arc<KeyFn>);
 
 impl KeySource {
     /// Read from the process environment.
-    pub fn env() -> Self {
+    pub(crate) fn env() -> Self {
         Self(Arc::new(|name| std::env::var(name).ok()))
     }
 
     /// Read from a custom function.
-    pub fn from_fn(f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub(crate) fn from_fn(f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
     /// The trimmed value of `name`; `None` when unset or blank.
-    pub fn get(&self, name: &str) -> Option<String> {
+    pub(crate) fn get(&self, name: &str) -> Option<String> {
         let value = (self.0)(name)?;
         let value = value.trim();
         if value.is_empty() {
@@ -53,12 +55,19 @@ impl fmt::Debug for KeySource {
 ///
 /// `ModelConfig::default()` reads nothing: environment variables are looked up
 /// only when a request is made.
+///
+/// One HTTP client is built lazily, on the first request, and shared by every
+/// provider, decider and speech-to-text backend created from this config or a
+/// clone of it, so they reuse connections and TLS sessions. The client never
+/// follows redirects: a key must not travel to a host the user did not name.
+/// Changing the timeout starts a fresh client for the returned config.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     key_envs: BTreeMap<String, String>,
     base_urls: BTreeMap<String, String>,
     timeout: Duration,
     keys: KeySource,
+    client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Default for ModelConfig {
@@ -68,6 +77,7 @@ impl Default for ModelConfig {
             base_urls: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             keys: KeySource::env(),
+            client: Arc::default(),
         }
     }
 }
@@ -96,6 +106,8 @@ impl ModelConfig {
     /// How long to wait for response headers and between streamed chunks.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        // The connect timeout is part of the client.
+        self.client = Arc::default();
         self
     }
 
@@ -109,18 +121,43 @@ impl ModelConfig {
     }
 
     /// The request timeout.
-    pub fn timeout(&self) -> Duration {
+    pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
     /// The key source (a handle; it holds no key).
-    pub fn key_source(&self) -> KeySource {
+    pub(crate) fn key_source(&self) -> KeySource {
         self.keys.clone()
+    }
+
+    /// The shared HTTP client, built on first use.
+    pub(crate) fn client(&self) -> Result<reqwest::Client, ModelError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let built = crate::http::build_client(self.timeout)?;
+        // Two threads may both build one; the first stored wins and both
+        // callers get the same client.
+        let _ = self.client.set(built);
+        self.client
+            .get()
+            .cloned()
+            .ok_or_else(|| ModelError::Transport("HTTP client unavailable".into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_built(&self) -> bool {
+        self.client.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_client_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.client, &other.client)
     }
 
     /// Name of the environment variable that holds `vendor`'s key, or `None`
     /// for vendors that do not need one (local servers).
-    pub fn key_env(&self, vendor: &str) -> Option<String> {
+    pub(crate) fn key_env(&self, vendor: &str) -> Option<String> {
         let vendor = norm(vendor);
         if let Some(env) = self.key_envs.get(&vendor) {
             return Some(env.clone());
@@ -138,7 +175,7 @@ impl ModelConfig {
 
     /// The endpoint for `vendor`: the override, else the default, else `None`
     /// (`openai-compatible` has no default).
-    pub fn base_url(&self, vendor: &str) -> Option<String> {
+    pub(crate) fn base_url(&self, vendor: &str) -> Option<String> {
         let vendor = norm(vendor);
         if let Some(url) = self.base_urls.get(&vendor) {
             return Some(url.clone());

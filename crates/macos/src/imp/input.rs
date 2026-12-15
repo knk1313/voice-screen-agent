@@ -2,20 +2,22 @@
 //! keyboard) or to one process (the real pointer does not move).
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGScrollEventUnit,
+    CGEventType, CGMouseButton, CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGScrollEventUnit,
 };
 use vsa_types::event::{InputBackend, InputError, OsEvent, PostTarget};
 use vsa_types::geometry::GlobalPoint;
 use vsa_types::key::{Key, Modifiers, MouseButton};
 
-use super::layout::stroke_for;
+use super::layout::{SavedSource, restore_input_source, select_ascii_for_typing, stroke_for};
 use crate::AGENT_TAG;
 use crate::classify::{mouse_types, move_type};
-use crate::keycodes::{Stroke, cg_flags, named_key_code};
+use crate::keycodes::{Stroke, cg_flags, named_key_code, text_flags};
 use crate::windows;
 
 /// `kCGMouseEventWindowUnderMousePointer` and
@@ -23,13 +25,12 @@ use crate::windows;
 const FIELD_WINDOW_UNDER_POINTER: CGEventField = CGEventField(91);
 const FIELD_WINDOW_THAT_CAN_HANDLE: CGEventField = CGEventField(92);
 
-/// Map key for a [`PostTarget`] (`None` = the HID stream).
-fn target_key(t: PostTarget) -> Option<i32> {
-    match t {
-        PostTarget::Hid => None,
-        PostTarget::Process(pid) => Some(pid),
-    }
-}
+/// Pause after each text event: some apps drop or reorder text events
+/// posted back to back (the reference backend sleeps 4 ms per chunk).
+const TEXT_PACE: Duration = Duration::from_millis(4);
+/// Pause around an input-source switch so events already posted are handled
+/// under the source they were posted for.
+const SOURCE_SETTLE: Duration = Duration::from_millis(30);
 
 /// The event source. CF objects may be retained and released from any
 /// thread; the source is only used by the backend that owns it, one call at
@@ -42,14 +43,24 @@ unsafe impl Send for Source {}
 
 /// [`InputBackend`] over Quartz events. Everything it posts carries
 /// [`AGENT_TAG`] in `kCGEventSourceUserData`.
+///
+/// Typed text (`Unicode` events) never carries cmd, control or option, is
+/// paced a few milliseconds per event, and bypasses a composing input
+/// method: before the first text event the current ASCII-capable input
+/// source is selected, and the user's source is selected again before the
+/// next non-text event or when the backend is dropped. Both switches run on
+/// the main thread, so drop the backend while the main thread still runs
+/// [`crate::run_main_queue`].
 pub struct CgEventBackend {
     source: Source,
     /// Stroke each held key went down with, so it goes up with the same code
     /// even if the layout changed meanwhile.
     down: HashMap<String, Stroke>,
     /// Last point sent per target, for button events without a position.
-    last_point: HashMap<Option<i32>, GlobalPoint>,
+    last_point: HashMap<PostTarget, GlobalPoint>,
     buttons: HashSet<MouseButton>,
+    /// The user's input source while we type with an ASCII one selected.
+    saved_source: Option<SavedSource>,
 }
 
 impl std::fmt::Debug for CgEventBackend {
@@ -62,8 +73,15 @@ impl std::fmt::Debug for CgEventBackend {
 }
 
 impl CgEventBackend {
+    /// Fails with [`InputError::Permission`] without Accessibility; the first
+    /// refusal also asks the system to list this app in System Settings.
+    ///
+    /// Typing a character key needs the keyboard-layout table, built on the
+    /// main thread: run [`crate::run_main_queue`] (or the overlay) there.
     pub fn new() -> Result<Self, InputError> {
         if !CGPreflightPostEventAccess() {
+            // Registers the app in System Settings and shows the prompt.
+            let _ = CGRequestPostEventAccess();
             return Err(InputError::Permission(
                 "grant Accessibility to this app (System Settings > Privacy & Security > \
                  Accessibility), then restart it"
@@ -82,11 +100,12 @@ impl CgEventBackend {
             down: HashMap::new(),
             last_point: HashMap::new(),
             buttons: HashSet::new(),
+            saved_source: None,
         })
     }
 
     fn point(&self, at: Option<GlobalPoint>, target: PostTarget) -> GlobalPoint {
-        at.or_else(|| self.last_point.get(&target_key(target)).copied())
+        at.or_else(|| self.last_point.get(&target).copied())
             .or_else(super::cursor_position)
             .unwrap_or(GlobalPoint::new(0.0, 0.0))
     }
@@ -140,7 +159,7 @@ impl CgEventBackend {
             }
         }
         self.deliver(&ev, cg_flags(flags), target);
-        self.last_point.insert(target_key(target), p);
+        self.last_point.insert(target, p);
         Ok(())
     }
 
@@ -148,8 +167,11 @@ impl CgEventBackend {
         if let Some(code) = named_key_code(key.name()) {
             return Ok(Stroke { code, flags: 0 });
         }
-        key.character()
-            .and_then(stroke_for)
+        let ch = key
+            .character()
+            .ok_or_else(|| InputError::UnavailableKey(key.name().to_owned()))?;
+        stroke_for(ch)
+            .map_err(InputError::Failed)?
             .ok_or_else(|| InputError::UnavailableKey(key.name().to_owned()))
     }
 
@@ -185,6 +207,14 @@ impl CgEventBackend {
         if units.is_empty() {
             return Ok(());
         }
+        if self.saved_source.is_none() {
+            // A composing input method would turn the text into kana or
+            // leave it uncommitted: type through an ASCII source instead.
+            if let Some(saved) = select_ascii_for_typing().map_err(InputError::Failed)? {
+                self.saved_source = Some(saved);
+                std::thread::sleep(SOURCE_SETTLE);
+            }
+        }
         for down in [true, false] {
             let ev = CGEvent::new_keyboard_event(Some(&self.source.0), 0, down)
                 .ok_or_else(|| InputError::Failed("cannot create a text event".to_owned()))?;
@@ -193,9 +223,18 @@ impl CgEventBackend {
             unsafe {
                 CGEvent::keyboard_set_unicode_string(Some(&ev), units.len() as _, units.as_ptr());
             }
-            self.deliver(&ev, cg_flags(flags), target);
+            self.deliver(&ev, text_flags(flags), target);
         }
+        std::thread::sleep(TEXT_PACE);
         Ok(())
+    }
+
+    /// Give the user their input source back after typing.
+    fn restore_source(&mut self) {
+        if let Some(saved) = self.saved_source.take() {
+            std::thread::sleep(SOURCE_SETTLE);
+            restore_input_source(saved);
+        }
     }
 
     fn scroll(
@@ -217,7 +256,7 @@ impl CgEventBackend {
         .ok_or_else(|| InputError::Failed("cannot create a scroll event".to_owned()))?;
         CGEvent::set_location(Some(&ev), CGPoint::new(at.x, at.y));
         self.deliver(&ev, cg_flags(flags), target);
-        self.last_point.insert(target_key(target), at);
+        self.last_point.insert(target, at);
         Ok(())
     }
 
@@ -234,8 +273,13 @@ impl InputBackend for CgEventBackend {
     }
 
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
+        if !matches!(event, OsEvent::Unicode { .. }) {
+            self.restore_source();
+        }
         match event {
-            OsEvent::Sleep { .. } => Ok(()),
+            OsEvent::Sleep { .. } => Err(InputError::Failed(
+                "a pause is not an OS event; the executor sleeps".to_owned(),
+            )),
             OsEvent::MouseMove { at, flags } => {
                 let (etype, button) = move_type(self.held_button());
                 self.mouse(etype, button, *at, None, *flags, target)
@@ -272,5 +316,11 @@ impl InputBackend for CgEventBackend {
             OsEvent::Scroll { at, dx, dy, flags } => self.scroll(*at, *dx, *dy, *flags, target),
             OsEvent::Unicode { text, flags } => self.unicode(text, *flags, target),
         }
+    }
+}
+
+impl Drop for CgEventBackend {
+    fn drop(&mut self) {
+        self.restore_source();
     }
 }

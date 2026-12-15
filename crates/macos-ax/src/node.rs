@@ -22,6 +22,14 @@ pub(crate) mod attr {
     pub const FOCUSED_WINDOW: &str = "AXFocusedWindow";
     pub const FOCUSED_ELEMENT: &str = "AXFocusedUIElement";
     pub const SELECTED_TEXT: &str = "AXSelectedText";
+    pub const POSITION: &str = "AXPosition";
+    pub const SIZE: &str = "AXSize";
+    /// The window an element belongs to.
+    pub const WINDOW: &str = "AXWindow";
+    /// Electron's (and recent Chromium's) opt-in: when set to true on the
+    /// application element, the app builds its full accessibility tree
+    /// without VoiceOver running.
+    pub const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
 
     pub const PRESS: &str = "AXPress";
     pub const CONFIRM: &str = "AXConfirm";
@@ -58,6 +66,91 @@ impl GlobalRect {
     pub fn area(&self) -> f64 {
         self.w.max(0.0) * self.h.max(0.0)
     }
+
+    /// Finite with a positive width and height.
+    pub fn is_proper(&self) -> bool {
+        self.is_finite() && self.w > 0.0 && self.h > 0.0
+    }
+
+    /// The two rectangles overlap by more than an edge.
+    pub fn intersects(&self, o: &GlobalRect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+}
+
+/// One attribute value from a batched read, decoded by its CF type.
+#[derive(Clone, Debug)]
+pub(crate) enum AttrValue<N> {
+    /// No value: the attribute is unsupported, empty, or its slot held an
+    /// error placeholder.
+    Missing,
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    /// An `AXValue` holding a `CGPoint`.
+    Point(f64, f64),
+    /// An `AXValue` holding a `CGSize`.
+    Size(f64, f64),
+    Node(N),
+    Nodes(Vec<N>),
+    /// Some other type (a range, a URL, ...): present but not used here.
+    Other,
+}
+
+impl<N> AttrValue<N> {
+    /// A string, or a number rendered as text (a checkbox's value is 0/1).
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s.clone()),
+            Self::Int(i) => Some(i.to_string()),
+            Self::Float(f) => Some(f.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn flag(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::Int(i) => Some(*i != 0),
+            _ => None,
+        }
+    }
+
+    pub fn into_nodes(self) -> Vec<N> {
+        match self {
+            Self::Nodes(v) => v,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn into_node(self) -> Option<N> {
+        match self {
+            Self::Node(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// `AXPosition` + `AXSize` values -> a finite rect in global points.
+pub(crate) fn frame_from<N>(pos: &AttrValue<N>, size: &AttrValue<N>) -> Option<GlobalRect> {
+    match (pos, size) {
+        (AttrValue::Point(x, y), AttrValue::Size(w, h)) => {
+            let r = GlobalRect::new(*x, *y, *w, *h);
+            r.is_finite().then_some(r)
+        }
+        _ => None,
+    }
+}
+
+/// Why a batched read returned nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    /// The app did not answer in time (`kAXErrorCannotComplete`). A few of
+    /// these mean the app is hung: the caller stops reading it.
+    NotAnswering,
+    /// Any other failure (the element is gone, the attribute list is bad).
+    Failed,
 }
 
 /// Text input roles: clicking one focuses it, typing goes into it, and the
@@ -142,15 +235,18 @@ pub(crate) fn is_actionable(role: &str) -> bool {
 /// Implementations must be cheap to clone (a retained handle) and usable
 /// from any thread: reads run on a blocking worker thread.
 pub(crate) trait AxNode: Clone + Send + Sync + 'static {
+    /// Read several attributes in one cross-process call
+    /// (`AXUIElementCopyMultipleAttributeValues`). On success the result
+    /// has exactly one entry per name, in order; a missing attribute is
+    /// [`AttrValue::Missing`]. Never ask for a value-bearing attribute of a
+    /// node before its role and subrole showed it is not a password field.
+    fn read_attrs(&self, names: &[&str]) -> Result<Vec<AttrValue<Self>>, ReadError>;
     /// A string attribute; numbers are rendered as text.
     fn string_attr(&self, name: &str) -> Option<String>;
-    fn bool_attr(&self, name: &str) -> Option<bool>;
     /// An attribute holding one element.
     fn node_attr(&self, name: &str) -> Option<Self>;
     /// An attribute holding a list of elements.
     fn nodes_attr(&self, name: &str) -> Vec<Self>;
-    /// `AXPosition` + `AXSize` in global points.
-    fn frame(&self) -> Option<GlobalRect>;
     fn actions(&self) -> Vec<String>;
     /// Same underlying element.
     fn same_as(&self, other: &Self) -> bool;
@@ -166,10 +262,21 @@ pub(crate) trait AxNode: Clone + Send + Sync + 'static {
         self.string_attr(attr::ROLE).unwrap_or_default()
     }
 
-    /// Reads only role and subrole: safe to call on any node.
+    /// Role and subrole in one call (empty strings when missing). Safe to
+    /// call on any node: nothing else is asked.
+    fn role_and_subrole(&self) -> Result<(String, String), ReadError> {
+        let v = self.read_attrs(&[attr::ROLE, attr::SUBROLE])?;
+        let get = |i: usize| v.get(i).and_then(AttrValue::text).unwrap_or_default();
+        Ok((get(0), get(1)))
+    }
+
+    /// Reads only role and subrole: safe to call on any node. Fails
+    /// closed: a node whose role cannot be read counts as secure, so a
+    /// transient failure never leads to reading a password field's value.
     fn secure(&self) -> bool {
-        let role = self.role();
-        let subrole = self.string_attr(attr::SUBROLE).unwrap_or_default();
-        is_secure(&role, &subrole)
+        match self.role_and_subrole() {
+            Ok((role, subrole)) => is_secure(&role, &subrole),
+            Err(_) => true,
+        }
     }
 }

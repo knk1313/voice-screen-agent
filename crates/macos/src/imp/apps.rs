@@ -1,16 +1,24 @@
-//! Running apps, the on-screen window list and permission checks.
+//! Running apps, the on-screen window list, permission checks and requests.
+//!
+//! The public functions here run on whatever thread calls them (tokio
+//! workers, the capture thread); each wraps its body in an autorelease pool
+//! so objects AppKit and Foundation autorelease are freed per call.
 
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_graphics::{
-    CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerName,
-    kCGWindowOwnerPID,
+    CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess, CGRequestListenEventAccess,
+    CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds,
+    kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
 
@@ -45,26 +53,37 @@ fn find_running(name_or_bundle: &str) -> Option<Retained<NSRunningApplication>> 
     by_bundle.or_else(by_name).or_else(by_exec).cloned()
 }
 
+/// The running-app list is updated by AppKit on the main run loop, so it is
+/// current only while the main thread runs [`super::run_main_queue`] (or
+/// the overlay loop).
 pub fn find_app(name_or_bundle: &str) -> Option<AppInfo> {
-    let app = find_running(name_or_bundle)?;
-    let pid = app.processIdentifier();
-    if pid <= 0 {
-        return None;
-    }
-    Some(AppInfo {
-        pid,
-        name: app_name(&app).unwrap_or_else(|| name_or_bundle.trim().to_owned()),
+    autoreleasepool(|_| {
+        let app = find_running(name_or_bundle)?;
+        let pid = app.processIdentifier();
+        if pid <= 0 {
+            return None;
+        }
+        Some(AppInfo {
+            pid,
+            name: app_name(&app).unwrap_or_else(|| name_or_bundle.trim().to_owned()),
+        })
     })
 }
 
 pub fn running_app_bundle(name_or_bundle: &str) -> Option<PathBuf> {
-    let app = find_running(name_or_bundle)?;
-    let path = app.bundleURL()?.path()?.to_string();
-    path.ends_with(".app").then(|| PathBuf::from(path))
+    autoreleasepool(|_| {
+        let app = find_running(name_or_bundle)?;
+        let path = app.bundleURL()?.path()?.to_string();
+        path.ends_with(".app").then(|| PathBuf::from(path))
+    })
 }
 
 /// Front-to-back on-screen windows (desktop elements excluded).
 pub fn on_screen_windows() -> Vec<WinInfo> {
+    autoreleasepool(|_| window_list())
+}
+
+fn window_list() -> Vec<WinInfo> {
     let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(opts, 0) else {
         return Vec::new();
@@ -133,8 +152,12 @@ fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
 /// The frontmost app from the window list: unlike NSWorkspace's cached
 /// value, this is current even when no AppKit run loop is running.
 pub fn frontmost_app() -> Option<AppInfo> {
+    autoreleasepool(|_| frontmost())
+}
+
+fn frontmost() -> Option<AppInfo> {
     let own = std::process::id() as i32;
-    let wins = on_screen_windows();
+    let wins = window_list();
     if let Some(w) = windows::frontmost(&wins, own) {
         let name = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)
             .and_then(|a| app_name(&a))
@@ -149,22 +172,33 @@ pub fn frontmost_app() -> Option<AppInfo> {
     })
 }
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
 fn accessibility_trusted() -> bool {
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> u8;
-    }
     // SAFETY: no arguments; returns a Boolean.
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-fn microphone_status() -> Option<bool> {
+/// What the system says about microphone access, without prompting.
+pub(crate) fn microphone_status() -> Option<AVAuthorizationStatus> {
     // SAFETY: AVMediaTypeAudio is a constant NSString exported by AVFoundation.
     let media = unsafe { AVMediaTypeAudio }?;
     // SAFETY: AVMediaTypeAudio is one of the two accepted media types, so the
     // call does not throw.
-    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) };
-    match status {
+    Some(unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) })
+}
+
+fn microphone_answer(status: Option<AVAuthorizationStatus>) -> Option<bool> {
+    match status? {
         AVAuthorizationStatus::Authorized => Some(true),
         AVAuthorizationStatus::Denied | AVAuthorizationStatus::Restricted => Some(false),
         _ => None,
@@ -172,15 +206,62 @@ fn microphone_status() -> Option<bool> {
 }
 
 pub fn permissions() -> Permissions {
-    Permissions {
+    autoreleasepool(|_| Permissions {
         screen_recording: CGPreflightScreenCaptureAccess(),
         accessibility: accessibility_trusted(),
         input_monitoring: Some(CGPreflightListenEventAccess()),
-        microphone: microphone_status(),
-    }
+        microphone: microphone_answer(microphone_status()),
+    })
 }
 
-/// Microphone access as a value for [`super::mic`]: `Some(false)` when denied.
-pub(crate) fn microphone_allowed() -> Option<bool> {
-    microphone_status()
+/// The Screen Recording preflight. A hint only: for a tool run from a
+/// terminal it may disagree with what ScreenCaptureKit allows.
+pub fn screen_recording_allowed() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
+pub fn request_screen_recording() -> bool {
+    CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+}
+
+pub fn request_input_monitoring() -> bool {
+    CGPreflightListenEventAccess() || CGRequestListenEventAccess()
+}
+
+pub fn request_accessibility() -> bool {
+    autoreleasepool(|_| {
+        let key = ns_string!("AXTrustedCheckOptionPrompt");
+        let yes = NSNumber::numberWithBool(true);
+        let options = NSDictionary::<NSString, NSNumber>::from_slices(&[key], &[&*yes]);
+        let ptr: *const NSDictionary<NSString, NSNumber> = &*options;
+        // SAFETY: NSDictionary is toll-free bridged to CFDictionary; the
+        // dictionary lives until the end of this closure and the call does
+        // not keep it.
+        unsafe { AXIsProcessTrustedWithOptions(ptr.cast()) != 0 }
+    })
+}
+
+pub fn request_microphone(wait: Duration) -> Option<bool> {
+    autoreleasepool(|_| {
+        let status = microphone_status()?;
+        if status != AVAuthorizationStatus::NotDetermined {
+            return microphone_answer(Some(status));
+        }
+        // SAFETY: as in `microphone_status`.
+        let media = unsafe { AVMediaTypeAudio }?;
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        // Called once, on an arbitrary queue, with the user's answer.
+        let handler = RcBlock::new(move |granted: Bool| {
+            let _ = tx.try_send(granted.as_bool());
+        });
+        // SAFETY: a valid media type and a heap block matching the declared
+        // signature; AVFoundation copies the block.
+        unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
+        rx.recv_timeout(wait).ok()
+    })
+}
+
+pub fn secure_input_active() -> bool {
+    // SAFETY: no arguments; returns a Boolean.
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }

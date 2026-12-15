@@ -12,7 +12,7 @@ workspace = true
 vsa-types.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 
 [dev-dependencies]
 bytes.workspace = true

@@ -2,11 +2,14 @@
 //! ScreenCaptureKit (a process and a PNG round trip per grab) and it cannot
 //! leave our own overlay out, but it needs nothing beyond Screen Recording.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use image::imageops::FilterType;
 use vsa_types::fit_size;
@@ -54,34 +57,116 @@ pub fn decode_and_fit(png: &[u8], max_edge: u32) -> Result<RawImage, CaptureErro
     })
 }
 
+/// A directory only this user can enter, with a name nobody can predict,
+/// removed on drop. `screencapture` follows symlinks and writes with the
+/// default mode, so it must never write to a guessable path in a shared
+/// temporary folder: another user could pre-create it to read our
+/// screenshots or hand us a fake one.
+#[derive(Debug)]
+pub struct PrivateDir {
+    path: PathBuf,
+}
+
+/// Attempts at finding an unused random name.
+const DIR_ATTEMPTS: u32 = 16;
+
+/// 64 unpredictable bits: SipHash under the process's random keys.
+fn random_u64(counter: u64) -> u64 {
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(counter);
+    h.write_u32(std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.write_u128(nanos);
+    h.finish()
+}
+
+impl PrivateDir {
+    /// Create `vsa-grab-<random>` in `base` with mode 0700. `mkdir` fails
+    /// on any existing entry (a symlink included), so a planted path is
+    /// never reused.
+    pub fn create_in(base: &Path) -> io::Result<Self> {
+        for attempt in 0..DIR_ATTEMPTS {
+            let name = format!("vsa-grab-{:016x}", random_u64(u64::from(attempt)));
+            let path = base.join(name);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free name for a private temporary folder",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// [`ScreenGrabber`] over `/usr/sbin/screencapture`.
+///
+/// It cannot leave any window out: with the overlay on, every frame shows
+/// the marker and pills, and the change gate fires on our own drawing. The
+/// CLI refuses the overlay together with this grabber; use
+/// [`crate::ScreenshotGrabber`] for that.
 #[derive(Debug)]
 pub struct CliGrabber {
     display: DisplayGeometry,
-    dir: PathBuf,
+    dir: PrivateDir,
+    next: AtomicU64,
 }
 
-static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-
 impl CliGrabber {
+    /// Fails with [`CaptureError::Permission`] when Screen Recording is not
+    /// granted: `screencapture` would still "succeed" and return only the
+    /// wallpaper and menu bar, and the planner would act on an empty
+    /// desktop. The first refusal asks the system to list this app in
+    /// System Settings.
     pub fn new(display: DisplayGeometry) -> Result<Self, CaptureError> {
         if !Path::new(SCREENCAPTURE_BIN).exists() {
             return Err(CaptureError::Failed(format!(
                 "{SCREENCAPTURE_BIN} not found (it exists only on macOS)"
             )));
         }
+        if !crate::platform::screen_recording_allowed() {
+            let _ = crate::platform::request_screen_recording();
+            return Err(CaptureError::Permission(PERMISSION_HELP.to_owned()));
+        }
+        let dir = PrivateDir::create_in(&std::env::temp_dir()).map_err(|e| {
+            CaptureError::Failed(format!("cannot create a private temporary folder: {e}"))
+        })?;
         Ok(Self {
             display,
-            dir: std::env::temp_dir(),
+            dir,
+            next: AtomicU64::new(0),
         })
     }
 
     fn temp_path(&self) -> PathBuf {
-        let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        self.dir
-            .join(format!("vsa-grab-{}-{n}.png", std::process::id()))
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        self.dir.path().join(format!("grab-{n}.png"))
     }
 }
+
+const PERMISSION_HELP: &str = "grant Screen Recording to this app (System Settings > Privacy & \
+     Security > Screen & System Audio Recording), then restart it";
 
 impl ScreenGrabber for CliGrabber {
     fn name(&self) -> &str {
@@ -124,11 +209,9 @@ fn run_and_read(args: &[OsString], path: &Path) -> Result<Vec<u8>, CaptureError>
     };
     match std::fs::read(path) {
         Ok(bytes) if !bytes.is_empty() => Ok(bytes),
-        _ if status.success() => Err(CaptureError::Permission(
-            "screencapture wrote no image; grant Screen Recording in System Settings > \
-             Privacy & Security > Screen & System Audio Recording"
-                .to_owned(),
-        )),
+        _ if status.success() => Err(CaptureError::Permission(format!(
+            "screencapture wrote no image; {PERMISSION_HELP}"
+        ))),
         _ => Err(CaptureError::Failed(format!(
             "screencapture failed ({status})"
         ))),
@@ -191,6 +274,33 @@ mod tests {
             decode_and_fit(b"nope", 10),
             Err(CaptureError::Failed(_))
         ));
+    }
+
+    #[test]
+    fn s_l4_private_dir_is_owner_only_unique_and_removed() {
+        let base = std::env::temp_dir();
+        let a = PrivateDir::create_in(&base).unwrap();
+        let b = PrivateDir::create_in(&base).unwrap();
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().is_dir());
+        let name = a.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("vsa-grab-") && name.len() == "vsa-grab-".len() + 16);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(a.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::write(a.path().join("grab-0.png"), b"x").unwrap();
+        let path = a.path().to_path_buf();
+        drop(a);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn s_l4_names_are_not_derived_from_the_pid_alone() {
+        assert_ne!(random_u64(0), random_u64(0));
+        assert!(PrivateDir::create_in(Path::new("/nonexistent/vsa")).is_err());
     }
 
     #[test]

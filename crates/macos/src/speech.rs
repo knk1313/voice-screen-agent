@@ -8,16 +8,20 @@ use std::sync::Mutex;
 
 use vsa_types::present::{AgentState, Presenter};
 
+use crate::untrusted::is_hidden_or_control;
+
 const SAY_BIN: &str = "/usr/bin/say";
 /// Longest utterance passed to `say`; also keeps the stdin write well
 /// under a pipe buffer so `say()` never blocks.
 const MAX_SAY_CHARS: usize = 1000;
 
-/// Text as `say` should get it: printable, one line, capped.
+/// Text as `say` should get it: printable, one line, capped. Control and
+/// invisible format characters (escape sequences, bidi overrides) become
+/// spaces: the text comes from the model and may be steered by the screen.
 pub fn speakable(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_hidden_or_control(c) { ' ' } else { c })
         .take(MAX_SAY_CHARS)
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -140,6 +144,16 @@ mod tests {
         assert_eq!(speakable("  hello\n\tworld\u{7} "), "hello world");
         assert_eq!(speakable(&"a".repeat(5000)).len(), MAX_SAY_CHARS);
         assert_eq!(speakable("-v Zarvox"), "-v Zarvox");
+    }
+
+    #[test]
+    fn s_m7_escape_sequences_and_bidi_never_reach_say() {
+        assert_eq!(
+            speakable("say \u{1b}]0;owned\u{7}\u{1b}[2Jhi"),
+            "say ]0;owned [2Jhi"
+        );
+        assert_eq!(speakable("abc\u{202E}def\u{2069}"), "abc def");
+        assert_eq!(speakable("\u{85}\u{2028}"), "");
     }
 
     #[test]

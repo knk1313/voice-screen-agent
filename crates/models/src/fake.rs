@@ -16,10 +16,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What `fake:<name>` replies with when no script is given.
-pub const DEFAULT_SCRIPT: &str = "open \"Safari\"\nwait 500\ndone \"opened Safari (scripted)\"\n";
+pub(crate) const DEFAULT_SCRIPT: &str =
+    "open \"Safari\"\nwait 500\ndone \"opened Safari (scripted)\"\n";
 
 /// The `fake:demo` script: a harmless dry run for a first start.
-pub const DEMO_SCRIPT: &str = "say \"This is a dry run. I plan every click and key, and post nothing.\"\n\
+pub(crate) const DEMO_SCRIPT: &str = "say \"This is a dry run. I plan every click and key, and post nothing.\"\n\
 move 640 360\n\
 click 640 360\n\
 type \"hello from the demo\"\n\

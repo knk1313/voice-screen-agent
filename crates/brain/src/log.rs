@@ -2,7 +2,8 @@
 //!
 //! Each line carries `t` (session seconds), `type` and the event's fields.
 //! Typed text and the planner's context are logged, so log files and their
-//! folder are created owner-only.
+//! folder are created owner-only. [`kinds`] names every event type the
+//! brain writes; [`RunSummary`] reads a run back without string literals.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -12,6 +13,79 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use vsa_types::{EventLog, SessionClock};
+
+use crate::result::RunStatus;
+use crate::timing::ActionTiming;
+
+/// The `type` of every event the brain logs.
+pub mod kinds {
+    /// A run started: `task`, `mode`, `live`, `provider`, `space`, and
+    /// `instant: true` with `lines` for commands that skip the model.
+    pub const RUN_START: &str = "run_start";
+    /// A run ended: `status`, `summary`, `turns`, `commands`, `error`,
+    /// `verified_p`.
+    pub const RUN_DONE: &str = "run_done";
+    /// A planner turn started: `turn`, `frame_seq`, `frame_t`, `request_t`,
+    /// `context`, `images`, `elements`.
+    pub const TURN: &str = "turn";
+    /// A planner turn ended: `turn`, `commands`, `text`, `prose`, `ttft_ms`,
+    /// `stopped`.
+    pub const TURN_DONE: &str = "turn_done";
+    /// A complete command line was queued: `turn`, `index`, `line`, `written`.
+    pub const LINE: &str = "line";
+    /// The parser rejected a line: `turn`, `raw`, `reason`.
+    pub const REJECTED: &str = "rejected";
+    /// A line after `done` was ignored: `turn`, `raw`.
+    pub const AFTER_DONE: &str = "after_done";
+    /// Lines past the per-turn command limit were ignored: `turn`, `limit`.
+    pub const OVER_LIMIT: &str = "over_limit";
+    /// The reply hit the token limit; its unfinished tail was dropped:
+    /// `turn`, `tail`.
+    pub const TRUNCATED: &str = "truncated";
+    /// The provider failed: `turn`, `error`.
+    pub const PROVIDER_ERROR: &str = "provider_error";
+    /// A command ran (or was simulated): `turn`, `index`, `line`, `written`,
+    /// `verdict`, `risk`, `status`, `via`, `injected`, `events`, `clocks`.
+    pub const COMMAND: &str = "command";
+    /// The gate denied a command: `turn`, `line`, `reason`.
+    pub const DENIED: &str = "denied";
+    /// Not live: a command the gate would have asked about: `turn`, `line`,
+    /// `reason`.
+    pub const WOULD_ASK: &str = "would_ask";
+    /// A command was not run or was cut short because the run stopped or
+    /// the user took over: `turn`, `line`, `reason`.
+    pub const SKIPPED: &str = "skipped";
+    /// Guide mode refused an acting line: `turn`, `line`.
+    pub const GUIDE_REFUSED: &str = "guide_refused";
+    /// Background mode refused a system shortcut: `turn`, `line`.
+    pub const BACKGROUND_REFUSED: &str = "background_refused";
+    /// Held keys and buttons were released: `events`.
+    pub const RELEASED: &str = "released";
+    /// The user took over; the loop waits for them to finish.
+    pub const INTERRUPT: &str = "interrupt";
+    /// The run ended with a question for the user: `turn`, `said`.
+    pub const ASKED: &str = "asked";
+    /// `step_done` said not done yet: `turn`, `p`.
+    pub const NOT_DONE: &str = "not_done";
+    /// The pre-check of a `done` (frontmost app): `ok`, `reason`.
+    pub const DONE_CHECK: &str = "done_check";
+    /// The overlapped `step_done` answered: `turn`, `p`.
+    pub const EARLY_DONE_CHECK: &str = "early_done_check";
+    /// The overlapped `step_done` ended the run: `turn`, `p`.
+    pub const EARLY_DONE: &str = "early_done";
+    /// A decider answered: `backend`, `questions`, `answers`.
+    pub const DECISION: &str = "decision";
+    /// A decider failed or timed out: `questions`, `error`.
+    pub const DECISION_ERROR: &str = "decision_error";
+    /// The replan watch interrupted the turn: `p`.
+    pub const NEEDS_REPLAN: &str = "needs_replan";
+    /// Capture is failing and the screen is too old to act on: `error`,
+    /// `age_s`.
+    pub const STALE_SCREEN: &str = "stale_screen";
+    /// One command's clocks ([`crate::ActionTiming::to_json`]), written at
+    /// the end of a run.
+    pub const TIMING: &str = "timing";
+}
 
 #[derive(Debug)]
 pub struct JsonlLog {
@@ -117,10 +191,133 @@ pub fn read_log(path: impl AsRef<Path>) -> io::Result<Vec<Value>> {
     Ok(out)
 }
 
+/// One run read back from its log events.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunSummary {
+    /// The task, or the instant command's text.
+    pub task: String,
+    /// The run skipped the model (instant command or explicit commands).
+    pub instant: bool,
+    /// `None` when the log ends before the run did (the process died).
+    pub status: Option<RunStatus>,
+    pub summary: String,
+    pub turns: u32,
+    pub commands: u32,
+    pub error: Option<String>,
+    pub verified_p: Option<f64>,
+    pub timings: Vec<ActionTiming>,
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn u32_field(v: &Value, key: &str) -> u32 {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn kind(v: &Value) -> Option<&str> {
+    v.get("type").and_then(Value::as_str)
+}
+
+impl RunSummary {
+    /// The last run in a session's events (a log holds one session, which
+    /// may hold several runs): from the last [`kinds::RUN_START`] on.
+    /// `None` when no run started.
+    pub fn from_events(events: &[Value]) -> Option<Self> {
+        let start = events
+            .iter()
+            .rposition(|e| kind(e) == Some(kinds::RUN_START))?;
+        let run = events.get(start..)?;
+        let first = run.first()?;
+        let mut out = Self {
+            task: str_field(first, "task").unwrap_or_default(),
+            instant: first
+                .get("instant")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            status: None,
+            summary: String::new(),
+            turns: 0,
+            commands: 0,
+            error: None,
+            verified_p: None,
+            timings: Self::timings(run),
+        };
+        if let Some(done) = run.iter().rev().find(|e| kind(e) == Some(kinds::RUN_DONE)) {
+            out.status = done
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(RunStatus::from_name);
+            out.summary = str_field(done, "summary").unwrap_or_default();
+            out.turns = u32_field(done, "turns");
+            out.commands = u32_field(done, "commands");
+            out.error = str_field(done, "error");
+            out.verified_p = done.get("verified_p").and_then(Value::as_f64);
+        }
+        Some(out)
+    }
+
+    /// The [`kinds::TIMING`] rows among `events`.
+    pub fn timings(events: &[Value]) -> Vec<ActionTiming> {
+        events
+            .iter()
+            .filter(|e| kind(e) == Some(kinds::TIMING))
+            .filter_map(ActionTiming::from_json)
+            .collect()
+    }
+
+    /// `result: done after 2 turn(s), 3 command(s): summary`, or `None`
+    /// when the run did not finish.
+    pub fn outcome_line(&self) -> Option<String> {
+        let status = self.status?;
+        let mut line = format!(
+            "result: {status} after {} turn(s), {} command(s)",
+            self.turns, self.commands
+        );
+        if !self.summary.is_empty() {
+            line.push_str(&format!(": {}", self.summary));
+        }
+        Some(line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn run_summary_reads_the_last_run() {
+        let events = vec![
+            json!({"type": kinds::RUN_START, "task": "a"}),
+            json!({"type": kinds::RUN_DONE, "status": "error", "turns": 1, "commands": 0}),
+            json!({"type": kinds::RUN_START, "task": "scroll down", "instant": true}),
+            ActionTiming::at(0, 1, "scroll 1 1 0 360", 0.5).to_json(),
+            json!({"type": kinds::RUN_DONE, "status": "done", "summary": "ok", "turns": 0,
+                   "commands": 1, "error": null, "verified_p": null}),
+        ];
+        let mut events = events;
+        if let Some(Value::Object(m)) = events.get_mut(3) {
+            m.insert("type".into(), json!(kinds::TIMING));
+        }
+        let s = RunSummary::from_events(&events).expect("a run");
+        assert_eq!(s.task, "scroll down");
+        assert!(s.instant);
+        assert_eq!(s.status, Some(RunStatus::Done));
+        assert_eq!(s.commands, 1);
+        assert_eq!(s.timings.len(), 1);
+        assert_eq!(
+            s.outcome_line().as_deref(),
+            Some("result: done after 0 turn(s), 1 command(s): ok")
+        );
+        let unfinished = RunSummary::from_events(&events[..4]).expect("a run");
+        assert_eq!(unfinished.status, None);
+        assert_eq!(unfinished.outcome_line(), None);
+        assert_eq!(RunSummary::from_events(&[json!({"type": "x"})]), None);
+    }
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

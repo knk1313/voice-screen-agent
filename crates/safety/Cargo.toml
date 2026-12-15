@@ -11,8 +11,11 @@ workspace = true
 [dependencies]
 vsa-types.workspace = true
 async-trait.workspace = true
-regex.workspace = true
-tokio.workspace = true
+# ASCII-only patterns (all compiled with `(?-u)`), so no Unicode tables.
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+# Only timeouts; the crate spawns nothing and needs no runtime of its own.
+tokio = { version = "1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { version = "1", default-features = false, features = ["time", "rt", "macros", "test-util"] }
+bytes.workspace = true

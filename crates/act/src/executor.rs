@@ -1,21 +1,24 @@
 //! The event executor: runs commands as OS input (Drive) or only plans them
 //! (not live). Implements [`CommandSink`].
+//!
+//! Invariants:
+//! * `held` always equals what was actually posted (dry-run: planned).
+//! * A stop, an interrupt or a posting error releases everything held.
+//! * Waiting never polls: sleeps are raced against the flags.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use vsa_types::{
     AppOpener, Command, CommandSink, ExecError, ExecOutcome, Frame, HeldState, InputBackend,
-    Mapping, OsEvent, ParsedCommand, PostTarget, SessionClock, StopFlag, Via,
+    InterruptFlag, Mapping, OsEvent, ParsedCommand, PostTarget, SessionClock, StopFlag, Via,
 };
 
 use crate::plan::{PlanError, plan_events, release_all_events};
 
-/// Pause between moving the pointer and pressing, so the target sees hover.
-const HOVER_MS: u32 = 15;
-/// Long sleeps are cut into slices this long so a stop is noticed promptly.
-const SLEEP_SLICE: Duration = Duration::from_millis(50);
+/// Model-facing text when the user took over while a command ran.
 
 /// Plans commands into OS events and, when `live`, posts them to a backend.
 pub struct EventExecutor {
@@ -23,6 +26,7 @@ pub struct EventExecutor {
     target: PostTarget,
     clock: SessionClock,
     stop: StopFlag,
+    interrupt: Option<InterruptFlag>,
     live: bool,
     opener: Option<Arc<dyn AppOpener>>,
     held: HeldState,
@@ -42,6 +46,7 @@ impl EventExecutor {
             target,
             clock,
             stop,
+            interrupt: None,
             live,
             opener: None,
             held: HeldState::default(),
@@ -54,6 +59,14 @@ impl EventExecutor {
         self
     }
 
+    /// Treat the user taking over like a stop for the command that is
+    /// running: it ends at once (sleeps are cut short) and everything held
+    /// is released. The command fails with `ExecError::Interrupted`.
+    pub fn with_interrupt(mut self, interrupt: InterruptFlag) -> Self {
+        self.interrupt = Some(interrupt);
+        self
+    }
+
     fn live_via(&self) -> Via {
         match self.target {
             PostTarget::Hid => Via::HidEvents,
@@ -61,6 +74,8 @@ impl EventExecutor {
         }
     }
 
+    /// `posted_t` is stamped here, after the last event returned, and is
+    /// `None` when there were no events (a no-op).
     fn outcome(
         &self,
         events: Vec<OsEvent>,
@@ -68,9 +83,10 @@ impl EventExecutor {
         injected: bool,
         error: Option<ExecError>,
     ) -> ExecOutcome {
+        let posted_t = (!events.is_empty()).then(|| self.clock.now());
         ExecOutcome {
             events,
-            posted_t: Some(self.clock.now()),
+            posted_t,
             injected,
             via,
             error,
@@ -88,28 +104,69 @@ impl EventExecutor {
             }
             OsEvent::KeyUp { key, .. } => self.held.keys.retain(|k| k != key),
             OsEvent::MouseDown { button, .. } => self.held.button = Some(*button),
-            OsEvent::MouseUp { .. } => self.held.button = None,
+            OsEvent::MouseUp { button, .. } if self.held.button == Some(*button) => {
+                self.held.button = None;
+            }
             _ => {}
         }
     }
 
-    /// Sleep `ms`, noticing a stop within one slice. False when stopped.
-    async fn sleep_checked(stop: &StopFlag, ms: u32) -> bool {
-        let mut left = Duration::from_millis(u64::from(ms));
-        while !left.is_zero() {
-            if stop.is_stopped() {
-                return false;
-            }
-            let step = left.min(SLEEP_SLICE);
-            tokio::time::sleep(step).await;
-            left -= step;
+    /// Why the command must not go on, if it must not: the kill switch
+    /// first, then a user take-over.
+    fn halted(&self) -> Option<ExecError> {
+        if self.stop.is_stopped() {
+            Some(ExecError::Stopped)
+        } else if self.interrupt.as_ref().is_some_and(InterruptFlag::is_set) {
+            Some(ExecError::Interrupted)
+        } else {
+            None
         }
-        !stop.is_stopped()
+    }
+
+    /// Sleep `ms`, ending at once when stop or interrupt fires. `Some` is
+    /// the reason it ended early.
+    ///
+    /// Takes the flags, not `&self`: the backend is `Send` but not `Sync`,
+    /// and a borrow of the executor must not live across the await.
+    async fn sleep_or_halt(
+        stop: &StopFlag,
+        interrupt: Option<&InterruptFlag>,
+        ms: u32,
+    ) -> Option<ExecError> {
+        if stop.is_stopped() {
+            return Some(ExecError::Stopped);
+        }
+        if interrupt.is_some_and(InterruptFlag::is_set) {
+            return Some(ExecError::Interrupted);
+        }
+        let interrupted = async {
+            match interrupt {
+                Some(flag) => flag.wait_set().await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stop.stopped() => Some(ExecError::Stopped),
+            () = interrupted => Some(ExecError::Interrupted),
+            () = tokio::time::sleep(Duration::from_millis(u64::from(ms))) => None,
+        }
+    }
+
+    /// Release everything held, as the failure outcome of a command that
+    /// never started.
+    fn halted_outcome(&mut self, error: ExecError) -> ExecOutcome {
+        let events = self.release_all();
+        let injected = events.iter().any(|e| !e.is_sleep());
+        let via = self.live_via();
+        self.outcome(events, via, injected, Some(error))
     }
 
     async fn open(&mut self, name: &str) -> ExecOutcome {
-        if self.live && self.stop.is_stopped() {
-            return ExecOutcome::failed(ExecError::Stopped);
+        if self.live
+            && let Some(why) = self.halted()
+        {
+            return self.halted_outcome(why);
         }
         let Some(opener) = self.opener.clone() else {
             if self.live {
@@ -122,41 +179,36 @@ impl EventExecutor {
         let result = tokio::task::spawn_blocking(move || opener.open(&name, activate, check_only))
             .await
             .unwrap_or_else(|_| Err("open failed".to_owned()));
-        let (via, injected) = if self.live {
-            (Via::Subprocess, result.is_ok())
-        } else {
-            (Via::DryRun, false)
-        };
-        self.outcome(
-            Vec::new(),
-            via,
-            injected,
-            result.err().map(ExecError::Failed),
-        )
+        match (self.live, result) {
+            (_, Err(why)) => ExecOutcome::failed(ExecError::Failed(why)),
+            // Nothing is posted in a dry run: no events, so no `posted_t`.
+            (false, Ok(())) => self.outcome(Vec::new(), Via::DryRun, false, None),
+            (true, Ok(())) => ExecOutcome {
+                events: Vec::new(),
+                posted_t: Some(self.clock.now()),
+                injected: true,
+                via: Via::Subprocess,
+                error: None,
+            },
+        }
     }
 
     async fn run_live(&mut self, events: Vec<OsEvent>) -> ExecOutcome {
         let mut done = Vec::with_capacity(events.len());
         let mut error = None;
-        let mut prev_was_move = false;
         for event in events {
-            if self.stop.is_stopped() {
-                error = Some(ExecError::Stopped);
-                break;
-            }
             if let OsEvent::Sleep { ms } = event {
-                if !Self::sleep_checked(&self.stop, ms).await {
-                    error = Some(ExecError::Stopped);
+                if let Some(why) =
+                    Self::sleep_or_halt(&self.stop, self.interrupt.as_ref(), ms).await
+                {
+                    error = Some(why);
                     break;
                 }
                 done.push(event);
                 continue;
             }
-            if prev_was_move
-                && matches!(event, OsEvent::MouseDown { .. })
-                && !Self::sleep_checked(&self.stop, HOVER_MS).await
-            {
-                error = Some(ExecError::Stopped);
+            if let Some(why) = self.halted() {
+                error = Some(why);
                 break;
             }
             if let Err(e) = self.backend.post(&event, self.target) {
@@ -164,13 +216,12 @@ impl EventExecutor {
                 break;
             }
             self.track(&event);
-            prev_was_move = matches!(event, OsEvent::MouseMove { .. });
             done.push(event);
         }
-        let injected = done.iter().any(|e| !e.is_sleep());
         if error.is_some() {
             done.extend(self.release_all());
         }
+        let injected = done.iter().any(|e| !e.is_sleep());
         self.outcome(done, self.live_via(), injected, error)
     }
 }
@@ -191,9 +242,7 @@ impl CommandSink for EventExecutor {
             | Command::Note { .. }
             | Command::Task(_)
             | Command::Done { .. }
-            | Command::Inspect { .. } => {
-                return self.outcome(Vec::new(), Via::Noop, false, None);
-            }
+            | Command::Inspect { .. } => return ExecOutcome::noop(None),
             _ => {}
         }
 
@@ -203,6 +252,9 @@ impl CommandSink for EventExecutor {
         let events = match plan_events(command, mapping.as_ref(), &mut planned_held) {
             Ok(events) => events,
             Err(PlanError::NoMapping) => return ExecOutcome::failed(ExecError::NoMapping),
+            Err(e @ PlanError::ButtonHeld(_)) => {
+                return ExecOutcome::failed(ExecError::Failed(e.to_string()));
+            }
         };
 
         if !self.live {
@@ -211,6 +263,9 @@ impl CommandSink for EventExecutor {
             }
             return self.outcome(events, Via::DryRun, false, None);
         }
+        if let Some(why) = self.halted() {
+            return self.halted_outcome(why);
+        }
         self.run_live(events).await
     }
 
@@ -218,15 +273,25 @@ impl CommandSink for EventExecutor {
         self.held.clone()
     }
 
+    /// Release everything held. Live, each release is posted and only a
+    /// posted one leaves `held`: a failed post keeps the key listed so the
+    /// state never claims more than what went out. Returns the events that
+    /// were posted (dry-run: planned).
     fn release_all(&mut self) -> Vec<OsEvent> {
-        let events = release_all_events(&mut self.held);
-        if self.live {
-            for event in &events {
-                // Best effort: nothing more can be done about a failure here.
-                let _ = self.backend.post(event, self.target);
+        let events = release_all_events(&mut self.held.clone());
+        if !self.live {
+            self.held = HeldState::default();
+            return events;
+        }
+        let mut posted = Vec::with_capacity(events.len());
+        for event in events {
+            // Best effort: nothing more can be done about a failure here.
+            if self.backend.post(&event, self.target).is_ok() {
+                self.track(&event);
+                posted.push(event);
             }
         }
-        events
+        posted
     }
 }
 
@@ -348,7 +413,7 @@ mod tests {
         assert!(out.ok());
         assert_eq!(out.via, Via::DryRun);
         assert!(!out.injected);
-        assert_eq!(out.events.len(), 3);
+        assert_eq!(out.events.len(), 4);
         assert!(out.posted_t.is_some());
         assert!(backend.posted().is_empty());
     }
@@ -464,10 +529,18 @@ mod tests {
         assert!(out.ok());
         assert_eq!(out.via, Via::HidEvents);
         assert!(out.injected);
-        assert_eq!(backend.posted(), out.events);
+        // Backends never see sleeps; the outcome keeps them.
+        let posted: Vec<OsEvent> = out
+            .events
+            .iter()
+            .filter(|e| !e.is_sleep())
+            .cloned()
+            .collect();
+        assert_eq!(backend.posted(), posted);
         assert!(matches!(out.events[0], OsEvent::MouseMove { .. }));
-        assert!(matches!(out.events[1], OsEvent::MouseDown { .. }));
-        assert!(matches!(out.events[2], OsEvent::MouseUp { .. }));
+        assert_eq!(out.events[1], OsEvent::Sleep { ms: 15 });
+        assert!(matches!(out.events[2], OsEvent::MouseDown { .. }));
+        assert!(matches!(out.events[3], OsEvent::MouseUp { .. }));
         // The hover pause between move and press.
         assert_eq!(start.elapsed(), Duration::from_millis(15));
     }
@@ -557,7 +630,7 @@ mod tests {
             backend.posted().last(),
             Some(&OsEvent::Unicode {
                 text: "a".into(),
-                flags: Modifiers::CMD
+                flags: Modifiers::empty()
             })
         );
         // A press of cmd+shift+t leaves the user's hold on cmd alone.
@@ -845,7 +918,7 @@ mod tests {
                 assert_eq!(out.via, Via::Noop);
                 assert!(out.events.is_empty());
                 assert!(!out.injected);
-                assert!(out.posted_t.is_some());
+                assert_eq!(out.posted_t, None);
             }
             assert!(backend.posted().is_empty());
         }
@@ -893,5 +966,466 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // ---- review regressions ----
+
+    /// Sleeps in the real world for each post, so `posted_t` can be told
+    /// from a stamp taken before posting.
+    struct SlowBackend(Duration);
+
+    impl InputBackend for SlowBackend {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn post(&mut self, _event: &OsEvent, _target: PostTarget) -> Result<(), InputError> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+    }
+
+    /// Raises the interrupt flag once `n` events have been posted.
+    struct InterruptAfter {
+        inner: RecordingBackend,
+        interrupt: InterruptFlag,
+        n: usize,
+    }
+
+    impl InputBackend for InterruptAfter {
+        fn name(&self) -> &str {
+            "interrupt-after"
+        }
+        fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError> {
+            self.inner.post(event, target)?;
+            if self.inner.posted().len() == self.n {
+                self.interrupt.set();
+            }
+            Ok(())
+        }
+    }
+
+    fn exec_with_interrupt(
+        live: bool,
+    ) -> (EventExecutor, RecordingBackend, StopFlag, InterruptFlag) {
+        let (ex, backend, stop) = exec(live);
+        let interrupt = InterruptFlag::new();
+        (
+            ex.with_interrupt(interrupt.clone()),
+            backend,
+            stop,
+            interrupt,
+        )
+    }
+
+    /// A-M5: every way a command can fail carries a typed `ExecError`.
+    #[tokio::test(start_paused = true)]
+    async fn a_m5_failures_are_typed() {
+        let (mut ex, _, stop) = exec(true);
+        let none = ex.execute(&pc(click(5, 5)), None).await;
+        assert_eq!(none.error, Some(ExecError::NoMapping));
+        let guide = run(&mut ex, Command::Clear).await;
+        assert_eq!(guide.error, Some(ExecError::WrongSink("guide")));
+        let element = run(&mut ex, Command::FocusElement { id: 1 }).await;
+        assert_eq!(element.error, Some(ExecError::WrongSink("element")));
+        stop.trigger("test");
+        let stopped = run(&mut ex, click(1, 1)).await;
+        assert_eq!(stopped.error, Some(ExecError::Stopped));
+        assert_eq!(
+            stopped.error.map(|e| e.to_string()).as_deref(),
+            Some("stopped")
+        );
+
+        let backend = RecordingBackend::new().fail_at(0, "tap died");
+        let mut ex = EventExecutor::new(
+            Box::new(backend),
+            PostTarget::Hid,
+            SessionClock::new(),
+            StopFlag::new(),
+            true,
+        );
+        let failed = run(&mut ex, Command::Type { text: "a".into() }).await;
+        assert_eq!(
+            failed.error,
+            Some(ExecError::Failed("input failed: tap died".into()))
+        );
+    }
+
+    /// A-M6: a stop ends a wait at the instant it fires, not at the next
+    /// polling slice.
+    #[tokio::test(start_paused = true)]
+    async fn a_m6_stop_ends_a_wait_at_once() {
+        let (mut ex, _, stop) = exec(true);
+        let start = Instant::now();
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(123)).await;
+            stop.trigger("stop");
+        };
+        let (out, ()) = tokio::join!(run(&mut ex, Command::Wait { ms: 10_000 }), stopper);
+        assert_eq!(out.error, Some(ExecError::Stopped));
+        assert_eq!(start.elapsed(), Duration::from_millis(123));
+        // The sleep that was cut short is not reported as done.
+        assert!(out.events.is_empty());
+    }
+
+    /// A-M6: the same for the hover pause inside a click.
+    #[tokio::test(start_paused = true)]
+    async fn a_m6_stop_during_the_hover_pause_posts_no_press() {
+        let (mut ex, backend, stop) = exec(true);
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            stop.trigger("stop");
+        };
+        let (out, ()) = tokio::join!(run(&mut ex, click(10, 10)), stopper);
+        assert_eq!(out.error, Some(ExecError::Stopped));
+        let posted = backend.posted();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(matches!(posted[0], OsEvent::MouseMove { .. }));
+    }
+
+    /// A-M7: dry run and live show the same events, `Sleep` and the hover
+    /// pause included.
+    #[tokio::test(start_paused = true)]
+    async fn a_m7_dry_run_and_live_report_the_same_events() {
+        for command in [
+            click(10, 20),
+            Command::Drag {
+                from: Point::new(0, 0),
+                to: Point::new(30, 30),
+            },
+            Command::Type {
+                text: "y".repeat(50),
+            },
+            Command::Wait { ms: 7 },
+        ] {
+            let (mut dry, _, _) = exec(false);
+            let (mut live, _, _) = exec(true);
+            let d = run(&mut dry, command.clone()).await;
+            let l = run(&mut live, command.clone()).await;
+            assert_eq!(d.events, l.events, "{command:?}");
+            assert!(d.events.iter().any(OsEvent::is_sleep), "{command:?}");
+        }
+        let (mut dry, _, _) = exec(false);
+        let out = run(&mut dry, click(1, 1)).await;
+        assert_eq!(out.events[1], OsEvent::Sleep { ms: 15 });
+    }
+
+    /// A-L4: `posted_t` is stamped after the last event returned.
+    #[tokio::test(start_paused = true)]
+    async fn a_l4_posted_t_is_stamped_after_posting() {
+        let clock = SessionClock::new();
+        let mut ex = EventExecutor::new(
+            Box::new(SlowBackend(Duration::from_millis(30))),
+            PostTarget::Hid,
+            clock,
+            StopFlag::new(),
+            true,
+        );
+        let before = clock.now();
+        let out = run(&mut ex, Command::Type { text: "a".into() }).await;
+        let posted_t = out.posted_t.expect("stamped");
+        assert!(posted_t >= before + 0.03, "{before} -> {posted_t}");
+    }
+
+    /// A-L4: no-ops have no `posted_t`: commands with nothing to do, a hold
+    /// that is already held, a dry-run `open`, and commands that failed
+    /// before posting anything.
+    #[tokio::test(start_paused = true)]
+    async fn a_l4_noops_have_no_posted_t() {
+        let (mut ex, _, stop) = exec(true);
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        let again = run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        assert!(again.ok() && again.events.is_empty());
+        assert_eq!(again.posted_t, None);
+        let say = run(&mut ex, Command::Say { text: "x".into() }).await;
+        assert_eq!(say.posted_t, None);
+        let wrong = run(&mut ex, Command::Clear).await;
+        assert_eq!(wrong.posted_t, None);
+
+        let (ex, _, _) = exec(false);
+        let mut dry = ex.with_opener(Arc::new(FakeOpener::default()));
+        let open = run(
+            &mut dry,
+            Command::Open {
+                name: "Mail".into(),
+            },
+        )
+        .await;
+        assert_eq!(open.posted_t, None);
+
+        stop.trigger("test");
+        let (mut idle, _, stop2) = exec(true);
+        stop2.trigger("test");
+        let stopped = run(&mut idle, click(1, 1)).await;
+        assert_eq!(stopped.posted_t, None);
+
+        // Anything that did run is stamped, a wait and a live open included.
+        let (mut ex, _, _) = exec(true);
+        assert!(
+            run(&mut ex, Command::Wait { ms: 3 })
+                .await
+                .posted_t
+                .is_some()
+        );
+        let (ex, _, _) = exec(true);
+        let mut live = ex.with_opener(Arc::new(FakeOpener::default()));
+        let open = run(
+            &mut live,
+            Command::Open {
+                name: "Mail".into(),
+            },
+        )
+        .await;
+        assert!(open.posted_t.is_some());
+    }
+
+    /// S-H2: a stop during a wait releases what is held at that instant.
+    #[tokio::test(start_paused = true)]
+    async fn s_h2_stop_during_a_wait_releases_held_keys_at_once() {
+        let (mut ex, backend, stop) = exec(true);
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("cmd")))).await;
+        run(&mut ex, Command::Hold(HoldTarget::Mouse(MouseButton::Left))).await;
+        let start = Instant::now();
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.trigger("Esc pressed twice");
+        };
+        let (out, ()) = tokio::join!(run(&mut ex, Command::Wait { ms: 60_000 }), stopper);
+        assert_eq!(out.error, Some(ExecError::Stopped));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert!(ex.held().is_empty());
+        let posted = backend.posted();
+        assert!(matches!(posted[posted.len() - 2], OsEvent::MouseUp { .. }));
+        assert!(matches!(posted[posted.len() - 1], OsEvent::KeyUp { .. }));
+        assert!(out.injected);
+        assert_eq!(out.events.len(), 2);
+    }
+
+    /// S-H2: a command that arrives after the stop still lets go of what an
+    /// earlier command left held.
+    #[tokio::test(start_paused = true)]
+    async fn s_h2_command_after_a_stop_releases_what_is_held() {
+        let (mut ex, backend, stop) = exec(true);
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        stop.trigger("Esc pressed twice");
+        let out = run(&mut ex, click(1, 1)).await;
+        assert_eq!(out.error, Some(ExecError::Stopped));
+        assert!(ex.held().is_empty());
+        assert_eq!(backend.posted().len(), 2);
+        assert!(matches!(
+            backend.posted().last(),
+            Some(OsEvent::KeyUp { .. })
+        ));
+    }
+
+    /// S-M12: `hold mouse right` then `click ... left` is refused and the
+    /// executor still knows the right button is down.
+    #[tokio::test(start_paused = true)]
+    async fn s_m12_click_while_a_button_is_held_is_refused_and_tracked() {
+        for live in [false, true] {
+            let (mut ex, backend, _) = exec(live);
+            run(
+                &mut ex,
+                Command::Hold(HoldTarget::Mouse(MouseButton::Right)),
+            )
+            .await;
+            let out = run(&mut ex, click(10, 10)).await;
+            let err = out.error.expect("refused").to_string();
+            assert!(err.contains("release mouse first"), "{err}");
+            assert!(out.events.is_empty());
+            assert_eq!(out.posted_t, None);
+            assert_eq!(ex.held().button, Some(MouseButton::Right));
+            let rel = ex.release_all();
+            assert!(
+                matches!(
+                    rel.as_slice(),
+                    [OsEvent::MouseUp {
+                        button: MouseButton::Right,
+                        ..
+                    }]
+                ),
+                "{rel:?}"
+            );
+            assert!(ex.held().is_empty());
+            if live {
+                assert_eq!(backend.posted().len(), 2);
+            }
+        }
+    }
+
+    /// S-M12: a mouse-up of another button never clears the held one.
+    #[tokio::test(start_paused = true)]
+    async fn s_m12_track_clears_the_button_only_when_it_matches() {
+        let (mut ex, _, _) = exec(true);
+        ex.track(&OsEvent::MouseDown {
+            at: None,
+            button: MouseButton::Right,
+            click_state: 1,
+            flags: Modifiers::empty(),
+        });
+        ex.track(&OsEvent::MouseUp {
+            at: None,
+            button: MouseButton::Left,
+            click_state: 1,
+            flags: Modifiers::empty(),
+        });
+        assert_eq!(ex.held().button, Some(MouseButton::Right));
+        ex.track(&OsEvent::MouseUp {
+            at: None,
+            button: MouseButton::Right,
+            click_state: 1,
+            flags: Modifiers::empty(),
+        });
+        assert!(ex.held().is_empty());
+    }
+
+    /// S-M12 (state must equal what was posted): a release that fails to
+    /// post stays held, and a later release retries it.
+    #[tokio::test(start_paused = true)]
+    async fn s_m12_a_failed_release_stays_held_until_it_goes_out() {
+        let backend = RecordingBackend::new().fail_at(1, "tap died");
+        let mut ex = EventExecutor::new(
+            Box::new(backend.clone()),
+            PostTarget::Hid,
+            SessionClock::new(),
+            StopFlag::new(),
+            true,
+        );
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        assert!(ex.release_all().is_empty());
+        assert_eq!(ex.held().describe(), "shift");
+        assert_eq!(ex.release_all().len(), 1);
+        assert!(ex.held().is_empty());
+        assert_eq!(backend.posted().len(), 2);
+    }
+
+    /// S-M12: a move or scroll while a button is held is posted as a drag
+    /// with that button, and the held state stays right across commands.
+    #[tokio::test(start_paused = true)]
+    async fn s_m12_scroll_while_held_is_a_drag_and_state_survives() {
+        let (mut ex, backend, _) = exec(true);
+        run(
+            &mut ex,
+            Command::Hold(HoldTarget::Mouse(MouseButton::Middle)),
+        )
+        .await;
+        run(
+            &mut ex,
+            Command::Scroll {
+                at: Point::new(4, 4),
+                dx: 0,
+                dy: 40,
+            },
+        )
+        .await;
+        assert!(matches!(
+            backend.posted()[1],
+            OsEvent::MouseDrag {
+                button: MouseButton::Middle,
+                ..
+            }
+        ));
+        assert_eq!(ex.held().button, Some(MouseButton::Middle));
+    }
+
+    /// S-M14: the user taking over cuts a long wait short and releases what
+    /// is held.
+    #[tokio::test(start_paused = true)]
+    async fn s_m14_interrupt_ends_a_wait_and_releases_held_keys() {
+        let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
+        let start = Instant::now();
+        let taker = async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            interrupt.set();
+        };
+        let (out, ()) = tokio::join!(run(&mut ex, Command::Wait { ms: 10_000 }), taker);
+        assert_eq!(out.error, Some(ExecError::Interrupted));
+        assert_eq!(start.elapsed(), Duration::from_millis(80));
+        assert!(ex.held().is_empty());
+        assert!(matches!(
+            backend.posted().last(),
+            Some(OsEvent::KeyUp { .. })
+        ));
+    }
+
+    /// S-M14: an interrupt between events stops the command there; the
+    /// button the command itself pressed is lifted.
+    #[tokio::test(start_paused = true)]
+    async fn s_m14_interrupt_between_events_stops_a_drag_and_lifts_the_button() {
+        let interrupt = InterruptFlag::new();
+        let inner = RecordingBackend::new();
+        let mut ex = EventExecutor::new(
+            Box::new(InterruptAfter {
+                inner: inner.clone(),
+                interrupt: interrupt.clone(),
+                n: 2,
+            }),
+            PostTarget::Hid,
+            SessionClock::new(),
+            StopFlag::new(),
+            true,
+        )
+        .with_interrupt(interrupt);
+        let out = run(
+            &mut ex,
+            Command::Drag {
+                from: Point::new(0, 0),
+                to: Point::new(50, 50),
+            },
+        )
+        .await;
+        assert_eq!(out.error, Some(ExecError::Interrupted));
+        let posted = inner.posted();
+        // move, down, then the release; no drag step went out.
+        assert_eq!(posted.len(), 3, "{posted:?}");
+        assert!(matches!(posted[2], OsEvent::MouseUp { at: None, .. }));
+        assert!(ex.held().is_empty());
+    }
+
+    /// S-M14: an interrupt that is already set keeps the next command from
+    /// posting anything; without one, commands run as before.
+    #[tokio::test(start_paused = true)]
+    async fn s_m14_interrupt_set_before_a_command_posts_nothing() {
+        let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
+        interrupt.set();
+        let out = run(&mut ex, click(1, 1)).await;
+        assert_eq!(out.error, Some(ExecError::Interrupted));
+        assert!(backend.posted().is_empty());
+        interrupt.clear();
+        assert!(run(&mut ex, click(1, 1)).await.ok());
+        // Dry-run ignores it: nothing reaches the OS anyway.
+        let (mut dry, _, _, interrupt) = exec_with_interrupt(false);
+        interrupt.set();
+        assert!(run(&mut dry, click(1, 1)).await.ok());
+    }
+
+    /// S-C2 (executor part): text typed while cmd is held is posted without
+    /// the cmd flag.
+    #[tokio::test(start_paused = true)]
+    async fn s_c2_typing_with_cmd_held_posts_plain_text() {
+        let (mut ex, backend, _) = exec(true);
+        run(&mut ex, Command::Hold(HoldTarget::Key(k("cmd")))).await;
+        run(&mut ex, Command::Type { text: "qw".into() }).await;
+        assert!(matches!(
+            backend.posted().last(),
+            Some(OsEvent::Unicode { flags, .. }) if flags.is_empty()
+        ));
+    }
+
+    /// X-M11: a long text is posted in paced chunks.
+    #[tokio::test(start_paused = true)]
+    async fn x_m11_long_text_is_paced_between_chunks() {
+        let (mut ex, backend, _) = exec(true);
+        let start = Instant::now();
+        let out = run(
+            &mut ex,
+            Command::Type {
+                text: "z".repeat(45),
+            },
+        )
+        .await;
+        assert!(out.ok());
+        assert_eq!(backend.posted().len(), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
     }
 }

@@ -3,13 +3,15 @@
 //! The arbiter sees every input event from the listen-only monitor. Events
 //! the agent posted itself carry a tag and are ignored. Everything else is
 //! the user: Esc twice stops the whole run, other input marks the user as
-//! active and (in drive modes) interrupts the current turn.
+//! active and (in drive mode) interrupts the current turn. While a
+//! confirmation prompt is open, the user's typing is the answer, not a
+//! takeover.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use vsa_types::{Activity, InputKind, InterruptFlag, ObservedInput, StopFlag};
+use vsa_types::{Activity, InputKind, InterruptFlag, Mode, ObservedInput, StopFlag};
 
 use crate::esc::EscDetector;
 
@@ -22,11 +24,24 @@ const MOVE_WINDOW: f64 = 0.3;
 /// What user input does to a running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
-    /// User input interrupts the turn (live drive mode).
+    /// User input interrupts the turn: drive mode, live or not (a dry run
+    /// previews the same behaviour).
     Interrupt,
-    /// User input is only recorded; the agent keeps going (background and
-    /// guide modes, where it does not share the pointer with the user).
+    /// User input is only recorded; the agent keeps going: background and
+    /// guide modes, where the agent does not share the pointer with the user.
     Ignore,
+}
+
+impl Takeover {
+    /// The takeover policy of a mode. Drive interrupts on user input whether
+    /// or not the run is live; background and guide ignore it. `live` does
+    /// not change the answer; it is taken so callers need not know that.
+    pub fn for_mode(mode: Mode, _live: bool) -> Self {
+        match mode {
+            Mode::Drive => Self::Interrupt,
+            Mode::Background | Mode::Guide => Self::Ignore,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +49,35 @@ struct State {
     esc: EscDetector,
     moves: VecDeque<f64>,
     last_input: Option<Instant>,
+    /// Confirmation prompts open right now.
+    prompts: u32,
+    /// Agent-posted key-downs seen so far.
+    agent_keys: u64,
+}
+
+/// An open confirmation prompt, from [`InputArbiter::open_prompt`] until it
+/// is dropped. While any prompt is open, user input other than the Esc-twice
+/// kill switch neither interrupts nor counts as activity: the user is
+/// answering, not taking over.
+pub struct PromptGuard<'a> {
+    arbiter: &'a InputArbiter,
+    agent_keys_at_open: u64,
+}
+
+impl PromptGuard<'_> {
+    /// True when the agent posted a key-down since the prompt opened. Such a
+    /// key may have reached the terminal, so the caller must reject the
+    /// answer.
+    pub fn agent_typed(&self) -> bool {
+        self.arbiter.lock().agent_keys > self.agent_keys_at_open
+    }
+}
+
+impl Drop for PromptGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.arbiter.lock();
+        st.prompts = st.prompts.saturating_sub(1);
+    }
 }
 
 /// Turns raw observed input into the stop flag, the interrupt flag and an
@@ -55,25 +99,51 @@ impl InputArbiter {
         }
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark a confirmation prompt as open until the returned guard drops.
+    /// Open it before printing the prompt.
+    pub fn open_prompt(&self) -> PromptGuard<'_> {
+        let mut st = self.lock();
+        st.prompts = st.prompts.saturating_add(1);
+        PromptGuard {
+            arbiter: self,
+            agent_keys_at_open: st.agent_keys,
+        }
+    }
+
     /// Feed one observed input event.
     pub fn handle(&self, input: ObservedInput) {
         self.handle_at(input, Instant::now());
     }
 
     fn handle_at(&self, input: ObservedInput, now: Instant) {
+        let mut st = self.lock();
         if input.tagged {
+            if input.kind == InputKind::KeyDown {
+                st.agent_keys = st.agent_keys.saturating_add(1);
+            }
             return;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prompting = st.prompts > 0;
 
         if input.is_escape && input.kind == InputKind::KeyDown {
             let stop = st.esc.on_escape(input.t);
-            st.last_input = Some(now);
             if stop {
                 self.stop.trigger("Esc pressed twice");
-            } else if self.takeover == Takeover::Interrupt {
+            }
+            if prompting {
+                return;
+            }
+            st.last_input = Some(now);
+            if !stop && self.takeover == Takeover::Interrupt {
                 self.interrupt.set();
             }
+            return;
+        }
+        if prompting {
             return;
         }
 
@@ -100,7 +170,7 @@ impl InputArbiter {
     }
 
     fn idle_at(&self, now: Instant) -> Duration {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.lock();
         match st.last_input {
             Some(t) => now.saturating_duration_since(t),
             None => Duration::MAX,
@@ -346,6 +416,81 @@ mod tests {
             a.idle_at(t0 + Duration::from_secs(3)),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn a_l3_takeover_for_mode() {
+        for live in [true, false] {
+            assert_eq!(Takeover::for_mode(Mode::Drive, live), Takeover::Interrupt);
+            assert_eq!(Takeover::for_mode(Mode::Background, live), Takeover::Ignore);
+            assert_eq!(Takeover::for_mode(Mode::Guide, live), Takeover::Ignore);
+        }
+    }
+
+    #[test]
+    fn s_m15_answering_a_prompt_is_not_a_takeover() {
+        let (a, stop, intr) = arbiter(Takeover::Interrupt);
+        let t0 = Instant::now();
+        {
+            let _prompt = a.open_prompt();
+            for (i, kind) in [
+                InputKind::MouseDown,
+                InputKind::KeyDown,
+                InputKind::KeyDown,
+                InputKind::Scroll,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                a.handle_at(input(kind, 1.0 + i as f64 * 0.01), t0);
+            }
+            for t in [2.0, 2.05, 2.1] {
+                a.handle_at(input(InputKind::MouseMove, t), t0);
+            }
+            a.handle_at(esc(3.0), t0);
+            assert!(!intr.is_set());
+            assert!(!stop.is_stopped());
+            assert_eq!(a.idle_at(t0), Duration::MAX);
+            // The kill switch still works while a prompt is open.
+            a.handle_at(esc(3.2), t0);
+            assert!(stop.is_stopped());
+        }
+        // Closed again: input interrupts as before.
+        a.handle_at(input(InputKind::KeyDown, 5.0), t0);
+        assert!(intr.is_set());
+    }
+
+    #[test]
+    fn s_c1_agent_keys_during_a_prompt_are_reported() {
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        let tagged = |kind, t| ObservedInput {
+            tagged: true,
+            ..input(kind, t)
+        };
+        // Agent keys before the prompt opened do not count.
+        a.handle(tagged(InputKind::KeyDown, 0.5));
+        let prompt = a.open_prompt();
+        assert!(!prompt.agent_typed());
+        a.handle(tagged(InputKind::MouseDown, 1.0));
+        assert!(!prompt.agent_typed(), "only keys reach the terminal");
+        a.handle(tagged(InputKind::KeyDown, 1.1));
+        assert!(prompt.agent_typed());
+        assert!(!intr.is_set());
+        drop(prompt);
+        assert!(!a.open_prompt().agent_typed());
+    }
+
+    #[test]
+    fn nested_prompts_stay_open_until_the_last_closes() {
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        let first = a.open_prompt();
+        let second = a.open_prompt();
+        drop(first);
+        a.handle(input(InputKind::KeyDown, 1.0));
+        assert!(!intr.is_set());
+        drop(second);
+        a.handle(input(InputKind::KeyDown, 2.0));
+        assert!(intr.is_set());
     }
 
     #[test]

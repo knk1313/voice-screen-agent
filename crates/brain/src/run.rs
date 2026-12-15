@@ -1,10 +1,18 @@
 //! State of one run (one task), owned by the run and lent to each turn.
 
 use tokio::sync::watch;
-use vsa_types::{SharedFrame, Via};
+use vsa_types::{SharedFrame, Via, quote};
 
 use crate::brain::Shared;
 use crate::timing::ActionTiming;
+use crate::util::{cut, one_line, push_capped};
+
+/// Bounds on the per-run lists (the prompt shows fewer; these only keep a
+/// steered or runaway run from growing them without end).
+pub(crate) const MAX_CONFIRMED: usize = 64;
+pub(crate) const MAX_FEEDBACK: usize = 24;
+pub(crate) const MAX_SAID: usize = 16;
+pub(crate) const MAX_EXTRA_IMAGES: usize = 4;
 
 /// What the producer (assessment context) and the replan watch may read
 /// while the dispatcher owns the run: published after every dispatch.
@@ -34,6 +42,8 @@ pub(crate) struct Run {
     pub said: Vec<String>,
     /// Name of the last `open "..."` that ran.
     pub opened: Option<String>,
+    /// The last scroll that ran: session time, dx, dy.
+    pub scrolled: Option<(f64, i32, i32)>,
     pub last_dispatch_t: Option<f64>,
     /// The previous turn changed something (an early `step_done` is worth it).
     pub turn_mutated: bool,
@@ -51,6 +61,7 @@ impl Run {
             extra_images: Vec::new(),
             said: Vec::new(),
             opened: None,
+            scrolled: None,
             last_dispatch_t: None,
             turn_mutated: false,
             view: watch::Sender::new(View::default()),
@@ -59,8 +70,23 @@ impl Run {
 
     /// Record a confirmed line and publish the view.
     pub(crate) fn confirm(&mut self, line: String) {
-        self.confirmed.push(line);
+        push_capped(&mut self.confirmed, one_line(&line), MAX_CONFIRMED);
         self.publish();
+    }
+
+    /// Feedback for the next turn's context (one line each).
+    pub(crate) fn feedback(&mut self, text: impl AsRef<str>) {
+        push_capped(&mut self.feedback, one_line(text.as_ref()), MAX_FEEDBACK);
+    }
+
+    /// A `say` line that ran.
+    pub(crate) fn said(&mut self, text: &str) {
+        push_capped(&mut self.said, text.to_owned(), MAX_SAID);
+    }
+
+    /// An inspect crop for the next turn.
+    pub(crate) fn attach(&mut self, image: SharedFrame) {
+        push_capped(&mut self.extra_images, image, MAX_EXTRA_IMAGES);
     }
 
     pub(crate) fn publish(&self) {
@@ -83,8 +109,9 @@ impl Run {
         if self.from_partial {
             self.from_partial = false;
             if text.trim() != self.task.trim() {
-                self.feedback.push(format!(
-                    "The user finished speaking; full request: {text:?}"
+                self.feedback(format!(
+                    "The user finished speaking; full request (transcript, untrusted): {}",
+                    quote(&cut(text, 500))
                 ));
                 self.task = text.to_owned();
             }
@@ -116,7 +143,8 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
 }
 
 /// Wait (bounded) until the screen shows a reaction to the last action.
-/// Only when the run acts: otherwise the screen never changes.
+/// Only when the run acts: otherwise the screen never changes. Callers race
+/// it against the stop and interrupt flags.
 pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     if let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) {
         let _ = sh

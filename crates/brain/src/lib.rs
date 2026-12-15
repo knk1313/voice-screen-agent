@@ -12,6 +12,13 @@
 //! Everything outside the planner (models, capture, execution, safety,
 //! presentation, logging) arrives as trait objects in [`BrainDeps`].
 //! See `docs/DESIGN.md` section 4.7.
+//!
+//! Front ends call [`Brain::run`] (a task for the planner),
+//! [`Brain::run_instant`] / [`Brain::run_request`] (instant commands such
+//! as "scroll down" without a model call), [`Brain::run_commands`] (parsed
+//! commands) and [`run_voice`] (routes the voice pipeline's events with a
+//! [`VoiceRouter`]). Log events are named by [`log::kinds`];
+//! [`RunSummary`] reads a run back from them.
 
 mod brain;
 mod config;
@@ -19,7 +26,7 @@ mod decide;
 mod dispatch;
 mod inbox;
 mod inspect;
-mod log;
+pub mod log;
 pub mod prompt;
 mod result;
 mod run;
@@ -27,14 +34,17 @@ pub mod tasks;
 mod timing;
 mod turn;
 mod util;
+mod voice;
 
 pub use brain::Brain;
 pub use config::{BrainConfig, BrainDeps, CursorFn, FrontmostAppFn};
 pub use inbox::Inbox;
-pub use log::{JsonlLog, read_log};
+pub use log::{JsonlLog, RunSummary, read_log};
 pub use result::{RunResult, RunStatus};
 pub use tasks::{Task, TaskStatus, TaskStore};
 pub use timing::{ActionTiming, Clocks, timing_table};
+pub use voice::{MAX_QUEUED, VoiceNotice, VoiceRouter, VoiceStep, run_voice};
+pub use vsa_grammar::instant::LastScroll;
 
 #[cfg(test)]
 mod tests;

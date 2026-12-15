@@ -3,33 +3,57 @@
 //! Network chunks end anywhere: mid-line, mid-UTF-8 character, between the
 //! `\r` and `\n` of a CRLF. The decoder keeps raw bytes until a line is
 //! complete and only then decodes it, so none of those splits matter.
+//!
+//! A server that never sends a newline (or never ends an event) must not
+//! grow memory without bound: a line, and the data of one event, are capped.
+
+use vsa_types::ModelError;
+
+/// Longest accepted line, and longest accepted event payload, in bytes. A
+/// text delta or a JSON error object is far smaller.
+pub(crate) const MAX_LINE_BYTES: usize = 256 * 1024;
 
 /// One dispatched event.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SseEvent {
+pub(crate) struct SseEvent {
     /// The `event:` field, when the server sent one.
-    pub event: Option<String>,
+    pub(crate) event: Option<String>,
     /// The `data:` lines joined with `\n`.
-    pub data: String,
+    pub(crate) data: String,
 }
 
 /// Incremental decoder: feed bytes with [`push`](Self::push), get events.
 #[derive(Debug, Default)]
-pub struct SseDecoder {
+pub(crate) struct SseDecoder {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    /// Bytes held in `data`.
+    data_len: usize,
+    limit: usize,
     /// The previous chunk ended with `\r`; a leading `\n` belongs to it.
     skip_lf: bool,
 }
 
 impl SseDecoder {
-    pub fn new() -> Self {
-        Self::default()
+    pub(crate) fn new() -> Self {
+        Self::with_limit(MAX_LINE_BYTES)
     }
 
-    /// Add received bytes; returns the events that became complete.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    fn too_long(&self) -> ModelError {
+        ModelError::Protocol(format!("stream line longer than {} KiB", self.limit / 1024))
+    }
+
+    /// Add received bytes; returns the events that became complete, or a
+    /// protocol error when a line or an event is longer than the limit.
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ModelError> {
         let mut chunk = chunk;
         if self.skip_lf && !chunk.is_empty() {
             self.skip_lf = false;
@@ -46,6 +70,9 @@ impl SseDecoder {
                 break;
             };
             let line_end = start + pos;
+            if pos > self.limit {
+                return Err(self.too_long());
+            }
             let terminator = self.buf.get(line_end).copied();
             let line = String::from_utf8_lossy(self.buf.get(start..line_end).unwrap_or_default())
                 .into_owned();
@@ -60,14 +87,20 @@ impl SseDecoder {
             if let Some(ev) = self.line(&line) {
                 events.push(ev);
             }
+            if self.data_len > self.limit {
+                return Err(self.too_long());
+            }
         }
         self.buf.drain(..start.min(self.buf.len()));
-        events
+        if self.buf.len() > self.limit {
+            return Err(self.too_long());
+        }
+        Ok(events)
     }
 
     /// The stream ended: treat an unterminated last line and a missing final
     /// blank line leniently, as some servers close right after the last event.
-    pub fn finish(&mut self) -> Vec<SseEvent> {
+    pub(crate) fn finish(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
         if !self.buf.is_empty() {
             let line = String::from_utf8_lossy(&self.buf).into_owned();
@@ -89,6 +122,7 @@ impl SseDecoder {
         }
         let data = self.data.join("\n");
         self.data.clear();
+        self.data_len = 0;
         Some(SseEvent { event, data })
     }
 
@@ -104,7 +138,10 @@ impl SseDecoder {
             None => (line, ""),
         };
         match field {
-            "data" => self.data.push(value.to_owned()),
+            "data" => {
+                self.data_len += value.len() + 1;
+                self.data.push(value.to_owned());
+            }
             "event" => self.event = Some(value.to_owned()),
             _ => {}
         }
@@ -120,7 +157,7 @@ mod tests {
         let mut d = SseDecoder::new();
         let mut out = Vec::new();
         for c in chunks {
-            out.extend(d.push(c));
+            out.extend(d.push(c).unwrap());
         }
         out.extend(d.finish());
         out
@@ -210,5 +247,43 @@ mod tests {
     fn invalid_utf8_does_not_panic() {
         let ev = decode_all(&[b"data: a\xffb\n\n"]);
         assert_eq!(ev.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn s_l6_a_line_without_newline_is_rejected_at_the_limit() {
+        let mut d = SseDecoder::with_limit(64);
+        assert!(d.push(&[b'a'; 60]).unwrap().is_empty());
+        assert!(matches!(d.push(&[b'a'; 10]), Err(ModelError::Protocol(_))));
+    }
+
+    #[test]
+    fn s_l6_a_long_complete_line_and_a_huge_event_are_rejected() {
+        let mut d = SseDecoder::with_limit(64);
+        let mut line = b"data: ".to_vec();
+        line.extend_from_slice(&[b'x'; 100]);
+        line.push(b'\n');
+        assert!(d.push(&line).is_err());
+        // Many short data lines that never end the event add up.
+        let mut d = SseDecoder::with_limit(64);
+        let mut failed = false;
+        for _ in 0..20 {
+            if d.push(b"data: 0123456789\n").is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+    }
+
+    #[test]
+    fn s_l6_normal_traffic_under_the_limit_still_works() {
+        let mut d = SseDecoder::with_limit(64);
+        let out = d.push(b"data: ok\n\ndata: two\n\n").unwrap();
+        assert_eq!(out.len(), 2);
     }
 }

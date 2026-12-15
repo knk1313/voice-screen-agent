@@ -33,6 +33,19 @@ pub(crate) fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// Lines parsed against an 800x600 frame (panics on a bad line: tests only).
+pub(crate) fn parsed(lines: &[&str]) -> Vec<ParsedCommand> {
+    let cfg = vsa_grammar::ParserConfig::pixels(W, H);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| match vsa_grammar::parse_line(l, i, &cfg) {
+            Some(vsa_types::Parsed::Command(c)) => c,
+            other => panic!("{l:?}: {other:?}"),
+        })
+        .collect()
+}
+
 // ------------------------------------------------------------------ frames
 
 fn encode_jpeg(w: u32, h: u32) -> Bytes {
@@ -127,6 +140,10 @@ pub(crate) struct FakeFeed {
     height: u32,
     frames: Mutex<Vec<SharedFrame>>,
     seq: watch::Sender<u64>,
+    /// What `last_error` reports.
+    pub error: Mutex<Option<String>>,
+    /// Display geometry of frames pushed from now on.
+    pub display: Mutex<Option<vsa_types::DisplayGeometry>>,
 }
 
 impl FakeFeed {
@@ -137,6 +154,8 @@ impl FakeFeed {
             height,
             frames: Mutex::new(Vec::new()),
             seq: watch::Sender::new(0),
+            error: Mutex::new(None),
+            display: Mutex::new(None),
         })
     }
 
@@ -149,6 +168,7 @@ impl FakeFeed {
             seq: last + 1,
             changed,
             changed_rect: rect,
+            display: lock(&self.display).clone(),
             ..jpeg_frame(self.width, self.height, last + 1)
         });
         frames.push(Arc::clone(&frame));
@@ -207,6 +227,10 @@ impl FrameFeed for FakeFeed {
     async fn wait_change_after(&self, t: f64, timeout_after: Duration) -> Option<SharedFrame> {
         self.wait_for(timeout_after, |f| f.changed && f.t > t).await
     }
+
+    fn last_error(&self) -> Option<String> {
+        lock(&self.error).clone()
+    }
 }
 
 // ---------------------------------------------------------------- provider
@@ -224,6 +248,8 @@ pub(crate) enum Step {
 pub(crate) struct Reply {
     pub steps: Vec<Step>,
     pub start_error: Option<ModelError>,
+    /// How long the request takes before the stream (or error) comes back.
+    pub start_delay: Duration,
 }
 
 impl Reply {
@@ -239,7 +265,13 @@ impl Reply {
                 .map(|(d, s)| Step::Chunk(ms(*d), (*s).to_owned()))
                 .collect(),
             start_error: None,
+            start_delay: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn after(mut self, start_ms: u64) -> Self {
+        self.start_delay = ms(start_ms);
+        self
     }
 
     pub(crate) fn then_fail(mut self, after_ms: u64, e: ModelError) -> Self {
@@ -251,6 +283,7 @@ impl Reply {
         Self {
             steps: Vec::new(),
             start_error: Some(e),
+            start_delay: Duration::ZERO,
         }
     }
 }
@@ -350,6 +383,9 @@ impl Provider for ScriptedProvider {
             finished: Arc::clone(&finished),
             chunks: Arc::clone(&chunks),
         });
+        if !reply.start_delay.is_zero() {
+            sleep(reply.start_delay).await;
+        }
         if let Some(e) = reply.start_error {
             return Err(e);
         }
@@ -401,6 +437,8 @@ pub(crate) struct Executed {
 pub(crate) struct SinkState {
     pub executed: Vec<Executed>,
     pub releases: Vec<Vec<OsEvent>>,
+    /// When each non-empty release happened.
+    pub release_at: Vec<Instant>,
     pub held: HeldState,
 }
 
@@ -408,6 +446,8 @@ pub(crate) struct SinkState {
 pub(crate) struct SinkCfg {
     /// Each execute takes this long.
     pub delay: Duration,
+    /// Exact line -> how long its execute takes (instead of `delay`).
+    pub delays: HashMap<String, Duration>,
     /// Exact line -> error (reported as `ExecError::Failed`).
     pub errors: HashMap<String, String>,
     /// Report `Via::DryRun` (else `HidEvents`).
@@ -428,8 +468,14 @@ impl CommandSink for RecordingSink {
     async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
         let start = Instant::now();
         lock(&self.journal).push(format!("exec {}", cmd.line));
-        if !self.cfg.delay.is_zero() {
-            sleep(self.cfg.delay).await;
+        let delay = self
+            .cfg
+            .delays
+            .get(&cmd.line)
+            .copied()
+            .unwrap_or(self.cfg.delay);
+        if !delay.is_zero() {
+            sleep(delay).await;
         }
         {
             let mut st = lock(&self.state);
@@ -493,6 +539,9 @@ impl CommandSink for RecordingSink {
                 flags: Default::default(),
             });
         }
+        if !events.is_empty() {
+            st.release_at.push(Instant::now());
+        }
         st.releases.push(events.clone());
         events
     }
@@ -515,6 +564,10 @@ pub(crate) struct ScriptedGate {
     /// The user's answer when asked.
     pub user_says_yes: AtomicBool,
     pub delay: Mutex<Duration>,
+    /// How long asking the user takes (a `Confirm` the gate can ask).
+    pub ask_delay: Mutex<Duration>,
+    /// Runs as `finalize` returns (to set a flag in the same instant).
+    pub on_finalize: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub assessed: Mutex<Vec<Assessed>>,
     pub finalized: Mutex<Vec<String>>,
 }
@@ -526,6 +579,8 @@ impl ScriptedGate {
             can_ask: AtomicBool::new(can_ask),
             user_says_yes: AtomicBool::new(true),
             delay: Mutex::new(Duration::ZERO),
+            ask_delay: Mutex::new(Duration::ZERO),
+            on_finalize: Mutex::new(None),
             assessed: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
         }
@@ -568,8 +623,15 @@ impl SafetyGate for ScriptedGate {
 
     async fn finalize(&self, cmd: &ParsedCommand, a: Assessment, _held: &HeldState) -> Assessment {
         lock(&self.finalized).push(cmd.line.clone());
+        if let Some(hook) = lock(&self.on_finalize).as_ref() {
+            hook();
+        }
         if a.verdict != Verdict::Confirm || !self.can_ask.load(Ordering::SeqCst) {
             return a;
+        }
+        let ask = *lock(&self.ask_delay);
+        if !ask.is_zero() {
+            sleep(ask).await;
         }
         if self.user_says_yes.load(Ordering::SeqCst) {
             Assessment {
@@ -669,6 +731,10 @@ pub(crate) enum Shown {
     Target(GlobalPoint, String),
     Ink(Ink),
     Clear,
+    Turn(u32, u64),
+    /// Line, final verdict, ok.
+    Command(String, Verdict, bool),
+    Refused(String, String),
 }
 
 pub(crate) struct RecordingPresenter {
@@ -713,6 +779,22 @@ impl Presenter for RecordingPresenter {
     fn clear(&self) {
         lock(&self.shown).push(Shown::Clear);
     }
+
+    fn turn(&self, turn: u32, frame_seq: u64) {
+        lock(&self.shown).push(Shown::Turn(turn, frame_seq));
+    }
+
+    fn command(&self, cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOutcome) {
+        lock(&self.shown).push(Shown::Command(
+            cmd.line.clone(),
+            verdict.verdict,
+            outcome.ok(),
+        ));
+    }
+
+    fn refused(&self, line: &str, reason: &str) {
+        lock(&self.shown).push(Shown::Refused(line.to_owned(), reason.to_owned()));
+    }
 }
 
 #[derive(Default)]
@@ -738,12 +820,25 @@ impl EventLog for MemLog {
 
 // --------------------------------------------------- elements and activity
 
-pub(crate) struct FakeElements;
+/// Reads the three-element [`table`] for any frame; counts the reads (tree
+/// walks) and remembers the newest for `latest`.
+#[derive(Default)]
+pub(crate) struct FakeElements {
+    pub reads: Mutex<u32>,
+    newest: Mutex<Option<Arc<ElementTable>>>,
+}
 
 #[async_trait]
 impl ElementSource for FakeElements {
     async fn table_for(&self, frame: &Frame) -> Option<Arc<ElementTable>> {
-        Some(Arc::new(table(frame.width, frame.height, frame.seq)))
+        *lock(&self.reads) += 1;
+        let t = Arc::new(table(frame.width, frame.height, frame.seq));
+        *lock(&self.newest) = Some(Arc::clone(&t));
+        Some(t)
+    }
+
+    fn latest(&self) -> Option<Arc<ElementTable>> {
+        lock(&self.newest).clone()
     }
 }
 
@@ -780,10 +875,13 @@ pub(crate) struct Harness {
     pub sink_cfg: SinkCfg,
     pub journal: Journal,
     pub elements: bool,
+    pub element_src: Arc<FakeElements>,
     pub activity: Option<Arc<FakeActivity>>,
     pub event_log: Option<Arc<dyn EventLog>>,
     /// What the frontmost-app hook reports (`None`: no hook).
     pub frontmost: Option<String>,
+    /// What the cursor hook reports (`None`: no hook).
+    pub cursor: Option<GlobalPoint>,
     pub cfg: BrainConfig,
 }
 
@@ -837,9 +935,11 @@ impl Harness {
             sink_cfg,
             journal,
             elements: false,
+            element_src: Arc::default(),
             activity: None,
             event_log: None,
             frontmost: None,
+            cursor: None,
             cfg: BrainConfig {
                 mode,
                 live,
@@ -880,10 +980,13 @@ impl Harness {
             deps.decider = Some(self.decider.clone());
         }
         if self.elements {
-            deps.elements = Some(Arc::new(FakeElements));
+            deps.elements = Some(self.element_src.clone());
         }
         if let Some(front) = self.frontmost.clone() {
             deps.frontmost_app = Some(Arc::new(move || Some(front.clone())));
+        }
+        if let Some(at) = self.cursor {
+            deps.cursor = Some(Arc::new(move || Some(at)));
         }
         if let Some(a) = &self.activity {
             deps.activity = Some(a.clone());
@@ -897,6 +1000,10 @@ impl Harness {
 
     pub(crate) fn lines(&self) -> Vec<String> {
         self.executed().into_iter().map(|e| e.line).collect()
+    }
+
+    pub(crate) fn release_times(&self) -> Vec<Instant> {
+        lock(&self.sink).release_at.clone()
     }
 
     pub(crate) fn released_keys(&self) -> Vec<String> {

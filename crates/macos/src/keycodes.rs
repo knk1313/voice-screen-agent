@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 
-use vsa_types::key::{Key, Modifiers};
+#[cfg(test)]
+use vsa_types::key::Key;
+use vsa_types::key::Modifiers;
 
 /// Virtual key code of Escape (the kill-switch key).
 pub const ESCAPE_KEY_CODE: u16 = 53;
@@ -72,6 +74,7 @@ pub fn named_key_code(name: &str) -> Option<u16> {
 }
 
 /// True when `key` is typed by a layout-dependent character key.
+#[cfg(test)]
 pub fn is_character_key(key: &Key) -> bool {
     named_key_code(key.name()).is_none() && key.character().is_some()
 }
@@ -97,7 +100,16 @@ pub fn cg_flags(m: Modifiers) -> u64 {
     f
 }
 
+/// Flags for a `Unicode` (typed text) event: never cmd, control or option.
+/// Text posted with those flags is delivered as a shortcut (`hold cmd` then
+/// `type "q"` would quit the app), so they are dropped whatever the plan
+/// says; shift and fn are harmless and kept.
+pub fn text_flags(m: Modifiers) -> u64 {
+    cg_flags(m - (Modifiers::CMD | Modifiers::CONTROL | Modifiers::OPTION))
+}
+
 /// `CGEventFlags` bits -> `Modifiers` (other bits are ignored).
+#[cfg(test)]
 pub fn modifiers_from_cg(f: u64) -> Modifiers {
     let mut m = Modifiers::empty();
     for (bit, flag) in [
@@ -126,6 +138,18 @@ pub struct Stroke {
 /// Modifier-state values for `UCKeyTranslate` (`(EventModifiers >> 8) & 0xff`).
 pub const UC_SHIFT: u32 = 0x02;
 pub const UC_OPTION: u32 = 0x08;
+
+/// Keep a layout probe's result only when the key is not a dead key.
+///
+/// `text` is what the key types with dead keys suppressed (for a dead key,
+/// that is the accent itself, e.g. `´`); `dead_state` is the dead-key state
+/// left after translating the same key again with dead keys enabled.
+/// Non-zero means the key only starts a dead-key sequence in the target app,
+/// so posting it would not type `text`: the character is then left out of
+/// the table (and typed as text instead).
+pub fn unless_dead_key(text: Option<String>, dead_state: u32) -> Option<String> {
+    if dead_state != 0 { None } else { text }
+}
 
 /// Build the character -> stroke table for one layout.
 ///
@@ -171,6 +195,29 @@ pub fn build_layout_table(
 mod tests {
     use super::*;
     use vsa_types::key::{MODIFIER_KEYS, NAMED_KEYS};
+
+    #[test]
+    fn s_c2_text_never_carries_shortcut_modifiers() {
+        let all = Modifiers::CMD | Modifiers::SHIFT | Modifiers::OPTION | Modifiers::CONTROL;
+        assert_eq!(text_flags(all), cg_flag::SHIFT);
+        assert_eq!(text_flags(Modifiers::CMD), 0);
+        assert_eq!(text_flags(Modifiers::FN), cg_flag::FN);
+    }
+
+    #[test]
+    fn l5_dead_keys_are_left_out_of_the_table() {
+        assert_eq!(unless_dead_key(Some("´".into()), 3), None);
+        assert_eq!(unless_dead_key(Some("a".into()), 0), Some("a".into()));
+        assert_eq!(unless_dead_key(None, 0), None);
+        // A layout where option+e is a dead key: the accent is not mapped.
+        let table = build_layout_table(|code, m| match (code, m) {
+            (14, 0) => Some("e".into()),
+            (14, UC_OPTION) => unless_dead_key(Some("´".into()), 1),
+            _ => None,
+        });
+        assert!(table.contains_key(&'e'));
+        assert!(!table.contains_key(&'´'));
+    }
 
     #[test]
     fn every_named_key_and_modifier_has_a_code() {

@@ -53,6 +53,17 @@ pub struct BrainConfig {
     pub decision_timeout: Duration,
     /// How long a run waits for the first frame.
     pub first_frame_timeout: Duration,
+    /// Command lines that run per planner reply; later lines are ignored
+    /// with feedback (a runaway reply cannot act blind for long).
+    pub max_commands_per_turn: u32,
+    /// A live run refuses to plan while capture is failing and the newest
+    /// frame (or its last verification) is older than this.
+    pub stale_frame_limit: Duration,
+    /// `needs_replan` at or above this interrupts the streaming turn.
+    pub replan_threshold: f64,
+    /// Screen changes this soon after our own mutating dispatch are the
+    /// app reacting to us, not a stale plan.
+    pub own_dispatch_window: Duration,
 }
 
 impl Default for BrainConfig {
@@ -74,6 +85,10 @@ impl Default for BrainConfig {
             idle_before_resume: Duration::from_millis(1500),
             decision_timeout: Duration::from_secs(8),
             first_frame_timeout: Duration::from_secs(5),
+            max_commands_per_turn: 12,
+            stale_frame_limit: Duration::from_secs(5),
+            replan_threshold: 0.6,
+            own_dispatch_window: Duration::from_secs(1),
         }
     }
 }

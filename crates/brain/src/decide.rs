@@ -1,17 +1,19 @@
 //! Bounded judgments for the loop: is the task done, is the plan stale.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use vsa_types::decide::{self as dq};
-use vsa_types::{Answer, Frame, Question, SharedFrame};
+use vsa_types::{Answer, Frame, Question, SharedFrame, quote};
 
 use crate::brain::Shared;
+use crate::log::kinds;
 use crate::run::View;
-use crate::util::{cut, describe_element};
+use crate::util::{cut, describe_element, secs};
 
 /// Ask the decider, bounded by `decision_timeout`. `None` when there is no
 /// decider or it failed (logged).
@@ -43,21 +45,21 @@ pub(crate) async fn decide(
                 })
                 .collect();
             sh.log(
-                "decision",
+                kinds::DECISION,
                 json!({ "backend": decider.name(), "questions": names, "answers": shown }),
             );
             Some(answers)
         }
         Ok(Err(e)) => {
             sh.log(
-                "decision_error",
+                kinds::DECISION_ERROR,
                 json!({ "questions": names, "error": cut(&e.to_string(), 300) }),
             );
             None
         }
         Err(_) => {
             sh.log(
-                "decision_error",
+                kinds::DECISION_ERROR,
                 json!({ "questions": names, "error": "timed out" }),
             );
             None
@@ -74,13 +76,13 @@ fn probability(answers: &[Answer], name: &str) -> Option<f64> {
 }
 
 /// Element names and values for a `step_done` question, so a decider can
-/// read a result label instead of squinting at pixels. Only a table read
-/// for this frame (or later) counts: an older one could contradict it.
-pub(crate) async fn app_state(sh: &Shared, frame: &Frame) -> String {
-    let Some(src) = sh.elements.as_ref() else {
-        return String::new();
-    };
-    let Ok(Some(table)) = timeout(sh.cfg.element_wait, src.table_for(frame)).await else {
+/// read a result label instead of squinting at pixels. Uses the newest
+/// table already read ([`vsa_types::ElementSource::latest`]): it never walks
+/// the tree again, so the table `#N` resolves against is never replaced
+/// mid-turn. Only a table read for this frame (or later) counts: an older
+/// one could contradict the screen.
+pub(crate) fn app_state(sh: &Shared, frame: &Frame) -> String {
+    let Some(table) = sh.elements.as_ref().and_then(|src| src.latest()) else {
         return String::new();
     };
     if table.frame_seq < frame.seq {
@@ -117,7 +119,7 @@ pub(crate) async fn step_done(sh: &Shared, task: &str, expected: &str) -> Option
     let frame = sh.feed.newest()?;
     let text = format!(
         "Task: {task}\nExpected effect: {expected}{}",
-        app_state(sh, &frame).await
+        app_state(sh, &frame)
     );
     let answers = decide(sh, &[dq::step_done()], &text, &[frame]).await?;
     probability(&answers, dq::STEP_DONE)
@@ -135,7 +137,9 @@ pub(crate) fn app_check(sh: &Shared, opened: Option<&str>) -> Option<String> {
         None
     } else {
         Some(format!(
-            "\"{opened}\" is not in front (the frontmost app is \"{front}\")"
+            "{} is not in front (the frontmost app, as the system names it, untrusted: {})",
+            quote(&cut(opened, 100)),
+            quote(&cut(&front, 100))
         ))
     }
 }
@@ -166,9 +170,11 @@ fn small_change(f: &Frame, base: &Frame, min_area: f64) -> bool {
     }
 }
 
-/// While a turn streams: an unexpected screen change (not within 1 s of our
-/// own dispatch, at least `replan_min_area` of the frame) asks
-/// `needs_replan`; p >= 0.6 sets the interrupt flag and returns.
+/// While a turn streams: an unexpected screen change (not within
+/// `own_dispatch_window` of our own dispatch, at least `replan_min_area` of
+/// the frame) asks `needs_replan`; at or above `replan_threshold` it sets
+/// the interrupt flag and returns. Woken by the feed's changed frames (no
+/// polling); the caller drops it when the turn ends.
 pub(crate) async fn replan_watch(
     sh: &Shared,
     base: SharedFrame,
@@ -176,20 +182,31 @@ pub(crate) async fn replan_watch(
     task: String,
     view: watch::Receiver<View>,
 ) {
+    let mut seen_t = request_t;
     let mut checked = 0u64;
+    let wait = secs(sh.cfg.max_seconds).max(Duration::from_secs(1));
+    let window = sh.cfg.own_dispatch_window.as_secs_f64();
     loop {
-        sleep(Duration::from_millis(100)).await;
-        let Some(f) = sh.feed.newest() else {
-            continue;
+        let Some(changed) = sh.feed.wait_change_after(seen_t, wait).await else {
+            // No change within a whole run's time: nothing more to watch.
+            return pending().await;
         };
-        if !f.changed || f.t <= request_t || f.seq <= checked {
+        seen_t = seen_t.max(changed.t);
+        // Judge the newest frame when more arrived meanwhile.
+        let f = sh
+            .feed
+            .newest()
+            .filter(|n| n.changed && n.seq > changed.seq)
+            .unwrap_or(changed);
+        seen_t = seen_t.max(f.t);
+        if f.seq <= checked {
             continue;
         }
         let (plan, last_dispatch) = {
             let v = view.borrow();
             (v.recent.join("; "), v.last_dispatch_t)
         };
-        if last_dispatch.is_some_and(|d| f.t - d < 1.0) {
+        if last_dispatch.is_some_and(|d| f.t - d < window) {
             continue;
         }
         checked = f.seq;
@@ -202,9 +219,9 @@ pub(crate) async fn replan_watch(
             continue;
         };
         if let Some(p) = probability(&answers, dq::NEEDS_REPLAN)
-            && p >= 0.6
+            && p >= sh.cfg.replan_threshold
         {
-            sh.log("needs_replan", json!({ "p": p }));
+            sh.log(kinds::NEEDS_REPLAN, json!({ "p": p }));
             sh.interrupt.set();
             return;
         }

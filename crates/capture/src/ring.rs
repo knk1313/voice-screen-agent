@@ -13,6 +13,7 @@ struct State {
     capacity: usize,
     last_seq: u64,
     verified_t: Option<f64>,
+    last_error: Option<String>,
 }
 
 /// The newest kept frames, shared between the capture thread (writer) and the
@@ -34,6 +35,7 @@ impl FrameRing {
                 capacity,
                 last_seq: 0,
                 verified_t: None,
+                last_error: None,
             }),
             pushed: watch::Sender::new(0),
         }
@@ -72,6 +74,12 @@ impl FrameRing {
             return;
         }
         st.verified_t = Some(st.verified_t.map_or(t, |v| v.max(t)));
+    }
+
+    /// Record that capture is failing (`Some`) or working again (`None`).
+    /// Surfaces through [`FrameFeed::last_error`].
+    pub fn set_error(&self, error: Option<String>) {
+        self.lock().last_error = error;
     }
 
     fn find(&self, pred: &impl Fn(&Frame) -> bool) -> Option<SharedFrame> {
@@ -140,6 +148,10 @@ impl FrameFeed for FrameRing {
     async fn wait_change_after(&self, t: f64, timeout: Duration) -> Option<SharedFrame> {
         self.wait_for(timeout, move |f| f.changed && f.t > t).await
     }
+
+    fn last_error(&self) -> Option<String> {
+        self.lock().last_error.clone()
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +172,19 @@ mod tests {
             changed_rect: None,
             label: String::new(),
         }
+    }
+
+    #[test]
+    fn m8_last_error_is_set_and_cleared() {
+        let ring = FrameRing::new(2);
+        assert_eq!(FrameFeed::last_error(&ring), None);
+        ring.set_error(Some("capture failed: x".into()));
+        assert_eq!(
+            FrameFeed::last_error(&ring).as_deref(),
+            Some("capture failed: x")
+        );
+        ring.set_error(None);
+        assert_eq!(FrameFeed::last_error(&ring), None);
     }
 
     #[test]

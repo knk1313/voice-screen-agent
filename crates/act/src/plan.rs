@@ -9,6 +9,13 @@ pub use vsa_types::limits::SCROLL_PX_PER_LINE;
 /// Most UTF-16 units one `Unicode` event may carry (the OS limit).
 pub const TYPE_CHUNK_UNITS: usize = 20;
 
+/// Pause between moving the pointer and pressing, so the target sees hover.
+/// Part of the plan so a dry run shows it.
+pub const HOVER_MS: u32 = 15;
+/// Pause between two `Unicode` chunks: some apps drop or reorder text that
+/// arrives at full speed.
+pub const TYPE_PACE_MS: u32 = 4;
+
 const DRAG_STEPS: u32 = 8;
 const DRAG_SETTLE_MS: u32 = 50;
 const DRAG_STEP_MS: u32 = 12;
@@ -17,11 +24,19 @@ const DRAG_STEP_MS: u32 = 12;
 pub enum PlanError {
     #[error("pointer command needs a frame to map screenshot pixels to the screen")]
     NoMapping,
+    /// A button is already down; a click, drag or second hold would press and
+    /// release it behind the agent's back.
+    #[error("mouse button {0} is held: release mouse first")]
+    ButtonHeld(MouseButton),
 }
 
 /// Translate one command into OS events. Mutates `held` only for
 /// `hold` / `release`; everything else reads it (held modifiers become the
-/// flags of every event).
+/// flags of every event, except on typed text: see [`type_events`]).
+///
+/// `click`, `double`, `drag` and `hold mouse` while a button is held are
+/// refused with [`PlanError::ButtonHeld`]: their own down/up would release
+/// the held button. `move` and `scroll` become drags while a button is held.
 ///
 /// Element, guide, `open` and non-input commands plan to nothing: other
 /// executors own them.
@@ -34,6 +49,10 @@ pub fn plan_events(
     let global = |p: Point| -> Result<GlobalPoint, PlanError> {
         mapping.map(|m| m.to_global(p)).ok_or(PlanError::NoMapping)
     };
+    let free_button = || match held.button {
+        Some(button) => Err(PlanError::ButtonHeld(button)),
+        None => Ok(()),
+    };
 
     match cmd {
         Command::Move { at } => {
@@ -44,14 +63,27 @@ pub fn plan_events(
             }])
         }
         Command::Click { at, button, count } => {
-            Ok(click(global(*at)?, *button, (*count).clamp(1, 3), flags))
+            let at = global(*at)?;
+            free_button()?;
+            Ok(click(at, *button, (*count).clamp(1, 3), flags))
         }
-        Command::Double { at } => Ok(click(global(*at)?, MouseButton::Left, 2, flags)),
-        Command::Drag { from, to } => Ok(drag(global(*from)?, global(*to)?, flags)),
+        Command::Double { at } => {
+            let at = global(*at)?;
+            free_button()?;
+            Ok(click(at, MouseButton::Left, 2, flags))
+        }
+        Command::Drag { from, to } => {
+            let (from, to) = (global(*from)?, global(*to)?);
+            free_button()?;
+            Ok(drag(from, to, flags))
+        }
         Command::Scroll { at, dx, dy } => {
             let at = global(*at)?;
             Ok(vec![
-                OsEvent::MouseMove { at, flags },
+                match held.button {
+                    Some(button) => OsEvent::MouseDrag { at, button, flags },
+                    None => OsEvent::MouseMove { at, flags },
+                },
                 OsEvent::Scroll {
                     at,
                     dx: scroll_lines(*dx),
@@ -63,9 +95,7 @@ pub fn plan_events(
         Command::Type { text } => Ok(type_events(text, flags)),
         Command::Press { keys } => Ok(press(keys, held)),
         Command::Hold(HoldTarget::Mouse(button)) => {
-            if held.button.is_some() {
-                return Ok(Vec::new());
-            }
+            free_button()?;
             held.button = Some(*button);
             Ok(vec![OsEvent::MouseDown {
                 at: None,
@@ -132,7 +162,7 @@ pub fn release_all_events(held: &mut HeldState) -> Vec<OsEvent> {
             at: None,
             button,
             click_state: 1,
-            flags: Modifiers::empty(),
+            flags: held.flags(),
         });
     }
     while let Some(key) = held.keys.pop() {
@@ -145,7 +175,10 @@ pub fn release_all_events(held: &mut HeldState) -> Vec<OsEvent> {
 }
 
 fn click(at: GlobalPoint, button: MouseButton, count: u8, flags: Modifiers) -> Vec<OsEvent> {
-    let mut events = vec![OsEvent::MouseMove { at, flags }];
+    let mut events = vec![
+        OsEvent::MouseMove { at, flags },
+        OsEvent::Sleep { ms: HOVER_MS },
+    ];
     for n in 1..=count {
         events.push(OsEvent::MouseDown {
             at: Some(at),
@@ -167,6 +200,7 @@ fn drag(from: GlobalPoint, to: GlobalPoint, flags: Modifiers) -> Vec<OsEvent> {
     let button = MouseButton::Left;
     let mut events = vec![
         OsEvent::MouseMove { at: from, flags },
+        OsEvent::Sleep { ms: HOVER_MS },
         OsEvent::MouseDown {
             at: Some(from),
             button,
@@ -212,8 +246,14 @@ fn scroll_lines(px: i32) -> i32 {
 }
 
 /// Split text into `Unicode` events of at most [`TYPE_CHUNK_UNITS`] UTF-16
-/// units. Cuts fall between `char`s, so a surrogate pair never splits.
+/// units, with a short pause between chunks. Cuts fall between `char`s, so a
+/// surrogate pair never splits.
+///
+/// Held command, control and option never become flags of typed text: the
+/// text is delivered as characters, and with those flags it would arrive as
+/// shortcuts (`type "q"` with cmd held would quit the app).
 fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
+    let flags = flags - (Modifiers::CMD | Modifiers::CONTROL | Modifiers::OPTION);
     let mut events = Vec::new();
     let mut chunk = String::new();
     let mut units = 0;
@@ -224,6 +264,7 @@ fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
                 text: std::mem::take(&mut chunk),
                 flags,
             });
+            events.push(OsEvent::Sleep { ms: TYPE_PACE_MS });
             units = 0;
         }
         chunk.push(ch);
@@ -245,7 +286,13 @@ fn press(keys: &[Key], held: &HeldState) -> Vec<OsEvent> {
         .iter()
         .filter_map(|k| k.modifier().map(|m| (k, m)))
         .filter(|(k, _)| !held.keys.contains(k))
-        .collect();
+        .fold(Vec::new(), |mut acc, (k, m)| {
+            // `cmd+cmd+x` presses cmd once.
+            if !acc.iter().any(|(seen, _)| *seen == k) {
+                acc.push((k, m));
+            }
+            acc
+        });
     let all = keys
         .iter()
         .filter_map(Key::modifier)
@@ -362,6 +409,7 @@ mod tests {
             ev,
             vec![
                 OsEvent::MouseMove { at, flags: f },
+                OsEvent::Sleep { ms: HOVER_MS },
                 OsEvent::MouseDown {
                     at: Some(at),
                     button: MouseButton::Right,
@@ -385,7 +433,7 @@ mod tests {
             button: MouseButton::Left,
             count: 3,
         });
-        assert_eq!(ev.len(), 7);
+        assert_eq!(ev.len(), 8);
         let states: Vec<u8> = ev
             .iter()
             .filter_map(|e| match e {
@@ -407,7 +455,7 @@ mod tests {
             count: 2,
         });
         assert_eq!(double, click2);
-        assert_eq!(double.len(), 5);
+        assert_eq!(double.len(), 6);
     }
 
     #[test]
@@ -425,8 +473,8 @@ mod tests {
             &mut held,
         );
         let want = Modifiers::SHIFT | Modifiers::CMD;
-        assert_eq!(ev.len(), 3);
-        for e in &ev {
+        assert_eq!(ev.len(), 4);
+        for e in ev.iter().filter(|e| !e.is_sleep()) {
             let flags = match e {
                 OsEvent::MouseMove { flags, .. }
                 | OsEvent::MouseDown { flags, .. }
@@ -479,8 +527,9 @@ mod tests {
         let a = g(0.0, 0.0);
         let b = g(80.0, 160.0);
         assert_eq!(ev[0], OsEvent::MouseMove { at: a, flags: f });
+        assert_eq!(ev[1], OsEvent::Sleep { ms: HOVER_MS });
         assert_eq!(
-            ev[1],
+            ev[2],
             OsEvent::MouseDown {
                 at: Some(a),
                 button: MouseButton::Left,
@@ -488,12 +537,12 @@ mod tests {
                 flags: f
             }
         );
-        assert_eq!(ev[2], OsEvent::Sleep { ms: 50 });
-        // 3 setup + 8 * (drag, sleep) + up.
-        assert_eq!(ev.len(), 3 + 16 + 1);
+        assert_eq!(ev[3], OsEvent::Sleep { ms: 50 });
+        // 4 setup + 8 * (drag, sleep) + up.
+        assert_eq!(ev.len(), 4 + 16 + 1);
         for i in 1..=8usize {
             let want = g(10.0 * i as f64, 20.0 * i as f64);
-            match &ev[3 + (i - 1) * 2] {
+            match &ev[4 + (i - 1) * 2] {
                 OsEvent::MouseDrag { at, button, .. } => {
                     assert!((at.x - want.x).abs() < 1e-9, "step {i}: {at:?}");
                     assert!((at.y - want.y).abs() < 1e-9, "step {i}: {at:?}");
@@ -501,11 +550,11 @@ mod tests {
                 }
                 other => panic!("step {i}: {other:?}"),
             }
-            assert_eq!(ev[4 + (i - 1) * 2], OsEvent::Sleep { ms: 12 });
+            assert_eq!(ev[5 + (i - 1) * 2], OsEvent::Sleep { ms: 12 });
         }
         // The last drag lands exactly on the end point, then the button lifts.
         assert_eq!(
-            ev[17],
+            ev[18],
             OsEvent::MouseDrag {
                 at: b,
                 button: MouseButton::Left,
@@ -513,7 +562,7 @@ mod tests {
             }
         );
         assert_eq!(
-            ev[19],
+            ev[20],
             OsEvent::MouseUp {
                 at: Some(b),
                 button: MouseButton::Left,
@@ -564,8 +613,9 @@ mod tests {
     fn texts(events: &[OsEvent]) -> Vec<String> {
         events
             .iter()
-            .map(|e| match e {
-                OsEvent::Unicode { text, .. } => text.clone(),
+            .filter_map(|e| match e {
+                OsEvent::Unicode { text, .. } => Some(text.clone()),
+                OsEvent::Sleep { ms } if *ms == TYPE_PACE_MS => None,
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
@@ -636,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn type_carries_held_modifier_flags() {
+    fn type_carries_held_shift_but_not_shortcut_modifiers() {
         let mut held = HeldState {
             keys: vec![k("shift")],
             button: None,
@@ -809,13 +859,14 @@ mod tests {
             }]
         );
         assert_eq!(held.button, Some(MouseButton::Middle));
-        // A second hold changes nothing.
-        assert!(
-            plan_held(
+        // A second hold is refused and changes nothing.
+        assert_eq!(
+            plan_events(
                 &Command::Hold(HoldTarget::Mouse(MouseButton::Left)),
+                Some(&m()),
                 &mut held
-            )
-            .is_empty()
+            ),
+            Err(PlanError::ButtonHeld(MouseButton::Middle))
         );
         assert_eq!(held.button, Some(MouseButton::Middle));
 
@@ -847,7 +898,7 @@ mod tests {
                     at: None,
                     button: MouseButton::Left,
                     click_state: 1,
-                    flags: Modifiers::empty()
+                    flags: Modifiers::SHIFT | Modifiers::CMD
                 },
                 up("cmd", Modifiers::SHIFT),
                 up("shift", Modifiers::empty()),
@@ -921,13 +972,166 @@ mod tests {
         let before = held.clone();
         plan_held(&Command::Press { keys: vec![k("a")] }, &mut held);
         plan_held(
-            &Command::Click {
+            &Command::Move {
                 at: Point::new(1, 1),
-                button: MouseButton::Left,
-                count: 1,
             },
             &mut held,
         );
+        // A refused click leaves it alone too.
+        assert!(
+            plan_events(
+                &Command::Click {
+                    at: Point::new(1, 1),
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                Some(&m()),
+                &mut held,
+            )
+            .is_err()
+        );
         assert_eq!(held, before);
+    }
+
+    // ---- review regressions ----
+
+    /// A-M7: the hover pause is in the plan, between move and press.
+    #[test]
+    fn a_m7_hover_pause_is_planned_before_mouse_down() {
+        for cmd in [
+            Command::Click {
+                at: Point::new(1, 1),
+                button: MouseButton::Left,
+                count: 2,
+            },
+            Command::Double {
+                at: Point::new(1, 1),
+            },
+            Command::Drag {
+                from: Point::new(1, 1),
+                to: Point::new(9, 9),
+            },
+        ] {
+            let ev = plan(&cmd);
+            assert!(matches!(ev[0], OsEvent::MouseMove { .. }), "{cmd:?}");
+            assert_eq!(ev[1], OsEvent::Sleep { ms: HOVER_MS }, "{cmd:?}");
+            assert!(matches!(ev[2], OsEvent::MouseDown { .. }), "{cmd:?}");
+            // Only the first press waits: the pause is for hover, not for
+            // double-click timing.
+            assert_eq!(ev.iter().filter(|e| e.is_sleep()).count(), {
+                if matches!(cmd, Command::Drag { .. }) {
+                    1 + 1 + 8
+                } else {
+                    1
+                }
+            });
+        }
+    }
+
+    /// S-M12: a click, double, drag or second hold while a button is held
+    /// would press and release it behind the agent's back: refused.
+    #[test]
+    fn s_m12_pointer_commands_are_refused_while_a_button_is_held() {
+        let at = Point::new(1, 1);
+        for cmd in [
+            Command::Click {
+                at,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Command::Double { at },
+            Command::Drag { from: at, to: at },
+            Command::Hold(HoldTarget::Mouse(MouseButton::Left)),
+        ] {
+            let mut held = HeldState {
+                button: Some(MouseButton::Right),
+                ..HeldState::default()
+            };
+            assert_eq!(
+                plan_events(&cmd, Some(&m()), &mut held),
+                Err(PlanError::ButtonHeld(MouseButton::Right)),
+                "{cmd:?}"
+            );
+            assert_eq!(held.button, Some(MouseButton::Right));
+        }
+        let msg = PlanError::ButtonHeld(MouseButton::Right).to_string();
+        assert!(msg.contains("release mouse first"), "{msg}");
+    }
+
+    /// S-M12 (found while reasoning through pairs): scroll moves the pointer
+    /// first, and with a button held that move is a drag.
+    #[test]
+    fn s_m12_scroll_while_a_button_is_held_drags_to_the_spot() {
+        let mut held = HeldState {
+            button: Some(MouseButton::Left),
+            ..HeldState::default()
+        };
+        let ev = plan_held(
+            &Command::Scroll {
+                at: Point::new(3, 4),
+                dx: 0,
+                dy: 40,
+            },
+            &mut held,
+        );
+        assert!(matches!(
+            &ev[0],
+            OsEvent::MouseDrag {
+                button: MouseButton::Left,
+                ..
+            }
+        ));
+    }
+
+    /// S-C2 (executor part): held command, control and option never become
+    /// flags of typed text; shift still does.
+    #[test]
+    fn s_c2_typed_text_never_carries_shortcut_modifiers() {
+        let mut held = HeldState {
+            keys: vec![k("cmd"), k("control"), k("option"), k("shift")],
+            button: None,
+        };
+        let ev = plan_held(&Command::Type { text: "qw".into() }, &mut held);
+        assert_eq!(
+            ev,
+            vec![OsEvent::Unicode {
+                text: "qw".into(),
+                flags: Modifiers::SHIFT
+            }]
+        );
+    }
+
+    /// X-M11: long text is paced, with no pause after the last chunk.
+    #[test]
+    fn x_m11_text_chunks_are_paced() {
+        let ev = plan(&Command::Type {
+            text: "a".repeat(45),
+        });
+        assert_eq!(ev.len(), 5);
+        for (i, e) in ev.iter().enumerate() {
+            assert_eq!(e.is_sleep(), i % 2 == 1, "{i}: {e:?}");
+        }
+        assert!(matches!(ev[4], OsEvent::Unicode { .. }));
+        assert_eq!(ev[1], OsEvent::Sleep { ms: TYPE_PACE_MS });
+        // One chunk: no pause at all.
+        assert_eq!(plan(&Command::Type { text: "hi".into() }).len(), 1);
+    }
+
+    /// A repeated modifier in one press is pressed and lifted once, so the
+    /// events agree with the held-state tracking.
+    #[test]
+    fn s_m12_repeated_modifier_in_a_press_is_pressed_once() {
+        let ev = plan(&Command::Press {
+            keys: vec![k("cmd"), k("cmd"), k("x")],
+        });
+        let downs = ev
+            .iter()
+            .filter(|e| matches!(e, OsEvent::KeyDown { key, .. } if *key == k("cmd")))
+            .count();
+        let ups = ev
+            .iter()
+            .filter(|e| matches!(e, OsEvent::KeyUp { key, .. } if *key == k("cmd")))
+            .count();
+        assert_eq!((downs, ups), (1, 1));
     }
 }

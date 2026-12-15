@@ -864,3 +864,92 @@ async fn not_live_hands_commands_without_an_ax_route_to_the_fallback() {
     assert_delegated(&out, &cmd);
     assert!(r.tree.performed().is_empty());
 }
+
+#[tokio::test]
+async fn l4_posted_t_is_stamped_after_the_ax_call_returned() {
+    let r = rig();
+    // The button answers slowly: the stamp must come after that.
+    r.tree
+        .set_delay(r.ids.send, std::time::Duration::from_millis(40));
+    let clock = SessionClock::new();
+    let mut exec = ExecCore::new(
+        Arc::clone(&r.source),
+        Box::new(r.sink.clone()),
+        Arc::clone(&r.opener) as Arc<dyn AppOpener>,
+        clock,
+        r.stop.clone(),
+        true,
+    );
+    let f = frame();
+    let before = clock.now();
+    let out = exec.execute(&click(120, 110), Some(&f)).await;
+    let after = clock.now();
+    assert_eq!(out.via, Via::AxPress);
+    let t = out.posted_t.unwrap_or(f64::NAN);
+    assert!(t >= before + 0.04 && t <= after, "{before} {t} {after}");
+    // Not live: stamped after the decision.
+    let mut dry = ExecCore::new(
+        Arc::clone(&r.source),
+        Box::new(r.sink.clone()),
+        Arc::clone(&r.opener) as Arc<dyn AppOpener>,
+        clock,
+        r.stop.clone(),
+        false,
+    );
+    let before = clock.now();
+    let out = dry.execute(&click(120, 110), Some(&f)).await;
+    assert_eq!(out.via, Via::DryRun);
+    assert!(out.posted_t.unwrap_or(f64::NAN) >= before + 0.04);
+    // A refused command has no stamp.
+    let out = exec.execute(&pc(Command::Clear), None).await;
+    assert_eq!(out.posted_t, None);
+}
+
+#[tokio::test]
+async fn stop_is_checked_right_before_the_ax_action() {
+    let mut r = rig();
+    // The hit test is slow; the stop arrives while it runs.
+    r.tree
+        .set_delay(r.ids.send, std::time::Duration::from_millis(30));
+    let stop = r.stop.clone();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        stop.trigger("test");
+    });
+    let f = frame();
+    let out = r.exec.execute(&click(120, 110), Some(&f)).await;
+    let _ = trigger.join();
+    assert_eq!(out.error, Some(ExecError::Stopped));
+    assert!(r.tree.performed().is_empty());
+    assert!(r.sink.executed().is_empty());
+}
+
+#[tokio::test]
+async fn dry_never_performs_any_ax_action_or_write() {
+    let mut r = rig_live(Sink::default(), false);
+    let f = frame();
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let to = element_id(&r, "To");
+    let send = element_id(&r, "Send");
+    for cmd in [
+        click(120, 110),
+        click(150, 210),
+        pc(Command::Type { text: "x".into() }),
+        pc(Command::PressElement { id: send }),
+        pc(Command::FocusElement { id: to }),
+        pc(Command::TypeElement {
+            id: to,
+            text: "y".into(),
+        }),
+    ] {
+        let out = r.exec.execute(&cmd, Some(&f)).await;
+        // Either an AX route reported as not taken, or handed to the
+        // fallback (which is itself not live in a real dry run).
+        assert!(
+            out.via == Via::DryRun || r.sink.executed().last() == Some(&cmd),
+            "{cmd:?}"
+        );
+    }
+    assert!(r.tree.performed().is_empty());
+    assert!(r.tree.sets().is_empty());
+}

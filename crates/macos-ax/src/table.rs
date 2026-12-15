@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use vsa_types::{Element, ElementTable, GlobalPoint, Mapping, Rect};
 
 use crate::node::{
-    AxNode, CONTEXT_ROLES, GlobalRect, attr, is_actionable, is_secure, is_text_role,
+    AttrValue, AxNode, CONTEXT_ROLES, GlobalRect, ReadError, attr, frame_from, is_actionable,
+    is_secure, is_text_role,
 };
 use crate::text::clean_opt;
 
@@ -24,6 +25,11 @@ pub(crate) use vsa_types::limits::MAX_TABLE_ELEMENTS as MAX_ELEMENTS;
 pub(crate) const FRAME_TOLERANCE: f64 = 1.0;
 
 /// Bounds on one tree walk, so a huge or hung app cannot stall a turn.
+///
+/// Time: the walk never starts a cross-process call after `max_time`, and
+/// one node costs at most two calls (role and subrole, then the rest in one
+/// batch), each bounded by the process-wide AX messaging timeout. Hitting
+/// any bound marks the table `truncated` and keeps what was found.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalkLimits {
     pub max_depth: usize,
@@ -32,6 +38,9 @@ pub(crate) struct WalkLimits {
     /// Candidates collected before the walk stops (the table keeps the best
     /// [`MAX_ELEMENTS`] of them).
     pub max_candidates: usize,
+    /// Reads answered "cannot complete" before the app counts as not
+    /// answering and the walk stops.
+    pub max_not_answering: usize,
 }
 
 impl Default for WalkLimits {
@@ -39,8 +48,12 @@ impl Default for WalkLimits {
         Self {
             max_depth: 48,
             max_nodes: 4000,
-            max_time: Duration::from_millis(250),
+            // Batched reads make a node cost one or two calls; about a
+            // second covers a few thousand nodes in a responsive app. The
+            // read runs on a blocking worker thread.
+            max_time: Duration::from_millis(1000),
             max_candidates: MAX_ELEMENTS * 3,
+            max_not_answering: 3,
         }
     }
 }
@@ -89,8 +102,8 @@ pub(crate) fn check_stale(then: &Snapshot, now: Option<&Snapshot>) -> Result<(),
     Ok(())
 }
 
-/// The raw names of a node, read in a fixed order. Never call on a secure
-/// node.
+/// The raw names of a node, in a fixed order. Only ever read from a node
+/// whose role and subrole showed it is not a password field.
 struct Names {
     title: Option<String>,
     description: Option<String>,
@@ -98,13 +111,43 @@ struct Names {
     identifier: Option<String>,
 }
 
+/// What a listed node is read for, in one batch after its role: frame,
+/// names, value, enabled. Children are appended when the walk descends.
+const LISTED: [&str; 8] = [
+    attr::POSITION,
+    attr::SIZE,
+    attr::TITLE,
+    attr::DESCRIPTION,
+    attr::PLACEHOLDER,
+    attr::IDENTIFIER,
+    attr::VALUE,
+    attr::ENABLED,
+];
+
+/// What a node that is only passed through is read for: its frame (to skip
+/// subtrees off the display). Children are appended when the walk descends.
+const PASS: [&str; 2] = [attr::POSITION, attr::SIZE];
+
+/// What identifies a listed element again before acting on it: like
+/// [`LISTED`] without the value.
+const RECHECK: [&str; 7] = [
+    attr::POSITION,
+    attr::SIZE,
+    attr::TITLE,
+    attr::DESCRIPTION,
+    attr::PLACEHOLDER,
+    attr::IDENTIFIER,
+    attr::ENABLED,
+];
+
 impl Names {
-    fn read<N: AxNode>(n: &N) -> Self {
+    /// Four values in the order title, description, placeholder, identifier.
+    fn take<N>(next: &mut impl FnMut() -> AttrValue<N>) -> Self {
         Self {
-            title: n.string_attr(attr::TITLE),
-            description: n.string_attr(attr::DESCRIPTION),
-            placeholder: n.string_attr(attr::PLACEHOLDER),
-            identifier: n.string_attr(attr::IDENTIFIER),
+            title: next().text(),
+            description: next().text(),
+            placeholder: next().text(),
+            identifier: next().text(),
         }
     }
 
@@ -134,24 +177,26 @@ impl Names {
     }
 }
 
-/// Re-read what identifies `n` now. `None` when it is gone, has no frame, or
-/// has become a password field (which is never read further).
+/// Re-read what identifies `n` now, in two calls: role and subrole, then
+/// the rest. `None` when it is gone, has no frame, or has become a password
+/// field (which is never read further).
 pub(crate) fn snapshot_of<N: AxNode>(n: &N) -> Option<Snapshot> {
-    let role = n.string_attr(attr::ROLE)?;
-    if role.is_empty() {
+    let (role, subrole) = n.role_and_subrole().ok()?;
+    if role.is_empty() || is_secure(&role, &subrole) {
         return None;
     }
-    let subrole = n.string_attr(attr::SUBROLE).unwrap_or_default();
-    if is_secure(&role, &subrole) {
-        return None;
-    }
-    let frame = n.frame()?;
-    let names = Names::read(n);
+    let mut values = n.read_attrs(&RECHECK).ok()?.into_iter();
+    let mut next = || values.next().unwrap_or(AttrValue::Missing);
+    let pos = next();
+    let size = next();
+    let frame = frame_from(&pos, &size)?;
+    let names = Names::take(&mut next);
+    let enabled = next().flag().unwrap_or(true);
     Some(Snapshot {
         role,
         name_key: names.key(),
         frame,
-        enabled: n.bool_attr(attr::ENABLED).unwrap_or(true),
+        enabled,
     })
 }
 
@@ -199,39 +244,128 @@ pub(crate) struct WalkResult<N> {
     pub cut_short: bool,
 }
 
-/// Every window of the app we can reach: `AXWindows` can come back empty
-/// (windows on another Space), so the main and focused windows are added.
+/// Every window of the app we can reach, in the order the walk spends its
+/// budget on them: the focused window, the main window, then `AXWindows`.
+/// `AXWindows` can come back empty (windows on another Space), so, as the
+/// reference client does, the focused element's window and the app's
+/// `AXWindow` children are added too. Each window is listed once.
 pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
-    let mut out = app.nodes_attr(attr::WINDOWS);
-    for extra in [
-        app.node_attr(attr::MAIN_WINDOW),
-        app.node_attr(attr::FOCUSED_WINDOW),
-    ]
-    .into_iter()
-    .flatten()
+    let Ok(values) = app.read_attrs(&[
+        attr::FOCUSED_WINDOW,
+        attr::MAIN_WINDOW,
+        attr::WINDOWS,
+        attr::FOCUSED_ELEMENT,
+        attr::CHILDREN,
+    ]) else {
+        return Vec::new();
+    };
+    let mut values = values.into_iter();
+    let mut next = || values.next().unwrap_or(AttrValue::Missing);
+    let focused_window = next().into_node();
+    let main_window = next().into_node();
+    let windows = next().into_nodes();
+    let focused = next().into_node();
+    let children = next().into_nodes();
+
+    let mut out: Vec<N> = Vec::new();
+    let mut add = |w: N| {
+        if !out.iter().any(|o| o.same_as(&w)) {
+            out.push(w);
+        }
+    };
+    focused_window.into_iter().for_each(&mut add);
+    main_window.into_iter().for_each(&mut add);
+    windows.into_iter().for_each(&mut add);
+    if let Some(f) = focused
+        && let Ok(v) = f.read_attrs(&[attr::ROLE, attr::WINDOW])
     {
-        if !out.iter().any(|w| w.same_as(&extra)) {
-            out.push(extra);
+        let mut v = v.into_iter();
+        let is_window = v
+            .next()
+            .and_then(|r| r.text())
+            .is_some_and(|r| r == "AXWindow");
+        let window = v.next().and_then(AttrValue::into_node);
+        if is_window {
+            add(f);
+        } else if let Some(w) = window {
+            add(w);
+        }
+    }
+    for c in children {
+        if c.role() == "AXWindow" {
+            add(c);
         }
     }
     out
 }
 
-/// Look at one node and turn it into a candidate when it should be listed.
-fn candidate<N: AxNode>(n: &N, role: &str, m: &Mapping) -> Option<Candidate<N>> {
-    let actionable = is_actionable(role);
-    if !actionable && !CONTEXT_ROLES.contains(&role) {
-        return None;
+/// What the second call returned for a node that is not a password field.
+struct NodeRead<N> {
+    frame: Option<GlobalRect>,
+    /// Present for listed roles only.
+    listed: Option<(Names, Option<String>, bool)>,
+    children: Vec<N>,
+}
+
+/// The second call for a node whose role and subrole showed it is not a
+/// password field: frame, plus names, value and enabled for listed roles,
+/// plus children when the walk descends. `Ok(None)` when nothing is needed.
+fn read_rest<N: AxNode>(
+    n: &N,
+    listed: bool,
+    descend: bool,
+) -> Result<Option<NodeRead<N>>, ReadError> {
+    if !listed && !descend {
+        return Ok(None);
     }
-    let frame = n.frame()?;
+    let mut names: Vec<&str> = if listed {
+        LISTED.to_vec()
+    } else {
+        PASS.to_vec()
+    };
+    if descend {
+        names.push(attr::CHILDREN);
+    }
+    let mut values = n.read_attrs(&names)?.into_iter();
+    let mut next = || values.next().unwrap_or(AttrValue::Missing);
+    let pos = next();
+    let size = next();
+    let frame = frame_from(&pos, &size);
+    let listed = listed.then(|| {
+        let names = Names::take(&mut next);
+        let value = next().text();
+        let enabled = next().flag().unwrap_or(true);
+        (names, value, enabled)
+    });
+    let children = if descend {
+        next().into_nodes()
+    } else {
+        Vec::new()
+    };
+    Ok(Some(NodeRead {
+        frame,
+        listed,
+        children,
+    }))
+}
+
+/// Turn a read node into a candidate when it should be listed.
+fn candidate<N: AxNode>(
+    n: &N,
+    role: &str,
+    frame: Option<GlobalRect>,
+    listed: (Names, Option<String>, bool),
+    m: &Mapping,
+) -> Option<Candidate<N>> {
+    let actionable = is_actionable(role);
+    let frame = frame?;
     let rect = to_frame_rect(frame, m)?;
-    let names = Names::read(n);
-    let value = clean_opt(n.string_attr(attr::VALUE));
+    let (names, value, enabled) = listed;
+    let value = clean_opt(value);
     let name = names.best();
     if !actionable && name.is_none() && value.is_none() {
         return None;
     }
-    let enabled = n.bool_attr(attr::ENABLED).unwrap_or(true);
     Some(Candidate {
         node: n.clone(),
         role: role.to_owned(),
@@ -248,18 +382,32 @@ fn candidate<N: AxNode>(n: &N, role: &str, m: &Mapping) -> Option<Candidate<N>> 
     })
 }
 
-/// Depth-first walk over the app's windows, bounded by depth, node count,
-/// time (`deadline`) and candidate count.
+/// Depth-first walk over the app's windows (in [`app_windows`] order),
+/// bounded by depth, node count, time (`deadline`), candidate count and
+/// an app that stops answering. A subtree whose frame lies wholly off the
+/// frame's display is skipped.
+///
+/// Privacy: the first call on every node asks for role and subrole only;
+/// a password field gets no second call, and nothing under it is visited.
 pub(crate) fn walk<N: AxNode>(
     roots: Vec<N>,
     m: &Mapping,
     limits: &WalkLimits,
     deadline: Instant,
 ) -> WalkResult<N> {
+    let display = GlobalRect::new(m.origin_x, m.origin_y, m.width_pt, m.height_pt);
     let mut candidates = Vec::new();
     let mut stack: Vec<(N, usize)> = roots.into_iter().rev().map(|n| (n, 0)).collect();
     let mut seen = 0usize;
+    let mut not_answering = 0usize;
     let mut cut_short = false;
+    // Counts a failed read; true when the app has stopped answering.
+    let mut hung = |e: ReadError| {
+        if e == ReadError::NotAnswering {
+            not_answering += 1;
+        }
+        not_answering >= limits.max_not_answering
+    };
     while let Some((n, depth)) = stack.pop() {
         if seen >= limits.max_nodes
             || candidates.len() >= limits.max_candidates
@@ -269,25 +417,55 @@ pub(crate) fn walk<N: AxNode>(
             break;
         }
         seen += 1;
-        let role = n.role();
-        let subrole = n.string_attr(attr::SUBROLE).unwrap_or_default();
+        let (role, subrole) = match n.role_and_subrole() {
+            Ok(rs) => rs,
+            Err(e) => {
+                if hung(e) {
+                    cut_short = true;
+                    break;
+                }
+                continue;
+            }
+        };
         if is_secure(&role, &subrole) {
-            // Never read, never listed, and nothing under it either.
+            // Never read further, never listed, and nothing under it either.
             continue;
         }
-        if let Some(c) = candidate(&n, &role, m) {
+        let listed = is_actionable(&role) || CONTEXT_ROLES.contains(&role.as_str());
+        // Text fields rarely hold more actionable children.
+        let text = is_text_role(&role);
+        let descend = !text && depth < limits.max_depth;
+        if !text && depth >= limits.max_depth {
+            cut_short = true;
+        }
+        if Instant::now() >= deadline {
+            cut_short = true;
+            break;
+        }
+        let read = match read_rest(&n, listed, descend) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                if hung(e) {
+                    cut_short = true;
+                    break;
+                }
+                continue;
+            }
+        };
+        if read
+            .frame
+            .is_some_and(|f| f.is_proper() && !f.intersects(&display))
+        {
+            // Wholly off this display: nothing under it can be listed.
+            continue;
+        }
+        if let Some(l) = read.listed
+            && let Some(c) = candidate(&n, &role, read.frame, l, m)
+        {
             candidates.push(c);
         }
-        // Text fields rarely hold more actionable children.
-        if is_text_role(&role) {
-            continue;
-        }
-        if depth >= limits.max_depth {
-            cut_short = true;
-            continue;
-        }
-        let children = n.nodes_attr(attr::CHILDREN);
-        stack.extend(children.into_iter().rev().map(|c| (c, depth + 1)));
+        stack.extend(read.children.into_iter().rev().map(|c| (c, depth + 1)));
     }
     WalkResult {
         candidates,
@@ -368,6 +546,21 @@ pub(crate) fn build_table<N>(
     }
 }
 
+/// Ask the app to build its full accessibility tree (review X-L8).
+///
+/// Electron apps expose almost nothing until a screen reader is detected;
+/// setting `AXManualAccessibility` to true on the application element is
+/// their documented opt-in, and recent Chromium builds honour it too. Other
+/// apps answer "attribute unsupported", which is ignored. This only makes
+/// the tree readable: it presses, focuses and types nothing, so it is done
+/// in dry runs as well. `AXEnhancedUserInterface` (the attribute VoiceOver
+/// sets) is deliberately not set: it is known to change app behaviour
+/// (window animations, slower Chrome, window managers misbehaving).
+/// Returns whether the app accepted it.
+pub(crate) fn request_full_tree<N: AxNode>(app: &N) -> bool {
+    app.set_bool(attr::MANUAL_ACCESSIBILITY, true)
+}
+
 /// Reads tables for one app and remembers the newest, with live handles.
 pub(crate) struct SourceCore<N> {
     app: Option<N>,
@@ -390,10 +583,22 @@ impl<N: AxNode> SourceCore<N> {
         self.app.as_ref()
     }
 
-    /// Blocking: walk the tree and store the result as the newest table.
-    /// `None` when there is no app or no window to read.
+    /// Blocking: walk the tree and store the result as the newest table,
+    /// the one `#N` resolves against. `None` when there is no app or no
+    /// window to read.
+    ///
+    /// A second read for the frame the newest table was read for (same
+    /// `frame_seq` and mapping) returns that table without walking again
+    /// and without replacing it, so ids already shown to the planner keep
+    /// pointing at the same elements (review A-M9).
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
         let app = self.app.as_ref()?;
+        if let Some(stored) = self.latest()
+            && stored.table.frame_seq == frame_seq
+            && stored.mapping == mapping
+        {
+            return Some(Arc::clone(&stored.table));
+        }
         let deadline = Instant::now() + self.limits.max_time;
         let roots = app_windows(app);
         if roots.is_empty() {
@@ -408,6 +613,9 @@ impl<N: AxNode> SourceCore<N> {
         Some(table)
     }
 
+    /// The newest table with its live handles. Cheap: one uncontended lock
+    /// and an `Arc` clone; never walks the tree and never replaces the
+    /// table (the walk itself runs without holding the lock).
     pub fn latest(&self) -> Option<Arc<StoredTable<N>>> {
         self.latest
             .lock()
@@ -724,6 +932,8 @@ mod tests {
         let child = tree.find_by_title("Reveal");
         assert!(tree.requests_for(child).is_empty());
         assert!(!tree.value_requested(pw));
+        // With batched reads: exactly one call, for role and subrole.
+        assert_eq!(tree.calls_for(pw), vec![vec!["AXRole", "AXSubrole"]]);
 
         // The newest table is stored with live handles for the executor.
         let stored = core.latest();
@@ -885,5 +1095,214 @@ mod tests {
         let gone = tree.add(NodeSpec::new("AXButton").frame(1.0, 2.0, 3.0, 4.0));
         tree.remove(gone);
         assert!(snapshot_of(&tree.node(gone)).is_none());
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn h2_batched_reads_cost_one_or_two_calls_per_node() {
+        let (tree, app) = sample();
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        assert!(core.read(mapping(), 1).is_some());
+        let head = strs(&["AXRole", "AXSubrole"]);
+        // A listed button: role first, then everything else in one call.
+        let ok = tree.find_by_title("  OK\n");
+        let mut listed = strs(&LISTED);
+        listed.push("AXChildren".into());
+        assert_eq!(tree.calls_for(ok), vec![head.clone(), listed]);
+        // A listed text field: no children asked (the walk does not
+        // descend into it).
+        let field = tree.find("AXPlaceholderValue", "Search");
+        assert_eq!(tree.calls_for(field), vec![head.clone(), strs(&LISTED)]);
+        // A group that is only passed through: frame and children.
+        let group = tree.find("AXRole", "AXGroup");
+        assert_eq!(
+            tree.calls_for(group),
+            vec![head, strs(&["AXPosition", "AXSize", "AXChildren"])]
+        );
+    }
+
+    #[test]
+    fn h2_default_budget_is_about_one_second() {
+        assert_eq!(WalkLimits::default().max_time, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn h2_focused_window_first_then_main_then_others() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let wins: Vec<usize> = (0..3)
+            .map(|i| {
+                let w = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 2000.0, 1000.0));
+                let b = tree.add(
+                    NodeSpec::new("AXButton")
+                        .title(&format!("w{i}"))
+                        .frame(10.0, 10.0, 50.0, 50.0),
+                );
+                tree.set_children(w, &[b]);
+                w
+            })
+            .collect();
+        let (w0, w1, w2) = (wins[0], wins[1], wins[2]);
+        tree.set_windows(app, &[w0, w1, w2]);
+        tree.set_node_attr(app, "AXMainWindow", w1);
+        tree.set_node_attr(app, "AXFocusedWindow", w2);
+        let order: Vec<usize> = app_windows(&tree.node(app))
+            .iter()
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(order, vec![w2, w1, w0]);
+        // A walk cut short spends its budget on the focused window.
+        let limits = WalkLimits {
+            max_nodes: 2,
+            ..WalkLimits::default()
+        };
+        let r = walk(app_windows(&tree.node(app)), &mapping(), &limits, far());
+        let names: Vec<_> = r.candidates.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, vec![Some("w2".to_owned())]);
+        assert!(r.cut_short);
+    }
+
+    #[test]
+    fn h2_subtrees_off_the_display_are_skipped() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let here = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 800.0, 600.0));
+        let there = tree.add(NodeSpec::new("AXWindow").frame(5000.0, 0.0, 800.0, 600.0));
+        let inside = tree.add(
+            NodeSpec::new("AXButton")
+                .title("far")
+                .frame(5010.0, 10.0, 50.0, 50.0),
+        );
+        tree.set_children(there, &[inside]);
+        // A container without a usable frame is still walked.
+        let frameless = tree.add(NodeSpec::new("AXGroup"));
+        let near = tree.add(
+            NodeSpec::new("AXButton")
+                .title("near")
+                .frame(10.0, 10.0, 50.0, 50.0),
+        );
+        tree.set_children(frameless, &[near]);
+        tree.set_children(here, &[frameless]);
+        tree.set_windows(app, &[here, there]);
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let t = core.read(mapping(), 1);
+        let names: Vec<_> = t
+            .iter()
+            .flat_map(|t| t.elements.iter().map(|e| e.name.clone()))
+            .collect();
+        assert_eq!(names, vec![Some("near".to_owned())]);
+        assert!(tree.requests_for(inside).is_empty());
+    }
+
+    #[test]
+    fn l7_windows_from_the_focused_element_and_app_children() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let via_focus = tree.add(NodeSpec::new("AXWindow"));
+        let field = tree.add(NodeSpec::new("AXTextField"));
+        tree.set_node_attr(field, "AXWindow", via_focus);
+        tree.set_focused(Some(field));
+        let child_win = tree.add(NodeSpec::new("AXWindow"));
+        let menu = tree.add(NodeSpec::new("AXMenuBar"));
+        tree.set_children(app, &[menu, child_win, via_focus]);
+        let order: Vec<usize> = app_windows(&tree.node(app))
+            .iter()
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(order, vec![via_focus, child_win]);
+        // A focused window is itself the window.
+        tree.set_focused(Some(child_win));
+        let order: Vec<usize> = app_windows(&tree.node(app))
+            .iter()
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(order, vec![child_win, via_focus]);
+    }
+
+    #[test]
+    fn m8_a_hung_app_stops_the_walk_and_marks_the_table_truncated() {
+        let (tree, app) = wide_tree(20);
+        // One node not answering is skipped; the walk goes on.
+        let b0 = tree.find_by_title("b0");
+        tree.set_not_answering(b0);
+        let r = walk(app_windows(&app), &mapping(), &WalkLimits::default(), far());
+        assert_eq!(r.candidates.len(), 19);
+        assert!(!r.cut_short);
+        // Three of them: the app counts as hung; nothing after is read.
+        for t in ["b1", "b2"] {
+            tree.set_not_answering(tree.find_by_title(t));
+        }
+        let b3 = tree.find_by_title("b3");
+        let before = tree.requests_for(b3).len();
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let t = core.read(mapping(), 1);
+        assert_eq!(t.as_ref().map(|t| t.elements.len()), Some(0));
+        assert_eq!(t.map(|t| t.truncated), Some(true));
+        assert_eq!(tree.requests_for(b3).len(), before);
+    }
+
+    #[test]
+    fn m8_the_walk_deadline_bounds_slow_nodes() {
+        let (tree, app) = wide_tree(50);
+        for i in 0..50 {
+            tree.set_delay(
+                tree.find_by_title(&format!("b{i}")),
+                Duration::from_millis(5),
+            );
+        }
+        let limits = WalkLimits {
+            max_time: Duration::from_millis(30),
+            ..WalkLimits::default()
+        };
+        let started = Instant::now();
+        let core = SourceCore::new(Some(app), limits);
+        let t = core.read(mapping(), 1);
+        // 50 nodes x 2 calls x 5 ms would be 500 ms.
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let n = t.as_ref().map_or(0, |t| t.elements.len());
+        assert!(n > 0 && n < 50, "{n}");
+        assert_eq!(t.map(|t| t.truncated), Some(true));
+    }
+
+    #[test]
+    fn m9_latest_is_cheap_and_a_reread_of_the_same_frame_keeps_the_table() {
+        let (tree, app) = sample();
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        assert!(core.latest().is_none());
+        let first = core.read(mapping(), 5).map(|t| t.table_id);
+        let calls = tree.call_count();
+        // `latest` makes no AX call and returns the same table.
+        for _ in 0..3 {
+            assert_eq!(core.latest().map(|s| s.table.table_id), first);
+        }
+        assert_eq!(tree.call_count(), calls);
+        // Reading again for the same frame neither walks nor replaces.
+        assert_eq!(core.read(mapping(), 5).map(|t| t.table_id), first);
+        assert_eq!(tree.call_count(), calls);
+        assert_eq!(core.latest().map(|s| s.table.table_id), first);
+        // A new frame is a new read.
+        let second = core.read(mapping(), 6).map(|t| t.table_id);
+        assert_ne!(second, first);
+        assert!(tree.call_count() > calls);
+    }
+
+    #[test]
+    fn l8_request_full_tree_sets_manual_accessibility() {
+        let tree = FakeTree::new();
+        let electron = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
+        assert!(request_full_tree(&tree.node(electron)));
+        assert_eq!(
+            tree.sets(),
+            vec![(
+                electron,
+                "AXManualAccessibility".to_owned(),
+                "true".to_owned()
+            )]
+        );
+        let native = tree.add(NodeSpec::new("AXApplication"));
+        assert!(!request_full_tree(&tree.node(native)));
     }
 }

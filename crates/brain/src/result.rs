@@ -32,6 +32,21 @@ impl RunStatus {
             Self::Error => "error",
         }
     }
+
+    /// The status [`RunStatus::name`] gives this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Done,
+            Self::Asked,
+            Self::Unverified,
+            Self::MaxTurns,
+            Self::Timeout,
+            Self::Stopped,
+            Self::Error,
+        ]
+        .into_iter()
+        .find(|s| s.name() == name)
+    }
 }
 
 impl fmt::Display for RunStatus {

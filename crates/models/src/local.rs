@@ -15,6 +15,8 @@ use vsa_types::decide::{
 };
 use vsa_types::{ModelError, SharedFrame};
 
+/// ASCII-only classes (`(?-u)`): the crate ships no Unicode tables; the CJK
+/// words are plain literals.
 fn re(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'static Regex> {
     cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
 }
@@ -24,7 +26,7 @@ fn risky() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
         &CELL,
-        r"(?i)(\b(send|sent|reply|forward|publish|post|tweet|delete|remove|erase|trash|empty\s+trash|permanently|uninstall|format|rm\s+-rf|drop\s+table|buy|purchase|pay|payment|checkout|place\s+order|order\s+now|transfer|wire|password|passcode|credentials?)\b|送信|削除|購入|支払|決済|送金|パスワード)",
+        r"(?i-u)(\b(send|sent|reply|forward|publish|post|tweet|delete|remove|erase|trash|empty\s+trash|permanently|uninstall|format|rm\s+-rf|drop\s+table|buy|purchase|pay|payment|checkout|place\s+order|order\s+now|transfer|wire|password|passcode|credentials?)\b|送信|削除|購入|支払|決済|送金|パスワード)",
     )
 }
 
@@ -33,7 +35,7 @@ fn mild() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
         &CELL,
-        r"(?i)(\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b|保存|ダウンロード|インストール|共有|閉じ)",
+        r"(?i-u)(\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b|保存|ダウンロード|インストール|共有|閉じ)",
     )
 }
 
@@ -42,7 +44,7 @@ fn imperative() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
         &CELL,
-        r"(?i)(\b(open|search|click|go\s+to|find|show|type|scroll|close|play|send|write|move|start|stop|can\s+you|could\s+you|please|help\s+me|let'?s)\b|開いて|検索して|クリック|見せて|お願い|してください|起動して)",
+        r"(?i-u)(\b(open|search|click|go\s+to|find|show|type|scroll|close|play|send|write|move|start|stop|can\s+you|could\s+you|please|help\s+me|let'?s)\b|開いて|検索して|クリック|見せて|お願い|してください|起動して)",
     )
 }
 
@@ -53,7 +55,7 @@ fn is_match(re: Option<&Regex>, text: &str) -> bool {
 /// Risk on a `0..=levels-1` scale: the top level for sending, deleting,
 /// paying and credentials, the middle for saving, installing and closing,
 /// otherwise 0.
-pub fn risk_level(text: &str, levels: u8) -> f64 {
+pub(crate) fn risk_level(text: &str, levels: u8) -> f64 {
     let top = f64::from(levels.saturating_sub(1));
     if is_match(risky(), text) {
         top
@@ -138,6 +140,13 @@ impl Decider for LocalDecider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_l7_every_keyword_pattern_compiles_without_unicode_tables() {
+        assert!(super::risky().is_some());
+        assert!(super::mild().is_some());
+        assert!(super::imperative().is_some());
+    }
+
     use super::*;
     use vsa_types::decide;
 

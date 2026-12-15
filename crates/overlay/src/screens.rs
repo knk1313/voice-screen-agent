@@ -43,7 +43,7 @@ impl ScreenGeom {
     }
 
     /// `p` in this screen's (flipped) view coordinates.
-    pub fn to_local(&self, p: GlobalPoint) -> LocalPoint {
+    pub fn to_local(self, p: GlobalPoint) -> LocalPoint {
         LocalPoint {
             x: p.x - self.origin.x,
             y: p.y - self.origin.y,
@@ -83,7 +83,8 @@ pub fn screens_from_appkit(frames: &[AppKitRect]) -> Vec<ScreenGeom> {
 }
 
 /// A global point in AppKit global coordinates, given the main display's
-/// AppKit frame.
+/// AppKit frame. Only the tests use it, to check the flip both ways.
+#[cfg(test)]
 pub fn global_to_appkit(p: GlobalPoint, main: AppKitRect) -> (f64, f64) {
     (p.x, main.y + main.h - p.y)
 }
@@ -93,7 +94,8 @@ pub fn screen_index_for(screens: &[ScreenGeom], p: GlobalPoint) -> Option<usize>
     screens.iter().position(|s| s.contains(p))
 }
 
-/// Which screen shows `p` and where it is in that screen's view.
+/// Which screen shows `p` and where it is in that screen's view. Only the tests use it.
+#[cfg(test)]
 pub fn locate(screens: &[ScreenGeom], p: GlobalPoint) -> Option<(usize, LocalPoint)> {
     let i = screen_index_for(screens, p)?;
     let s = screens.get(i)?;

@@ -10,7 +10,11 @@ mod mic;
 mod sck;
 mod tap;
 
-pub use apps::{find_app, frontmost_app, on_screen_windows, permissions, running_app_bundle};
+pub use apps::{
+    find_app, frontmost_app, on_screen_windows, permissions, request_accessibility,
+    request_input_monitoring, request_microphone, request_screen_recording, running_app_bundle,
+    screen_recording_allowed, secure_input_active,
+};
 pub use displays::{cursor_position, displays};
 pub use input::CgEventBackend;
 pub use layout::warm_keyboard_layout;
@@ -19,7 +23,16 @@ pub use sck::ScreenshotGrabber;
 pub use tap::InputTap;
 
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use dispatch2::DispatchQueue;
+use objc2::rc::autoreleasepool;
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
+
+/// One slice of the main run loop in [`run_main_queue`]: how often `until`
+/// is checked.
+const MAIN_SLICE_S: f64 = 0.1;
 
 /// Monotonic seconds since the first call in this process.
 pub(crate) fn mono_now() -> f64 {
@@ -34,4 +47,48 @@ pub(crate) fn is_main_thread() -> bool {
     }
     // SAFETY: pthread_main_np takes no arguments and only reads thread state.
     unsafe { pthread_main_np() == 1 }
+}
+
+/// Run `f` on the main thread and return its result: directly when already
+/// there, else through the main dispatch queue, waiting at most `timeout`.
+/// `None` when the main thread did not get to it in time (it is not running
+/// [`run_main_queue`] or the overlay loop). A late `f` still runs later; its
+/// result is then dropped.
+pub(crate) fn on_main<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if is_main_thread() {
+        return Some(f());
+    }
+    let (tx, rx) = mpsc::sync_channel::<T>(1);
+    DispatchQueue::main().exec_async(move || {
+        let _ = tx.send(autoreleasepool(|_| f()));
+    });
+    rx.recv_timeout(timeout).ok()
+}
+
+/// See [`crate::run_main_queue`].
+pub fn run_main_queue(until: impl Fn() -> bool) {
+    if !is_main_thread() {
+        while !until() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return;
+    }
+    layout::warm_keyboard_layout();
+    // SAFETY: kCFRunLoopDefaultMode is a constant CFString exported by
+    // CoreFoundation, valid for the life of the process.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    while !until() {
+        // The default mode of the main run loop always includes the main
+        // dispatch queue, so this services `DispatchQueue::main()` work and
+        // run-loop sources (notifications) for one slice.
+        let result = autoreleasepool(|_| CFRunLoop::run_in_mode(mode, MAIN_SLICE_S, false));
+        if result == CFRunLoopRunResult::Finished {
+            // Nothing to run in this mode (should not happen on main): do
+            // not spin.
+            std::thread::sleep(Duration::from_secs_f64(MAIN_SLICE_S));
+        }
+    }
 }

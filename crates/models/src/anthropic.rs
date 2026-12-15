@@ -9,9 +9,7 @@ use serde_json::{Value, json};
 use vsa_types::{ChatRequest, ModelError, Provider, TextStream};
 
 use crate::config::{KeySource, ModelConfig};
-use crate::http::{
-    EventHandler, Step, build_client, check_status, map_error, sse_events, text_stream,
-};
+use crate::http::{EventHandler, Step, check_status, map_error, sse_events, text_stream};
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
 
@@ -22,7 +20,7 @@ const API_VERSION: &str = "2023-06-01";
 ///
 /// Holds the *name* of the key variable, never its value.
 #[derive(Debug)]
-pub struct AnthropicProvider {
+pub(crate) struct AnthropicProvider {
     name: String,
     model: String,
     url: String,
@@ -34,7 +32,7 @@ pub struct AnthropicProvider {
 
 impl AnthropicProvider {
     /// A provider for `model`, using the endpoint and key variable in `cfg`.
-    pub fn new(model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
+    pub(crate) fn new(model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let base = cfg
             .base_url(VENDOR)
             .ok_or_else(|| ModelError::Unsupported("no base URL for anthropic".into()))?;
@@ -48,7 +46,7 @@ impl AnthropicProvider {
                 .key_env(VENDOR)
                 .unwrap_or_else(|| "ANTHROPIC_API_KEY".into()),
             keys: cfg.key_source(),
-            client: build_client(cfg.timeout())?,
+            client: cfg.client()?,
             timeout: cfg.timeout(),
         })
     }
@@ -115,7 +113,10 @@ impl Provider for AnthropicProvider {
         let resp = check_status(VENDOR, resp, self.timeout, &secrets).await?;
         Ok(text_stream(
             sse_events(resp, self.timeout),
-            AnthropicEvents { key },
+            AnthropicEvents {
+                key,
+                truncated: false,
+            },
         ))
     }
 }
@@ -124,6 +125,8 @@ impl Provider for AnthropicProvider {
 struct AnthropicEvents {
     /// Kept only to scrub error events; never printed.
     key: String,
+    /// `message_delta` reported `stop_reason: max_tokens`.
+    truncated: bool,
 }
 
 impl EventHandler for AnthropicEvents {
@@ -151,6 +154,17 @@ impl EventHandler for AnthropicEvents {
                     _ => Step::Skip,
                 }
             }
+            "message_delta" => {
+                let reason = value
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str);
+                if reason == Some("max_tokens") {
+                    self.truncated = true;
+                }
+                Step::Skip
+            }
+            "message_stop" if self.truncated => Step::Truncated,
             "message_stop" => Step::Done,
             "error" => {
                 let err = value.get("error");
@@ -172,6 +186,9 @@ impl EventHandler for AnthropicEvents {
     }
 
     fn end_of_stream(&mut self) -> Option<ModelError> {
+        if self.truncated {
+            return Some(ModelError::Truncated);
+        }
         Some(ModelError::Protocol(
             "anthropic stream ended before message_stop".into(),
         ))

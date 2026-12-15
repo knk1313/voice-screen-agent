@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use vsa_types::exec::AppOpener;
 
+use crate::untrusted::is_hidden_or_control;
+
 /// What a name resolved to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenTarget {
@@ -73,7 +75,11 @@ pub fn resolve(
     list: &dyn Fn(&Path) -> Vec<String>,
 ) -> Option<OpenTarget> {
     let n = name.trim();
-    if n.is_empty() || n.chars().count() > MAX_NAME_CHARS || n.chars().any(char::is_control) {
+    if n.is_empty()
+        || n.chars().count() > MAX_NAME_CHARS
+        || n.chars().any(is_hidden_or_control)
+        || n.starts_with('-')
+    {
         return None;
     }
     if n.starts_with('/') || n == "~" || n.starts_with("~/") {
@@ -148,7 +154,7 @@ impl MacOpener {
     }
 
     /// Resolve without opening anything.
-    pub fn resolve(&self, name: &str) -> Option<OpenTarget> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<OpenTarget> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
@@ -164,7 +170,12 @@ impl MacOpener {
         };
         resolve(name, &home, &is_folder, &list).or_else(|| {
             let n = name.trim();
-            if n.is_empty() || n.contains('/') || n.starts_with('~') {
+            if n.is_empty()
+                || n.contains('/')
+                || n.starts_with('~')
+                || n.starts_with('-')
+                || n.chars().any(is_hidden_or_control)
+            {
                 return None;
             }
             crate::running_app_bundle(n).map(OpenTarget::App)
@@ -323,6 +334,17 @@ mod tests {
         assert_eq!(r("Saf\nari"), None);
         assert_eq!(r("foo/Safari"), None);
         assert_eq!(r(&"a".repeat(201)), None);
+    }
+
+    #[test]
+    fn s_m7_hidden_characters_and_options_never_resolve() {
+        let (home, f, l) = fake_fs();
+        let r = |n: &str| resolve(n, &home, &f, &l);
+        assert_eq!(r("Saf\u{202E}ari"), None);
+        assert_eq!(r("Safari\u{200B}"), None);
+        assert_eq!(r("\u{1b}[2JSafari"), None);
+        assert_eq!(r("-a"), None);
+        assert_eq!(r("--help"), None);
     }
 
     #[test]

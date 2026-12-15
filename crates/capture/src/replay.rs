@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use vsa_types::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
-use crate::scale::resized;
+use crate::scale::resize_into;
 
 /// Cycles through PNG/JPEG files, advancing to the next one every `period`.
 /// With a single file (or a zero period) the screen never changes. Files are
@@ -87,14 +87,11 @@ impl ScreenGrabber for ReplayGrabber {
             .cached
             .as_ref()
             .ok_or_else(|| CaptureError::Failed("replay image missing".into()))?;
-        match resized(img, max_edge) {
-            Some(scaled) => *out = scaled,
-            None => {
-                out.width = img.width;
-                out.height = img.height;
-                out.rgba.clear();
-                out.rgba.extend_from_slice(&img.rgba);
-            }
+        if !resize_into(img, max_edge, out) {
+            out.width = img.width;
+            out.height = img.height;
+            out.rgba.clear();
+            out.rgba.extend_from_slice(&img.rgba);
         }
         Ok(())
     }
@@ -170,6 +167,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(seen.len(), 2, "both files were shown");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn grab_into_reuses_the_buffer_scaled_or_not() {
+        let dir = temp_dir("reuse");
+        let p = write_png(&dir, "a.png", 40, 20, [9, 9, 9]);
+        for max_edge in [1280, 20] {
+            let mut g = ReplayGrabber::new(vec![p.clone()], Duration::ZERO).unwrap();
+            let mut img = RawImage::empty();
+            g.grab_into(max_edge, &mut img).unwrap();
+            let ptr = img.rgba.as_ptr();
+            for _ in 0..3 {
+                g.grab_into(max_edge, &mut img).unwrap();
+                assert_eq!(img.rgba.as_ptr(), ptr, "max_edge {max_edge}");
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

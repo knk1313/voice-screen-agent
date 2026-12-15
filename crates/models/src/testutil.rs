@@ -50,6 +50,8 @@ pub struct Canned {
     pub content_type: &'static str,
     pub pieces: Vec<Piece>,
     pub chunked: bool,
+    /// A `location` header (for redirects).
+    pub location: Option<String>,
 }
 
 impl Canned {
@@ -60,6 +62,7 @@ impl Canned {
             content_type,
             pieces: vec![Piece::text(body)],
             chunked: false,
+            location: None,
         }
     }
 
@@ -74,6 +77,15 @@ impl Canned {
             content_type: "text/event-stream",
             pieces,
             chunked: true,
+            location: None,
+        }
+    }
+
+    /// An empty redirect response to `to`.
+    pub fn redirect(status: u16, to: &str) -> Self {
+        Self {
+            location: Some(to.to_owned()),
+            ..Self::full(status, "text/plain", "")
         }
     }
 }
@@ -207,12 +219,16 @@ async fn serve(
         401 => "Unauthorized",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        302 => "Found",
         _ => "Status",
     };
     let mut head = format!(
         "HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\nconnection: close\r\n",
         canned.status, canned.content_type
     );
+    if let Some(to) = &canned.location {
+        head.push_str(&format!("location: {to}\r\n"));
+    }
     if canned.chunked {
         head.push_str("transfer-encoding: chunked\r\n\r\n");
         socket.write_all(head.as_bytes()).await?;

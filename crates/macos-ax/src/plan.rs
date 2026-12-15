@@ -3,9 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use vsa_types::{Command, HeldState, Point};
+use vsa_types::{Command, HeldState, Point, StopFlag};
 
-use crate::node::{AxNode, CONTAINER_ROLES, GlobalRect, attr, is_press_role, is_text_role};
+use crate::node::{
+    AttrValue, AxNode, CONTAINER_ROLES, attr, frame_from, is_press_role, is_secure, is_text_role,
+};
 use crate::table::app_windows;
 
 /// How one command is carried out.
@@ -106,37 +108,64 @@ pub(crate) enum ClickKind {
 /// The smallest element under a global point. The app's own hit test comes
 /// first; a hit that does not hold the point is ignored (inactive apps can
 /// answer with their menu bar), and a hit on a container is refined by
-/// walking down. Password fields may be found (their frame only is read)
-/// but are never descended into.
-pub(crate) fn deepest_at<N: AxNode>(app: &N, x: f64, y: f64, max_nodes: usize) -> Option<N> {
-    let hit = app
-        .element_at(x, y)
-        .filter(|h| h.role() == "AXApplication" || h.frame().is_some_and(|f| f.contains(x, y)));
-    if let Some(h) = &hit
-        && !CONTAINER_ROLES.contains(&h.role().as_str())
+/// walking down. Password fields may be found (their role and frame only
+/// are read) but are never descended into.
+///
+/// Bounded (review X-M8): at most `max_nodes` nodes, and no node is read
+/// after `deadline`; when a bound is hit the best node so far is returned.
+/// A node costs one call (role, subrole and frame together), plus one for
+/// its children when it holds the point.
+pub(crate) fn deepest_at<N: AxNode>(
+    app: &N,
+    x: f64,
+    y: f64,
+    max_nodes: usize,
+    deadline: Instant,
+) -> Option<N> {
+    let hit = app.element_at(x, y).and_then(|h| {
+        let v = h
+            .read_attrs(&[attr::ROLE, attr::POSITION, attr::SIZE])
+            .ok()?;
+        let role = v.first().and_then(AttrValue::text).unwrap_or_default();
+        let holds = match (v.get(1), v.get(2)) {
+            (Some(p), Some(s)) => frame_from(p, s).is_some_and(|f| f.contains(x, y)),
+            _ => false,
+        };
+        (role == "AXApplication" || holds).then_some((h, role))
+    });
+    if let Some((h, role)) = &hit
+        && !CONTAINER_ROLES.contains(&role.as_str())
     {
         return Some(h.clone());
     }
     let roots = match hit {
-        Some(h) if h.role() != "AXApplication" => vec![h],
+        Some((h, role)) if role != "AXApplication" => vec![h],
         _ => app_windows(app),
     };
     let mut stack: Vec<N> = roots;
     let mut best: Option<(N, f64)> = None;
     let mut seen = 0usize;
     while let Some(n) = stack.pop() {
-        if seen >= max_nodes {
+        if seen >= max_nodes || Instant::now() >= deadline {
             break;
         }
         seen += 1;
-        let Some(f) = n.frame().filter(|f: &GlobalRect| f.contains(x, y)) else {
+        let Ok(v) = n.read_attrs(&[attr::ROLE, attr::SUBROLE, attr::POSITION, attr::SIZE]) else {
+            continue;
+        };
+        let text = |i: usize| v.get(i).and_then(AttrValue::text).unwrap_or_default();
+        let frame = match (v.get(2), v.get(3)) {
+            (Some(p), Some(s)) => frame_from(p, s),
+            _ => None,
+        };
+        let Some(f) = frame.filter(|f| f.contains(x, y)) else {
             continue;
         };
         let area = f.area();
         if best.as_ref().is_none_or(|(_, a)| area <= *a) {
             best = Some((n.clone(), area));
         }
-        if !n.secure() {
+        if !is_secure(&text(0), &text(1)) && Instant::now() < deadline {
             stack.extend(n.nodes_attr(attr::CHILDREN));
         }
     }
@@ -213,6 +242,8 @@ pub(crate) enum Insert {
     /// with events now could insert it twice, so the caller reports an
     /// error instead.
     Unconfirmed,
+    /// The kill switch was set before a write; nothing more was written.
+    Stopped,
 }
 
 /// Poll `field`'s value until it shows the insert or `settle` passes.
@@ -239,14 +270,23 @@ fn wait_insert<N: AxNode>(
 /// Insert `text` into a text field through AX and confirm the value
 /// changed: first replace the selection (inserts at the caret, like
 /// typing), else write the whole value. Never used on a password field,
-/// whose value must not be read.
-pub(crate) fn ax_insert<N: AxNode>(field: &N, text: &str, settle: Duration) -> Insert {
+/// whose value must not be read. `stop` is checked before each write.
+pub(crate) fn ax_insert<N: AxNode>(
+    field: &N,
+    text: &str,
+    settle: Duration,
+    stop: &StopFlag,
+) -> Insert {
     if text.is_empty() || field.secure() || !is_text_role(&field.role()) {
         return Insert::NotPossible;
     }
     let before = field.string_attr(attr::VALUE).unwrap_or_default();
     let mut accepted = false;
-    if field.is_settable(attr::SELECTED_TEXT) && field.set_string(attr::SELECTED_TEXT, text) {
+    let settable = field.is_settable(attr::SELECTED_TEXT);
+    if settable && stop.is_stopped() {
+        return Insert::Stopped;
+    }
+    if settable && field.set_string(attr::SELECTED_TEXT, text) {
         accepted = true;
         if wait_insert(field, text, &before, false, settle) {
             return Insert::Verified;
@@ -258,7 +298,11 @@ pub(crate) fn ax_insert<N: AxNode>(field: &N, text: &str, settle: Duration) -> I
         }
     }
     let next = appended_value(&before, text);
-    if field.is_settable(attr::VALUE) && field.set_string(attr::VALUE, &next) {
+    let settable = field.is_settable(attr::VALUE);
+    if settable && stop.is_stopped() {
+        return Insert::Stopped;
+    }
+    if settable && field.set_string(attr::VALUE, &next) {
         accepted = true;
         if wait_insert(field, text, &before, true, settle) {
             return Insert::Verified;
@@ -470,6 +514,10 @@ mod tests {
         assert_eq!(appended_value("x", "abc"), "xabc");
     }
 
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     fn settle() -> Duration {
         Duration::from_millis(30)
     }
@@ -478,7 +526,10 @@ mod tests {
     fn ax_insert_prefers_the_selection_and_verifies() {
         let tree = FakeTree::new();
         let f = tree.add(NodeSpec::new("AXTextField").value("ab").editable());
-        assert_eq!(ax_insert(&tree.node(f), "cd", settle()), Insert::Verified);
+        assert_eq!(
+            ax_insert(&tree.node(f), "cd", settle(), &StopFlag::new()),
+            Insert::Verified
+        );
         assert_eq!(tree.string(f, "AXValue").as_deref(), Some("abcd"));
         assert!(
             tree.sets()
@@ -492,7 +543,10 @@ mod tests {
         // Only the whole value is writable; an empty rich editor reports "\n".
         let tree = FakeTree::new();
         let f = tree.add(NodeSpec::new("AXTextArea").value("\n").value_writable());
-        assert_eq!(ax_insert(&tree.node(f), "x", settle()), Insert::Verified);
+        assert_eq!(
+            ax_insert(&tree.node(f), "x", settle(), &StopFlag::new()),
+            Insert::Verified
+        );
         assert_eq!(tree.string(f, "AXValue").as_deref(), Some("x"));
         assert_eq!(tree.sets(), vec![(f, "AXValue".to_owned(), "x".to_owned())]);
     }
@@ -508,18 +562,21 @@ mod tests {
                 .settable("AXValue"),
         );
         assert_eq!(
-            ax_insert(&tree.node(dead), "x", settle()),
+            ax_insert(&tree.node(dead), "x", settle(), &StopFlag::new()),
             Insert::Unconfirmed
         );
         // Accepts nothing.
         let ro = tree.add(NodeSpec::new("AXTextField").value("v"));
         assert_eq!(
-            ax_insert(&tree.node(ro), "x", settle()),
+            ax_insert(&tree.node(ro), "x", settle(), &StopFlag::new()),
             Insert::NotPossible
         );
         // Not a text field.
         let b = tree.add(NodeSpec::new("AXButton").editable());
-        assert_eq!(ax_insert(&tree.node(b), "x", settle()), Insert::NotPossible);
+        assert_eq!(
+            ax_insert(&tree.node(b), "x", settle(), &StopFlag::new()),
+            Insert::NotPossible
+        );
     }
 
     #[test]
@@ -532,7 +589,7 @@ mod tests {
                 .editable(),
         );
         assert_eq!(
-            ax_insert(&tree.node(pw), "x", settle()),
+            ax_insert(&tree.node(pw), "x", settle(), &StopFlag::new()),
             Insert::NotPossible
         );
         assert!(!tree.value_requested(pw));
@@ -578,7 +635,7 @@ mod tests {
         let appn = tree.node(app);
 
         // No hit test answer: walk the windows for the smallest element.
-        let hit = deepest_at(&appn, 20.0, 20.0, 3000);
+        let hit = deepest_at(&appn, 20.0, 20.0, 3000, far());
         assert_eq!(hit.as_ref().map(|n| n.id()), Some(icon));
         let target = hit.as_ref().and_then(click_target);
         assert_eq!(
@@ -589,21 +646,21 @@ mod tests {
         // A hit on a container is refined.
         tree.set_hit(app, group);
         assert_eq!(
-            deepest_at(&appn, 20.0, 20.0, 3000).map(|n| n.id()),
+            deepest_at(&appn, 20.0, 20.0, 3000, far()).map(|n| n.id()),
             Some(icon)
         );
         // A leaf hit is final.
         tree.set_hit(app, button);
         assert_eq!(
-            deepest_at(&appn, 20.0, 20.0, 3000).map(|n| n.id()),
+            deepest_at(&appn, 20.0, 20.0, 3000, far()).map(|n| n.id()),
             Some(button)
         );
         // A hit that does not hold the point is ignored.
         assert_eq!(
-            deepest_at(&appn, 300.0, 300.0, 3000).map(|n| n.id()),
+            deepest_at(&appn, 300.0, 300.0, 3000, far()).map(|n| n.id()),
             Some(win)
         );
-        assert!(deepest_at(&appn, 900.0, 900.0, 3000).is_none());
+        assert!(deepest_at(&appn, 900.0, 900.0, 3000, far()).is_none());
     }
 
     #[test]
@@ -643,11 +700,75 @@ mod tests {
         let inner = tree.add(NodeSpec::new("AXStaticText").frame(1.0, 1.0, 5.0, 5.0));
         tree.set_children(win, &[pw]);
         tree.set_children(pw, &[inner]);
-        let hit = deepest_at(&tree.node(app), 2.0, 2.0, 3000);
+        let hit = deepest_at(&tree.node(app), 2.0, 2.0, 3000, far());
         assert_eq!(hit.as_ref().map(|n| n.id()), Some(pw));
         assert!(tree.requests_for(inner).is_empty());
         let t = hit.as_ref().and_then(click_target);
         assert_eq!(t.map(|(n, k)| (n.id(), k)), Some((pw, ClickKind::Focus)));
         assert!(!tree.value_requested(pw));
+    }
+
+    #[test]
+    fn m8_hit_test_refinement_is_time_bounded() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 500.0, 500.0));
+        tree.set_windows(app, &[win]);
+        // 60 nested groups, each a little smaller and slow to answer.
+        let mut parent = win;
+        let mut chain = Vec::new();
+        for i in 0..60 {
+            let inset = f64::from(i);
+            let g = tree.add(NodeSpec::new("AXGroup").frame(
+                inset,
+                inset,
+                400.0 - inset,
+                400.0 - inset,
+            ));
+            tree.set_delay(g, Duration::from_millis(5));
+            tree.set_children(parent, &[g]);
+            chain.push(g);
+            parent = g;
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(40);
+        let hit = deepest_at(&tree.node(app), 100.0, 100.0, 3000, deadline);
+        // 60 x 5 ms would be 300 ms; the bound answers with the best so far.
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let id = hit.map(|n| n.id());
+        assert!(id.is_some());
+        assert_ne!(id, chain.last().copied());
+        // Without a bound the deepest group wins.
+        let hit = deepest_at(&tree.node(app), 100.0, 100.0, 3000, far());
+        assert_eq!(hit.map(|n| n.id()), chain.last().copied());
+    }
+
+    #[test]
+    fn m8_hit_test_reads_a_node_in_one_call() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 500.0, 500.0));
+        tree.set_windows(app, &[win]);
+        let away = tree.add(NodeSpec::new("AXButton").frame(300.0, 300.0, 50.0, 50.0));
+        tree.set_children(win, &[away]);
+        let _ = deepest_at(&tree.node(app), 10.0, 10.0, 3000, far());
+        assert_eq!(
+            tree.calls_for(away),
+            vec![vec!["AXRole", "AXSubrole", "AXPosition", "AXSize"]]
+        );
+    }
+
+    #[test]
+    fn stop_is_checked_before_each_ax_write() {
+        let tree = FakeTree::new();
+        let f = tree.add(NodeSpec::new("AXTextField").value("ab").editable());
+        let stop = StopFlag::new();
+        stop.trigger("test");
+        assert_eq!(
+            ax_insert(&tree.node(f), "cd", settle(), &stop),
+            Insert::Stopped
+        );
+        assert!(tree.sets().is_empty());
+        assert_eq!(tree.string(f, "AXValue").as_deref(), Some("ab"));
     }
 }

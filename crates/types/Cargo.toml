@@ -19,4 +19,4 @@ thiserror.workspace = true
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

@@ -1,24 +1,41 @@
 //! macOS: one transparent, click-through window per screen, drawn with
 //! AppKit vector calls from the platform-free layout.
 //!
-//! Threading: everything here runs on the main thread (`MainThreadMarker`).
-//! Other threads only touch the message queue in [`crate::handle`]. The
-//! main thread runs its own event loop: it waits for AppKit events for at
-//! most one tick (~30 Hz), dispatches them, then drains the queue, so no
-//! cross-thread wake-up into AppKit is needed.
+//! Threading: everything here runs on the main thread (`MainThreadMarker`)
+//! except the waker, which any thread may call. Other threads only touch the
+//! message queue in [`crate::handle`] and then call the waker, which posts an
+//! application-defined `NSEvent` to the app (`postEvent:atStart:` is
+//! documented as callable from secondary threads). The main thread runs its
+//! own event loop: it handles the queue, renders, then sleeps in
+//! `nextEventMatchingMask` until an event (such as that wake event) arrives
+//! or the next scheduled time (a scene expiry or the 1 s screen check).
+//!
+//! The main dispatch queue keeps running: `nextEventMatchingMask` runs the
+//! main run loop in the default mode while it waits, and the run loop drains
+//! the main dispatch queue in the common modes (which include the default
+//! mode). So work that other crates dispatch to the main queue (for example
+//! keyboard-layout lookups) runs while the overlay waits.
+//!
+//! Objective-C exceptions from AppKit calls (window set-up, event dispatch,
+//! drawing) are caught with `objc2::exception::catch` and the step is
+//! skipped. This only works when the binary unwinds on panic; with
+//! `panic = "abort"` an exception still ends the process.
 
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Instant;
 
+use objc2::exception::catch;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSColor,
-    NSCompositingOperation, NSEventMask, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle, NSRectFillUsingOperation,
-    NSResponder, NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSCompositingOperation, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLineCapStyle, NSLineJoinStyle,
+    NSRectFillUsingOperation, NSResponder, NSScreen, NSScreenSaverWindowLevel, NSStringDrawing,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSDictionary, NSObject, NSPoint, NSRect,
@@ -26,32 +43,57 @@ use objc2_foundation::{
 };
 use vsa_types::AgentState;
 
-use crate::handle::{Receiver, channel};
+use crate::handle::{Receiver, Waker, channel};
 use crate::layout::{DrawOp, FONT_SIZE, MARKER_RADIUS, PillKind, layout};
 use crate::scene::Scene;
+use crate::schedule::{SCREEN_CHECK_SECONDS, wait_seconds};
 use crate::screens::{AppKitRect, ScreenGeom, screens_from_appkit};
 use crate::{OverlayError, OverlayHandle};
 
-/// How long the loop waits for AppKit events before draining the queue.
-const TICK: Duration = Duration::from_millis(33);
-/// How often the screen layout is re-read (displays added, moved, removed).
-const SCREEN_CHECK: Duration = Duration::from_secs(1);
+/// `data1` of the application-defined event the waker posts ("vsaw").
+const WAKE_DATA1: isize = 0x7673_6177;
+/// Most events dispatched in one pass before the loop looks at its queue.
+const MAX_EVENTS_PER_PASS: usize = 64;
 
 type TextAttributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
 /// Create the overlay. Nothing touches AppKit until [`OverlayApp::run`].
 pub fn overlay() -> Result<(OverlayHandle, OverlayApp), OverlayError> {
     let (handle, rx) = channel();
-    Ok((handle, OverlayApp { rx }))
+    Ok((
+        handle,
+        OverlayApp {
+            rx,
+            on_windows_changed: None,
+        },
+    ))
 }
 
 /// The main-thread half of the overlay.
-#[derive(Debug)]
 pub struct OverlayApp {
     rx: Receiver,
+    on_windows_changed: Option<Box<dyn Fn() + Send>>,
+}
+
+impl std::fmt::Debug for OverlayApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayApp")
+            .field("rx", &self.rx)
+            .field("on_windows_changed", &self.on_windows_changed.is_some())
+            .finish()
+    }
 }
 
 impl OverlayApp {
+    /// Call `f` on the main thread each time the overlay windows were
+    /// created or rebuilt (at start and when displays change). The capture
+    /// side uses it to rebuild its content filter, since `sharingType = none`
+    /// no longer keeps windows out of ScreenCaptureKit on recent macOS.
+    pub fn on_windows_changed(mut self, f: Box<dyn Fn() + Send>) -> Self {
+        self.on_windows_changed = Some(f);
+        self
+    }
+
     /// Run the overlay until [`OverlayHandle::quit`] is called. Must be
     /// called on the main thread (the process's first thread); otherwise
     /// returns [`OverlayError::NotMainThread`] at once.
@@ -62,23 +104,26 @@ impl OverlayApp {
     pub fn run(self) -> Result<(), OverlayError> {
         let mtm = MainThreadMarker::new().ok_or(OverlayError::NotMainThread)?;
         let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        app.finishLaunching();
+        guarded("finishing launch", || {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            app.finishLaunching();
+        });
+        self.rx.set_waker(Some(waker(&app)));
 
         let attrs = text_attributes();
         let start = Instant::now();
+        let clock = || start.elapsed().as_secs_f64();
         let mut state = LoopState {
             scene: Scene::new(),
             frames: Vec::new(),
             geoms: Vec::new(),
             windows: Vec::new(),
-            last_screen_check: None,
+            next_screen_check: 0.0,
         };
 
         loop {
             let keep_going = autoreleasepool(|_| {
-                pump_events(&app);
-                let now = start.elapsed().as_secs_f64();
+                let now = clock();
                 let mut changed = false;
                 for msg in self.rx.drain() {
                     changed |= state.scene.apply(msg, now);
@@ -87,10 +132,21 @@ impl OverlayApp {
                 if self.rx.quit_requested() || state.scene.quit() {
                     return false;
                 }
-                changed |= state.refresh_screens(mtm, &attrs);
+                if now >= state.next_screen_check {
+                    state.next_screen_check = now + SCREEN_CHECK_SECONDS;
+                    if state.refresh_screens(mtm, &attrs) {
+                        changed = true;
+                        if let Some(f) = &self.on_windows_changed {
+                            f();
+                        }
+                    }
+                }
                 if changed {
                     state.render(&attrs);
                 }
+                let wait =
+                    wait_seconds(clock(), state.scene.next_expiry(), state.next_screen_check);
+                pump_events(&app, wait);
                 true
             });
             if !keep_going {
@@ -98,29 +154,109 @@ impl OverlayApp {
             }
         }
 
+        self.rx.set_waker(None);
         for w in state.windows.drain(..) {
-            w.window.orderOut(None);
-            w.window.close();
+            close_window(&w.window);
         }
         Ok(())
     }
 }
 
-/// Wait up to one tick for AppKit events and dispatch all that arrive.
-fn pump_events(app: &NSApplication) {
-    let until = NSDate::dateWithTimeIntervalSinceNow(TICK.as_secs_f64());
+/// The application object, usable as a wake-up target from any thread.
+struct AppPtr(*const NSApplication);
+
+// SAFETY: the pointer is only used to send `postEvent:atStart:`, which
+// AppKit documents as callable from secondary threads. `NSApp` is a
+// process-wide singleton that is never deallocated, so the pointer stays
+// valid for the life of the process.
+unsafe impl Send for AppPtr {}
+// SAFETY: as above; the pointer is never written through.
+unsafe impl Sync for AppPtr {}
+
+impl AppPtr {
+    fn post(&self, event: &NSEvent) {
+        // SAFETY: see the `Send` impl: the singleton outlives every caller,
+        // and posting an event is allowed from any thread.
+        let app = unsafe { &*self.0 };
+        guarded("posting the wake event", || {
+            app.postEvent_atStart(event, false)
+        });
+    }
+}
+
+/// A waker that posts one application-defined event to the app, which makes
+/// the main thread's `nextEventMatchingMask` return at once.
+fn waker(app: &Retained<NSApplication>) -> Waker {
+    let target = AppPtr(Retained::as_ptr(app));
+    Arc::new(move || {
+        // The calling thread may have no autorelease pool of its own.
+        autoreleasepool(|_| {
+            let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                0,
+                WAKE_DATA1,
+                0,
+            );
+            if let Some(event) = event {
+                target.post(&event);
+            }
+        });
+    })
+}
+
+/// True for the event our waker posts. The type is checked first because
+/// `data1` raises for most event types.
+fn is_wake_event(event: &NSEvent) -> bool {
+    event.r#type() == NSEventType::ApplicationDefined && event.data1() == WAKE_DATA1
+}
+
+/// Wait up to `wait` seconds for AppKit events, then dispatch every event
+/// already queued without waiting again. Wake events are swallowed: their
+/// only job is to make this return.
+fn pump_events(app: &NSApplication, wait: f64) {
     // SAFETY: `NSDefaultRunLoopMode` is an immutable NSString constant
     // exported by Foundation, valid for the life of the process.
     let mode = unsafe { NSDefaultRunLoopMode };
-    while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-        NSEventMask::Any,
-        Some(&until),
-        mode,
-        true,
-    ) {
-        app.sendEvent(&event);
+    let mut until = NSDate::dateWithTimeIntervalSinceNow(wait);
+    for _ in 0..MAX_EVENTS_PER_PASS {
+        let next = catch(AssertUnwindSafe(|| {
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&until),
+                mode,
+                true,
+            )
+        }));
+        let Ok(Some(event)) = next else {
+            break;
+        };
+        until = NSDate::distantPast();
+        let wake = catch(AssertUnwindSafe(|| is_wake_event(&event))).unwrap_or(false);
+        if !wake {
+            guarded("dispatching an event", || app.sendEvent(&event));
+        }
     }
-    app.updateWindows();
+    guarded("updating windows", || app.updateWindows());
+}
+
+/// Run `f`, turning an Objective-C exception into a skipped step (with a
+/// note on stderr) instead of an abort.
+fn guarded(what: &str, f: impl FnOnce()) {
+    if catch(AssertUnwindSafe(f)).is_err() {
+        eprintln!("vsa-overlay: an AppKit exception while {what} was ignored");
+    }
+}
+
+fn close_window(window: &NSWindow) {
+    guarded("closing a window", || {
+        window.orderOut(None);
+        window.close();
+    });
 }
 
 struct LoopState {
@@ -128,31 +264,29 @@ struct LoopState {
     frames: Vec<NSRect>,
     geoms: Vec<ScreenGeom>,
     windows: Vec<ScreenWindow>,
-    last_screen_check: Option<Instant>,
+    /// Scene time of the next screen-layout check.
+    next_screen_check: f64,
 }
 
 impl LoopState {
-    /// Re-read the screens at most once per [`SCREEN_CHECK`]; rebuild the
-    /// windows when they changed. Returns true when windows were rebuilt.
+    /// Re-read the screens; rebuild the windows when they changed (or when a
+    /// window could not be made last time). Returns true when windows were
+    /// rebuilt.
     fn refresh_screens(&mut self, mtm: MainThreadMarker, attrs: &Retained<TextAttributes>) -> bool {
-        if self
-            .last_screen_check
-            .is_some_and(|t| t.elapsed() < SCREEN_CHECK)
-        {
+        let Ok(frames) = catch(AssertUnwindSafe(|| {
+            NSScreen::screens(mtm)
+                .to_vec()
+                .iter()
+                .map(|s| s.frame())
+                .collect::<Vec<NSRect>>()
+        })) else {
             return false;
-        }
-        self.last_screen_check = Some(Instant::now());
-        let frames: Vec<NSRect> = NSScreen::screens(mtm)
-            .to_vec()
-            .iter()
-            .map(|s| s.frame())
-            .collect();
+        };
         if frames == self.frames && frames.len() == self.windows.len() {
             return false;
         }
         for w in self.windows.drain(..) {
-            w.window.orderOut(None);
-            w.window.close();
+            close_window(&w.window);
         }
         let rects: Vec<AppKitRect> = frames
             .iter()
@@ -161,7 +295,16 @@ impl LoopState {
         self.geoms = screens_from_appkit(&rects);
         self.windows = frames
             .iter()
-            .map(|f| ScreenWindow::new(mtm, *f, attrs))
+            .enumerate()
+            .filter_map(|(screen, f)| {
+                let made = catch(AssertUnwindSafe(|| {
+                    ScreenWindow::new(mtm, screen, *f, attrs)
+                }));
+                if made.is_err() {
+                    eprintln!("vsa-overlay: an AppKit exception while making a window was ignored");
+                }
+                made.ok()
+            })
             .collect();
         self.frames = frames;
         true
@@ -169,17 +312,20 @@ impl LoopState {
 
     fn render(&self, attrs: &TextAttributes) {
         let measure = |text: &str| measure_text(text, attrs);
-        for (i, w) in self.windows.iter().enumerate() {
-            w.view
-                .set_ops(layout(&self.scene, &self.geoms, i, &measure));
-            w.view.setNeedsDisplay(true);
-            w.window.displayIfNeeded();
+        for w in &self.windows {
+            let ops = layout(&self.scene, &self.geoms, w.screen, &measure);
+            w.view.set_ops(ops);
+            guarded("drawing", || {
+                w.view.setNeedsDisplay(true);
+                w.window.displayIfNeeded();
+            });
         }
     }
 }
 
-/// One overlay window and its view.
+/// One overlay window and its view, for screen `screen` of the layout.
 struct ScreenWindow {
+    screen: usize,
     window: Retained<NSWindow>,
     view: Retained<OverlayView>,
 }
@@ -187,9 +333,17 @@ struct ScreenWindow {
 impl ScreenWindow {
     /// A borderless, transparent window covering `frame` (AppKit screen
     /// coordinates) that ignores the mouse, sits above normal windows and
-    /// menus, joins every space and is left out of screen capture. Borderless
-    /// windows never become key or main.
-    fn new(mtm: MainThreadMarker, frame: NSRect, attrs: &Retained<TextAttributes>) -> Self {
+    /// menus, joins every space and asks to be left out of screen capture
+    /// (`sharingType = none`; recent macOS ignores this for ScreenCaptureKit,
+    /// so the capture side also filters our process, see
+    /// [`OverlayApp::on_windows_changed`]). Borderless windows never become
+    /// key or main.
+    fn new(
+        mtm: MainThreadMarker,
+        screen: usize,
+        frame: NSRect,
+        attrs: &Retained<TextAttributes>,
+    ) -> Self {
         // SAFETY: the window is created outside a window controller, so
         // `releasedWhenClosed` is turned off right below, before it can ever
         // be closed; we keep our own strong reference.
@@ -224,7 +378,11 @@ impl ScreenWindow {
         window.setContentView(Some(content));
         window.setFrame_display(frame, false);
         window.orderFrontRegardless();
-        Self { window, view }
+        Self {
+            screen,
+            window,
+            view,
+        }
     }
 }
 
@@ -280,14 +438,23 @@ impl OverlayView {
         }
     }
 
+    /// Clear `dirty` and draw the current ops. Each AppKit step runs under
+    /// its own exception catch, right where it is called, so an exception
+    /// never unwinds out through AppKit's drawing machinery; a failed shape
+    /// is skipped and the rest still draw.
     fn draw(&self, dirty: NSRect) {
         // Start from fully transparent pixels.
-        NSRectFillUsingOperation(dirty, NSCompositingOperation::Clear);
+        if catch(|| NSRectFillUsingOperation(dirty, NSCompositingOperation::Clear)).is_err() {
+            return;
+        }
         let Ok(ops) = self.ivars().ops.try_borrow() else {
             return;
         };
+        let attrs = &self.ivars().attrs;
         for op in ops.iter() {
-            draw_op(op, &self.ivars().attrs);
+            // Errors are not printed here: drawing repeats, and one line per
+            // frame would flood stderr.
+            let _ = catch(AssertUnwindSafe(|| draw_op(op, attrs)));
         }
     }
 }
@@ -424,6 +591,11 @@ fn measure_text(text: &str, attrs: &TextAttributes) -> (f64, f64) {
     let s = NSString::from_str(text);
     // SAFETY: see `draw_op`: the dictionary holds an NSFont and an NSColor
     // under their AppKit keys.
-    let size = unsafe { s.sizeWithAttributes(Some(attrs)) };
-    (size.width, size.height)
+    let size = catch(AssertUnwindSafe(|| unsafe {
+        s.sizeWithAttributes(Some(attrs))
+    }));
+    match size {
+        Ok(size) if size.width.is_finite() && size.height.is_finite() => (size.width, size.height),
+        _ => (0.0, 0.0),
+    }
 }

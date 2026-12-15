@@ -18,11 +18,25 @@ use crate::sse::{SseDecoder, SseEvent};
 /// Longest error description that goes into a [`ModelError`].
 const ERROR_LIMIT: usize = 300;
 
-/// Build the shared client for one provider. Reuses connections; the request
-/// timeout is applied per phase by the callers, not as a total, because a
-/// streamed reply may legitimately run long.
+/// Most bytes read from the body of an error response.
+pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Most bytes read from a transcription response.
+pub(crate) const MAX_JSON_BODY: usize = 1024 * 1024;
+
+/// Most text one streamed reply may add up to. Planner replies are a few
+/// hundred tokens; a server that never stops must not fill memory.
+pub(crate) const MAX_REPLY_BYTES: usize = 512 * 1024;
+
+/// Build the client that a [`ModelConfig`](crate::ModelConfig) shares. Reuses
+/// connections; the request timeout is applied per phase by the callers, not
+/// as a total, because a streamed reply may legitimately run long.
+///
+/// Redirects are never followed: reqwest would forward the custom
+/// `x-api-key` header to the new host.
 pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, ModelError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(15)))
         .user_agent(concat!("vsa-models/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -73,10 +87,18 @@ pub(crate) async fn check_status(
     if status.is_success() {
         return Ok(resp);
     }
-    let body = match tokio::time::timeout(timeout, resp.bytes()).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => bytes::Bytes::new(),
-    };
+    if status.is_redirection() {
+        return Err(ModelError::Http {
+            vendor: vendor.to_owned(),
+            status: status.as_u16(),
+            message: "the server answered with a redirect, which is not followed so that the \
+                      API key stays with the configured host; check the base URL"
+                .to_owned(),
+        });
+    }
+    let body = read_capped(resp, MAX_ERROR_BODY, timeout)
+        .await
+        .unwrap_or_default();
     let mut message = error_text(&body, secrets, ERROR_LIMIT);
     if message.is_empty() {
         message = status.canonical_reason().unwrap_or("error").to_owned();
@@ -86,6 +108,30 @@ pub(crate) async fn check_status(
         status: status.as_u16(),
         message,
     })
+}
+
+/// Read a response body, keeping at most `cap` bytes (the rest is dropped
+/// unread; an error body is only a hint). `Err(())` when the read timed out
+/// or failed before the end; for an error body that just means "no text".
+pub(crate) async fn read_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout(timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let room = cap.saturating_sub(out.len());
+                out.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+                if out.len() >= cap {
+                    return Ok(out);
+                }
+            }
+            Ok(Ok(None)) => return Ok(out),
+            _ => return Err(()),
+        }
+    }
 }
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<SseEvent, ModelError>> + Send>>;
@@ -126,7 +172,13 @@ pub(crate) fn sse_events(resp: reqwest::Response, idle: Duration) -> EventStream
                     st.finished = true;
                     st.queue.extend(st.decoder.finish());
                 }
-                Ok(Some(Ok(chunk))) => st.queue.extend(st.decoder.push(&chunk)),
+                Ok(Some(Ok(chunk))) => match st.decoder.push(&chunk) {
+                    Ok(events) => st.queue.extend(events),
+                    Err(e) => {
+                        st.finished = true;
+                        return Some((Err(e), st));
+                    }
+                },
                 Ok(Some(Err(e))) => {
                     st.finished = true;
                     let err = map_error(&e, st.idle, &[]);
@@ -145,6 +197,9 @@ pub(crate) enum Step {
     Text(String),
     /// The reply is complete.
     Done,
+    /// The reply stopped at the token limit: end with
+    /// [`ModelError::Truncated`].
+    Truncated,
     /// The reply failed.
     Fail(ModelError),
 }
@@ -153,7 +208,7 @@ pub(crate) enum Step {
 pub(crate) trait EventHandler: Send + 'static {
     fn handle(&mut self, event: &SseEvent) -> Step;
     /// Called when the connection ends without a [`Step::Done`]; `Some` makes
-    /// that an error.
+    /// that an error ([`ModelError::Truncated`] when the reply was cut off).
     fn end_of_stream(&mut self) -> Option<ModelError>;
 }
 
@@ -161,6 +216,7 @@ struct TextState<H> {
     events: EventStream,
     handler: H,
     done: bool,
+    total: usize,
 }
 
 /// Turn SSE events into the text stream the planner reads.
@@ -169,6 +225,7 @@ pub(crate) fn text_stream<H: EventHandler>(events: EventStream, handler: H) -> T
         events,
         handler,
         done: false,
+        total: 0,
     };
     Box::pin(stream::unfold(state, |mut st| async move {
         loop {
@@ -187,8 +244,23 @@ pub(crate) fn text_stream<H: EventHandler>(events: EventStream, handler: H) -> T
                 }
                 Some(Ok(ev)) => match st.handler.handle(&ev) {
                     Step::Skip => {}
-                    Step::Text(t) => return Some((Ok(t), st)),
+                    Step::Text(t) => {
+                        st.total = st.total.saturating_add(t.len());
+                        if st.total > MAX_REPLY_BYTES {
+                            st.done = true;
+                            let err = ModelError::Protocol(format!(
+                                "reply longer than {} KiB",
+                                MAX_REPLY_BYTES / 1024
+                            ));
+                            return Some((Err(err), st));
+                        }
+                        return Some((Ok(t), st));
+                    }
                     Step::Done => return None,
+                    Step::Truncated => {
+                        st.done = true;
+                        return Some((Err(ModelError::Truncated), st));
+                    }
                     Step::Fail(e) => {
                         st.done = true;
                         return Some((Err(e), st));

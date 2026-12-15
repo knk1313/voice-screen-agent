@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 /// What a removed secret is replaced with.
-pub const MARK: &str = "[redacted]";
+pub(crate) const MARK: &str = "[redacted]";
 
 /// Secrets shorter than this are not removed by value: they are not keys and
 /// would eat ordinary words.
@@ -19,18 +19,18 @@ fn patterns() -> &'static [(Regex, &'static str)] {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         let table: [(&str, &str); 6] = [
-            (r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{6,}", "$1 [redacted]"),
+            (r"(?i-u)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{6,}", "$1 [redacted]"),
             (
-                r#"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)[^\s"',;&}]{6,}"#,
+                r#"(?i-u)((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)(?u-i:[^ \t\r\n"',;&}]){6,}"#,
                 "$1[redacted]",
             ),
             (
-                r#"(?i)([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret)=)[^&\s"'<>]+"#,
+                r#"(?i-u)([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret)=)(?u-i:[^& \t\r\n"'<>])+"#,
                 "$1[redacted]",
             ),
-            (r"\bsk-[A-Za-z0-9_\-]{8,}", MARK),
-            (r"\bAIza[0-9A-Za-z_\-]{30,}", MARK),
-            (r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}", MARK),
+            (r"(?-u)\bsk-[A-Za-z0-9_\-]{8,}", MARK),
+            (r"(?-u)\bAIza[0-9A-Za-z_\-]{30,}", MARK),
+            (r"(?-u)\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}", MARK),
         ];
         table
             .into_iter()
@@ -41,7 +41,7 @@ fn patterns() -> &'static [(Regex, &'static str)] {
 
 /// `text` with every value in `secrets` and every common token shape replaced
 /// by [`MARK`].
-pub fn scrub(text: &str, secrets: &[&str]) -> String {
+pub(crate) fn scrub(text: &str, secrets: &[&str]) -> String {
     let mut known: Vec<&str> = secrets
         .iter()
         .copied()
@@ -65,7 +65,7 @@ pub fn scrub(text: &str, secrets: &[&str]) -> String {
 /// Keeps the provider's error message (or type) and drops everything else
 /// (echoed request fields, account ids). Scrubbing happens before the cut so
 /// a key is never left half visible at the limit.
-pub fn error_text(body: &[u8], secrets: &[&str], limit: usize) -> String {
+pub(crate) fn error_text(body: &[u8], secrets: &[&str], limit: usize) -> String {
     let raw = String::from_utf8_lossy(body);
     let mut text = raw.trim().to_owned();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -84,7 +84,7 @@ pub fn error_text(body: &[u8], secrets: &[&str], limit: usize) -> String {
 }
 
 /// At most `limit` characters of `text`, with an ellipsis when cut.
-pub fn truncate_chars(text: &str, limit: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }
@@ -96,6 +96,11 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_l7_every_scrub_pattern_compiles_without_unicode_tables() {
+        assert_eq!(patterns().len(), 6);
+    }
 
     #[test]
     fn removes_known_secret_and_token_shapes() {

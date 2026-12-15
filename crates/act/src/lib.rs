@@ -11,5 +11,8 @@ mod plan;
 mod recording;
 
 pub use executor::EventExecutor;
-pub use plan::{PlanError, SCROLL_PX_PER_LINE, TYPE_CHUNK_UNITS, plan_events, release_all_events};
+pub use plan::{
+    HOVER_MS, PlanError, SCROLL_PX_PER_LINE, TYPE_CHUNK_UNITS, TYPE_PACE_MS, plan_events,
+    release_all_events,
+};
 pub use recording::RecordingBackend;

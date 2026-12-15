@@ -3,9 +3,15 @@
 //! It owns the sink and the run state for the length of a turn. For each
 //! command: skip it when the run is stopping, refuse it when the mode does
 //! not allow it, await its (already running) assessment, let the gate
-//! finalize it in order (asking the user when needed), then run it: brain
-//! commands (say, note, task, inspect, done) here, show commands on the
-//! presenter, everything else through the sink.
+//! finalize it in order (asking the user when needed), check the flags
+//! again, then run it: brain commands (say, note, task, inspect, done)
+//! here, show commands on the presenter, everything else through the sink.
+//!
+//! Every wait (the queue, the early-done hold, the assessment, the user's
+//! confirmation, the sink) is raced against the stop and interrupt flags.
+//! The moment either is seen, held keys and buttons are released; a command
+//! the sink is running is cut short (its future is dropped: the executor
+//! releases what it pressed) and nothing later runs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,21 +25,24 @@ use vsa_types::{
 
 use crate::brain::Shared;
 use crate::inspect;
+use crate::log::kinds;
 use crate::run::Run;
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
-use crate::util::{corner, point_label, pointer_target};
+use crate::util::{corner, halted, point_label, pointer_target, release};
 
 pub(crate) struct Dispatcher<'a> {
-    pub sh: &'a Shared,
-    pub sink: &'a mut dyn CommandSink,
-    pub tasks: &'a mut TaskStore,
-    pub run: &'a mut Run,
-    pub turn: &'a mut Turn,
+    sh: &'a Shared,
+    sink: &'a mut dyn CommandSink,
+    tasks: &'a mut TaskStore,
+    run: &'a mut Run,
+    turn: &'a mut Turn,
     /// Set by the producer when the reply failed: pending commands are
     /// dropped.
-    pub abort: &'a AtomicBool,
+    abort: &'a AtomicBool,
+    /// A stop or interrupt was seen and held input was released.
+    halt_seen: bool,
 }
 
 fn noop() -> ExecOutcome {
@@ -52,30 +61,93 @@ enum Refusal {
     Background,
 }
 
-impl Dispatcher<'_> {
+impl<'a> Dispatcher<'a> {
+    pub(crate) fn new(
+        sh: &'a Shared,
+        sink: &'a mut dyn CommandSink,
+        tasks: &'a mut TaskStore,
+        run: &'a mut Run,
+        turn: &'a mut Turn,
+        abort: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            sh,
+            sink,
+            tasks,
+            run,
+            turn,
+            abort,
+            halt_seen: false,
+        }
+    }
+
     /// Dispatch everything the producer queues, in order. Commands wait for
-    /// `hold` to become true first.
+    /// `hold` to become true first. Held input is released as soon as a
+    /// stop or interrupt is seen, even while waiting for the next line.
     pub(crate) async fn drain(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Item>,
         mut hold: watch::Receiver<bool>,
     ) {
-        while let Some(item) = rx.recv().await {
+        loop {
+            let watching = !self.halt_seen;
+            let item = tokio::select! {
+                biased;
+                () = halted(&self.sh.stop, &self.sh.interrupt), if watching => {
+                    self.on_halt();
+                    continue;
+                }
+                item = rx.recv() => item,
+            };
+            let Some(item) = item else { break };
             match item {
-                Item::Rejected(r) => self
-                    .run
-                    .feedback
-                    .push(format!("rejected {:?}: {}", r.raw, r.reason)),
+                Item::Rejected(r) => {
+                    self.sh.presenter.refused(&r.raw, &r.reason);
+                    self.run
+                        .feedback(format!("rejected {:?}: {}", r.raw, r.reason));
+                }
+                Item::Ignored { line, reason } => self.sh.presenter.refused(&line, &reason),
                 Item::Command(q) => {
                     let released = *hold.borrow();
-                    if !released {
-                        // A closed channel means nobody holds us back.
-                        let _ = hold.wait_for(|released| *released).await;
+                    if !released && !self.sh.halted() {
+                        tokio::select! {
+                            biased;
+                            () = halted(&self.sh.stop, &self.sh.interrupt) => self.on_halt(),
+                            // A closed channel means nobody holds us back.
+                            _ = hold.wait_for(|released| *released) => {}
+                        }
                     }
                     self.dispatch(*q).await;
                 }
             }
         }
+    }
+
+    /// A stop or interrupt was seen: release held input now, not when the
+    /// turn unwinds.
+    fn on_halt(&mut self) {
+        self.halt_seen = true;
+        release(&mut *self.sink, self.sh.log.as_ref());
+    }
+
+    fn halt_reason(&self) -> &'static str {
+        if self.sh.stop.is_stopped() {
+            "stopped"
+        } else {
+            "interrupted"
+        }
+    }
+
+    /// The run is stopping: this command does not run.
+    fn skip(&mut self, cmd: &ParsedCommand, written: &str) {
+        self.on_halt();
+        let reason = format!("skipped: {}", self.halt_reason());
+        self.run.confirm(format!("{written} ({reason})"));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, &reason);
     }
 
     fn refusal(&self, cmd: &Command) -> Option<Refusal> {
@@ -103,8 +175,7 @@ impl Dispatcher<'_> {
             return;
         }
         if self.sh.halted() {
-            self.run
-                .confirm(format!("{written} (skipped: interrupted)"));
+            self.skip(&cmd, &written);
             return;
         }
         self.turn.verbs.push(cmd.command.verb());
@@ -124,38 +195,64 @@ impl Dispatcher<'_> {
                 .state(AgentState::Working, &format!("turn {}", self.turn.n));
         }
 
-        let assessment = match assess {
-            Some(handle) => handle
-                .join()
-                .await
-                .unwrap_or_else(|e| Assessment::deny(format!("the safety check failed: {e}"))),
-            None => {
-                let recent = Run::recent(&self.run.view.borrow(), 4);
-                let ctx = assess_context(&cmd, self.turn.table.as_deref(), &self.run.task, &recent);
-                self.sh
-                    .gate
-                    .assess(&cmd, Some(Arc::clone(&self.turn.frame)), &ctx)
+        let sh = self.sh;
+        let assessing = async {
+            match assess {
+                Some(handle) => handle
+                    .join()
                     .await
+                    .unwrap_or_else(|e| Assessment::deny(format!("the safety check failed: {e}"))),
+                None => {
+                    let recent = Run::recent(&self.run.view.borrow(), 4);
+                    let ctx =
+                        assess_context(&cmd, self.turn.table.as_deref(), &self.run.task, &recent);
+                    sh.gate
+                        .assess(&cmd, Some(Arc::clone(&self.turn.frame)), &ctx)
+                        .await
+                }
             }
+        };
+        let assessment = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => None,
+            a = assessing => Some(a),
+        };
+        let Some(assessment) = assessment else {
+            self.skip(&cmd, &written);
+            return;
         };
         let asking = assessment.verdict == Verdict::Confirm;
         if asking {
-            self.sh
-                .presenter
+            sh.presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
         }
         let held = self.sink.held();
-        let mut verdict = self.sh.gate.finalize(&cmd, assessment, &held).await;
-        if verdict.verdict == Verdict::Confirm && self.sh.cfg.acts() {
+        // A pending confirmation is abandoned (as "no") when the run stops
+        // or the user takes over.
+        let finalized = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => None,
+            v = sh.gate.finalize(&cmd, assessment, &held) => Some(v),
+        };
+        let Some(mut verdict) = finalized else {
+            self.skip(&cmd, &written);
+            return;
+        };
+        if verdict.verdict == Verdict::Confirm && sh.cfg.acts() {
             // The gate could not ask: a live run never runs an unconfirmed
             // command.
             verdict.verdict = Verdict::Deny;
             verdict.reason.push_str(" (not confirmed: could not ask)");
         }
         if asking {
-            self.sh
-                .presenter
+            sh.presenter
                 .state(AgentState::Working, &format!("turn {}", self.turn.n));
+        }
+        // The flags may have been set while the command was judged or
+        // confirmed: it must not start now.
+        if sh.halted() {
+            self.skip(&cmd, &written);
+            return;
         }
         timing.verdict = Some(verdict.verdict);
         timing.risk = verdict.risk;
@@ -165,21 +262,33 @@ impl Dispatcher<'_> {
         }
 
         if verdict.verdict == Verdict::Deny {
-            timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+            timing.dispatched_t = Some(sh.clock.now().max(timing.line_done_t));
             self.run
                 .confirm(format!("{written} (denied: {})", verdict.reason));
-            self.sh.log(
-                "denied",
+            sh.log(
+                kinds::DENIED,
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": verdict.reason }),
             );
+            sh.presenter.command(&cmd, &verdict, &noop());
             self.finish(timing);
             return;
         }
 
-        let outcome = self.perform(&cmd).await;
+        let performed = self.perform(&cmd).await;
+        let cut_short = performed.is_none();
+        let outcome = performed.unwrap_or_else(|| {
+            ExecOutcome::failed(if sh.stop.is_stopped() {
+                ExecError::Stopped
+            } else {
+                ExecError::Failed("interrupted: the user took over".to_owned())
+            })
+        });
+        if cut_short {
+            self.on_halt();
+        }
         let dispatched = outcome
             .posted_t
-            .unwrap_or_else(|| self.sh.clock.now())
+            .unwrap_or_else(|| sh.clock.now())
             .max(timing.line_done_t);
         timing.dispatched_t = Some(dispatched);
         timing.via = Some(outcome.via);
@@ -188,15 +297,16 @@ impl Dispatcher<'_> {
             self.turn.mutated = true;
         }
         let mut status = match (&outcome.error, outcome.via) {
+            _ if cut_short => format!("cut short: {}", self.halt_reason()),
             (Some(e), _) => format!("error: {e}"),
             (None, Via::DryRun) => "ok, simulated".to_owned(),
             (None, _) => "ok".to_owned(),
         };
         if verdict.verdict == Verdict::Confirm {
-            // The gate could not ask (dry-run): say what a live run would do.
+            // The gate could not ask (not live): say what a live run would do.
             status.push_str(", would ask user");
-            self.sh.log(
-                "would_ask",
+            sh.log(
+                kinds::WOULD_ASK,
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": verdict.reason }),
             );
         }
@@ -207,8 +317,8 @@ impl Dispatcher<'_> {
             .filter(|e| !e.is_sleep())
             .map(ToString::to_string)
             .collect();
-        self.sh.log(
-            "command",
+        sh.log(
+            kinds::COMMAND,
             json!({
                 "turn": self.turn.n,
                 "index": timing.index,
@@ -223,12 +333,25 @@ impl Dispatcher<'_> {
                 "clocks": timing.format(),
             }),
         );
-        if let (Command::Open { name }, None) = (&cmd.command, &outcome.error) {
-            self.run.opened = Some(name.clone());
+        if cut_short {
+            sh.log(
+                kinds::SKIPPED,
+                json!({ "turn": self.turn.n, "line": cmd.line, "reason": status }),
+            );
+        }
+        sh.presenter.command(&cmd, &verdict, &outcome);
+        if outcome.error.is_none() {
+            match &cmd.command {
+                Command::Open { name } => self.run.opened = Some(name.clone()),
+                Command::Scroll { dx, dy, .. } => self.run.scrolled = Some((dispatched, *dx, *dy)),
+                _ => {}
+            }
         }
         if let Some(e) = &outcome.error {
             timing.error = Some(e.to_string());
-            self.run.feedback.push(format!("{written} failed: {e}"));
+            if !cut_short {
+                self.run.feedback(format!("{written} failed: {e}"));
+            }
         }
         self.finish(timing);
     }
@@ -240,44 +363,52 @@ impl Dispatcher<'_> {
             Refusal::Guide => {
                 self.run
                     .confirm(format!("{written} (refused: guide mode never acts)"));
-                self.run.feedback.push(format!(
+                self.run.feedback(format!(
                     "{written} refused: Guide mode never acts. Show it with point, circle or \
                      arrow and let the user do it."
                 ));
                 self.sh.log(
-                    "guide_refused",
+                    kinds::GUIDE_REFUSED,
                     json!({ "turn": self.turn.n, "line": written }),
                 );
+                self.sh.presenter.refused(written, "guide mode never acts");
             }
             Refusal::Background if self.turn.refused => {
                 self.run
                     .confirm(format!("{written} (skipped: an earlier line was refused)"));
+                self.sh
+                    .presenter
+                    .refused(written, "skipped: an earlier line was refused");
             }
             Refusal::Background => {
                 self.turn.refused = true;
                 self.run
                     .confirm(format!("{written} (refused: background mode)"));
-                self.run.feedback.push(format!(
+                self.run.feedback(format!(
                     "{written} refused: in Background mode keys reach only the app in front, \
                      so system shortcuts like Spotlight (cmd+space) and the app switcher \
                      (cmd+tab) do nothing. To launch or switch to an app write open \"App \
                      Name\". The rest of that turn was skipped."
                 ));
                 self.sh.log(
-                    "background_refused",
+                    kinds::BACKGROUND_REFUSED,
                     json!({ "turn": self.turn.n, "line": written }),
                 );
+                self.sh
+                    .presenter
+                    .refused(written, "background mode: system shortcuts do nothing");
             }
         }
         self.finish(timing);
     }
 
-    /// Run an allowed command.
-    async fn perform(&mut self, cmd: &ParsedCommand) -> ExecOutcome {
-        match &cmd.command {
+    /// Run an allowed command. `None`: a stop or interrupt cut the sink's
+    /// command short (its future was dropped).
+    async fn perform(&mut self, cmd: &ParsedCommand) -> Option<ExecOutcome> {
+        let outcome = match &cmd.command {
             Command::Say { text } => {
                 self.sh.presenter.say(text);
-                self.run.said.push(text.clone());
+                self.run.said(text);
                 noop()
             }
             Command::Note { text } => {
@@ -308,9 +439,16 @@ impl Dispatcher<'_> {
                         .presenter
                         .target(self.turn.mapping.to_global(p), c.verb());
                 }
-                self.sink.execute(cmd, Some(&self.turn.frame)).await
+                let sh = self.sh;
+                let frame = Arc::clone(&self.turn.frame);
+                return tokio::select! {
+                    biased;
+                    () = halted(&sh.stop, &sh.interrupt) => None,
+                    o = self.sink.execute(cmd, Some(&frame)) => Some(o),
+                };
             }
-        }
+        };
+        Some(outcome)
     }
 
     fn task_op(&mut self, op: &TaskOp) {
@@ -328,7 +466,7 @@ impl Dispatcher<'_> {
                 None => format!("task #{id} not found"),
             },
         };
-        self.run.feedback.push(note);
+        self.run.feedback(note);
     }
 
     /// Crop the newest frame (the turn's frame when the size changed) and
@@ -344,19 +482,13 @@ impl Dispatcher<'_> {
         let where_ = format!("{} {} {} {}", rect.x, rect.y, rect.w, rect.h);
         match crop {
             Ok(Ok(img)) => {
-                self.run.extra_images.push(Arc::new(img));
-                self.run.feedback.push(format!(
+                self.run.attach(Arc::new(img));
+                self.run.feedback(format!(
                     "inspect {where_}: zoomed image attached (second image)"
                 ));
             }
-            Ok(Err(e)) => self
-                .run
-                .feedback
-                .push(format!("inspect {where_} failed: {e}")),
-            Err(e) => self
-                .run
-                .feedback
-                .push(format!("inspect {where_} failed: {e}")),
+            Ok(Err(e)) => self.run.feedback(format!("inspect {where_} failed: {e}")),
+            Err(e) => self.run.feedback(format!("inspect {where_} failed: {e}")),
         }
     }
 

@@ -6,6 +6,12 @@
 //! borrowed from inside a container (array elements, framework constants)
 //! are wrapped with the get rule, which retains them. Every pointer is
 //! null-checked before it is wrapped.
+//!
+//! Batched reads (`AXUIElementCopyMultipleAttributeValues`): the returned
+//! CFArray is +1 and wrapped with the create rule; its elements are
+//! borrowed and retained (get rule) for as long as we keep them; a slot
+//! whose attribute failed holds an `AXValue` of type `kAXValueAXErrorType`
+//! carrying the `AXError`, which we decode instead of treating as data.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -24,8 +30,8 @@ use vsa_types::{
 };
 
 use crate::exec::{ExecCore, blocking};
-use crate::node::{AxNode, GlobalRect};
-use crate::table::{SourceCore, WalkLimits};
+use crate::node::{AttrValue, AxNode, ReadError};
+use crate::table::{SourceCore, WalkLimits, request_full_tree};
 
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;
@@ -34,6 +40,11 @@ const AX_SUCCESS: AXError = 0;
 const AX_VALUE_CG_POINT: u32 = 1;
 /// `kAXValueCGSizeType`.
 const AX_VALUE_CG_SIZE: u32 = 2;
+/// `kAXValueAXErrorType`: the placeholder a batched read puts in the slot
+/// of an attribute that failed.
+const AX_VALUE_AX_ERROR: u32 = 5;
+/// `kAXErrorCannotComplete`: the app did not answer (busy or hung).
+const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
 /// Seconds any one AX call may wait for the target app before giving up
 /// (the system default is about 6 s, too long for a turn).
 const MESSAGING_TIMEOUT_S: f32 = 1.0;
@@ -62,6 +73,12 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> AXError;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementIsAttributeSettable(
@@ -82,6 +99,7 @@ unsafe extern "C" {
     ) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
     fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetType(value: CFTypeRef) -> u32;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> u8;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     static kAXTrustedCheckOptionPrompt: CFStringRef;
@@ -162,18 +180,50 @@ impl AxRef {
         if err == AX_SUCCESS { owned } else { None }
     }
 
-    /// An `AXValue` of the given type (`CGPoint` or `CGSize`) read into `T`.
-    fn ax_value<T: Copy + Default>(&self, name: &str, kind: u32) -> Option<T> {
-        let v = self.copy_attr(name)?;
-        if v.type_of() != ax_value_type() {
-            return None;
+    /// The value of a batched read, decoded by its CF type.
+    fn decode(v: CFType) -> Result<AttrValue<Self>, ReadError> {
+        if v.type_of() == ax_value_type() {
+            return Ok(match ax_value_kind(&v) {
+                AX_VALUE_CG_POINT => ax_value_get::<CGPoint>(&v, AX_VALUE_CG_POINT)
+                    .map_or(AttrValue::Missing, |p| AttrValue::Point(p.x, p.y)),
+                AX_VALUE_CG_SIZE => ax_value_get::<CGSize>(&v, AX_VALUE_CG_SIZE)
+                    .map_or(AttrValue::Missing, |s| AttrValue::Size(s.width, s.height)),
+                AX_VALUE_AX_ERROR => {
+                    let code = ax_value_get::<AXError>(&v, AX_VALUE_AX_ERROR);
+                    if code == Some(AX_ERROR_CANNOT_COMPLETE) {
+                        return Err(ReadError::NotAnswering);
+                    }
+                    AttrValue::Missing
+                }
+                _ => AttrValue::Other,
+            });
         }
-        let mut out = T::default();
-        // SAFETY: `v` is a live AXValue; `out` is a properly aligned `T`
-        // matching `kind` (CGPoint / CGSize are two f64s, as AX writes them);
-        // AXValueGetValue returns 0 and writes nothing on a type mismatch.
-        let ok = unsafe { AXValueGetValue(v.as_CFTypeRef(), kind, (&mut out as *mut T).cast()) };
-        (ok != 0).then_some(out)
+        if v.type_of() == ax_element_type() {
+            return Ok(Self::from_cf(v).map_or(AttrValue::Missing, AttrValue::Node));
+        }
+        if let Some(b) = v.downcast::<CFBoolean>() {
+            return Ok(AttrValue::Bool(bool::from(b)));
+        }
+        if let Some(s) = v.downcast::<CFString>() {
+            return Ok(AttrValue::Str(s.to_string()));
+        }
+        if let Some(n) = v.downcast::<CFNumber>() {
+            return Ok(match (n.to_i64(), n.to_f64()) {
+                (Some(i), _) => AttrValue::Int(i),
+                (None, Some(f)) => AttrValue::Float(f),
+                _ => AttrValue::Other,
+            });
+        }
+        if let Some(arr) = v.downcast::<CFArray>() {
+            return Ok(AttrValue::Nodes(
+                arr.get_all_values()
+                    .into_iter()
+                    .filter_map(retain)
+                    .filter_map(Self::from_cf)
+                    .collect(),
+            ));
+        }
+        Ok(AttrValue::Other)
     }
 
     fn cf_string(v: &CFType) -> Option<String> {
@@ -188,18 +238,80 @@ impl AxRef {
     }
 }
 
+/// The kind of a live `AXValue`.
+fn ax_value_kind(v: &CFType) -> u32 {
+    // SAFETY: the caller checked that `v` is a live AXValue.
+    unsafe { AXValueGetType(v.as_CFTypeRef()) }
+}
+
+/// An `AXValue` of the given kind (`CGPoint`, `CGSize`, `AXError`) read
+/// into `T`. `None` when `v` is not an `AXValue` of that kind.
+fn ax_value_get<T: Copy + Default>(v: &CFType, kind: u32) -> Option<T> {
+    if v.type_of() != ax_value_type() {
+        return None;
+    }
+    let mut out = T::default();
+    // SAFETY: `v` is a live AXValue; `out` is a properly aligned `T` whose
+    // layout matches `kind` (CGPoint / CGSize are two f64s, AXError is an
+    // i32, as AX writes them); AXValueGetValue returns 0 and writes nothing
+    // when the value's kind differs from `kind`.
+    let ok = unsafe { AXValueGetValue(v.as_CFTypeRef(), kind, (&mut out as *mut T).cast()) };
+    (ok != 0).then_some(out)
+}
+
+fn read_error(err: AXError) -> ReadError {
+    if err == AX_ERROR_CANNOT_COMPLETE {
+        ReadError::NotAnswering
+    } else {
+        ReadError::Failed
+    }
+}
+
 impl AxNode for AxRef {
+    fn read_attrs(&self, names: &[&str]) -> Result<Vec<AttrValue<Self>>, ReadError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
+        let list = CFArray::from_CFTypes(&keys);
+        let mut values: CFArrayRef = ptr::null();
+        // SAFETY: `self.raw()` is a live AXUIElement retained by `self`;
+        // `list` is a live CFArray of CFStrings that outlives the call;
+        // options 0 asks for an error placeholder per failed attribute
+        // instead of stopping; `values` is a valid out pointer that gets a
+        // +1 CFArray (Copy rule) or stays null.
+        let err = unsafe {
+            AXUIElementCopyMultipleAttributeValues(
+                self.raw(),
+                list.as_concrete_TypeRef(),
+                0,
+                &mut values,
+            )
+        };
+        // Owned under the create rule so it is released even on an error.
+        let owned = own(values.cast());
+        if err != AX_SUCCESS {
+            return Err(read_error(err));
+        }
+        let arr = owned
+            .and_then(|v| v.downcast::<CFArray>())
+            .ok_or(ReadError::Failed)?;
+        let mut out = Vec::with_capacity(names.len());
+        // Elements are borrowed from `arr`: `retain` takes our own
+        // reference before `arr` is dropped.
+        for raw in arr.get_all_values().into_iter().take(names.len()) {
+            out.push(match retain(raw) {
+                Some(v) => Self::decode(v)?,
+                None => AttrValue::Missing,
+            });
+        }
+        out.resize_with(names.len(), || AttrValue::Missing);
+        Ok(out)
+    }
+
     fn string_attr(&self, name: &str) -> Option<String> {
         let v = self.copy_attr(name)?;
         Self::cf_string(&v)
-    }
-
-    fn bool_attr(&self, name: &str) -> Option<bool> {
-        let v = self.copy_attr(name)?;
-        if let Some(b) = v.downcast::<CFBoolean>() {
-            return Some(bool::from(b));
-        }
-        v.downcast::<CFNumber>()?.to_i64().map(|i| i != 0)
     }
 
     fn node_attr(&self, name: &str) -> Option<Self> {
@@ -215,13 +327,6 @@ impl AxNode for AxRef {
             .filter_map(retain)
             .filter_map(Self::from_cf)
             .collect()
-    }
-
-    fn frame(&self) -> Option<GlobalRect> {
-        let p: CGPoint = self.ax_value("AXPosition", AX_VALUE_CG_POINT)?;
-        let s: CGSize = self.ax_value("AXSize", AX_VALUE_CG_SIZE)?;
-        let r = GlobalRect::new(p.x, p.y, s.width, s.height);
-        r.is_finite().then_some(r)
     }
 
     fn actions(&self) -> Vec<String> {
@@ -342,14 +447,19 @@ impl std::fmt::Debug for AxElementSource {
 }
 
 impl AxElementSource {
+    /// Also asks the app to build its full accessibility tree
+    /// (`AXManualAccessibility`, for Electron and Chromium apps); see
+    /// `table::request_full_tree`. That write only makes the tree readable
+    /// and is done whether or not the run is live.
     pub fn new(pid: i32) -> Self {
         set_messaging_timeout();
+        let app = AxRef::application(pid);
+        if let Some(a) = &app {
+            let _ = request_full_tree(a);
+        }
         Self {
             pid,
-            core: Arc::new(SourceCore::new(
-                AxRef::application(pid),
-                WalkLimits::default(),
-            )),
+            core: Arc::new(SourceCore::new(app, WalkLimits::default())),
         }
     }
 
@@ -368,6 +478,7 @@ impl ElementSource for AxElementSource {
         table.fits(frame).then_some(table)
     }
 
+    /// Cheap: no AX call, no walk; the table `#N` resolves against.
     fn latest(&self) -> Option<Arc<ElementTable>> {
         self.core.latest().map(|stored| Arc::clone(&stored.table))
     }

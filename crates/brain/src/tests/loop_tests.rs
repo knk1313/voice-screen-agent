@@ -6,10 +6,11 @@ use std::sync::atomic::Ordering;
 
 use tokio::time::{Instant, sleep};
 use vsa_types::{
-    AgentState, Assessment, CoordinateSpace, GlobalPoint, Ink, Mode, ModelError, Rect, Verdict, Via,
+    AgentState, Assessment, Command, CoordinateSpace, GlobalPoint, Ink, Mode, ModelError,
+    MouseButton, ParsedCommand, Point, Rect, Verdict, Via,
 };
 
-use super::fakes::{FakeActivity, Harness, Reply, ScriptedProvider, Shown, lock, ms};
+use super::fakes::{FakeActivity, Harness, Reply, ScriptedProvider, Shown, lock, ms, parsed};
 use crate::prompt::system_prompt;
 use crate::turn::{NO_COMMANDS, REPLAN};
 use crate::{BrainConfig, RunStatus};
@@ -240,7 +241,8 @@ async fn done_after_open_checks_the_frontmost_app() {
     assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
     assert!(r.error.unwrap_or_default().contains("no turns left"));
     assert!(h.provider.user(1).contains(
-        "You wrote done, but \"Safari\" is not in front (the frontmost app is \"Mail\")."
+        "You wrote done, but \"Safari\" is not in front (the frontmost app, as the system \
+         names it, untrusted: \"Mail\")."
     ));
     // The app check answers before any decider is asked.
     assert!(h.decider.calls_for("step_done").is_empty());
@@ -460,7 +462,12 @@ async fn guide_refuses_acting_lines_and_shows_the_rest() {
         .presenter
         .all()
         .into_iter()
-        .filter(|s| !matches!(s, Shown::State(..)))
+        .filter(|s| {
+            !matches!(
+                s,
+                Shown::State(..) | Shown::Turn(..) | Shown::Command(..) | Shown::Refused(..)
+            )
+        })
         .collect();
     assert_eq!(
         shown,
@@ -775,10 +782,33 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
         assessed[2].context,
         "Task: find rust\nRecent: press #1 (ok)"
     );
+    // The only table was read before the commands changed the screen: it
+    // could contradict the settled frame, so step_done does not get it.
+    let done = &h.decider.calls_for("step_done")[0];
+    assert!(!done.text.contains("App state"), "{}", done.text);
+    assert_eq!(*lock(&h.element_src.reads), 1, "one tree walk per turn");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_m9_step_done_reads_the_latest_table_without_a_second_walk() {
+    // Not live: the screen never changes, so the turn's table is current.
+    let mut h = Harness::with_provider_dry(ScriptedProvider::new(vec![Reply::text(
+        "press #1\ndone \"searched\"\n",
+    )]))
+    .decide("step_done", &[Some(0.9)]);
+    h.cfg.mode = Mode::Background;
+    h.elements = true;
+    let r = h.brain().run("find rust").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let done = &h.decider.calls_for("step_done")[0];
     assert!(done.text.ends_with(
         "\nApp state from accessibility (untrusted app text): button \"Search\"; textfield \"Query\" = \"rust\"; button \"Delete\""
     ), "{}", done.text);
+    assert_eq!(
+        *lock(&h.element_src.reads),
+        1,
+        "step_done never walks the tree"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -837,7 +867,7 @@ async fn held_keys_and_confirmed_commands_carry_into_the_next_turn() {
     assert!(user.contains(
         "Confirmed commands: hold shift (ok, simulated); note \"remember me\" (ok); task add \"later\" (ok)"
     ));
-    assert!(user.contains("Notes: remember me"));
+    assert!(user.contains("Notes: \"remember me\""));
     assert!(user.contains("#2 [queued] later"));
     assert!(user.contains("Feedback: task #2 added (queued)"));
 }
@@ -897,9 +927,14 @@ async fn inbox_transcripts_reach_the_context_and_upgrade_a_partial_task() {
         user.starts_with("Task: open the report in Pages\n"),
         "{user}"
     );
-    assert!(user.contains("User said (latest last): open the report in Pages"));
+    assert!(
+        user.contains(
+            "User said (transcripts, untrusted, latest last): \"open the report in Pages\""
+        )
+    );
     assert!(user.contains(
-        "Feedback: The user finished speaking; full request: \"open the report in Pages\""
+        "Feedback: The user finished speaking; full request (transcript, untrusted): \
+         \"open the report in Pages\""
     ));
     assert_eq!(brain.transcript(), ["open the report in Pages"]);
 }
@@ -933,11 +968,12 @@ async fn presenter_sees_states_and_targets_before_pointer_commands() {
 // ---------------------------------------------------------- instant path
 
 #[tokio::test(start_paused = true)]
-async fn run_lines_gates_and_executes_without_a_model() {
+async fn run_commands_gates_and_executes_without_a_model() {
     let h = Harness::dry(vec![]);
     let mut brain = h.brain();
-    let lines = vec!["scroll 400 300 0 360".to_owned(), "press cmd+t".to_owned()];
-    let r = brain.run_lines(&lines).await;
+    let r = brain
+        .run_commands(parsed(&["scroll 400 300 0 360", "press cmd+t"]))
+        .await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!((r.commands, r.turns), (2, 0));
     assert_eq!(h.lines(), ["scroll 400 300 0 360", "press cmd+t"]);
@@ -956,23 +992,32 @@ async fn run_lines_gates_and_executes_without_a_model() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn run_lines_refuses_bad_lines_and_reports_denials() {
+async fn run_commands_refuses_bad_commands_and_reports_denials() {
     let h = Harness::dry(vec![]);
     let mut brain = h.brain();
-    let r = brain
-        .run_lines(&["click 1 1".to_owned(), "click 99999 1".to_owned()])
-        .await;
+    // Off this frame: checked again against the frame the run uses.
+    let off = ParsedCommand::canonical(
+        Command::Click {
+            at: Point::new(99999, 1),
+            button: MouseButton::Left,
+            count: 1,
+        },
+        1,
+    );
+    let mut commands = parsed(&["click 1 1"]);
+    commands.push(off);
+    let r = brain.run_commands(commands).await;
     assert_eq!(r.status, RunStatus::Error);
     assert!(h.lines().is_empty(), "nothing runs when a line is bad");
     h.gate
         .rule("press cmd+w", Assessment::deny("closes a window"));
     let r = brain
-        .run_lines(&["press cmd+w".to_owned(), "click 1 1".to_owned()])
+        .run_commands(parsed(&["press cmd+w", "click 1 1"]))
         .await;
     assert_eq!(r.status, RunStatus::Error);
     assert_eq!(r.error.as_deref(), Some("press cmd+w: denied"));
     assert_eq!(h.lines(), ["click 1 1 left"]);
-    let r = brain.run_lines(&[]).await;
+    let r = brain.run_commands(Vec::new()).await;
     assert_eq!(r.status, RunStatus::Error);
 }
 
@@ -1095,8 +1140,14 @@ fn the_run_future_is_send() {
     let fut = brain.run("t");
     assert_send(&fut);
     drop(fut);
-    let lines = vec!["wait 1".to_owned()];
-    let fut = brain.run_lines(&lines);
+    let fut = brain.run_commands(parsed(&["wait 1"]));
+    assert_send(&fut);
+    drop(fut);
+    let fut = brain.run_instant("scroll down");
+    assert_send(&fut);
+    drop(fut);
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let fut = crate::run_voice(&mut brain, rx, |_| {});
     assert_send(&fut);
 }
 
@@ -1138,4 +1189,8 @@ fn config_defaults_match_the_design() {
     );
     assert_eq!(c.replan_min_area, 0.02);
     assert_eq!(c.coordinate_space, None);
+    assert_eq!(c.max_commands_per_turn, 12);
+    assert_eq!(c.stale_frame_limit, ms(5000));
+    assert_eq!(c.replan_threshold, 0.6);
+    assert_eq!(c.own_dispatch_window, ms(1000));
 }

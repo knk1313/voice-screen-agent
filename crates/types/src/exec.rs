@@ -53,6 +53,9 @@ pub enum ExecError {
     /// The kill switch was triggered before or while the command ran.
     #[error("stopped")]
     Stopped,
+    /// The user took over (or the plan went stale) while the command ran.
+    #[error("interrupted")]
+    Interrupted,
     /// The element or app the command acted on is no longer what the frame
     /// showed; the detail says what changed.
     #[error("stale_target: {0}")]

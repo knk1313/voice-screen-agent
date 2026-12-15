@@ -1,10 +1,12 @@
 //! An in-memory accessibility tree for tests. Records every attribute
-//! request, so tests can prove what was (and was not) read.
+//! request (and every batched request as one call), so tests can prove what
+//! was (and was not) read and how many cross-process calls a read took.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use crate::node::{AxNode, GlobalRect, attr};
+use crate::node::{AttrValue, AxNode, GlobalRect, ReadError, attr};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NodeSpec {
@@ -17,6 +19,10 @@ pub(crate) struct NodeSpec {
     insert_applies: bool,
     /// Setting `AXValue` changes the value.
     value_applies: bool,
+    /// Every read of this node fails with "cannot complete" (a hung app).
+    not_answering: bool,
+    /// Every read of this node takes this long.
+    delay: Option<Duration>,
 }
 
 impl NodeSpec {
@@ -89,6 +95,8 @@ struct Data {
 struct Inner {
     nodes: Vec<Option<Data>>,
     requests: Vec<(usize, String)>,
+    /// One entry per cross-process call: single reads and batches alike.
+    calls: Vec<(usize, Vec<String>)>,
     performed: Vec<(usize, String)>,
     sets: Vec<(usize, String, String)>,
     focused: Option<usize>,
@@ -171,6 +179,16 @@ impl FakeTree {
         self.with(id, |d| d.spec.frame = Some(GlobalRect::new(x, y, w, h)));
     }
 
+    /// Make every read of `id` fail as from a hung app.
+    pub fn set_not_answering(&self, id: usize) {
+        self.with(id, |d| d.spec.not_answering = true);
+    }
+
+    /// Make every read of `id` take `delay`.
+    pub fn set_delay(&self, id: usize, delay: Duration) {
+        self.with(id, |d| d.spec.delay = Some(delay));
+    }
+
     pub fn set_focused(&self, id: Option<usize>) {
         lock(&self.inner).focused = id;
     }
@@ -195,6 +213,22 @@ impl FakeTree {
             .collect()
     }
 
+    /// The cross-process calls made on `id`, each as the attribute names it
+    /// asked for (one name for a single read).
+    pub fn calls_for(&self, id: usize) -> Vec<Vec<String>> {
+        lock(&self.inner)
+            .calls
+            .iter()
+            .filter(|(n, _)| *n == id)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
+    /// All cross-process calls so far.
+    pub fn call_count(&self) -> usize {
+        lock(&self.inner).calls.len()
+    }
+
     pub fn value_requested(&self, id: usize) -> bool {
         self.requests_for(id).iter().any(|a| a == attr::VALUE)
     }
@@ -207,7 +241,7 @@ impl FakeTree {
         lock(&self.inner).sets.clone()
     }
 
-    fn find(&self, key: &str, value: &str) -> usize {
+    pub fn find(&self, key: &str, value: &str) -> usize {
         lock(&self.inner)
             .nodes
             .iter()
@@ -231,11 +265,46 @@ impl FakeNode {
     fn read<R>(&self, what: &str, f: impl FnOnce(&Data, Option<usize>) -> R) -> Option<R> {
         let mut g = lock(&self.inner);
         g.requests.push((self.id, what.to_owned()));
+        g.calls.push((self.id, vec![what.to_owned()]));
         let focused = g.focused;
         g.nodes
             .get(self.id)
             .and_then(Option::as_ref)
+            .filter(|d| !d.spec.not_answering)
             .map(|d| f(d, focused))
+    }
+
+    /// One attribute's value, as the real batch call decodes it. Element
+    /// handles are made without an existence check; `read_attrs` drops
+    /// those of removed nodes.
+    fn value_of(&self, d: &Data, focused: Option<usize>, name: &str) -> AttrValue<Self> {
+        let node =
+            |id: Option<usize>| id.map_or(AttrValue::Missing, |i| AttrValue::Node(self.other(i)));
+        let nodes = |ids: &[usize]| AttrValue::Nodes(ids.iter().map(|i| self.other(*i)).collect());
+        match name {
+            attr::POSITION => d
+                .spec
+                .frame
+                .map_or(AttrValue::Missing, |r| AttrValue::Point(r.x, r.y)),
+            attr::SIZE => d
+                .spec
+                .frame
+                .map_or(AttrValue::Missing, |r| AttrValue::Size(r.w, r.h)),
+            attr::CHILDREN => nodes(&d.children),
+            attr::WINDOWS => nodes(&d.windows),
+            attr::PARENT => node(d.parent),
+            attr::FOCUSED_ELEMENT => node(focused),
+            attr::FOCUSED => AttrValue::Bool(focused == Some(self.id)),
+            _ => {
+                if let Some(s) = d.spec.strings.get(name) {
+                    AttrValue::Str(s.clone())
+                } else if let Some(b) = d.spec.bools.get(name) {
+                    AttrValue::Bool(*b)
+                } else {
+                    node(d.nodes.get(name).copied())
+                }
+            }
+        }
     }
 
     fn other(&self, id: usize) -> Self {
@@ -251,20 +320,52 @@ impl FakeNode {
 }
 
 impl AxNode for FakeNode {
+    fn read_attrs(&self, names: &[&str]) -> Result<Vec<AttrValue<Self>>, ReadError> {
+        let delay = {
+            let mut g = lock(&self.inner);
+            for n in names {
+                g.requests.push((self.id, (*n).to_owned()));
+            }
+            g.calls
+                .push((self.id, names.iter().map(|n| (*n).to_owned()).collect()));
+            g.nodes
+                .get(self.id)
+                .and_then(Option::as_ref)
+                .and_then(|d| d.spec.delay)
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
+        let g = lock(&self.inner);
+        let focused = g.focused;
+        let Some(d) = g.nodes.get(self.id).and_then(Option::as_ref) else {
+            return Err(ReadError::Failed);
+        };
+        if d.spec.not_answering {
+            return Err(ReadError::NotAnswering);
+        }
+        let alive: Vec<bool> = g.nodes.iter().map(Option::is_some).collect();
+        let out = names
+            .iter()
+            .map(|n| self.value_of(d, focused, n))
+            .map(|v| match v {
+                AttrValue::Node(n) if !alive.get(n.id).copied().unwrap_or(false) => {
+                    AttrValue::Missing
+                }
+                AttrValue::Nodes(v) => AttrValue::Nodes(
+                    v.into_iter()
+                        .filter(|n| alive.get(n.id).copied().unwrap_or(false))
+                        .collect(),
+                ),
+                other => other,
+            })
+            .collect();
+        Ok(out)
+    }
+
     fn string_attr(&self, name: &str) -> Option<String> {
         self.read(name, |d, _| d.spec.strings.get(name).cloned())
             .flatten()
-    }
-
-    fn bool_attr(&self, name: &str) -> Option<bool> {
-        self.read(name, |d, focused| {
-            if name == attr::FOCUSED {
-                Some(focused == Some(self.id))
-            } else {
-                d.spec.bools.get(name).copied()
-            }
-        })
-        .flatten()
     }
 
     fn node_attr(&self, name: &str) -> Option<Self> {
@@ -290,10 +391,6 @@ impl AxNode for FakeNode {
             .filter(|i| self.exists(*i))
             .map(|i| self.other(i))
             .collect()
-    }
-
-    fn frame(&self) -> Option<GlobalRect> {
-        self.read("AXFrame", |d, _| d.spec.frame).flatten()
     }
 
     fn actions(&self) -> Vec<String> {

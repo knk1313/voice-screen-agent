@@ -8,6 +8,7 @@ const BULLETS: &str = "-*\u{2022}>";
 /// arguments accept them as delimiters (see [`read_string`]).
 pub(crate) fn clean_line(line: &str) -> String {
     let mut s = line.trim();
+    let mut wrapped = false;
     // Each pass peels one layer ("1. `click 3 4`"); the length strictly
     // shrinks, so the loop ends.
     loop {
@@ -15,10 +16,37 @@ pub(crate) fn clean_line(line: &str) -> String {
         if next.len() == s.len() {
             break;
         }
+        wrapped |= s.starts_with('`');
         s = next;
     }
-    let s = s.trim_end_matches('`').trim();
-    unwrap_call(s)
+    let trimmed = s.trim_end();
+    let base = trimmed.trim_end_matches('`').trim();
+    let ticks = trimmed.len() - trimmed.trim_end_matches('`').len();
+    // After `press` or `cmd+` a backtick is the key itself (`press ``); with
+    // an opening backtick the last one is the closing fence.
+    let key_ticks = if wrapped {
+        ticks.saturating_sub(1)
+    } else {
+        ticks
+    };
+    if key_ticks >= 1 && expects_key(base) {
+        let tail = trimmed.get(base.len()..).unwrap_or("");
+        let end = base.len() + tail.find('`').unwrap_or(0) + 1;
+        return unwrap_call(trimmed.get(..end).unwrap_or(base));
+    }
+    unwrap_call(base)
+}
+
+/// Whether `s` ends where a key name is expected (`press`, `cmd+`).
+fn expects_key(s: &str) -> bool {
+    if s.ends_with('+') {
+        return true;
+    }
+    let verb = s.rsplit(char::is_whitespace).next().unwrap_or("");
+    matches!(
+        verb.to_ascii_lowercase().as_str(),
+        "press" | "key" | "hotkey" | "keypress" | "hold" | "release"
+    )
 }
 
 fn strip_prefix_once(s: &str) -> &str {

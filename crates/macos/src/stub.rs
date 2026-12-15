@@ -2,6 +2,7 @@
 //! nothing.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use vsa_types::audio::{AudioError, AudioSource, AudioStream};
 use vsa_types::control::ObservedInput;
@@ -9,7 +10,7 @@ use vsa_types::event::{InputBackend, InputError, OsEvent, PostTarget};
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 use vsa_types::geometry::GlobalPoint;
 
-use crate::{AppInfo, GrabOptions, Permissions};
+use crate::{AppInfo, FilterInvalidator, GrabOptions, Permissions};
 
 const UNSUPPORTED: &str = "unsupported: vsa-macos needs macOS";
 
@@ -39,16 +40,56 @@ pub fn permissions() -> Permissions {
 
 pub fn warm_keyboard_layout() {}
 
+pub fn request_screen_recording() -> bool {
+    false
+}
+
+pub fn request_accessibility() -> bool {
+    false
+}
+
+pub fn request_input_monitoring() -> bool {
+    false
+}
+
+pub fn request_microphone(_wait: Duration) -> Option<bool> {
+    None
+}
+
+pub fn secure_input_active() -> bool {
+    false
+}
+
+pub fn screen_recording_allowed() -> bool {
+    false
+}
+
+/// No main run loop to service here: wait for `until`.
+pub fn run_main_queue(until: impl Fn() -> bool) {
+    while !until() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// ScreenCaptureKit grabber (macOS only).
 #[derive(Debug)]
 pub struct ScreenshotGrabber {
     display: DisplayGeometry,
+    invalidator: FilterInvalidator,
 }
 
 impl ScreenshotGrabber {
     pub fn new(display: DisplayGeometry, exclude: GrabOptions) -> Result<Self, CaptureError> {
         let _ = (display, exclude);
         Err(CaptureError::Failed(UNSUPPORTED.to_owned()))
+    }
+
+    pub fn invalidate_filter(&self) {
+        self.invalidator.invalidate();
+    }
+
+    pub fn invalidator(&self) -> FilterInvalidator {
+        self.invalidator.clone()
     }
 }
 
@@ -98,6 +139,18 @@ impl InputTap {
     pub fn start(on_input: Box<dyn Fn(ObservedInput) + Send>) -> Result<InputTap, InputError> {
         drop(on_input);
         Err(InputError::Failed(UNSUPPORTED.to_owned()))
+    }
+
+    pub fn start_with_lost(
+        on_input: Box<dyn Fn(ObservedInput) + Send>,
+        on_lost: Box<dyn FnOnce(String) + Send>,
+    ) -> Result<InputTap, InputError> {
+        drop(on_lost);
+        Self::start(on_input)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        false
     }
 }
 
@@ -151,5 +204,16 @@ mod tests {
         assert!(crate::frontmost_app().is_none());
         assert!(crate::find_app("Safari").is_none());
         assert_eq!(crate::permissions(), Permissions::default());
+        assert!(!crate::request_screen_recording());
+        assert!(!crate::request_accessibility());
+        assert_eq!(crate::request_microphone(Duration::ZERO), None);
+        assert!(!crate::secure_input_active());
+        assert!(InputTap::start_with_lost(Box::new(|_| {}), Box::new(|_| {})).is_err());
+        let calls = std::cell::Cell::new(0);
+        crate::run_main_queue(|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        });
+        assert_eq!(calls.get(), 2);
     }
 }

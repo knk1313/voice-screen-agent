@@ -60,10 +60,8 @@ pub fn layout_from_bitmap_info(
     })
 }
 
-/// Copy a 32-bit bitmap with `bytes_per_row` (>= `width * 4`) into packed
-/// RGBA8. Alpha is set to 255: a screen grab is opaque, and premultiplied or
-/// skipped alpha would only confuse later stages. `None` when the buffer is
-/// too short for the stated geometry.
+/// [`to_rgba_into`] into a new buffer (tests).
+#[cfg(test)]
 pub fn to_rgba(
     data: &[u8],
     width: usize,
@@ -76,9 +74,16 @@ pub fn to_rgba(
     Some(out)
 }
 
-/// [`to_rgba`] into an existing buffer: `out` is cleared and refilled, so a
-/// grabber can reuse one allocation for every frame. On `None` its content
-/// is unspecified.
+/// Copy a 32-bit bitmap with `bytes_per_row` (>= `width * 4`) into packed
+/// RGBA8. Alpha is set to 255: a screen grab is opaque, and premultiplied or
+/// skipped alpha would only confuse later stages. `None` when the buffer is
+/// too short for the stated geometry.
+///
+/// `out` is resized to exactly
+/// `width * height * 4` bytes (reusing its allocation) and every pixel is
+/// written in place, so a grabber keeps one allocation for the whole
+/// session and never pushes pixel by pixel. On `None` its content is
+/// unspecified.
 pub fn to_rgba_into(
     data: &[u8],
     width: usize,
@@ -101,24 +106,59 @@ pub fn to_rgba_into(
     if data.len() < needed {
         return None;
     }
-    out.clear();
-    out.reserve(row_bytes.checked_mul(height)?);
-    for y in 0..height {
-        let start = y * bytes_per_row;
-        let row = data.get(start..start + row_bytes)?;
-        for px in row.chunks_exact(4) {
-            let (Some(&r), Some(&g), Some(&b)) =
-                (px.get(layout.r), px.get(layout.g), px.get(layout.b))
-            else {
+    out.resize(row_bytes.checked_mul(height)?, 0);
+    if row_bytes == 0 {
+        return Some(());
+    }
+    // One monomorphised loop per common layout keeps the inner loop free of
+    // run-time channel offsets.
+    match layout {
+        PixelLayout::BGRA => convert(data, bytes_per_row, row_bytes, out, |[b, g, r, _]| {
+            [r, g, b]
+        }),
+        PixelLayout::RGBA => convert(data, bytes_per_row, row_bytes, out, |[r, g, b, _]| {
+            [r, g, b]
+        }),
+        PixelLayout::ARGB => convert(data, bytes_per_row, row_bytes, out, |[_, r, g, b]| {
+            [r, g, b]
+        }),
+        PixelLayout::ABGR => convert(data, bytes_per_row, row_bytes, out, |[_, b, g, r]| {
+            [r, g, b]
+        }),
+        other => convert(data, bytes_per_row, row_bytes, out, |px| {
+            let at = |i: usize| px.get(i).copied().unwrap_or(0);
+            [at(other.r), at(other.g), at(other.b)]
+        }),
+    }
+}
+
+/// Write every destination row of `out` (rows of `row_bytes`) from the
+/// matching source row of `data` (rows of `bytes_per_row`), mapping each
+/// source pixel to R, G, B and setting alpha to 255. The caller has checked
+/// that `data` holds all rows.
+fn convert(
+    data: &[u8],
+    bytes_per_row: usize,
+    row_bytes: usize,
+    out: &mut [u8],
+    rgb: impl Fn([u8; 4]) -> [u8; 3],
+) -> Option<()> {
+    for (y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        let start = y.checked_mul(bytes_per_row)?;
+        let src_row = data.get(start..start.checked_add(row_bytes)?)?;
+        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+            let (&[s0, s1, s2, s3], [d0, d1, d2, d3]) = (src, dst) else {
                 return None;
             };
-            out.extend_from_slice(&[r, g, b, 255]);
+            let [r, g, b] = rgb([s0, s1, s2, s3]);
+            (*d0, *d1, *d2, *d3) = (r, g, b, 255);
         }
     }
     Some(())
 }
 
 /// BGRA rows (ScreenCaptureKit's default) -> packed RGBA8.
+#[cfg(test)]
 pub fn bgra_to_rgba(
     data: &[u8],
     width: usize,
@@ -205,6 +245,35 @@ mod tests {
             to_rgba(&px, 1, 1, 4, PixelLayout::ABGR).unwrap(),
             vec![40, 30, 20, 255]
         );
+    }
+
+    #[test]
+    fn h2_to_rgba_into_reuses_the_allocation_and_writes_in_place() {
+        let mut out = Vec::with_capacity(1024);
+        let ptr = out.as_ptr();
+        let data = [1, 2, 3, 4, 5, 6, 7, 8];
+        to_rgba_into(&data, 2, 1, 8, PixelLayout::BGRA, &mut out).unwrap();
+        assert_eq!(out, vec![3, 2, 1, 255, 7, 6, 5, 255]);
+        assert_eq!(out.as_ptr(), ptr, "no new allocation");
+        // A smaller frame shrinks the length, keeps the allocation.
+        to_rgba_into(&data[..4], 1, 1, 4, PixelLayout::RGBA, &mut out).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 255]);
+        assert_eq!(out.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn h2_unusual_layout_goes_through_the_generic_path() {
+        let odd = PixelLayout { r: 1, g: 0, b: 3 };
+        let mut out = Vec::new();
+        to_rgba_into(&[10, 20, 30, 40], 1, 1, 4, odd, &mut out).unwrap();
+        assert_eq!(out, vec![20, 10, 40, 255]);
+    }
+
+    #[test]
+    fn zero_width_gives_an_empty_image() {
+        let mut out = vec![1, 2, 3];
+        to_rgba_into(&[], 0, 5, 0, PixelLayout::RGBA, &mut out).unwrap();
+        assert!(out.is_empty());
     }
 
     #[test]

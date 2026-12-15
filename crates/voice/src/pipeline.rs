@@ -1,5 +1,11 @@
 //! Audio chunks -> VAD -> partial and final transcripts -> decisions -> events.
+//!
+//! One task runs the whole pipeline in a single `select!`: the audio stream,
+//! at most one partial transcription, at most one final transcription and the
+//! event channel. Nothing in the loop body waits, so the VAD keeps consuming
+//! audio while a transcription or a slow event receiver holds things up.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,10 +13,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 use vsa_types::decide::{ADDRESSED_TO_AGENT, INTENT_COMPLETE, addressed_to_agent, intent_complete};
 use vsa_types::{AudioChunk, AudioStream, Decider, Question, Stt, VoiceEvent};
 
+use crate::mute::MuteGate;
 use crate::utterance::Utterance;
 use crate::vad::{EnergyVad, VadEvent};
 
@@ -20,13 +28,18 @@ pub struct VoiceConfig {
     pub partial_every: Duration,
     /// Act early when min(addressed, intent complete) reaches this.
     pub act_threshold: f64,
-    /// A partial needs at least this many words before it is judged.
+    /// A partial needs at least this many words before it is judged. See
+    /// [`word_count`] for what a word is in text without spaces.
     pub min_words: usize,
     /// A finished utterance is for the agent when the addressed probability
     /// reaches this.
     pub addressed_threshold: f64,
     /// Longest wait for one decider call; a timeout counts as a failure.
     pub decide_timeout: Duration,
+    /// How many finished utterances may wait for a final transcription that
+    /// is still busy with an earlier one. When one more arrives the oldest
+    /// waiting one is dropped and reported as `Ignored`.
+    pub max_pending_finals: usize,
 }
 
 impl Default for VoiceConfig {
@@ -37,8 +50,42 @@ impl Default for VoiceConfig {
             min_words: 4,
             addressed_threshold: 0.5,
             decide_timeout: Duration::from_secs(5),
+            max_pending_finals: 4,
         }
     }
+}
+
+/// Events that wait for the receiver before the next final may start. Keeps
+/// the outbox small when the receiver is slow: the queue of utterances (and
+/// then the drop rule) takes the pressure instead.
+const OUTBOX_START_LIMIT: usize = 8;
+
+/// How many "words" a transcript has, for the `min_words` rule.
+///
+/// A word is a whitespace-separated token. Text that has no ASCII whitespace
+/// at all and contains Chinese, Japanese or Korean characters (which are not
+/// written with spaces) counts every 2 of those characters as one word, so
+/// that a short Japanese request can still be judged early. English and any
+/// other spaced text count exactly as `split_whitespace` does.
+pub fn word_count(text: &str) -> usize {
+    let tokens = text.split_whitespace().count();
+    if text.chars().any(|c| c.is_ascii_whitespace()) {
+        return tokens;
+    }
+    let cjk = text.chars().filter(|&c| is_cjk(c)).count();
+    tokens.max(cjk / 2)
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(u32::from(c),
+        0x3040..=0x30FF       // hiragana, katakana
+        | 0x3400..=0x4DBF     // han extension A
+        | 0x4E00..=0x9FFF     // han
+        | 0xAC00..=0xD7AF     // hangul syllables
+        | 0xF900..=0xFAFF     // han compatibility
+        | 0xFF66..=0xFF9F     // half-width katakana
+        | 0x20000..=0x2FFFF   // han extensions B and later
+    )
 }
 
 /// Turns audio into [`VoiceEvent`]s.
@@ -50,36 +97,91 @@ impl Default for VoiceConfig {
 /// once. When the utterance ends any unfinished partial is dropped and the
 /// whole utterance is transcribed for `Final` or `Ignored`.
 ///
+/// The final transcription runs beside the audio loop, so the VAD keeps
+/// listening while it is busy. Utterances that end meanwhile wait in order,
+/// at most `max_pending_finals` of them; beyond that the oldest waiting one
+/// is dropped with an `Ignored` event. Events keep the order of the
+/// utterances.
+///
+/// Slow receivers: `Partial` events are dropped when the channel is full (or
+/// while earlier events are still waiting). `Intent`, `Final` and `Ignored`
+/// are never lost: they wait in a small outbox, and when it is full no new
+/// final starts. The audio loop never waits for the receiver.
+///
 /// Failures never stop the pipeline: a failed transcription skips that
 /// transcript, and a failed or slow decider means "not addressed".
 pub struct VoicePipeline {
     stt: Arc<dyn Stt>,
     decider: Option<Arc<dyn Decider>>,
     cfg: VoiceConfig,
+    mute: Option<MuteGate>,
 }
 
-type Inflight = Pin<Box<dyn Future<Output = PartialOutcome> + Send>>;
+type Inflight<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-enum PartialOutcome {
-    Nothing,
-    Intent { text: String, probability: f64 },
-    ChannelClosed,
+/// What a partial transcription found.
+struct PartialDone {
+    /// The transcript, when there was one.
+    text: Option<String>,
+    /// Set when it was clear and addressed enough to act on.
+    intent: Option<(String, f64)>,
 }
 
-enum Wake {
-    Partial(PartialOutcome),
+enum Wake<'a> {
+    Partial(PartialDone),
+    Final(Vec<VoiceEvent>),
+    Permit(
+        Result<tokio::sync::mpsc::Permit<'a, VoiceEvent>, tokio::sync::mpsc::error::SendError<()>>,
+    ),
     Audio(Option<AudioChunk>),
     ReceiverGone,
+}
+
+/// A finished utterance that waits for (or is in) its final transcription.
+struct Utt {
+    pcm: Utterance,
+    rate: u32,
+    /// An intent already fired for this utterance.
+    fired: bool,
+    /// That intent has not been sent yet because earlier utterances are still
+    /// ahead of it; the final sends it first.
+    held: Option<(String, f64)>,
+}
+
+enum Slot {
+    Utt(Utt),
+    /// This many utterances were dropped here; reported in order.
+    Dropped(usize),
 }
 
 #[derive(Default)]
 struct State {
     fired: bool,
+    held: Option<(String, f64)>,
     last_partial: Option<Instant>,
-    inflight: Option<Inflight>,
+    partial: Option<Inflight<PartialDone>>,
+    fin: Option<Inflight<Vec<VoiceEvent>>>,
+    queue: VecDeque<Slot>,
+    outbox: VecDeque<VoiceEvent>,
+    mute_epoch: u64,
 }
 
-async fn next_partial(slot: &mut Option<Inflight>) -> PartialOutcome {
+impl State {
+    /// Forget the open utterance (it was muted away).
+    fn forget_open_utterance(&mut self) {
+        self.fired = false;
+        self.held = None;
+        self.partial = None;
+        self.last_partial = None;
+    }
+
+    /// No earlier utterance still has events to come.
+    fn nothing_ahead(&self) -> bool {
+        self.fin.is_none() && self.queue.is_empty()
+    }
+}
+
+async fn next_done<T>(slot: &mut Option<Inflight<T>>) -> T {
     match slot {
         Some(fut) => {
             let out = fut.as_mut().await;
@@ -129,7 +231,6 @@ struct PartialJob {
     stt: Arc<dyn Stt>,
     decider: Option<Arc<dyn Decider>>,
     cfg: VoiceConfig,
-    events: Sender<VoiceEvent>,
     pcm: Vec<i16>,
     rate: u32,
     /// An intent already fired for this utterance: publish the partial only.
@@ -137,21 +238,23 @@ struct PartialJob {
 }
 
 impl PartialJob {
-    async fn run(self) -> PartialOutcome {
+    async fn run(self) -> PartialDone {
+        let none = PartialDone {
+            text: None,
+            intent: None,
+        };
         let Ok(text) = self.stt.transcribe(&self.pcm, self.rate).await else {
-            return PartialOutcome::Nothing;
+            return none;
         };
         let text = text.trim().to_owned();
         if text.is_empty() {
-            return PartialOutcome::Nothing;
+            return none;
         }
-        let words = text.split_whitespace().count();
-        let event = VoiceEvent::Partial { text: text.clone() };
-        if self.events.send(event).await.is_err() {
-            return PartialOutcome::ChannelClosed;
-        }
-        if self.skip_decide || words < self.cfg.min_words {
-            return PartialOutcome::Nothing;
+        if self.skip_decide || word_count(&text) < self.cfg.min_words {
+            return PartialDone {
+                text: Some(text),
+                intent: None,
+            };
         }
         let p = judge(
             self.decider.as_deref(),
@@ -160,131 +263,243 @@ impl PartialJob {
             true,
         )
         .await;
+        let intent = match p {
+            Some(p) if p >= self.cfg.act_threshold => Some((text.clone(), p)),
+            _ => None,
+        };
+        PartialDone {
+            text: Some(text),
+            intent,
+        }
+    }
+}
+
+struct FinalJob {
+    stt: Arc<dyn Stt>,
+    decider: Option<Arc<dyn Decider>>,
+    cfg: VoiceConfig,
+    utt: Utt,
+}
+
+impl FinalJob {
+    /// Transcribe the whole utterance and decide; returns the events to send,
+    /// in order.
+    async fn run(self) -> Vec<VoiceEvent> {
+        let Self {
+            stt,
+            decider,
+            cfg,
+            utt,
+        } = self;
+        let Utt {
+            pcm,
+            rate,
+            fired,
+            held,
+        } = utt;
+        let samples = pcm.to_vec();
+        drop(pcm);
+        let text = match stt.transcribe(&samples, rate).await {
+            Ok(t) => t.trim().to_owned(),
+            Err(e) => {
+                return vec![VoiceEvent::Ignored {
+                    text: String::new(),
+                    reason: format!("speech-to-text failed: {e}"),
+                }];
+            }
+        };
+        if text.is_empty() {
+            // An intent may already be out (or held): tell the receiver that
+            // no final follows, so it does not wait for one.
+            return if fired {
+                vec![VoiceEvent::Ignored {
+                    text: String::new(),
+                    reason: "the final transcript was empty".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        let p = if fired {
+            Some(1.0)
+        } else {
+            judge(decider.as_deref(), cfg.decide_timeout, &text, false).await
+        };
         match p {
-            Some(p) if p >= self.cfg.act_threshold => PartialOutcome::Intent {
+            Some(p) if p >= cfg.addressed_threshold => {
+                let mut out = Vec::with_capacity(2);
+                if !fired {
+                    out.push(VoiceEvent::Intent {
+                        text: text.clone(),
+                        probability: p,
+                    });
+                } else if let Some((text, probability)) = held {
+                    out.push(VoiceEvent::Intent { text, probability });
+                }
+                out.push(VoiceEvent::Final { text });
+                out
+            }
+            Some(p) => vec![VoiceEvent::Ignored {
                 text,
-                probability: p,
-            },
-            _ => PartialOutcome::Nothing,
+                reason: format!("not addressed to the agent (p={p:.2})"),
+            }],
+            None => vec![VoiceEvent::Ignored {
+                text,
+                reason: "the addressed-to-agent check failed".to_owned(),
+            }],
         }
     }
 }
 
 impl VoicePipeline {
     pub fn new(stt: Arc<dyn Stt>, decider: Option<Arc<dyn Decider>>, cfg: VoiceConfig) -> Self {
-        Self { stt, decider, cfg }
+        Self {
+            stt,
+            decider,
+            cfg,
+            mute: None,
+        }
+    }
+
+    /// Drop audio while `gate` is muted (see [`MuteGate`]).
+    #[must_use]
+    pub fn with_mute(mut self, gate: MuteGate) -> Self {
+        self.mute = Some(gate);
+        self
     }
 
     pub async fn run(self, audio: AudioStream, events: Sender<VoiceEvent>) {
         let mut audio = audio;
         let mut state = State::default();
         let mut vad: Option<EnergyVad> = None;
+        let mut ended = false;
         loop {
+            self.pump(&mut state);
+            if ended && state.nothing_ahead() && state.outbox.is_empty() {
+                return;
+            }
             let wake = tokio::select! {
-                out = next_partial(&mut state.inflight) => Wake::Partial(out),
-                chunk = audio.next() => Wake::Audio(chunk),
+                out = next_done(&mut state.partial) => Wake::Partial(out),
+                out = next_done(&mut state.fin) => Wake::Final(out),
+                permit = events.reserve(), if !state.outbox.is_empty() => Wake::Permit(permit),
+                chunk = audio.next(), if !ended => Wake::Audio(chunk),
                 () = events.closed() => Wake::ReceiverGone,
             };
-            let alive = match wake {
-                Wake::ReceiverGone => false,
-                Wake::Partial(out) => self.on_partial(out, &mut state, &events).await,
+            match wake {
+                Wake::ReceiverGone => return,
+                Wake::Permit(Err(_)) => return,
+                Wake::Permit(Ok(permit)) => {
+                    if let Some(ev) = state.outbox.pop_front() {
+                        permit.send(ev);
+                    }
+                }
+                Wake::Final(evs) => state.outbox.extend(evs),
+                Wake::Partial(done) => {
+                    if !Self::on_partial(done, &mut state, &events) {
+                        return;
+                    }
+                }
                 Wake::Audio(None) => {
-                    if let Some(vad) = vad.as_mut() {
-                        let rate = vad.rate();
-                        let tail = vad.flush();
-                        if !self.on_vad(tail, rate, &mut state, &events).await {
-                            return;
-                        }
+                    ended = true;
+                    if let Some(v) = vad.as_mut() {
+                        let rate = v.rate();
+                        let tail = v.flush();
+                        self.on_vad(tail, rate, &mut state);
                     }
-                    return;
+                    state.partial = None;
                 }
-                Wake::Audio(Some(chunk)) => {
-                    if chunk.rate == 0 || chunk.pcm.is_empty() {
-                        true
-                    } else {
-                        let mut ok = true;
-                        if vad.as_ref().is_some_and(|v| v.rate() != chunk.rate) {
-                            // The source changed rate: close what is open.
-                            if let Some(old) = vad.as_mut() {
-                                let rate = old.rate();
-                                let tail = old.flush();
-                                ok = self.on_vad(tail, rate, &mut state, &events).await;
-                            }
-                            vad = None;
-                        }
-                        if ok {
-                            let v = vad.get_or_insert_with(|| EnergyVad::new(chunk.rate));
-                            let evs = v.feed(&chunk.pcm);
-                            ok = self.on_vad(evs, chunk.rate, &mut state, &events).await;
-                        }
-                        ok
-                    }
+                Wake::Audio(Some(chunk)) => self.on_chunk(chunk, &mut vad, &mut state),
+            }
+        }
+    }
+
+    fn on_chunk(&self, chunk: AudioChunk, vad: &mut Option<EnergyVad>, state: &mut State) {
+        if let Some(gate) = &self.mute {
+            let epoch = gate.epoch();
+            if epoch != state.mute_epoch || gate.is_muted() {
+                // The agent is (or just was) speaking: what was heard so far
+                // may be its own voice.
+                state.mute_epoch = epoch;
+                if let Some(v) = vad.as_mut() {
+                    v.discard();
                 }
-            };
-            if !alive {
+                state.forget_open_utterance();
+            }
+            if gate.is_muted() {
                 return;
             }
         }
+        if chunk.rate == 0 || chunk.pcm.is_empty() {
+            return;
+        }
+        if vad.as_ref().is_some_and(|v| v.rate() != chunk.rate) {
+            // The source changed rate: close what is open.
+            if let Some(old) = vad.as_mut() {
+                let rate = old.rate();
+                let tail = old.flush();
+                self.on_vad(tail, rate, state);
+            }
+            *vad = None;
+        }
+        let v = vad.get_or_insert_with(|| EnergyVad::new(chunk.rate));
+        let evs = v.feed(&chunk.pcm);
+        self.on_vad(evs, chunk.rate, state);
     }
 
-    async fn on_partial(
-        &self,
-        out: PartialOutcome,
-        state: &mut State,
-        events: &Sender<VoiceEvent>,
-    ) -> bool {
-        match out {
-            PartialOutcome::Nothing => true,
-            PartialOutcome::ChannelClosed => false,
-            PartialOutcome::Intent { text, probability } => {
-                if state.fired {
-                    return true;
+    /// Returns false when the receiver is gone.
+    fn on_partial(done: PartialDone, state: &mut State, events: &Sender<VoiceEvent>) -> bool {
+        if let Some(text) = done.text {
+            // A partial never jumps ahead of earlier utterances' events, and
+            // it is dropped rather than waited for when the channel is full.
+            if state.nothing_ahead() && state.outbox.is_empty() {
+                match events.try_send(VoiceEvent::Partial { text }) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => return false,
                 }
-                state.fired = true;
-                events
-                    .send(VoiceEvent::Intent { text, probability })
-                    .await
-                    .is_ok()
             }
         }
-    }
-
-    /// Returns false when the pipeline should stop (receiver gone).
-    async fn on_vad(
-        &self,
-        evs: Vec<VadEvent>,
-        rate: u32,
-        state: &mut State,
-        events: &Sender<VoiceEvent>,
-    ) -> bool {
-        for ev in evs {
-            match ev {
-                VadEvent::Start { .. } => {
-                    state.fired = false;
-                    state.inflight = None;
-                    state.last_partial = Some(Instant::now());
-                }
-                VadEvent::Speech { pcm, .. } => self.maybe_start_partial(&pcm, rate, state, events),
-                VadEvent::End { pcm, .. } => {
-                    // An unfinished partial is superseded by the final.
-                    state.inflight = None;
-                    if !self.finish(pcm, rate, state, events).await {
-                        return false;
-                    }
-                }
+        if let Some((text, probability)) = done.intent
+            && !state.fired
+        {
+            state.fired = true;
+            if state.nothing_ahead() {
+                state
+                    .outbox
+                    .push_back(VoiceEvent::Intent { text, probability });
+            } else {
+                state.held = Some((text, probability));
             }
         }
         true
     }
 
-    fn maybe_start_partial(
-        &self,
-        pcm: &Utterance,
-        rate: u32,
-        state: &mut State,
-        events: &Sender<VoiceEvent>,
-    ) {
-        if state.inflight.is_some() {
+    fn on_vad(&self, evs: Vec<VadEvent>, rate: u32, state: &mut State) {
+        for ev in evs {
+            match ev {
+                VadEvent::Start { .. } => {
+                    state.fired = false;
+                    state.held = None;
+                    state.partial = None;
+                    state.last_partial = Some(Instant::now());
+                }
+                VadEvent::Speech { pcm, .. } => self.maybe_start_partial(&pcm, rate, state),
+                VadEvent::End { pcm, .. } => {
+                    // An unfinished partial is superseded by the final.
+                    state.partial = None;
+                    let utt = Utt {
+                        pcm,
+                        rate,
+                        fired: std::mem::take(&mut state.fired),
+                        held: state.held.take(),
+                    };
+                    self.enqueue(utt, state);
+                }
+            }
+        }
+    }
+
+    fn maybe_start_partial(&self, pcm: &Utterance, rate: u32, state: &mut State) {
+        if state.partial.is_some() {
             return;
         }
         let now = Instant::now();
@@ -299,75 +514,70 @@ impl VoicePipeline {
             stt: Arc::clone(&self.stt),
             decider: self.decider.clone(),
             cfg: self.cfg.clone(),
-            events: events.clone(),
             pcm: pcm.to_vec(),
             rate,
             skip_decide: state.fired,
         };
-        state.inflight = Some(Box::pin(job.run()));
+        state.partial = Some(Box::pin(job.run()));
     }
 
-    async fn finish(
-        &self,
-        pcm: Utterance,
-        rate: u32,
-        state: &mut State,
-        events: &Sender<VoiceEvent>,
-    ) -> bool {
-        let fired = std::mem::take(&mut state.fired);
-        let samples = pcm.to_vec();
-        drop(pcm);
-        let text = match self.stt.transcribe(&samples, rate).await {
-            Ok(t) => t.trim().to_owned(),
-            Err(e) => {
-                let ev = VoiceEvent::Ignored {
-                    text: String::new(),
-                    reason: format!("speech-to-text failed: {e}"),
-                };
-                return events.send(ev).await.is_ok();
-            }
-        };
-        if text.is_empty() {
-            return true;
-        }
-        let p = if fired {
-            Some(1.0)
-        } else {
-            judge(
-                self.decider.as_deref(),
-                self.cfg.decide_timeout,
-                &text,
-                false,
-            )
-            .await
-        };
-        match p {
-            Some(p) if p >= self.cfg.addressed_threshold => {
-                if !fired {
-                    let intent = VoiceEvent::Intent {
-                        text: text.clone(),
-                        probability: p,
-                    };
-                    if events.send(intent).await.is_err() {
-                        return false;
-                    }
+    /// Queue a finished utterance; when too many wait, the oldest unstarted
+    /// one becomes a `Dropped` marker in its place so order is kept.
+    fn enqueue(&self, utt: Utt, state: &mut State) {
+        let max = self.cfg.max_pending_finals.max(1);
+        let waiting = state
+            .queue
+            .iter()
+            .filter(|s| matches!(s, Slot::Utt(_)))
+            .count();
+        if waiting >= max
+            && let Some(slot) = state.queue.iter_mut().find(|s| matches!(s, Slot::Utt(_)))
+        {
+            *slot = Slot::Dropped(1);
+            let mut merged: VecDeque<Slot> = VecDeque::with_capacity(state.queue.len());
+            for slot in state.queue.drain(..) {
+                match (merged.back_mut(), slot) {
+                    (Some(Slot::Dropped(n)), Slot::Dropped(m)) => *n += m,
+                    (_, slot) => merged.push_back(slot),
                 }
-                events.send(VoiceEvent::Final { text }).await.is_ok()
             }
-            Some(p) => {
-                let reason = format!("not addressed to the agent (p={p:.2})");
-                events
-                    .send(VoiceEvent::Ignored { text, reason })
-                    .await
-                    .is_ok()
+            state.queue = merged;
+        }
+        state.queue.push_back(Slot::Utt(utt));
+    }
+
+    /// Start the next final when none is running, report drop markers that
+    /// reached the front, and release an intent held for the open utterance
+    /// once nothing is ahead of it.
+    fn pump(&self, state: &mut State) {
+        while state.fin.is_none() && state.outbox.len() < OUTBOX_START_LIMIT {
+            match state.queue.pop_front() {
+                None => break,
+                Some(Slot::Dropped(n)) => state.outbox.push_back(VoiceEvent::Ignored {
+                    text: String::new(),
+                    reason: format!(
+                        "dropped {n} utterance(s): speech-to-text could not keep up \
+                         and {} were already waiting",
+                        self.cfg.max_pending_finals.max(1)
+                    ),
+                }),
+                Some(Slot::Utt(utt)) => {
+                    let job = FinalJob {
+                        stt: Arc::clone(&self.stt),
+                        decider: self.decider.clone(),
+                        cfg: self.cfg.clone(),
+                        utt,
+                    };
+                    state.fin = Some(Box::pin(job.run()));
+                }
             }
-            None => {
-                let reason = "the addressed-to-agent check failed".to_owned();
-                events
-                    .send(VoiceEvent::Ignored { text, reason })
-                    .await
-                    .is_ok()
-            }
+        }
+        if state.nothing_ahead()
+            && let Some((text, probability)) = state.held.take()
+        {
+            state
+                .outbox
+                .push_back(VoiceEvent::Intent { text, probability });
         }
     }
 }
@@ -966,6 +1176,308 @@ mod tests {
         drop(rx);
         let done = tokio::time::timeout(Duration::from_secs(5), handle).await;
         assert!(matches!(done, Ok(Ok(()))));
+    }
+
+    // ---- review round 1 regressions ----
+
+    /// Wraps an audio stream and records when the last chunk was taken.
+    fn timed(stream: AudioStream, drained: Arc<Mutex<Option<Instant>>>) -> AudioStream {
+        Box::pin(stream::unfold(
+            (stream, drained),
+            |(mut s, drained)| async move {
+                match s.next().await {
+                    Some(c) => Some((c, (s, drained))),
+                    None => {
+                        *drained.lock().expect("lock") = Some(Instant::now());
+                        None
+                    }
+                }
+            },
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m12_final_transcription_does_not_stall_audio_intake() {
+        let stt = Arc::new(FakeStt::new("open the browser").slow(3000));
+        let drained = Arc::new(Mutex::new(None));
+        let src = timed(
+            audio(&[(V, 400), (S, 800), (V, 400), (S, 800)]),
+            Arc::clone(&drained),
+        );
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(64);
+        let stt_dyn: Arc<dyn Stt> = stt.clone();
+        let handle =
+            tokio::spawn(VoicePipeline::new(stt_dyn, None, VoiceConfig::default()).run(src, tx));
+        let first = rx.recv().await;
+        let first_at = Instant::now();
+        let mut evs = vec![first.expect("first event")];
+        while let Some(e) = rx.recv().await {
+            evs.push(e);
+        }
+        handle.await.expect("task");
+        let drained_at = drained.lock().expect("lock").expect("stream drained");
+        // 2.4 s of audio is read while the first 3 s transcription runs.
+        assert!(drained_at < first_at, "audio stalled behind the final");
+        assert!(drained_at - start < Duration::from_secs(3));
+        assert_eq!(tags(&evs), ["intent", "final", "intent", "final"]);
+        assert_eq!(stt.max_running.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m12_full_queue_drops_the_oldest_waiting_utterance_with_a_reason() {
+        let stt = Arc::new(FakeStt::new("open the browser").slow(10_000));
+        let cfg = VoiceConfig {
+            max_pending_finals: 1,
+            ..VoiceConfig::default()
+        };
+        let evs = run(
+            &stt,
+            None,
+            cfg,
+            audio(&[
+                (V, 400),
+                (S, 800),
+                (V, 400),
+                (S, 800),
+                (V, 400),
+                (S, 800),
+                (V, 400),
+                (S, 800),
+            ]),
+        )
+        .await;
+        // 1 runs, 2 waits, 3 evicts 2, 4 evicts 3: only 1 and 4 are
+        // transcribed and the two drops are reported in place.
+        assert_eq!(
+            tags(&evs),
+            ["intent", "final", "ignored", "intent", "final"]
+        );
+        match &evs[2] {
+            VoiceEvent::Ignored { reason, .. } => assert!(reason.contains("dropped 2"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(stt.calls().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m12_an_early_intent_waits_for_the_earlier_final() {
+        let stt = Arc::new(FakeStt::new("open the browser please").then(Step {
+            delay: Duration::from_secs(5),
+            reply: Ok("first one here".into()),
+        }));
+        let decider = FakeDecider::probs(0.9, 0.9);
+        let evs = run(
+            &stt,
+            Some(decider),
+            VoiceConfig::default(),
+            audio(&[(V, 400), (S, 800), (V, 2000), (S, 800)]),
+        )
+        .await;
+        assert_eq!(tags(&evs), ["intent", "final", "intent", "final"]);
+        match (&evs[0], &evs[2]) {
+            (VoiceEvent::Intent { text: a, .. }, VoiceEvent::Intent { text: b, .. }) => {
+                assert_eq!(a, "first one here");
+                assert_eq!(b, "open the browser please");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m13_muted_audio_never_reaches_the_vad() {
+        let stt = Arc::new(FakeStt::new("the agent talking"));
+        let gate = MuteGate::new();
+        gate.mute();
+        let (tx, mut rx) = mpsc::channel(64);
+        let stt_dyn: Arc<dyn Stt> = stt.clone();
+        let pipeline = VoicePipeline::new(stt_dyn, None, VoiceConfig::default()).with_mute(gate);
+        let handle = tokio::spawn(pipeline.run(audio(&[(V, 2000), (S, 800)]), tx));
+        assert!(rx.recv().await.is_none());
+        handle.await.expect("task");
+        assert!(stt.calls().is_empty());
+    }
+
+    async fn run_with_mute_schedule(
+        stt: &Arc<FakeStt>,
+        gate: &MuteGate,
+        instant_unmute: bool,
+    ) -> Vec<VoiceEvent> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let g = gate.clone();
+        // 30 voiced chunks (600 ms), then silence. Mute at chunk 15.
+        let src: AudioStream = Box::pin(audio(&[(V, 600), (S, 800)]).inspect(move |_| {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 15 {
+                g.mute();
+                if instant_unmute {
+                    g.unmute();
+                }
+            }
+            if n == 20 {
+                g.unmute();
+            }
+        }));
+        let (tx, mut rx) = mpsc::channel(64);
+        let stt_dyn: Arc<dyn Stt> = stt.clone();
+        let pipeline =
+            VoicePipeline::new(stt_dyn, None, VoiceConfig::default()).with_mute(gate.clone());
+        let handle = tokio::spawn(pipeline.run(src, tx));
+        let mut out = Vec::new();
+        while let Some(e) = rx.recv().await {
+            out.push(e);
+        }
+        handle.await.expect("task");
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m13_utterance_in_progress_is_discarded_when_muted() {
+        let stt = Arc::new(FakeStt::new("what remains"));
+        let gate = MuteGate::new();
+        let evs = run_with_mute_schedule(&stt, &gate, false).await;
+        // Only the speech after the unmute is transcribed: about 11 500
+        // samples (the tail of the voice plus the closing silence). Keeping
+        // the 14 chunks heard before the mute would give about 15 700.
+        let calls = stt.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0] <= 12_000, "{calls:?}");
+        assert_eq!(tags(&evs), ["intent", "final"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m13_a_mute_between_two_chunks_still_discards() {
+        let stt = Arc::new(FakeStt::new("what remains"));
+        let gate = MuteGate::new();
+        let evs = run_with_mute_schedule(&stt, &gate, true).await;
+        let calls = stt.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        // About 12 800 after the discard; about 17 600 if nothing were dropped.
+        assert!(calls[0] <= 14_000, "{calls:?}");
+        assert_eq!(tags(&evs), ["intent", "final"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m13_unmuted_gate_changes_nothing() {
+        let stt = Arc::new(FakeStt::new("open the browser"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let stt_dyn: Arc<dyn Stt> = stt.clone();
+        let pipeline =
+            VoicePipeline::new(stt_dyn, None, VoiceConfig::default()).with_mute(MuteGate::new());
+        let handle = tokio::spawn(pipeline.run(audio(&[(V, 400), (S, 800)]), tx));
+        let mut evs = Vec::new();
+        while let Some(e) = rx.recv().await {
+            evs.push(e);
+        }
+        handle.await.expect("task");
+        assert_eq!(tags(&evs), ["intent", "final"]);
+    }
+
+    #[test]
+    fn word_count_keeps_english_and_counts_unspaced_cjk_by_pairs() {
+        assert_eq!(word_count(""), 0);
+        assert_eq!(word_count("go"), 1);
+        assert_eq!(word_count("open the browser"), 3);
+        assert_eq!(word_count("  open   the browser please "), 4);
+        assert_eq!(word_count("open ブラウザを開いてください"), 2);
+        assert_eq!(word_count("開く"), 1);
+        assert_eq!(word_count("ブラウザを開いてください"), 6);
+        assert_eq!(word_count("ブラウザを開いてください。"), 6);
+        assert_eq!(word_count("hello"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn min_words_does_not_block_early_intent_for_japanese() {
+        let stt = Arc::new(FakeStt::new("ブラウザを開いてください"));
+        let decider = FakeDecider::probs(0.9, 0.9);
+        let evs = run(
+            &stt,
+            Some(decider.clone()),
+            VoiceConfig::default(),
+            audio(&[(V, 1500), (S, 800)]),
+        )
+        .await;
+        assert_eq!(tags(&evs), ["partial", "intent", "final"]);
+        // Judged as a partial (both questions): the early path worked.
+        let calls = decider.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, [ADDRESSED_TO_AGENT, INTENT_COMPLETE]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l6_slow_receiver_never_blocks_audio_and_loses_no_final() {
+        let stt = Arc::new(FakeStt::new("open the browser"));
+        let drained = Arc::new(Mutex::new(None));
+        let src = timed(
+            audio(&[
+                (V, 1500),
+                (S, 800),
+                (V, 1500),
+                (S, 800),
+                (V, 1500),
+                (S, 800),
+            ]),
+            Arc::clone(&drained),
+        );
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(1);
+        let stt_dyn: Arc<dyn Stt> = stt.clone();
+        let handle =
+            tokio::spawn(VoicePipeline::new(stt_dyn, None, VoiceConfig::default()).run(src, tx));
+        let mut evs = Vec::new();
+        while let Some(e) = rx.recv().await {
+            evs.push(e);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        handle.await.expect("task");
+        let drained_at = drained.lock().expect("lock").expect("drained");
+        assert!(
+            drained_at - start < Duration::from_secs(10),
+            "audio waited for the receiver"
+        );
+        let kept: Vec<_> = evs.iter().map(tag).filter(|t| *t != "partial").collect();
+        assert_eq!(
+            kept,
+            ["intent", "final", "intent", "final", "intent", "final"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l8_an_empty_final_after_an_intent_is_reported_as_ignored() {
+        let stt = Arc::new(FakeStt::new("   ").then(Step {
+            delay: Duration::ZERO,
+            reply: Ok("open the browser please".into()),
+        }));
+        let decider = FakeDecider::probs(0.9, 0.9);
+        let evs = run(
+            &stt,
+            Some(decider),
+            VoiceConfig::default(),
+            audio(&[(V, 1500), (S, 800)]),
+        )
+        .await;
+        assert_eq!(tags(&evs), ["partial", "intent", "ignored"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l8_a_failed_final_after_an_intent_is_reported_as_ignored() {
+        let stt = Arc::new(
+            FakeStt::new("open the browser please")
+                .then(Step {
+                    delay: Duration::ZERO,
+                    reply: Ok("open the browser please".into()),
+                })
+                .then(fail()),
+        );
+        let decider = FakeDecider::probs(0.9, 0.9);
+        let evs = run(
+            &stt,
+            Some(decider),
+            VoiceConfig::default(),
+            audio(&[(V, 1500), (S, 800)]),
+        )
+        .await;
+        assert_eq!(tags(&evs), ["partial", "intent", "ignored"]);
     }
 
     #[test]
