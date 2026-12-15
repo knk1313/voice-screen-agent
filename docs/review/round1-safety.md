@@ -1,6 +1,6 @@
 # Round 1 review: behaviour and safety
 
-Scope: `crates/{types,brain,safety,act,grammar,voice,capture,models,cli}` read end to end, plus the parts of `macos` and `macos-ax` that post input, open apps, speak, grab the screen and run the input tap. Reference: `/home/claude/dl/freefall/src/freefall`.
+Scope: `crates/{types,brain,safety,act,grammar,voice,capture,models,cli}` read end to end, plus the parts of `macos` and `macos-ax` that post input, open apps, speak, grab the screen and run the input tap. Reference: `the Freefall checkout/src/freefall`.
 
 How findings were confirmed:
 

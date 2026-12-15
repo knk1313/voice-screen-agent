@@ -126,7 +126,7 @@ The safety story still has three holes, all found by tracing an attacker-control
 **M4. Review and build-process residue in what is handed over.**
 
 - Test names and files named after review ids: 62 test functions in the workspace (28 in the crates reviewed here, e.g. `r2_f9_...`, `r2_l5_...`), files `brain/src/tests/{review_tests,round2_tests}.rs`, `grammar/src/tests/{review,round2}.rs`, doc comments such as `/// S-H2:` and `/// A-M5:` in `act/src/{executor,plan}.rs`, "(safety L8)" in the module doc of `brain/src/voice.rs`. F22 asked for behaviour names; round 2 added more ids.
-- `docs/DESIGN.md`: the opening tells the reader to "read the reference" at `/home/claude/dl/freefall`; section 3 is instructions to the agents that built the crates ("Stay inside your crate's directory", "Other agents build in the same workspace", "Final report"); section 2 still describes `docs/contract-requests/`, which holds only `.gitkeep`.
+- `docs/DESIGN.md`: the opening tells the reader to "read the reference" at `the Freefall checkout`; section 3 is instructions to the agents that built the crates ("Stay inside your crate's directory", "Other agents build in the same workspace", "Final report"); section 2 still describes `docs/contract-requests/`, which holds only `.gitkeep`.
 - Confirmed: grep, read.
 - Fix: strip the id prefixes and rename the four test files by subject; drop the id comments; in DESIGN replace section 3 with the few rules that are design (no panics outside tests, `unsafe` only in the macOS crates, untrusted text, offline tests), remove the local path and the contract-request process, delete the folder.
 
