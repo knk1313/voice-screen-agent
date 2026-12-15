@@ -42,7 +42,7 @@ pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};
 pub use result::{RunResult, RunStatus};
 pub use tasks::{Task, TaskStatus, TaskStore};
-pub use timing::{ActionTiming, Clocks, timing_table};
+pub use timing::{ActionTiming, timing_table};
 pub use voice::{MAX_QUEUED, VoiceNotice, VoiceRouter, VoiceStep, run_voice};
 pub use vsa_grammar::instant::LastScroll;
 

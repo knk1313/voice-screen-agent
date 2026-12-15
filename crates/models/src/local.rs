@@ -52,10 +52,32 @@ fn is_match(re: Option<&Regex>, text: &str) -> bool {
     re.is_some_and(|r| r.is_match(text))
 }
 
+/// The gate's line for a `press` command, whose argument is a key combo.
+const PRESS_LINE: &str = "Proposed action: press ";
+
+/// `text` without the key names of a proposed `press` line: the key called
+/// "delete" (Backspace) or "forwarddelete" is not a request to delete
+/// something. Any other words still count.
+fn without_pressed_keys(text: &str) -> String {
+    text.lines()
+        .map(|l| match l.strip_prefix(PRESS_LINE) {
+            Some(rest) => {
+                // The combo is the first word; anything after it stays.
+                let after = rest.split_once(char::is_whitespace).map_or("", |(_, a)| a);
+                format!("Proposed action: press {after}")
+            }
+            None => l.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Risk on a `0..=levels-1` scale: the top level for sending, deleting,
 /// paying and credentials, the middle for saving, installing and closing,
-/// otherwise 0.
+/// otherwise 0. Key names of a proposed `press` are not words.
 pub(crate) fn risk_level(text: &str, levels: u8) -> f64 {
+    let text = without_pressed_keys(text);
+    let text = text.as_str();
     let top = f64::from(levels.saturating_sub(1));
     if is_match(risky(), text) {
         top
@@ -188,6 +210,24 @@ mod tests {
         assert_eq!(risk("購入ボタンを押す").await.score(), Some(4.0));
         assert_eq!(ask(decide::risk(2), "download it").await.score(), Some(1.0));
         assert_eq!(ask(decide::risk(10), "pay now").await.score(), Some(9.0));
+    }
+
+    #[test]
+    fn s_m6_pressing_the_delete_key_is_not_top_risk_by_keyword() {
+        for line in [
+            "Proposed action: press delete",
+            "Proposed action: press forwarddelete",
+            "Proposed action: press shift+delete",
+        ] {
+            assert_eq!(risk_level(line, 5), 0.0, "{line}");
+        }
+        // The task's own words still count, and so does other typed text.
+        assert_eq!(
+            risk_level("Proposed action: press delete\nTask: delete the draft", 5),
+            4.0
+        );
+        assert_eq!(risk_level("Proposed action: type \"delete\"", 5), 4.0);
+        assert_eq!(risk_level("Proposed action: press cmd+s", 5), 0.0);
     }
 
     #[tokio::test]

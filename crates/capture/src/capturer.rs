@@ -134,6 +134,10 @@ impl Capturer {
     }
 }
 
+/// How long dropping a [`Capturer`] waits for a grab in progress before it
+/// leaves the thread to finish on its own.
+const JOIN_WAIT: Duration = Duration::from_secs(2);
+
 impl Drop for Capturer {
     fn drop(&mut self) {
         {
@@ -141,8 +145,16 @@ impl Drop for Capturer {
             self.shared.ctl.1.notify_all();
         }
         if let Some(h) = self.thread.take() {
-            // A panic inside the thread is already contained in `run`.
-            let _ = h.join();
+            // A grab can hang (a stuck system capture call): never block
+            // shutdown on it. The thread stops after that grab returns.
+            let end = Instant::now() + JOIN_WAIT;
+            while !h.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                // A panic inside the thread is already contained in `run`.
+                let _ = h.join();
+            }
         }
     }
 }
@@ -198,6 +210,9 @@ impl Pipeline<'_> {
         let t = self.clock.now();
         let started = Instant::now();
         grabber.grab_into(self.cfg.max_edge, &mut self.buf)?;
+        // The grabber may have followed a resolution or arrangement change:
+        // frames carry the geometry of the grab they came from.
+        self.display = grabber.display();
         let grab_ms = started.elapsed().as_secs_f64() * 1000.0;
         // Normally `None`: grabbers already scale to `max_edge`.
         let img = if resize_into(&self.buf, self.cfg.max_edge, &mut self.scaled) {
@@ -583,6 +598,94 @@ mod tests {
         let t = Instant::now();
         drop(cap);
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// Reports a display that changes after the first grab; the second
+    /// grab blocks until released when `block` is set.
+    struct MovingGrabber {
+        grabs: Arc<AtomicUsize>,
+        block: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl ScreenGrabber for MovingGrabber {
+        fn name(&self) -> &str {
+            "moving"
+        }
+        fn display(&self) -> DisplayGeometry {
+            let mut d = FakeGrabber {
+                script: Arc::default(),
+                fallback: 0,
+                panic_once: false,
+            }
+            .display();
+            if self.grabs.load(Ordering::SeqCst) >= 2 {
+                d.display_id = 9;
+                d.width_pt = 200.0;
+            }
+            d
+        }
+        fn grab_into(&mut self, _max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
+            let n = self.grabs.fetch_add(1, Ordering::SeqCst);
+            if n >= 1
+                && let Some(b) = &self.block
+            {
+                let mut released = lock(&b.0);
+                while !*released {
+                    released = b.1.wait(released).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            *out = solid(if n.is_multiple_of(2) { 40 } else { 200 });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn x_m12_frames_follow_a_display_change() {
+        let ring = Arc::new(FrameRing::new(8));
+        let g = MovingGrabber {
+            grabs: Arc::default(),
+            block: None,
+        };
+        let cap = Capturer::start(
+            Box::new(g),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            fast_cfg(),
+        );
+        assert!(wait_until(|| ring.latest(8).len() >= 2));
+        let frames = ring.latest(8);
+        assert_eq!(frames[0].display.as_ref().map(|d| d.display_id), Some(7));
+        let last = frames.last().and_then(|f| f.display.clone()).unwrap();
+        assert_eq!((last.display_id, last.width_pt), (9, 200.0));
+        drop(cap);
+    }
+
+    #[test]
+    fn x_l9_drop_does_not_wait_forever_for_a_stuck_grab() {
+        let ring = Arc::new(FrameRing::new(8));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let g = MovingGrabber {
+            grabs: Arc::clone(&grabs),
+            block: Some(Arc::clone(&gate)),
+        };
+        let cap = Capturer::start(
+            Box::new(g),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            fast_cfg(),
+        );
+        assert!(wait_until(|| grabs.load(Ordering::SeqCst) >= 2));
+        let t = Instant::now();
+        drop(cap);
+        let took = t.elapsed();
+        assert!(
+            took >= JOIN_WAIT && took < JOIN_WAIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        // Let the detached thread finish.
+        *lock(&gate.0) = true;
+        gate.1.notify_all();
     }
 
     #[test]

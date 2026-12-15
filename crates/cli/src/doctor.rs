@@ -1,11 +1,13 @@
 //! `vsa doctor`: plain-language status and what to fix. Key variables are
 //! reported by name only; values are never read beyond "is it set".
 
+use std::time::Duration;
+
 use vsa_macos::Permissions;
-use vsa_models::ModelConfig;
+use vsa_models::{ModelConfig, key_envs};
 
 use crate::args::DoctorArgs;
-use crate::wiring::{self, KEY_VENDORS};
+use crate::wiring;
 
 /// What doctor found, gathered first so the advice is a pure function.
 #[derive(Clone, Debug, Default)]
@@ -40,20 +42,23 @@ pub fn fixes(f: &Findings) -> Vec<String> {
     } else {
         if !f.perms.screen_recording {
             out.push(format!(
-                "Screen Recording is off, so the planner gets no frames. Turn on your terminal \
-                 app in {SETTINGS} > Screen & System Audio Recording, then quit and reopen it."
+                "Screen Recording is off, so the planner gets no frames. Run vsa doctor \
+                 --request, turn on your terminal app in {SETTINGS} > Screen & System Audio \
+                 Recording, then quit and reopen it."
             ));
         }
         if !(f.perms.accessibility || f.ax_trusted) {
             out.push(format!(
-                "Accessibility is off, so live modes cannot press, type or read controls. Turn \
-                 on your terminal app in {SETTINGS} > Accessibility, then reopen it."
+                "Accessibility is off, so live runs cannot press or type, and background mode \
+                 cannot read controls. Turn on your terminal app in {SETTINGS} > \
+                 Accessibility, then reopen it."
             ));
         }
         if f.perms.input_monitoring == Some(false) {
             out.push(format!(
                 "Input Monitoring is off, so Esc twice (the kill switch) cannot work and live \
-                 modes will refuse to start. Turn it on in {SETTINGS} > Input Monitoring."
+                 runs will refuse to start. Turn it on in {SETTINGS} > Input Monitoring \
+                 (vsa doctor --request lists this terminal there)."
             ));
         }
         if f.perms.microphone == Some(false) {
@@ -101,6 +106,44 @@ pub fn notes(f: &Findings) -> Vec<String> {
     out
 }
 
+/// `--request`: ask macOS for each permission so this terminal is listed
+/// in System Settings. Prompts appear at most once per app.
+fn request_permissions() {
+    if !cfg!(target_os = "macos") {
+        println!(
+            "--request: nothing to ask for on {}.\n",
+            std::env::consts::OS
+        );
+        return;
+    }
+    println!("Asking macOS for permissions (grants take effect after reopening the terminal):");
+    let said = |ok: bool| {
+        if ok {
+            "granted"
+        } else {
+            "asked: answer in System Settings"
+        }
+    };
+    println!(
+        "  Screen Recording   {}",
+        said(vsa_macos::request_screen_recording())
+    );
+    println!(
+        "  Accessibility      {}",
+        said(vsa_macos::request_accessibility())
+    );
+    println!(
+        "  Input Monitoring   {}",
+        said(vsa_macos::request_input_monitoring())
+    );
+    let mic = match vsa_macos::request_microphone(Duration::ZERO) {
+        Some(true) => "granted",
+        Some(false) => "denied: turn it on in System Settings > Privacy & Security > Microphone",
+        None => "asked: answer the prompt",
+    };
+    println!("  Microphone         {mic}\n");
+}
+
 fn yes_no(v: bool) -> &'static str {
     if v { "ok" } else { "MISSING" }
 }
@@ -115,14 +158,18 @@ fn maybe(v: Option<bool>) -> &'static str {
 
 fn gather(args: &DoctorArgs, cfg: &ModelConfig) -> Findings {
     let present = |n: &str| wiring::env_is_set(n);
-    let keys = KEY_VENDORS
-        .iter()
-        .filter_map(|v| {
-            cfg.key_env(v)
-                .map(|env| ((*v).to_owned(), env.clone(), present(&env)))
+    let keys = key_envs(cfg)
+        .into_iter()
+        .map(|(vendor, env)| {
+            let set = present(&env);
+            (vendor, env, set)
         })
         .collect();
     let m = &args.models;
+    let decider = m
+        .decider
+        .clone()
+        .unwrap_or_else(|| vsa_models::default_decider_for(&m.provider));
     Findings {
         macos: cfg!(target_os = "macos"),
         perms: vsa_macos::permissions(),
@@ -131,8 +178,8 @@ fn gather(args: &DoctorArgs, cfg: &ModelConfig) -> Findings {
         keys,
         provider: m.provider.clone(),
         provider_missing: wiring::missing_key_env(&m.provider, cfg, &present),
-        decider: m.decider.clone(),
-        decider_missing: wiring::missing_key_env(&m.decider, cfg, &present),
+        decider_missing: wiring::missing_key_env(&decider, cfg, &present),
+        decider,
         stt: m.stt.clone(),
         stt_missing: m
             .stt
@@ -149,6 +196,9 @@ pub fn run(args: &DoctorArgs) -> u8 {
             return 1;
         }
     };
+    if args.request {
+        request_permissions();
+    }
     let f = gather(args, &cfg);
     println!(
         "vsa {} doctor ({})\n",
@@ -227,12 +277,18 @@ pub fn run(args: &DoctorArgs) -> u8 {
         None => println!("  stt      none (only needed for voice)"),
     }
 
+    println!(
+        "\nRun logs (--log-dir, default ./runs) hold what the agent read on screen and what it \
+         typed. Keep them out of synced or shared folders, and delete them when done."
+    );
     for n in notes(&f) {
         println!("\nNote: {n}");
     }
     let todo = fixes(&f);
     if todo.is_empty() {
-        println!("\nAll good. Try a safe dry run: vsa run --text \"open the Downloads folder\"");
+        println!(
+            "\nAll good. Try a dry run first (nothing is posted): vsa run --text \"open the Downloads folder\""
+        );
     } else {
         println!("\nTo fix ({}):", todo.len());
         for (i, fix) in todo.iter().enumerate() {

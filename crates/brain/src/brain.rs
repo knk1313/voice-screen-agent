@@ -170,10 +170,6 @@ impl Brain {
         &self.tasks
     }
 
-    pub fn tasks_mut(&mut self) -> &mut TaskStore {
-        &mut self.tasks
-    }
-
     /// Final transcripts heard so far, oldest first (the newest 50).
     pub fn transcript(&self) -> &[String] {
         &self.transcript

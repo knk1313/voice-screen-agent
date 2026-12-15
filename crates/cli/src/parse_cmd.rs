@@ -5,9 +5,19 @@ use std::io::BufRead;
 
 use vsa_act::plan_events;
 use vsa_grammar::{ParserConfig, parse_line};
-use vsa_types::{HeldState, Mapping, Parsed};
+use vsa_types::{HeldState, Mapping, OsEvent, Parsed};
 
 use crate::args::ParseArgs;
+use crate::term::shown;
+
+/// One planned event as shown: pauses in plain words, everything else as
+/// the event prints itself.
+pub fn event_text(e: &OsEvent) -> String {
+    match e {
+        OsEvent::Sleep { ms } => format!("(pause {ms} ms)"),
+        other => shown(&other.to_string()),
+    }
+}
 
 /// A 1:1 mapping for a frame of this size at the screen origin.
 pub fn assumed_mapping(width: u32, height: u32) -> Mapping {
@@ -31,23 +41,25 @@ pub fn describe_line(
     held: &mut HeldState,
 ) -> String {
     match parse_line(line, index, cfg) {
-        None => format!("  {line:?}: prose, ignored"),
-        Some(Parsed::Rejected(r)) => format!("x {:?}: rejected: {}", r.raw, r.reason),
+        None => format!("  \"{}\": prose, ignored", shown(line)),
+        Some(Parsed::Rejected(r)) => {
+            format!("x \"{}\": rejected: {}", shown(&r.raw), shown(&r.reason))
+        }
         Some(Parsed::Command(cmd)) => {
-            let mut out = format!("> {}", cmd.line);
+            let mut out = format!("> {}", shown(&cmd.line));
             if let Some(src) = &cmd.source {
-                out.push_str(&format!("   (written: {src})"));
+                out.push_str(&format!("   (written: {})", shown(src)));
             }
             match plan_events(&cmd.command, Some(mapping), held) {
                 Ok(events) if events.is_empty() => {
                     out.push_str("\n    (no input events)");
                 }
                 Ok(events) => {
-                    for e in events {
-                        out.push_str(&format!("\n    {e}"));
+                    for e in &events {
+                        out.push_str(&format!("\n    {}", event_text(e)));
                     }
                 }
-                Err(e) => out.push_str(&format!("\n    cannot plan: {e}")),
+                Err(e) => out.push_str(&format!("\n    cannot plan: {}", shown(&e.to_string()))),
             }
             out
         }
@@ -127,5 +139,13 @@ mod tests {
             "held shift flags the click: {}",
             out[2]
         );
+    }
+
+    #[test]
+    fn pauses_show_and_escape_bytes_do_not() {
+        let out = describe(&["click 10 20", "say \"\u{1b}]0;owned\u{7}\""]);
+        assert!(out[0].contains("(pause "), "{}", out[0]);
+        assert!(!out[1].contains('\u{1b}'), "{:?}", out[1]);
+        assert!(out[1].contains("\\u{1b}"), "{}", out[1]);
     }
 }

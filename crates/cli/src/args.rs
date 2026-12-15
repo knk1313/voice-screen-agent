@@ -1,20 +1,23 @@
 //! The command line: argument structs and the rules that tie flags together.
 //!
 //! Everything here is pure so the rules are unit-tested; the subcommands
-//! only read the validated values.
+//! only read the validated values. Facts about the running process (is
+//! stdin a terminal, is this macOS) come in through [`Env`].
 
-use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use vsa_models::{DEFAULT_DECIDER, DEFAULT_PROVIDER};
-use vsa_types::Mode;
+use vsa_models::DEFAULT_PROVIDER;
+use vsa_types::{CoordinateSpace, Mode};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "vsa",
     version,
-    about = "A voice and screen agent for macOS. Dry-run by default: nothing is posted."
+    about = "A voice and screen agent for macOS (14 or later).",
+    long_about = "A voice and screen agent for macOS (14 or later).\n\n\
+        Nothing reaches your apps unless you pass --live: without it every mode is a \
+        dry run that plans, judges and shows the exact input it would post."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -31,7 +34,7 @@ pub enum Cmd {
     Parse(ParseArgs),
     /// Capture the screen for a while and print the capture statistics.
     Capture(CaptureArgs),
-    /// Print the timing table of the newest run log in a folder.
+    /// Print the outcome and timing table of the newest run log in a folder.
     Replay(ReplayArgs),
 }
 
@@ -41,25 +44,49 @@ pub enum CaptureKind {
     /// ScreenCaptureKit one-shot screenshots.
     #[default]
     Sck,
-    /// `/usr/sbin/screencapture` (slower fallback).
+    /// `/usr/sbin/screencapture` (slower fallback; cannot hide the overlay).
     Cli,
+}
+
+/// How the planner writes X and Y (`--coords`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CoordsArg {
+    /// Screenshot pixels.
+    Pixels,
+    /// A 0-1000 grid over the screenshot.
+    Norm1000,
+}
+
+impl CoordsArg {
+    pub fn space(self) -> CoordinateSpace {
+        match self {
+            Self::Pixels => CoordinateSpace::Pixels,
+            Self::Norm1000 => CoordinateSpace::Norm1000,
+        }
+    }
 }
 
 /// Model choices shared by `run` and `doctor`.
 #[derive(Clone, Debug, Args)]
 pub struct ModelArgs {
-    /// Planner model spec (vendor:model).
+    /// Planner model: one VENDOR:MODEL string (e.g. anthropic:claude-haiku-5-5,
+    /// openai:gpt-5-mini, ollama:qwen3-vl:8b, fake:demo).
     #[arg(long, default_value = DEFAULT_PROVIDER)]
     pub provider: String,
-    /// Decision model spec for risk, "is it done" and "is this for me".
-    #[arg(long, default_value = DEFAULT_DECIDER)]
-    pub decider: String,
-    /// Speech-to-text spec, needed only for voice input.
+    /// Decision model for risk, "is it done" and "is this for me".
+    /// Default: the planner's model (structured:<provider>), `local` for fake planners.
+    #[arg(long)]
+    pub decider: Option<String>,
+    /// Speech-to-text model, needed only for voice input.
     #[arg(long)]
     pub stt: Option<String>,
     /// Read a vendor's key from another variable: VENDOR=ENV_NAME (repeatable).
     #[arg(long = "key-env", value_name = "VENDOR=ENV")]
     pub key_env: Vec<String>,
+    /// Send a vendor's requests to another endpoint: VENDOR=URL (repeatable),
+    /// e.g. ollama=http://gpu-box:11434/v1.
+    #[arg(long = "base-url", value_name = "VENDOR=URL")]
+    pub base_url: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -73,18 +100,22 @@ pub struct RunArgs {
     /// Read speech from a WAV file instead of the microphone.
     #[arg(long, value_name = "WAV")]
     pub voice_file: Option<PathBuf>,
-    /// dry-run (default), background, drive or guide.
-    #[arg(long, default_value = "dry-run", value_parser = parse_mode)]
+    /// drive (default: the real pointer and keyboard), background (inside one
+    /// app, pointer untouched) or guide (only points and draws).
+    #[arg(long, default_value = "drive", value_parser = parse_mode, value_name = "MODE")]
     pub mode: ModeArg,
-    /// Allow an acting mode (drive, background) to post real input.
+    /// Let input reach the OS. Without it every mode is a dry run.
     #[arg(long)]
     pub live: bool,
     #[command(flatten)]
     pub models: ModelArgs,
+    /// How the planner writes coordinates (default: the model family's convention).
+    #[arg(long, value_enum)]
+    pub coords: Option<CoordsArg>,
     /// Background mode: the app to act in (default: the frontmost app).
     #[arg(long, value_name = "NAME")]
     pub target_app: Option<String>,
-    /// Replay these images instead of capturing the screen.
+    /// Replay these images instead of capturing the screen (dry runs only).
     #[arg(long, num_args = 1.., value_name = "IMAGE")]
     pub frames: Vec<PathBuf>,
     /// Screenshot backend on macOS.
@@ -93,21 +124,33 @@ pub struct RunArgs {
     /// Show the on-screen overlay (macOS).
     #[arg(long)]
     pub overlay: bool,
-    /// Speak `say` lines aloud (macOS).
+    /// Speak `say` lines aloud (macOS). With voice input the microphone is
+    /// muted while the agent speaks.
     #[arg(long)]
     pub speak: bool,
     /// Do not ask before risky actions (deny rules still hold).
     #[arg(long)]
     pub no_confirm: bool,
-    /// Folder for the JSONL run log.
+    /// Start a live drive run even when this terminal is the frontmost app
+    /// (the agent's keystrokes would land in your shell).
+    #[arg(long)]
+    pub allow_terminal_focus: bool,
+    /// Folder for the JSONL run log. Logs hold what the agent typed and read.
     #[arg(long, default_value = "runs", value_name = "DIR")]
     pub log_dir: PathBuf,
+    /// Test hook: planner replies for a `fake:` provider, one per turn.
+    #[arg(long, hide = true, value_name = "TEXT")]
+    pub fake_reply: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct DoctorArgs {
     #[command(flatten)]
     pub models: ModelArgs,
+    /// Ask macOS for each missing permission, so this terminal is listed in
+    /// System Settings (some prompts appear once).
+    #[arg(long)]
+    pub request: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -140,47 +183,39 @@ pub struct ReplayArgs {
     pub log_dir: PathBuf,
 }
 
-/// `--mode` as written. Whether input is posted is `--live`, not the mode;
-/// `dry-run` is a deprecated alias for "drive, not live" kept until the
-/// command line is reworked.
+/// `--mode` as written. `dry-run` is a hidden, deprecated spelling of
+/// "drive without --live".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModeArg {
-    DryRun,
-    Mode(Mode),
+pub struct ModeArg {
+    pub mode: Mode,
+    pub deprecated_dry_run: bool,
 }
 
 impl ModeArg {
-    /// The mode the agent runs in (`dry-run` previews Drive).
-    pub fn mode(self) -> Mode {
-        match self {
-            Self::DryRun => Mode::Drive,
-            Self::Mode(m) => m,
-        }
-    }
-
-    /// A mode that would post input when live (drive, background).
-    pub fn can_act(self) -> bool {
-        matches!(self, Self::Mode(Mode::Drive | Mode::Background))
-    }
-}
-
-impl fmt::Display for ModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DryRun => f.write_str("dry-run"),
-            Self::Mode(m) => m.fmt(f),
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            deprecated_dry_run: false,
         }
     }
 }
 
 fn parse_mode(s: &str) -> Result<ModeArg, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "dry-run" | "dryrun" | "dry_run" => Ok(ModeArg::DryRun),
-        other => other.parse().map(ModeArg::Mode).map_err(|_| {
-            format!("unknown mode {other:?}: use dry-run, background, drive or guide")
+        "dry-run" | "dryrun" | "dry_run" => Ok(ModeArg {
+            mode: Mode::Drive,
+            deprecated_dry_run: true,
         }),
+        other => other
+            .parse()
+            .map(ModeArg::new)
+            .map_err(|_| format!("unknown mode {other:?}: use drive, background or guide")),
     }
 }
+
+/// The one-line notice for `--mode dry-run`.
+pub const DRY_RUN_NOTICE: &str = "note: --mode dry-run is deprecated: a run is a dry run unless you \
+     pass --live (this is --mode drive without --live).";
 
 /// Where the task comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,28 +225,64 @@ pub enum InputSource {
     WavFile(PathBuf),
 }
 
+/// What `validate_run` needs to know about the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Env {
+    /// Standard input is a terminal (not a pipe or a file).
+    pub stdin_tty: bool,
+    pub macos: bool,
+}
+
+impl Env {
+    pub fn current() -> Self {
+        Self {
+            stdin_tty: crate::term::stdin_is_terminal(),
+            macos: cfg!(target_os = "macos"),
+        }
+    }
+}
+
 /// Check that the `run` flags make sense together and say where the task
 /// comes from. The message is for people.
-pub fn validate_run(a: &RunArgs) -> Result<InputSource, String> {
-    let acting = a.mode.can_act();
-    if acting && !a.live {
-        let what = match a.mode.mode() {
-            Mode::Drive => "moves your real pointer and types on your keyboard",
-            _ => "posts real input to the target app",
-        };
-        return Err(format!(
-            "--mode {} {what}. Add --live to mean it (the default, dry-run, posts nothing).",
-            a.mode
-        ));
+pub fn validate_run(a: &RunArgs, env: Env) -> Result<InputSource, String> {
+    let mode = a.mode.mode;
+    if a.live && a.mode.deprecated_dry_run {
+        return Err(
+            "--mode dry-run with --live contradicts itself: use --mode drive --live, \
+             or leave out --live for a dry run."
+                .to_owned(),
+        );
     }
-    if a.live && !acting {
-        return Err(format!(
-            "--live only applies to --mode drive or background; --mode {} never posts input.",
-            a.mode
-        ));
+    if a.live && mode == Mode::Guide {
+        return Err("guide mode never acts (it only points and draws): leave out --live.".into());
     }
-    if a.target_app.is_some() && a.mode != ModeArg::Mode(Mode::Background) {
+    if a.live && !a.frames.is_empty() {
+        return Err(
+            "--frames replays saved images; they must never drive real input. \
+             Leave out --live (a dry run), or leave out --frames to use the screen."
+                .to_owned(),
+        );
+    }
+    if a.overlay && a.capture == CaptureKind::Cli {
+        return Err(
+            "--overlay needs --capture sck: the screencapture fallback cannot keep \
+             the overlay out of the screenshots, so the model would see it."
+                .to_owned(),
+        );
+    }
+    if a.target_app.is_some() && mode != Mode::Background {
         return Err("--target-app only applies to --mode background.".to_owned());
+    }
+    if mode == Mode::Background && !env.macos {
+        return Err(format!(
+            "--mode background works inside one app through macOS accessibility, which this \
+             system ({}) does not have, not even for a dry run. Use --mode drive (a dry run) \
+             with --frames to preview plans here.",
+            std::env::consts::OS
+        ));
+    }
+    if !a.fake_reply.is_empty() && !a.models.provider.trim().starts_with("fake:") {
+        return Err("--fake-reply only works with a fake: provider.".to_owned());
     }
     let text = a.text.as_deref().map(str::trim);
     let source = match (text, a.voice, &a.voice_file) {
@@ -231,30 +302,66 @@ pub fn validate_run(a: &RunArgs) -> Result<InputSource, String> {
                 .to_owned(),
         );
     }
+    if a.live && !env.stdin_tty {
+        return Err(
+            "--live needs an interactive terminal on stdin: you confirm the start and \
+             risky actions by typing, and piped input cannot answer for you."
+                .to_owned(),
+        );
+    }
     Ok(source)
 }
 
-/// One `--key-env VENDOR=ENV` pair, vendor lowercased.
-pub fn parse_key_env(pair: &str) -> Result<(String, String), String> {
-    let (vendor, env) = pair
+/// One `VENDOR=VALUE` pair (`--key-env`, `--base-url`), vendor lowercased.
+fn pair<'a>(flag: &str, text: &'a str) -> Result<(String, &'a str), String> {
+    let (vendor, value) = text
         .split_once('=')
-        .ok_or_else(|| format!("--key-env expects VENDOR=ENV_NAME, got {pair:?}"))?;
+        .ok_or_else(|| format!("{flag} expects VENDOR=VALUE, got {text:?}"))?;
     let vendor = vendor.trim().to_ascii_lowercase();
-    let env = env.trim();
+    if vendor.is_empty() {
+        return Err(format!("{flag} expects VENDOR=VALUE, got {text:?}"));
+    }
+    Ok((vendor, value.trim()))
+}
+
+/// One `--key-env VENDOR=ENV` pair.
+pub fn parse_key_env(text: &str) -> Result<(String, String), String> {
+    let (vendor, env) = pair("--key-env", text)?;
     let valid_env = !env.is_empty()
         && env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !env.starts_with(|c: char| c.is_ascii_digit());
-    if vendor.is_empty() || !valid_env {
+    if !valid_env {
         return Err(format!(
-            "--key-env expects VENDOR=ENV_NAME (an environment variable name), got {pair:?}"
+            "--key-env expects VENDOR=ENV_NAME (an environment variable name), got {text:?}"
         ));
     }
     Ok((vendor, env.to_owned()))
 }
 
+/// One `--base-url VENDOR=URL` pair: an http or https URL without spaces.
+pub fn parse_base_url(text: &str) -> Result<(String, String), String> {
+    let (vendor, url) = pair("--base-url", text)?;
+    let lower = url.to_ascii_lowercase();
+    let scheme_ok = lower.starts_with("http://") || lower.starts_with("https://");
+    let host_ok = url
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.is_empty());
+    if !scheme_ok || !host_ok || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "--base-url expects VENDOR=http(s)://host[:port][/path], got {text:?}"
+        ));
+    }
+    Ok((vendor, url.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TTY_MAC: Env = Env {
+        stdin_tty: true,
+        macos: true,
+    };
 
     fn run_args(extra: &[&str]) -> Result<RunArgs, clap::Error> {
         let mut argv = vec!["vsa", "run"];
@@ -265,79 +372,104 @@ mod tests {
         })
     }
 
+    fn check_in(env: Env, extra: &[&str]) -> Result<InputSource, String> {
+        validate_run(&run_args(extra).expect("parses"), env)
+    }
+
     fn check(extra: &[&str]) -> Result<InputSource, String> {
-        validate_run(&run_args(extra).expect("parses"))
+        check_in(TTY_MAC, extra)
     }
 
     #[test]
-    fn defaults_are_dry_run_and_the_default_models() {
+    fn defaults_are_a_drive_dry_run_with_the_default_planner() {
         let a = run_args(&["--text", "hi"]).expect("parses");
-        assert_eq!(a.mode, ModeArg::DryRun);
-        assert_eq!(a.mode.mode(), Mode::Drive);
+        assert_eq!(a.mode, ModeArg::new(Mode::Drive));
         assert!(!a.live);
         assert_eq!(a.models.provider, DEFAULT_PROVIDER);
-        assert_eq!(a.models.decider, DEFAULT_DECIDER);
+        assert_eq!(a.models.decider, None);
         assert_eq!(a.models.stt, None);
+        assert_eq!(a.coords, None);
         assert_eq!(a.capture, CaptureKind::Sck);
         assert_eq!(a.log_dir, PathBuf::from("runs"));
+        assert!(!a.allow_terminal_focus);
     }
 
     #[test]
     fn frames_take_several_values() {
-        let a = run_args(&[
-            "--text",
-            "x",
-            "--frames",
-            "a.png",
-            "b.png",
-            "--log-dir",
-            "d",
-        ])
-        .expect("parses");
+        let a = run_args(&["--text", "x", "--frames", "a.png", "b.png"]).expect("parses");
         assert_eq!(
             a.frames,
             vec![PathBuf::from("a.png"), PathBuf::from("b.png")]
         );
-        assert_eq!(a.log_dir, PathBuf::from("d"));
     }
 
     #[test]
-    fn unknown_mode_is_a_parse_error() {
-        assert!(run_args(&["--text", "x", "--mode", "turbo"]).is_err());
-    }
-
-    #[test]
-    fn dry_run_is_an_alias_for_drive_not_live() {
-        for (arg, want) in [
-            ("dry-run", ModeArg::DryRun),
-            ("DryRun", ModeArg::DryRun),
-            ("drive", ModeArg::Mode(Mode::Drive)),
-            ("background", ModeArg::Mode(Mode::Background)),
-            ("guide", ModeArg::Mode(Mode::Guide)),
+    fn modes_and_the_hidden_dry_run_alias() {
+        for (arg, mode, deprecated) in [
+            ("drive", Mode::Drive, false),
+            ("Background", Mode::Background, false),
+            ("guide", Mode::Guide, false),
+            ("dry-run", Mode::Drive, true),
+            ("DryRun", Mode::Drive, true),
         ] {
             let a = run_args(&["--text", "x", "--mode", arg]).expect("parses");
-            assert_eq!(a.mode, want, "{arg}");
+            assert_eq!(a.mode.mode, mode, "{arg}");
+            assert_eq!(a.mode.deprecated_dry_run, deprecated, "{arg}");
         }
-        assert_eq!(ModeArg::DryRun.mode(), Mode::Drive);
-        assert!(!ModeArg::DryRun.can_act());
-        assert_eq!(ModeArg::DryRun.to_string(), "dry-run");
-        assert_eq!(ModeArg::Mode(Mode::Guide).to_string(), "guide");
+        assert!(run_args(&["--text", "x", "--mode", "turbo"]).is_err());
+        assert!(DRY_RUN_NOTICE.contains("--live"));
     }
 
     #[test]
-    fn mode_and_live_rules() {
+    fn coords_and_repeatable_model_pairs() {
+        let a = run_args(&[
+            "--text",
+            "x",
+            "--coords",
+            "norm1000",
+            "--base-url",
+            "ollama=http://box:11434/v1",
+            "--base-url",
+            "openai=https://proxy/v1",
+            "--key-env",
+            "openai=OTHER",
+        ])
+        .expect("parses");
+        assert_eq!(
+            a.coords.map(CoordsArg::space),
+            Some(CoordinateSpace::Norm1000)
+        );
+        assert_eq!(a.models.base_url.len(), 2);
+        assert_eq!(a.models.key_env, vec!["openai=OTHER".to_owned()]);
+        assert_eq!(CoordsArg::Pixels.space(), CoordinateSpace::Pixels);
+    }
+
+    #[test]
+    fn flag_rules() {
         let table: &[(&[&str], Result<(), &str>)] = &[
             (&["--text", "x"], Ok(())),
             (&["--text", "x", "--mode", "guide"], Ok(())),
-            (&["--text", "x", "--mode", "drive", "--live"], Ok(())),
+            (&["--text", "x", "--live"], Ok(())),
+            (&["--text", "x", "--mode", "background"], Ok(())),
             (&["--text", "x", "--mode", "background", "--live"], Ok(())),
-            (&["--text", "x", "--mode", "drive"], Err("real pointer")),
-            (&["--text", "x", "--mode", "background"], Err("Add --live")),
-            (&["--text", "x", "--live"], Err("only applies")),
             (
                 &["--text", "x", "--mode", "guide", "--live"],
-                Err("only applies"),
+                Err("never acts"),
             ),
+            (
+                &["--text", "x", "--mode", "dry-run", "--live"],
+                Err("contradicts"),
+            ),
+            (
+                &["--text", "x", "--live", "--frames", "a.png"],
+                Err("must never drive real input"),
+            ),
+            (&["--text", "x", "--frames", "a.png"], Ok(())),
+            (
+                &["--text", "x", "--overlay", "--capture", "cli"],
+                Err("--capture sck"),
+            ),
+            (&["--text", "x", "--overlay"], Ok(())),
             (
                 &["--text", "x", "--target-app", "Notes"],
                 Err("--target-app"),
@@ -348,9 +480,23 @@ mod tests {
                     "x",
                     "--mode",
                     "background",
-                    "--live",
                     "--target-app",
                     "Notes",
+                ],
+                Ok(()),
+            ),
+            (
+                &["--text", "x", "--fake-reply", "done \"x\""],
+                Err("fake: provider"),
+            ),
+            (
+                &[
+                    "--text",
+                    "x",
+                    "--provider",
+                    "fake:t",
+                    "--fake-reply",
+                    "done \"x\"",
                 ],
                 Ok(()),
             ),
@@ -366,6 +512,47 @@ mod tests {
     }
 
     #[test]
+    fn live_needs_a_terminal_and_dry_runs_do_not() {
+        let piped = Env {
+            stdin_tty: false,
+            macos: true,
+        };
+        let err = check_in(piped, &["--text", "x", "--live"]).unwrap_err();
+        assert!(err.contains("interactive terminal"), "{err}");
+        assert!(check_in(piped, &["--text", "x"]).is_ok());
+        // Frames with --live is refused for what it is, tty or not.
+        let err = check_in(piped, &["--text", "x", "--live", "--frames", "a.png"]).unwrap_err();
+        assert!(err.contains("--frames"), "{err}");
+    }
+
+    #[test]
+    fn background_off_macos_is_a_clear_error_even_dry() {
+        let linux = Env {
+            stdin_tty: true,
+            macos: false,
+        };
+        let err = check_in(
+            linux,
+            &[
+                "--text",
+                "x",
+                "--mode",
+                "background",
+                "--frames",
+                "a.png",
+                "--target-app",
+                "Notes",
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("accessibility") && err.contains("--frames"),
+            "{err}"
+        );
+        assert!(check_in(linux, &["--text", "x", "--frames", "a.png"]).is_ok());
+    }
+
+    #[test]
     fn input_source_rules() {
         assert_eq!(
             check(&["--text", "  open Safari "]),
@@ -375,11 +562,6 @@ mod tests {
         assert!(check(&["--text", "  "]).unwrap_err().contains("empty"));
         assert!(
             check(&["--text", "x", "--voice"])
-                .unwrap_err()
-                .contains("pick one")
-        );
-        assert!(
-            check(&["--voice", "--voice-file", "a.wav"])
                 .unwrap_err()
                 .contains("pick one")
         );
@@ -413,6 +595,26 @@ mod tests {
             "a=sk-123",
         ] {
             assert!(parse_key_env(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn base_url_pairs() {
+        assert_eq!(
+            parse_base_url("Ollama=http://gpu-box:11434/v1"),
+            Ok(("ollama".into(), "http://gpu-box:11434/v1".into()))
+        );
+        assert!(parse_base_url("openai-compatible=https://x.example/v1").is_ok());
+        for bad in [
+            "ollama",
+            "=http://x",
+            "ollama=",
+            "ollama=gpu-box:11434",
+            "ollama=ftp://x",
+            "ollama=http://",
+            "ollama=http://a b",
+        ] {
+            assert!(parse_base_url(bad).is_err(), "{bad}");
         }
     }
 }

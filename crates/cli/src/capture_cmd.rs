@@ -23,7 +23,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
         return 1;
     }
     let grabber = match wiring::grabber(&args.frames, args.capture) {
-        Ok(g) => g,
+        Ok(g) => g.grabber,
         Err(e) => {
             eprintln!("vsa: {e}");
             return 1;
@@ -41,6 +41,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
     );
     let clock = SessionClock::new();
     let (_ring, capturer) = wiring::start_capture(grabber, clock);
+    capturer.set_active(true);
     let end = Duration::from_secs_f64(args.seconds);
     let start = tokio::time::Instant::now();
     loop {

@@ -1,29 +1,30 @@
 //! `vsa run`: build a session from the flags, run the task (typed or spoken)
-//! through the brain, and report.
+//! through the brain, and report. Runs on the worker thread (see
+//! `threads.rs`); the main thread services macOS meanwhile.
 
-use std::future::Future;
-use std::io::BufRead;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use vsa_brain::{
-    Brain, BrainConfig, BrainDeps, Inbox, JsonlLog, RunResult, RunStatus, timing_table,
+    Brain, BrainDeps, JsonlLog, RunResult, RunStatus, VoiceNotice, run_voice, timing_table,
 };
-use vsa_grammar::instant::{self, LastScroll};
-use vsa_macos::SpeechPresenter;
+use vsa_capture::Capturer;
 use vsa_overlay::OverlayHandle;
 use vsa_safety::InputArbiter;
 use vsa_types::{
-    AudioSource, Decider, ElementSource, EventLog, FrameFeed, InterruptFlag, Mapping, Mode,
-    Presenter, SessionClock, StopFlag, Stt,
+    Activity, AudioSource, Confirmer, ElementSource, EventLog, FrameFeed, InterruptFlag, Mode,
+    Presenter, SessionClock, StopFlag, Stt, VoiceEvent,
 };
-use vsa_voice::{VoiceConfig, VoiceEvent, VoicePipeline, WavFileSource};
+use vsa_voice::{MuteGate, VoiceConfig, VoicePipeline, WavFileSource};
 
-use crate::args::{InputSource, RunArgs};
-use crate::presenters::{Presenters, Printer, TerminalLog, TerminalPresenter};
-use crate::wiring;
+use crate::args::{DRY_RUN_NOTICE, InputSource, RunArgs};
+use crate::confirm::{self, Focus, START_TIMEOUT, TtyConfirmer, is_yes};
+use crate::input::SharedInput;
+use crate::killswitch;
+use crate::presenters::{Presenters, SpokenWithMute, TerminalPresenter};
+use crate::term::{Printer, StdinLines, shown};
+use crate::wiring::{self, InvalidatorSlot, PlanOptions, SessionPlan, SinkDeps, TargetApp};
 
 /// Exit codes.
 pub const EXIT_DONE: u8 = 0;
@@ -31,165 +32,53 @@ pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_UNFINISHED: u8 = 2;
 pub const EXIT_STOPPED: u8 = 3;
 
-/// 0 done, 2 asked or unverified, 3 stopped, 1 anything else.
-pub fn exit_code(status: RunStatus) -> u8 {
+/// Seconds a live drive run waits after the "yes", so the user can bring
+/// the app to work in to the front.
+const START_DELAY: Duration = Duration::from_secs(3);
+/// How long releasing at the end may wait for the backend.
+const RELEASE_WAIT: Duration = Duration::from_millis(500);
+
+/// 3 whenever the kill switch fired, whatever the run reported; else 0 done,
+/// 2 asked or unverified, 1 error, max turns, timeout or no run at all.
+pub fn exit_code(status: Option<RunStatus>, stopped: bool) -> u8 {
+    if stopped {
+        return EXIT_STOPPED;
+    }
     match status {
-        RunStatus::Done => EXIT_DONE,
-        RunStatus::Asked | RunStatus::Unverified => EXIT_UNFINISHED,
-        RunStatus::Stopped => EXIT_STOPPED,
-        RunStatus::MaxTurns | RunStatus::Timeout | RunStatus::Error => EXIT_ERROR,
+        Some(RunStatus::Done) => EXIT_DONE,
+        Some(RunStatus::Asked | RunStatus::Unverified) => EXIT_UNFINISHED,
+        Some(RunStatus::Stopped) => EXIT_STOPPED,
+        Some(RunStatus::MaxTurns | RunStatus::Timeout | RunStatus::Error) | None => EXIT_ERROR,
     }
 }
 
-/// What to say before a live acting mode starts; the user must answer "yes".
-pub fn acting_warning(mode: Mode, live: bool, app: Option<&str>) -> Option<String> {
-    if !live {
-        return None;
-    }
+/// What to say before a live run starts; the user must answer "yes".
+pub fn live_warning(mode: Mode, app: Option<&str>) -> Option<String> {
+    let stop = "Esc twice stops it (Ctrl-C here too). Keys typed into a password field or \
+                with Secure Keyboard Entry on are hidden from the Esc watch.";
     match mode {
-        Mode::Drive => Some(
-            "LIVE drive mode: the agent will move your real pointer and type on your keyboard. \
-             Press Esc twice (or Ctrl-C) to stop it."
-                .to_owned(),
-        ),
+        Mode::Drive => Some(format!(
+            "LIVE drive mode: the agent will move your real pointer and type on your \
+             keyboard into whatever app is in front. {stop}"
+        )),
         Mode::Background => Some(format!(
             "LIVE background mode: the agent will press, type and post input inside {} \
-             without moving your pointer. Press Esc twice (or Ctrl-C) to stop it.",
-            app.unwrap_or("the target app")
+             without moving your pointer. {stop}",
+            shown(app.unwrap_or("the target app"))
         )),
         Mode::Guide => None,
     }
 }
 
-pub fn is_yes(answer: &str) -> bool {
-    answer.trim().eq_ignore_ascii_case("yes")
-}
-
-/// What the voice loop does with one pipeline event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VoiceAction {
-    /// Start a task; `from_partial` when its final transcript is still coming.
-    Start { text: String, from_partial: bool },
-    /// Give the running task this transcript.
-    Inbox(String),
-    /// Only show it.
-    Show,
-}
-
-/// The voice loop's memory between events.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VoiceState {
-    /// A task was started from a partial; its final transcript is due.
-    pub awaiting_final: bool,
-}
-
-/// One task at a time: an early intent starts a task when idle; a final
-/// transcript completes the task it started (through the inbox), starts a
-/// task when idle, and otherwise goes to the running task's inbox.
-pub fn voice_action(ev: &VoiceEvent, running: bool, st: &mut VoiceState) -> VoiceAction {
-    match ev {
-        VoiceEvent::Partial { .. } | VoiceEvent::Ignored { .. } => VoiceAction::Show,
-        VoiceEvent::Intent { text, .. } => {
-            // Instant commands wait for the whole utterance.
-            if running || instant::match_intent(text, None, 0.0).is_some() {
-                VoiceAction::Show
-            } else {
-                st.awaiting_final = true;
-                VoiceAction::Start {
-                    text: text.clone(),
-                    from_partial: true,
-                }
-            }
-        }
-        VoiceEvent::Final { text } => {
-            let was_awaiting = std::mem::take(&mut st.awaiting_final);
-            if running {
-                VoiceAction::Inbox(text.clone())
-            } else if was_awaiting {
-                // The task this utterance started has already finished.
-                VoiceAction::Show
-            } else {
-                VoiceAction::Start {
-                    text: text.clone(),
-                    from_partial: false,
-                }
-            }
-        }
-    }
-}
-
-fn voice_line(ev: &VoiceEvent) -> String {
-    match ev {
-        VoiceEvent::Partial { text } => format!("heard (so far): {text}"),
-        VoiceEvent::Intent { text, probability } => {
-            format!("heard a request (p={probability:.2}): {text}")
-        }
-        VoiceEvent::Final { text } => format!("heard: {text}"),
-        VoiceEvent::Ignored { text, reason } => format!("ignored {text:?}: {reason}"),
-    }
-}
-
-/// Everything the task loop needs once the session is built.
-struct Session {
-    brain: Brain,
-    feed: Arc<dyn FrameFeed>,
-    printer: Printer,
-    clock: SessionClock,
-    stop: StopFlag,
-    last_scroll: Option<LastScroll>,
-}
-
-type RunFuture<'a> = Pin<Box<dyn Future<Output = RunResult> + 'a>>;
-
-impl Session {
-    /// Instant command lines for `text`, or `None` when it is a task for the
-    /// model. `Err` is a message for the user (e.g. no pointer to click at).
-    async fn instant_lines(&mut self, text: &str) -> Option<Result<Vec<String>, String>> {
-        let now = self.clock.now();
-        let intent = instant::match_intent(text, self.last_scroll, now)?;
-        let frame = match self.feed.newest() {
-            Some(f) => f,
-            None => match self.feed.wait_first(Duration::from_secs(5)).await {
-                Some(f) => f,
-                None => return Some(Err("no screen frame yet".to_owned())),
-            },
-        };
-        let pointer =
-            vsa_macos::cursor_position().and_then(|g| Mapping::for_frame(&frame).to_shot(g));
-        let lines = match instant::plan(&intent, frame.width, frame.height, pointer) {
-            Ok(l) => l,
-            Err(e) => return Some(Err(e.to_string())),
-        };
-        if let instant::Intent::Scroll { dx, dy } = intent {
-            self.last_scroll = Some(LastScroll { t: now, dx, dy });
-        } else if let (instant::Intent::Repeat { .. }, Some(last)) = (&intent, self.last_scroll) {
-            self.last_scroll = Some(LastScroll { t: now, ..last });
-        }
-        Some(Ok(lines))
-    }
-
-    /// The future that runs one request: instant lines, or a planner task.
-    async fn start<'a>(
-        &'a mut self,
-        text: &str,
-        from_partial: bool,
-    ) -> Result<RunFuture<'a>, String> {
-        self.printer.line(&format!("task: {text}"));
-        if !from_partial {
-            match self.instant_lines(text).await {
-                Some(Ok(lines)) => {
-                    return Ok(Box::pin(async move { self.brain.run_lines(&lines).await }));
-                }
-                Some(Err(msg)) => return Err(msg),
-                None => {}
-            }
-        }
-        let task = text.to_owned();
-        Ok(if from_partial {
-            Box::pin(async move { self.brain.run_from_partial(&task).await })
-        } else {
-            Box::pin(async move { self.brain.run(&task).await })
-        })
+/// The header's description of what reaches the OS.
+pub fn mode_line(plan: &SessionPlan) -> String {
+    let mode = plan.brain.mode;
+    if plan.acts() {
+        format!("mode {mode}, LIVE (input reaches your apps)")
+    } else if mode == Mode::Guide {
+        "mode guide (only points and draws; never acts)".to_owned()
+    } else {
+        format!("mode {mode}, dry run (nothing reaches the OS; add --live to act)")
     }
 }
 
@@ -199,64 +88,64 @@ fn report(printer: &Printer, r: &RunResult) {
         r.status, r.turns, r.commands
     );
     if !r.summary.is_empty() {
-        line.push_str(&format!(": {}", r.summary));
+        line.push_str(&format!(": {}", shown(&r.summary)));
     }
     printer.line(&line);
     if let Some(e) = &r.error {
-        printer.line(&format!("  why: {e}"));
+        printer.line(&format!("  why: {}", shown(e)));
     }
     if !r.timings.is_empty() {
-        println!(
+        printer.block(
             "\nPer-action clocks (ms): obs=observation ttft=first token line=writing the line \
-             disp=dispatch app=app response"
+             disp=dispatch app=app response",
         );
-        println!("{}", timing_table(&r.timings));
+        printer.block(&timing_table(&r.timings));
     }
 }
 
-/// Ctrl-C: the first press stops the agent, the second exits at once.
-fn spawn_ctrl_c(stop: StopFlag, printer: Printer) {
-    tokio::spawn(async move {
-        let mut presses = 0u32;
-        while tokio::signal::ctrl_c().await.is_ok() {
-            presses += 1;
-            if presses == 1 {
-                stop.trigger("Ctrl-C");
-                printer.line("stopping (Ctrl-C again to quit at once)");
-            } else {
-                std::process::exit(i32::from(EXIT_STOPPED));
-            }
+fn voice_line(ev: &VoiceEvent) -> String {
+    match ev {
+        VoiceEvent::Partial { text } => format!("heard (so far): {}", shown(text)),
+        VoiceEvent::Intent { text, probability } => {
+            format!("heard a request (p={probability:.2}): {}", shown(text))
         }
-    });
+        VoiceEvent::Final { text } => format!("heard: {}", shown(text)),
+        VoiceEvent::Ignored { text, reason } => {
+            format!("ignored \"{}\": {}", shown(text), shown(reason))
+        }
+    }
 }
 
-/// Ask on the terminal; only "yes" goes on.
-async fn ask_yes(prompt: String) -> bool {
-    let answer = tokio::task::spawn_blocking(move || {
-        print!("{prompt}\nType yes to start: ");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let mut line = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .ok()
-            .map(|_| line)
-    })
-    .await
-    .ok()
-    .flatten();
-    answer.is_some_and(|a| is_yes(&a))
-}
-
-/// `vsa run`. `overlay` is set when the caller runs the overlay on the main
-/// thread.
-pub async fn run(args: RunArgs, source: InputSource, overlay: Option<OverlayHandle>) -> u8 {
-    match run_inner(args, source, overlay).await {
+/// `vsa run`. `overlay` is set when the main thread runs the overlay.
+pub async fn run(
+    args: RunArgs,
+    source: InputSource,
+    overlay: Option<OverlayHandle>,
+    slot: InvalidatorSlot,
+) -> u8 {
+    match run_inner(args, source, overlay, slot).await {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("vsa: {msg}");
+            eprintln!("vsa: {}", shown(&msg));
             EXIT_ERROR
         }
+    }
+}
+
+/// Things that must be torn down in order, whatever happens.
+struct Teardown {
+    input: SharedInput,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        // Drops the live backend while the main thread still services its
+        // queue (it is waiting for this worker to finish).
+        self.input.shutdown(RELEASE_WAIT);
     }
 }
 
@@ -264,31 +153,50 @@ async fn run_inner(
     args: RunArgs,
     source: InputSource,
     overlay: Option<OverlayHandle>,
+    slot: InvalidatorSlot,
 ) -> Result<u8, String> {
-    let mode = args.mode.mode();
-    let live = args.live;
-    let acts = live && mode != Mode::Guide;
+    let mode = args.mode.mode;
+    let plan = wiring::plan_session(
+        mode,
+        args.live,
+        PlanOptions {
+            no_confirm: args.no_confirm,
+            coords: args.coords.map(crate::args::CoordsArg::space),
+        },
+    )?;
     let clock = SessionClock::new();
     let printer = Printer::new(clock);
     let stop = StopFlag::new();
     let interrupt = InterruptFlag::new();
+    let input = SharedInput::new();
+    let mut teardown = Teardown {
+        input: input.clone(),
+        tasks: Vec::new(),
+    };
+    killswitch::install_panic_hook(stop.clone(), input.clone());
+    teardown.tasks.push(killswitch::watch_signals(
+        stop.clone(),
+        input.clone(),
+        printer,
+    ));
 
     printer.line(&format!(
-        "vsa {} | mode {}{}",
+        "vsa {} | {}",
         env!("CARGO_PKG_VERSION"),
-        args.mode,
-        if acts {
-            " (LIVE)"
-        } else {
-            " (nothing is posted)"
-        }
+        mode_line(&plan)
     ));
+    if args.mode.deprecated_dry_run {
+        printer.line(DRY_RUN_NOTICE);
+    }
 
     // Models.
     let mcfg = wiring::model_config(&args.models)?;
-    let provider = wiring::planner(&args.models.provider, &mcfg)?;
-    let (decider, decider_spec) =
-        wiring::decider(&args.models.decider, &mcfg, &|n| printer.line(n))?;
+    let provider = wiring::planner(&args.models.provider, &mcfg, &args.fake_reply)?;
+    let (decider_spec, notice) = wiring::decider_choice(&args.models, &mcfg, &wiring::env_is_set);
+    if let Some(n) = notice {
+        printer.line(&n);
+    }
+    let decider = wiring::decider(&decider_spec, &mcfg)?;
     let stt: Option<Arc<dyn Stt>> = match (&source, &args.models.stt) {
         (InputSource::Text(_), _) => None,
         (_, Some(spec)) => Some(wiring::stt(spec, &mcfg)?),
@@ -304,94 +212,136 @@ async fn run_inner(
             .map(|s| format!(" | stt {s}"))
             .unwrap_or_default()
     ));
+    if plan.acts() && decider_spec == wiring::LOCAL_DECIDER {
+        printer.line(wiring::LOCAL_LIVE_WARNING);
+    }
 
     // Kill switch and user takeover.
     let arbiter = Arc::new(InputArbiter::new(
         stop.clone(),
         interrupt.clone(),
-        wiring::takeover(mode, live),
+        plan.takeover,
     ));
-    // Kept alive for the whole session: dropping it stops the tap.
-    let _tap = match wiring::input_tap(&arbiter) {
+    let on_input = {
+        let a = Arc::clone(&arbiter);
+        Box::new(move |i| a.handle(i))
+    };
+    let tap = match killswitch::start_tap(on_input, &stop) {
         Ok(tap) => {
-            printer.line("input tap on: Esc twice within 1 s stops everything");
-            Some(tap)
+            printer.line("kill switch on: Esc twice within 1 s stops everything");
+            Some(Arc::new(tap))
         }
-        Err(e) if acts => {
+        Err(e) if plan.acts() => {
             return Err(format!(
-                "refusing to act without the kill switch: the input tap could not start ({e})"
+                "refusing to act without the kill switch: the input tap could not start ({e}). \
+                 Grant Input Monitoring (see vsa doctor)."
             ));
         }
         Err(e) => {
             printer.line(&format!(
-                "input tap off ({e}): Esc twice will not stop the agent"
+                "kill switch off ({e}): Esc twice will not stop the agent (nothing is posted)"
             ));
             None
         }
     };
 
-    // Target app (background) and the user's yes (acting modes).
+    // Target app, permissions, and the user's yes.
     let target = if mode == Mode::Background {
         let app = wiring::target_app(args.target_app.as_deref())?;
         if !vsa_macos_ax::is_trusted(true) {
             printer.line(
-                "Accessibility is off for this terminal: the agent can only post events, not \
-                 press controls. Turn it on in System Settings > Privacy & Security > Accessibility.",
+                "Accessibility is off for this terminal: the agent cannot read or press the \
+                 app's controls. Turn it on in System Settings > Privacy & Security > \
+                 Accessibility, then reopen the terminal.",
             );
         }
         Some(app)
     } else {
         None
     };
-    if let Some(warning) = acting_warning(mode, live, target.as_ref().map(|t| t.name.as_str()))
-        && !ask_yes(warning).await
-    {
-        return Err("not started (answer was not yes)".to_owned());
+    let lines = plan.acts().then(|| Arc::new(StdinLines::spawn()));
+    if let Some(lines) = &lines {
+        start_live(&args, &plan, target.as_ref(), lines, &printer, &stop).await?;
     }
 
     // Log, presenters, frames, sink, gate.
     let file_log = JsonlLog::in_dir(&args.log_dir, clock)
         .map_err(|e| format!("cannot write a log in {}: {e}", args.log_dir.display()))?;
     let log_path = file_log.path().to_path_buf();
-    let log: Arc<dyn EventLog> = Arc::new(TerminalLog::new(Arc::new(file_log), printer));
+    let log: Arc<dyn EventLog> = Arc::new(file_log);
 
-    let mut presenters = Presenters::new().with(Arc::new(TerminalPresenter::new(
-        printer,
-        mode == Mode::Guide,
-    )));
+    let mut presenters =
+        Presenters::new().with(Arc::new(TerminalPresenter::new(printer, plan.show_targets)));
     let has_overlay = overlay.is_some();
     if let Some(h) = overlay {
         presenters = presenters.with(Arc::new(h));
     }
+    let voice_input = !matches!(source, InputSource::Text(_));
+    let mute = MuteGate::new();
     if args.speak {
         if cfg!(target_os = "macos") {
-            presenters = presenters.with(Arc::new(SpeechPresenter::new()));
+            let speech = Arc::new(vsa_macos::SpeechPresenter::new());
+            if voice_input {
+                let spoken = SpokenWithMute::new(speech, mute.clone());
+                teardown.tasks.push(spoken.watch());
+                presenters = presenters.with(Arc::new(spoken));
+            } else {
+                presenters = presenters.with(speech);
+            }
         } else {
             printer.line("--speak needs macOS; say lines are only printed");
         }
     }
     if mode == Mode::Guide && !has_overlay {
-        printer.line("guide mode without --overlay: pointing and drawing will only be printed");
+        printer.line("guide mode without --overlay: pointing and drawing are only printed");
     }
     let presenter: Arc<dyn Presenter> = Arc::new(presenters);
 
-    let grabber = wiring::grabber(&args.frames, args.capture)?;
-    let display = grabber.display();
-    let grabber_name = grabber.name().to_owned();
-    let (ring, capturer) = wiring::start_capture(grabber, clock);
+    let grab = wiring::grabber(&args.frames, args.capture)?;
+    slot.set(grab.invalidator);
+    let display = grab.grabber.display();
+    let grabber_name = grab.grabber.name().to_owned();
+    let (ring, capturer) = wiring::start_capture(grab.grabber, clock);
     printer.line(&format!(
         "capture: {grabber_name}, {:.0}x{:.0} pt @{}x",
         display.width_pt, display.height_pt, display.scale
     ));
 
-    let parts = wiring::sink(mode, live, target.as_ref(), clock, &stop)?;
-    if let Some(t) = &target {
-        printer.line(&format!("target app: {} (pid {})", t.name, t.pid));
+    if plan.acts() && !vsa_macos::request_accessibility() {
+        return Err(
+            "Accessibility is off for this terminal, so it cannot post input. Turn it \
+             on in System Settings > Privacy & Security > Accessibility (the terminal is \
+             listed now), then reopen the terminal."
+                .to_owned(),
+        );
     }
-    let gate = wiring::gate(mode, live, args.no_confirm, Arc::clone(&decider));
+    let parts = wiring::sink(
+        &plan,
+        SinkDeps {
+            target: target.as_ref(),
+            clock,
+            stop: &stop,
+            interrupt: &interrupt,
+            input: &input,
+        },
+    )?;
+    if let Some(t) = &target {
+        printer.line(&format!("target app: {} (pid {})", shown(&t.name), t.pid));
+    }
+    let confirmer: Option<Arc<dyn Confirmer>> = lines.map(|lines| {
+        Arc::new(TtyConfirmer::new(
+            lines,
+            Arc::clone(&arbiter),
+            printer,
+            stop.clone(),
+            mode == Mode::Drive,
+        )) as Arc<dyn Confirmer>
+    });
+    let gate = wiring::gate(&plan, Arc::clone(&decider), &decider_spec, confirmer);
 
+    // The capturer's ring is the feed, so capture errors reach the brain.
     let feed: Arc<dyn FrameFeed> = ring;
-    let mut deps = BrainDeps::new(provider, Arc::clone(&feed), parts.sink, gate);
+    let mut deps = BrainDeps::new(provider, feed, parts.sink, gate);
     deps.decider = Some(Arc::clone(&decider));
     deps.clock = clock;
     deps.stop = stop.clone();
@@ -399,37 +349,54 @@ async fn run_inner(
     deps.presenter = presenter;
     deps.log = log;
     deps.elements = parts.elements.map(|e| e as Arc<dyn ElementSource>);
-    deps.activity = Some(arbiter as Arc<dyn vsa_types::Activity>);
+    deps.activity = Some(Arc::clone(&arbiter) as Arc<dyn Activity>);
     deps.cursor = Some(Arc::new(vsa_macos::cursor_position));
     deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
-    let cfg = BrainConfig {
-        mode,
-        live,
-        ..BrainConfig::default()
-    };
-    let mut session = Session {
-        brain: Brain::new(deps, cfg),
-        feed,
-        printer,
-        clock,
-        stop: stop.clone(),
-        last_scroll: None,
-    };
+    let mut brain = Brain::new(deps, plan.brain.clone());
 
-    spawn_ctrl_c(stop.clone(), printer);
+    if let (true, Some(tap)) = (plan.acts(), &tap) {
+        teardown.tasks.push(killswitch::watch_health(
+            Arc::clone(tap),
+            stop.clone(),
+            printer,
+        ));
+    }
 
-    let code = match source {
-        InputSource::Text(text) => text_once(&mut session, &text).await,
+    let status = match source {
+        InputSource::Text(text) => Some(text_once(&mut brain, &capturer, &printer, &text).await),
         InputSource::Microphone => {
-            let mic = vsa_macos::MicSource::new().map_err(|e| format!("microphone: {e}"))?;
-            voice_session(&mut session, Box::new(mic), stt, decider).await?
+            let audio = tokio::task::spawn_blocking(|| {
+                vsa_macos::MicSource::new()
+                    .and_then(|m| Box::new(m).start())
+                    .map_err(|e| format!("microphone: {e}"))
+            })
+            .await
+            .map_err(|e| format!("microphone: {e}"))??;
+            let name = "microphone";
+            voice(
+                &mut brain, &capturer, &printer, audio, name, stt, decider, mute,
+            )
+            .await?
         }
         InputSource::WavFile(path) => {
-            let wav = WavFileSource::new(path);
-            voice_session(&mut session, Box::new(wav), stt, decider).await?
+            let src = Box::new(WavFileSource::new(path));
+            let name = src.name().to_owned();
+            let audio = src.start().map_err(|e| format!("audio: {e}"))?;
+            voice(
+                &mut brain, &capturer, &printer, audio, &name, stt, decider, mute,
+            )
+            .await?
         }
     };
+    let stopped = stop.is_stopped();
+    if let (true, Some(why)) = (stopped, stop.reason()) {
+        printer.line(&format!("stopped: {}", shown(&why)));
+    }
 
+    // Shutdown: the brain (and its sink) first, then the live backend
+    // (Teardown), then capture and the tap.
+    drop(brain);
+    drop(teardown);
     let stats = capturer.stats();
     let mut cap = format!(
         "capture: {} grabs, {} kept by the change gate, last grab {:.0} ms",
@@ -442,100 +409,124 @@ async fn run_inner(
             capturer.last_error().unwrap_or_default()
         ));
     }
-    println!("\n{cap}");
-    println!("log: {}", log_path.display());
+    printer.block(&format!("\n{cap}"));
+    printer.block(&format!(
+        "log: {} (holds what the agent read and typed)",
+        log_path.display()
+    ));
     drop(capturer);
-    Ok(code)
+    drop(tap);
+    Ok(exit_code(status, stopped))
 }
 
-async fn text_once(session: &mut Session, text: &str) -> u8 {
-    let printer = session.printer;
-    let fut = match session.start(text, false).await {
-        Ok(f) => f,
-        Err(msg) => {
-            printer.line(&format!("cannot run that now: {msg}"));
-            return EXIT_ERROR;
+/// The start of a live run: warning, the typed "yes", and in drive mode a
+/// short delay and the check that this terminal is not the frontmost app.
+async fn start_live(
+    args: &RunArgs,
+    plan: &SessionPlan,
+    target: Option<&TargetApp>,
+    lines: &StdinLines,
+    printer: &Printer,
+    stop: &StopFlag,
+) -> Result<(), String> {
+    let mode = plan.brain.mode;
+    if let Some(w) = live_warning(mode, target.map(|t| t.name.as_str())) {
+        printer.line(&w);
+    }
+    if vsa_macos::secure_input_active() {
+        printer
+            .line("Secure Input is on right now: the Esc watch cannot see keys until it is off.");
+    }
+    let answer = lines
+        .ask(printer, "Type yes to start: ", START_TIMEOUT)
+        .await;
+    if !answer.as_deref().is_some_and(is_yes) {
+        return Err("not started (the answer was not yes)".to_owned());
+    }
+    if mode != Mode::Drive {
+        return Ok(());
+    }
+    printer.line(&format!(
+        "starting in {} s: bring the app to work in to the front",
+        START_DELAY.as_secs()
+    ));
+    tokio::select! {
+        () = tokio::time::sleep(START_DELAY) => {}
+        () = stop.stopped() => return Err("stopped before the start".to_owned()),
+    }
+    match confirm::focus_now() {
+        Focus::Clear => Ok(()),
+        Focus::Terminal(name) if !args.allow_terminal_focus => Err(format!(
+            "{} (the terminal that runs vsa) is in front, so the agent's keys would go into \
+             your shell. Bring another app to the front during the countdown, or pass \
+             --allow-terminal-focus.",
+            shown(&name)
+        )),
+        Focus::Terminal(_) => {
+            printer.line("warning: this terminal is in front and will receive the agent's keys");
+            Ok(())
         }
-    };
-    let result = fut.await;
-    report(&printer, &result);
-    exit_code(result.status)
-}
-
-/// Wait until the stop flag is triggered.
-async fn stopped(stop: &StopFlag) {
-    while !stop.is_stopped() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        Focus::Unknown(why) => {
+            printer.line(&format!(
+                "warning: {why}. If it is this terminal, the agent's keys will reach your shell."
+            ));
+            Ok(())
+        }
     }
 }
 
-async fn voice_session(
-    session: &mut Session,
-    source: Box<dyn AudioSource>,
+async fn text_once(
+    brain: &mut Brain,
+    capturer: &Capturer,
+    printer: &Printer,
+    text: &str,
+) -> RunStatus {
+    printer.line(&format!("task: {}", shown(text)));
+    if brain.is_instant(text) {
+        printer.line("instant command: runs without the model");
+    }
+    capturer.set_active(true);
+    let result = brain.run_request(text).await;
+    capturer.set_active(false);
+    report(printer, &result);
+    result.status
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn voice(
+    brain: &mut Brain,
+    capturer: &Capturer,
+    printer: &Printer,
+    audio: vsa_types::AudioStream,
+    name: &str,
     stt: Option<Arc<dyn Stt>>,
-    decider: Arc<dyn Decider>,
-) -> Result<u8, String> {
+    decider: Arc<dyn vsa_types::Decider>,
+    mute: MuteGate,
+) -> Result<Option<RunStatus>, String> {
     let stt = stt.ok_or("voice input needs --stt SPEC")?;
-    let name = source.name().to_owned();
-    let audio = source.start().map_err(|e| format!("audio: {e}"))?;
-    let (tx, mut rx) = mpsc::channel(32);
-    let pipeline = VoicePipeline::new(Arc::clone(&stt), Some(decider), VoiceConfig::default());
+    let (tx, rx) = mpsc::channel(32);
+    let pipeline =
+        VoicePipeline::new(Arc::clone(&stt), Some(decider), VoiceConfig::default()).with_mute(mute);
     let task = tokio::spawn(pipeline.run(audio, tx));
-    let printer = session.printer;
     printer.line(&format!("listening: {name} -> {}", stt.name()));
-
-    let stop = session.stop.clone();
-    let inbox: Inbox = session.brain.inbox();
-    let mut st = VoiceState::default();
-    let mut last: Option<u8> = None;
-    loop {
-        let ev = tokio::select! {
-            ev = rx.recv() => ev,
-            () = stopped(&stop) => break,
-        };
-        let Some(ev) = ev else { break };
-        printer.line(&voice_line(&ev));
-        let VoiceAction::Start { text, from_partial } = voice_action(&ev, false, &mut st) else {
-            continue;
-        };
-        let mut fut = match session.start(&text, from_partial).await {
-            Ok(f) => f,
-            Err(msg) => {
-                printer.line(&format!("cannot run that now: {msg}"));
-                last = Some(EXIT_ERROR);
-                continue;
-            }
-        };
-        let mut open = true;
-        let result = loop {
-            tokio::select! {
-                r = &mut fut => break r,
-                ev = rx.recv(), if open => match ev {
-                    Some(ev) => {
-                        printer.line(&voice_line(&ev));
-                        if let VoiceAction::Inbox(t) = voice_action(&ev, true, &mut st) {
-                            inbox.push(t);
-                        }
-                    }
-                    None => open = false,
-                },
-            }
-        };
-        drop(fut);
-        report(&printer, &result);
-        last = Some(exit_code(result.status));
-        if !open || result.status == RunStatus::Stopped {
-            break;
+    let last = run_voice(brain, rx, |n| match n {
+        VoiceNotice::Heard(ev) => printer.line(&voice_line(ev)),
+        VoiceNotice::Started { text, from_partial } => {
+            let early = if from_partial { " (early)" } else { "" };
+            printer.line(&format!("task{early}: {}", shown(text)));
+            capturer.set_active(true);
         }
-    }
+        VoiceNotice::Finished(r) => {
+            capturer.set_active(false);
+            report(printer, r);
+        }
+    })
+    .await;
     task.abort();
-    if session.stop.is_stopped() {
-        return Ok(EXIT_STOPPED);
-    }
-    Ok(last.unwrap_or_else(|| {
+    if last.is_none() {
         printer.line("no request addressed to the agent was heard");
-        EXIT_ERROR
-    }))
+    }
+    Ok(last)
 }
 
 #[cfg(test)]
@@ -543,138 +534,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exit_codes() {
+    fn exit_codes_and_stop_always_wins() {
         let table = [
-            (RunStatus::Done, 0),
-            (RunStatus::Asked, 2),
-            (RunStatus::Unverified, 2),
-            (RunStatus::Stopped, 3),
-            (RunStatus::Error, 1),
-            (RunStatus::MaxTurns, 1),
-            (RunStatus::Timeout, 1),
+            (Some(RunStatus::Done), 0),
+            (Some(RunStatus::Asked), 2),
+            (Some(RunStatus::Unverified), 2),
+            (Some(RunStatus::Stopped), 3),
+            (Some(RunStatus::Error), 1),
+            (Some(RunStatus::MaxTurns), 1),
+            (Some(RunStatus::Timeout), 1),
+            (None, 1),
         ];
         for (status, code) in table {
-            assert_eq!(exit_code(status), code, "{status}");
+            assert_eq!(exit_code(status, false), code, "{status:?}");
+            assert_eq!(exit_code(status, true), 3, "stopped {status:?}");
         }
     }
 
     #[test]
-    fn acting_modes_warn_and_need_yes() {
+    fn live_runs_warn() {
         assert!(
-            acting_warning(Mode::Drive, true, None)
+            live_warning(Mode::Drive, None)
                 .expect("drive warns")
                 .contains("real pointer")
         );
-        assert!(
-            acting_warning(Mode::Background, true, Some("Notes"))
-                .expect("background warns")
-                .contains("Notes")
-        );
-        assert!(acting_warning(Mode::Drive, false, None).is_none());
-        assert!(acting_warning(Mode::Background, false, Some("Notes")).is_none());
-        assert!(acting_warning(Mode::Guide, true, None).is_none());
-        assert!(is_yes("yes\n"));
-        assert!(is_yes(" YES "));
-        for no in ["y", "", "no", "yes please"] {
-            assert!(!is_yes(no), "{no}");
-        }
-    }
-
-    fn intent(t: &str) -> VoiceEvent {
-        VoiceEvent::Intent {
-            text: t.into(),
-            probability: 0.9,
-        }
-    }
-    fn fin(t: &str) -> VoiceEvent {
-        VoiceEvent::Final { text: t.into() }
+        let bg = live_warning(Mode::Background, Some("No\u{1b}tes")).expect("warns");
+        assert!(bg.contains("No\\u{1b}tes"), "{bg}");
+        assert!(live_warning(Mode::Guide, None).is_none());
     }
 
     #[test]
-    fn intent_starts_a_task_and_its_final_goes_to_the_inbox() {
-        let mut st = VoiceState::default();
-        assert_eq!(
-            voice_action(&intent("open the downloads folder and"), false, &mut st),
-            VoiceAction::Start {
-                text: "open the downloads folder and".into(),
-                from_partial: true
-            }
-        );
-        assert!(st.awaiting_final);
-        assert_eq!(
-            voice_action(&fin("open the downloads folder and sort it"), true, &mut st),
-            VoiceAction::Inbox("open the downloads folder and sort it".into())
-        );
-        assert!(!st.awaiting_final);
-    }
-
-    #[test]
-    fn a_late_final_for_a_finished_task_is_not_run_twice() {
-        let mut st = VoiceState::default();
-        let _ = voice_action(
-            &intent("please write an email to Anna about lunch"),
-            false,
-            &mut st,
-        );
-        assert_eq!(
-            voice_action(
-                &fin("please write an email to Anna about lunch"),
-                false,
-                &mut st
-            ),
-            VoiceAction::Show
-        );
-        // The next utterance starts normally.
-        assert_eq!(
-            voice_action(&fin("scroll down"), false, &mut st),
-            VoiceAction::Start {
-                text: "scroll down".into(),
-                from_partial: false
-            }
-        );
-    }
-
-    #[test]
-    fn while_running_new_speech_goes_to_the_inbox() {
-        let mut st = VoiceState::default();
-        assert_eq!(
-            voice_action(&intent("and also check my calendar today"), true, &mut st),
-            VoiceAction::Show
-        );
-        assert_eq!(
-            voice_action(&fin("and also check my calendar today"), true, &mut st),
-            VoiceAction::Inbox("and also check my calendar today".into())
-        );
-    }
-
-    #[test]
-    fn instant_commands_wait_for_the_final() {
-        let mut st = VoiceState::default();
-        assert_eq!(
-            voice_action(&intent("scroll down a lot"), false, &mut st),
-            VoiceAction::Show
-        );
-        assert!(!st.awaiting_final);
-        assert_eq!(
-            voice_action(
-                &VoiceEvent::Partial {
-                    text: "scroll".into()
-                },
-                false,
-                &mut st
-            ),
-            VoiceAction::Show
-        );
-        assert_eq!(
-            voice_action(
-                &VoiceEvent::Ignored {
-                    text: "hmm".into(),
-                    reason: "not addressed".into()
-                },
-                false,
-                &mut st
-            ),
-            VoiceAction::Show
-        );
+    fn header_says_what_reaches_the_os() {
+        let p = |m, live| wiring::plan_session(m, live, PlanOptions::default()).expect("plan");
+        assert!(mode_line(&p(Mode::Drive, false)).contains("dry run"));
+        assert!(mode_line(&p(Mode::Background, false)).contains("mode background, dry run"));
+        assert!(mode_line(&p(Mode::Drive, true)).contains("LIVE"));
+        assert!(mode_line(&p(Mode::Guide, false)).contains("never acts"));
     }
 }

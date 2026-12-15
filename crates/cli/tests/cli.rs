@@ -80,11 +80,18 @@ fn kinds(events: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
+fn events_instant(dir: &Path) -> bool {
+    log_events(dir)
+        .iter()
+        .any(|e| e["type"] == "run_start" && e["instant"] == true)
+}
+
 fn dry_run_demo(dir: &Path) -> Output {
     let (a, b) = frames(dir);
+    // No --decider: a fake planner gets the offline `local` decider.
     vsa()
         .args(["run", "--text", "search for Jev", "--provider", "fake:demo"])
-        .args(["--decider", "local", "--frames"])
+        .arg("--frames")
         .arg(&a)
         .arg(&b)
         .arg("--log-dir")
@@ -108,7 +115,8 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
         Some(0),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("mode dry-run"), "{stdout}");
+    assert!(stdout.contains("mode drive, dry run"), "{stdout}");
+    assert!(stdout.contains("decider local"), "{stdout}");
     assert!(stdout.contains("> click 640 360 left"), "{stdout}");
     assert!(
         stdout.contains("> type \"hello from the demo\""),
@@ -124,8 +132,12 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     );
     assert!(stdout.contains("result: done"), "{stdout}");
     assert!(
-        !stdout.contains("posted: "),
+        !stdout.contains("    posted: "),
         "dry-run posts nothing: {stdout}"
+    );
+    assert!(
+        !stdout.contains("sleep("),
+        "pauses are not shown as would-post lines: {stdout}"
     );
 
     let events = log_events(&dir.join("runs"));
@@ -148,6 +160,7 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     let (stdout, stderr) = text(&replay);
     assert_eq!(replay.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("task: search for Jev"), "{stdout}");
+    assert!(stdout.contains("result: done"), "{stdout}");
     assert!(
         stdout.contains("command") && stdout.contains("total"),
         "{stdout}"
@@ -183,32 +196,202 @@ fn parse_prints_events_and_rejections() {
         "{stdout}"
     );
     assert!(stdout.contains("prose, ignored"), "{stdout}");
+    assert!(
+        stdout.contains("(pause "),
+        "the hover pause is shown: {stdout}"
+    );
 }
 
-#[test]
-fn drive_without_live_refuses_before_anything_runs() {
-    let dir = temp_dir("drive");
-    let (a, _) = frames(&dir);
-    let out = vsa()
-        .args(["run", "--mode", "drive", "--text", "open Safari"])
-        .args(["--provider", "fake:demo", "--decider", "local", "--frames"])
+/// Run `vsa run` with these extra arguments and the given frames.
+fn run_with(dir: &Path, extra: &[&str]) -> Output {
+    let (a, b) = frames(dir);
+    vsa()
+        .arg("run")
+        .args(extra)
+        .arg("--frames")
         .arg(&a)
+        .arg(&b)
         .arg("--log-dir")
         .arg(dir.join("runs"))
         .output()
-        .expect("run vsa");
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr.contains("--live"), "{stderr}");
-    assert!(stderr.contains("real pointer"), "{stderr}");
-    assert!(
-        !stdout.contains("posted") && !stdout.contains("> "),
-        "{stdout}"
+        .expect("run vsa")
+}
+
+/// The run was refused before anything ran: exit 1, a message containing
+/// every needle, no command shown, nothing logged.
+fn assert_refused(dir: &Path, out: &Output, needles: &[&str]) {
+    let (stdout, stderr) = text(out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    for n in needles {
+        assert!(stderr.contains(n), "{n:?} not in {stderr}");
+    }
+    assert!(!stdout.contains("> "), "{stdout}");
     assert!(
         logs(&dir.join("runs")).is_empty(),
         "nothing ran, nothing logged"
     );
+}
+
+#[test]
+fn live_without_a_terminal_is_refused() {
+    let dir = temp_dir("live-notty");
+    // stdin is /dev/null: not a terminal.
+    let (a, _) = frames(&dir);
+    let out = vsa()
+        .args([
+            "run",
+            "--live",
+            "--text",
+            "open Safari",
+            "--provider",
+            "fake:demo",
+        ])
+        .arg("--log-dir")
+        .arg(dir.join("runs"))
+        .output()
+        .expect("run vsa");
+    assert_refused(&dir, &out, &["--live", "interactive terminal"]);
+    // Piped input cannot answer either.
+    let mut child = vsa()
+        .args([
+            "run",
+            "--live",
+            "--text",
+            "open Safari",
+            "--provider",
+            "fake:demo",
+        ])
+        .arg("--log-dir")
+        .arg(dir.join("runs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"yes\ny\ny\n");
+    }
+    let out = child.wait_with_output().expect("output");
+    assert_refused(&dir, &out, &["interactive terminal"]);
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn frames_with_live_are_refused() {
+    let dir = temp_dir("live-frames");
+    let out = run_with(
+        &dir,
+        &["--live", "--text", "open Safari", "--provider", "fake:demo"],
+    );
+    assert_refused(&dir, &out, &["--frames", "never drive real input"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn guide_with_live_is_refused() {
+    let dir = temp_dir("guide-live");
+    let out = vsa()
+        .args([
+            "run",
+            "--mode",
+            "guide",
+            "--live",
+            "--text",
+            "where is the menu",
+        ])
+        .args(["--provider", "fake:demo", "--log-dir"])
+        .arg(dir.join("runs"))
+        .output()
+        .expect("run vsa");
+    assert_refused(&dir, &out, &["guide mode never acts"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_dry_run_with_frames_and_a_target_app() {
+    let dir = temp_dir("background");
+    let out = run_with(
+        &dir,
+        &[
+            "--mode",
+            "background",
+            "--target-app",
+            "TextEdit",
+            "--text",
+            "type hello",
+            "--provider",
+            "fake:demo",
+        ],
+    );
+    if cfg!(target_os = "macos") {
+        // Depends on TextEdit running and on permissions: only check that
+        // nothing was posted.
+        let (stdout, _) = text(&out);
+        assert!(!stdout.contains("    posted: "), "{stdout}");
+    } else {
+        assert_refused(&dir, &out, &["background", "accessibility", "--frames"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deprecated_dry_run_mode_still_works_with_a_notice() {
+    let dir = temp_dir("dryrun-alias");
+    let out = run_with(
+        &dir,
+        &[
+            "--mode",
+            "dry-run",
+            "--text",
+            "search for Jev",
+            "--provider",
+            "fake:demo",
+        ],
+    );
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("deprecated") && stdout.contains("--live"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("mode drive, dry run"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn control_characters_from_the_model_are_shown_escaped() {
+    let dir = temp_dir("escapes");
+    let reply = "say \"\u{1b}]0;owned\u{7}\u{1b}[2Jhi\"\n\u{1b}[31mclick 5 5\ndone \"ok\u{9b}\"\n";
+    let out = run_with(
+        &dir,
+        &[
+            "--text",
+            "say hi",
+            "--provider",
+            "fake:escapes",
+            "--fake-reply",
+            reply,
+        ],
+    );
+    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !raw.contains('\u{1b}'),
+        "raw ESC reached the terminal: {raw:?}"
+    );
+    assert!(
+        !raw.contains('\u{9b}'),
+        "raw CSI reached the terminal: {raw:?}"
+    );
+    assert!(
+        !raw.contains('\u{7}'),
+        "raw BEL reached the terminal: {raw:?}"
+    );
+    assert!(raw.contains("\\u{1b}"), "the escape is shown: {raw}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -218,7 +401,7 @@ fn instant_command_runs_without_the_planner() {
     let (a, _) = frames(&dir);
     let out = vsa()
         .args(["run", "--text", "scroll down", "--provider", "fake:demo"])
-        .args(["--decider", "local", "--frames"])
+        .arg("--frames")
         .arg(&a)
         .arg("--log-dir")
         .arg(dir.join("runs"))
@@ -230,11 +413,15 @@ fn instant_command_runs_without_the_planner() {
         Some(0),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("instant command, no model"), "{stdout}");
+    assert!(stdout.contains("instant command"), "{stdout}");
     assert!(stdout.contains("would post: scroll("), "{stdout}");
     let k = kinds(&log_events(&dir.join("runs")));
-    assert!(k.iter().any(|x| x == "instant"), "{k:?}");
-    for planner in ["run_start", "turn", "turn_done", "line"] {
+    assert!(k.iter().any(|x| x == "run_start"), "{k:?}");
+    assert!(
+        events_instant(&dir.join("runs")),
+        "the run is marked instant"
+    );
+    for planner in ["turn", "turn_done", "line"] {
         assert!(
             !k.iter().any(|x| x == planner),
             "planner event {planner} in {k:?}"
@@ -273,6 +460,11 @@ fn doctor_reports_without_failing() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("ANTHROPIC_API_KEY"), "{stdout}");
     assert!(stdout.contains("not set"), "{stdout}");
+    assert!(
+        stdout.contains("what the agent read"),
+        "logs are mentioned: {stdout}"
+    );
+    assert!(!stdout.contains("sk-"), "{stdout}");
     if !cfg!(target_os = "macos") {
         assert!(stdout.contains("unsupported"), "{stdout}");
         assert!(stdout.contains("macOS only"), "{stdout}");

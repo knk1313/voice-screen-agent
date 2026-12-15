@@ -1,11 +1,12 @@
-//! `vsa replay <dir>`: the timing table of the last run in the newest log.
+//! `vsa replay <dir>`: the outcome and timing table of the last run in the
+//! newest log, read back with `vsa_brain::RunSummary`.
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-use vsa_brain::{ActionTiming, read_log, timing_table};
+use vsa_brain::{RunSummary, read_log, timing_table};
 
 use crate::args::ReplayArgs;
+use crate::term::shown;
 
 /// The newest `*.jsonl` file in `dir` (by modification time, then name).
 pub fn newest_log(dir: &Path) -> Result<PathBuf, String> {
@@ -22,45 +23,25 @@ pub fn newest_log(dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no run logs (*.jsonl) in {}", dir.display()))
 }
 
-/// The events of the last run in a log: from the last `run_start` (or
-/// `instant`) on. A log holds one session, which may hold several runs.
-pub fn last_run(events: &[Value]) -> &[Value] {
-    let start = events
-        .iter()
-        .rposition(|e| {
-            matches!(
-                e.get("type").and_then(Value::as_str),
-                Some("run_start" | "instant")
-            )
-        })
-        .unwrap_or(0);
-    events.get(start..).unwrap_or(&[])
-}
-
-/// Timing rows of a run.
-pub fn timings(events: &[Value]) -> Vec<ActionTiming> {
-    events
-        .iter()
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("timing"))
-        .filter_map(ActionTiming::from_json)
-        .collect()
-}
-
-/// One line about how the run ended, from its `run_done` event.
-pub fn outcome_line(events: &[Value]) -> Option<String> {
-    let done = events
-        .iter()
-        .rev()
-        .find(|e| e.get("type").and_then(Value::as_str) == Some("run_done"))?;
-    let status = done.get("status").and_then(Value::as_str).unwrap_or("?");
-    let summary = done.get("summary").and_then(Value::as_str).unwrap_or("");
-    let turns = done.get("turns").and_then(Value::as_u64).unwrap_or(0);
-    let commands = done.get("commands").and_then(Value::as_u64).unwrap_or(0);
-    let mut line = format!("result: {status} after {turns} turn(s), {commands} command(s)");
-    if !summary.is_empty() {
-        line.push_str(&format!(": {summary}"));
+/// The report for one run, without the log path.
+pub fn summary_text(s: &RunSummary) -> String {
+    let what = if s.instant { "instant command" } else { "task" };
+    let mut out = format!("{what}: {}", shown(&s.task));
+    match s.outcome_line() {
+        Some(line) => out.push_str(&format!("\n{}", shown(&line))),
+        None => out.push_str("\nthe log ends before the run did"),
     }
-    Some(line)
+    if let Some(e) = &s.error {
+        out.push_str(&format!("\n  why: {}", shown(e)));
+    }
+    if s.timings.is_empty() {
+        out.push_str("\nno actions in the last run");
+    } else {
+        for line in timing_table(&s.timings).lines() {
+            out.push_str(&format!("\n{}", shown(line)));
+        }
+    }
+    out
 }
 
 pub fn run(args: &ReplayArgs) -> u8 {
@@ -78,50 +59,52 @@ pub fn run(args: &ReplayArgs) -> u8 {
             return 1;
         }
     };
-    let run = last_run(&events);
     println!("log: {}", path.display());
-    if let Some(first) = run.first() {
-        if let Some(task) = first.get("task").and_then(Value::as_str) {
-            println!("task: {task}");
-        } else if let Some(lines) = first.get("lines").and_then(Value::as_array) {
-            let lines: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
-            println!("instant command: {}", lines.join("; "));
-        }
-    }
-    if let Some(line) = outcome_line(run) {
-        println!("{line}");
-    }
-    let rows = timings(run);
-    if rows.is_empty() {
-        println!("no actions in the last run");
-    } else {
-        println!("{}", timing_table(&rows));
+    match RunSummary::from_events(&events) {
+        Some(s) => println!("{}", summary_text(&s)),
+        None => println!("no run in this log"),
     }
     0
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use vsa_brain::{ActionTiming, RunStatus};
 
     #[test]
-    fn last_run_starts_at_the_last_start() {
-        let events = vec![
-            json!({"type": "run_start", "task": "a"}),
-            json!({"type": "timing"}),
-            json!({"type": "run_start", "task": "b"}),
-            json!({"type": "run_done", "status": "done", "summary": "ok", "turns": 1, "commands": 2}),
-        ];
-        let run = last_run(&events);
-        assert_eq!(run.len(), 2);
-        assert_eq!(run[0]["task"], "b");
-        assert_eq!(
-            outcome_line(run).as_deref(),
-            Some("result: done after 1 turn(s), 2 command(s): ok")
+    fn summary_shows_task_outcome_and_timings() {
+        let s = RunSummary {
+            task: "scroll down\u{1b}[2J".into(),
+            instant: true,
+            status: Some(RunStatus::Done),
+            summary: String::new(),
+            turns: 0,
+            commands: 1,
+            error: None,
+            verified_p: None,
+            timings: vec![ActionTiming::at(0, 1, "scroll 1 1 0 360", 0.5)],
+        };
+        let text = summary_text(&s);
+        assert!(
+            text.starts_with("instant command: scroll down\\u{1b}[2J"),
+            "{text}"
         );
-        assert!(last_run(&[]).is_empty());
+        assert!(
+            text.contains("result: done after 0 turn(s), 1 command(s)"),
+            "{text}"
+        );
+        assert!(text.contains("scroll 1 1 0 360"), "{text}");
+        let unfinished = RunSummary {
+            status: None,
+            timings: Vec::new(),
+            ..s
+        };
+        let text = summary_text(&unfinished);
+        assert!(
+            text.contains("ends before") && text.contains("no actions"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -43,13 +43,14 @@ Design decisions that everything else follows from:
    `Via::DryRun`. A run acts only when `live && mode != Guide`.
 5. **Models are specs.** `vendor:model` strings build providers, deciders and
    STT backends. Nothing outside `vsa-models` knows a vendor name. The default
-   planner is `anthropic:claude-haiku-5-5` and the default decider
-   `structured:anthropic:claude-haiku-5-5`.
+   planner is `anthropic:claude-haiku-5-5`; the decider follows the planner
+   (`structured:<planner spec>`, `local` for a `fake:` planner) unless one
+   is given.
 
 ## 2. Crates and layering
 
 ```
-vsa-cli  (bin `vsa`: wiring only, no logic)
+vsa-cli  (bin `vsa`: wiring, terminal I/O and the kill switch's process side)
   |
   +-- vsa-brain      planner loop, prompt, context, tasks, timing   -> grammar
   +-- vsa-grammar    line parser, key names, instant commands
@@ -626,23 +627,72 @@ impl OverlayHandle { pub fn quit(&self); }
 
 ### 4.11 vsa-cli
 
-Wiring only. Subcommands:
+Wiring, the terminal and the process-level parts of the kill switch. Agent
+behaviour (voice routing, instant commands, verification) lives in the
+libraries; the CLI only connects them. Requires macOS 14 or later to act;
+dry runs with `--frames` work on any OS.
 
-- `vsa run [--text "..."] [--voice | --voice-file x.wav] [--mode dry-run|background|drive|guide]
-  [--live] [--provider SPEC] [--decider SPEC] [--stt SPEC] [--target-app NAME]
-  [--frames a.png b.png ...] [--overlay] [--speak] [--no-confirm] [--log-dir runs/] [--key-env vendor=ENV]`
-- `vsa doctor`: permissions, displays, which key envs are set (names only),
-  selected models, what to fix.
-- `vsa parse`: stdin lines -> parsed commands and the OS events they map to.
-- `vsa capture [--seconds N]`: capture stats (grabs, kept, diff scores).
-- `vsa replay <log-dir>`: timing table of the last run.
+Subcommands:
 
-Rules: `--live` is the switch that posts input. `--mode dry-run` (the
-default) is a deprecated alias for "drive, not live" until the command line
-is reworked; drive and background still require `--live` and an interactive
-yes (Drive additionally says the real pointer will move). Live runs refuse to
-start when the input tap cannot be created (no kill switch = no acting).
-Without `--frames`, non-macOS systems cannot capture: say so. With the
-overlay, the tokio runtime runs on a worker thread and the main thread runs
-`OverlayApp::run`. Exit codes: 0 done, 2 asked/unverified, 3 stopped, 1
-error.
+- `vsa run [--text "..." | --voice | --voice-file x.wav] [--mode drive|background|guide]
+  [--live] [--provider SPEC] [--decider SPEC] [--stt SPEC] [--key-env VENDOR=ENV]...
+  [--base-url VENDOR=URL]... [--coords pixels|norm1000] [--target-app NAME]
+  [--frames a.png b.png ...] [--capture sck|cli] [--overlay] [--speak] [--no-confirm]
+  [--allow-terminal-focus] [--log-dir runs/]`
+- `vsa doctor [--request] [model flags]`: permissions (`permissions()`),
+  displays, which key variables are set (`key_envs`, names only), the
+  selected models (`required_key_env`), what to fix in plain words, and that
+  run logs hold what the agent read and typed. `--request` calls the
+  `request_*` functions so the terminal is listed in System Settings.
+- `vsa parse`: stdin lines -> canonical line and the planned events,
+  pauses shown as `(pause N ms)`.
+- `vsa capture [--seconds N] [--frames ...]`: capture statistics.
+- `vsa replay <log-dir>`: `RunSummary::from_events` of the newest log.
+
+Rules (each is a plain, unit-tested function):
+
+- `--live` is the single switch that lets anything reach the OS. Without it
+  every mode is a dry run of that mode (Background previews accessibility
+  routes as `Via::DryRun`). `--mode dry-run` is a hidden, deprecated alias
+  for drive without `--live` and prints a notice. Refused: `--live` with
+  guide, `--live` with `--frames`, `--live` without a terminal on stdin,
+  `--overlay` with `--capture cli`, `--target-app` outside background,
+  background on a system without macOS accessibility.
+- `wiring::plan_session(mode, live, ..)` is the one function that builds
+  `BrainConfig`, `GateConfig` (`can_ask`), the sink kind and its `live`
+  flag, the takeover (`Takeover::for_mode`) and what the terminal shows.
+- Models: the decider defaults to `default_decider_for(provider)`; a missing
+  key falls back to `local` with a notice. A live run with `local` prints
+  that risk checks are keyword-only; its gate's primary is a decider that
+  never answers, so commands judged on screen (clicks, drags, Return, Enter,
+  Space, element presses, holding the mouse) always ask.
+- Threads: the async work always runs on a worker thread with its own
+  runtime; the main thread runs `OverlayApp::run` (`--overlay`) or
+  `vsa_macos::run_main_queue`. The worker drops the live input backend
+  before it reports done.
+- Live start: a warning, a typed `yes` (through the one shared stdin reader,
+  after discarding pending terminal input), then in drive mode a 3 s delay
+  and a refusal when the frontmost app is the terminal that runs vsa
+  (`TERM_PROGRAM` mapped to app names; unknown terminals get a warning;
+  `--allow-terminal-focus` overrides).
+- Confirmation: `TtyConfirmer` holds `arbiter.open_prompt()`, discards
+  pending input, prints `confirmation_prompt`, reads the shared reader with
+  a 60 s timeout, and answers no on timeout, stop, end of input or when the
+  agent typed while it asked. In live drive, an approved command waits (up
+  to 10 s) until the terminal is no longer the frontmost app.
+- Kill switch: live runs refuse to start without the input tap
+  (`start_with_lost` triggers the stop flag when the tap dies); a watcher
+  reports Secure Input and stops on a dead tap. Ctrl-C, SIGTERM and SIGHUP
+  trigger the stop flag and allow 2 s for the run to release; after that,
+  or on a second signal, a shared input handle posts the releases and the
+  process exits with 3. A panic hook triggers the stop flag and releases.
+- Terminal output: every model, app, transcript and command text is shown
+  with control and format characters escaped; `Sleep` events are not shown
+  as would-post/posted lines.
+- Capture idles (`set_active(false)`) except while a run is in progress;
+  the ring is the brain's feed, so capture errors reach it. `--speak` with
+  voice input mutes the pipeline while speaking plus 300 ms.
+- Exit codes: 0 done, 2 asked or unverified, 3 stopped (always, whatever
+  else happened), 1 error, max turns or timeout.
+- macOS binary: `build.rs` embeds `Info.plist` (bundle identifier,
+  `NSMicrophoneUsageDescription`) with `-sectcreate __TEXT __info_plist`.

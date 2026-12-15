@@ -18,8 +18,6 @@ use vsa_types::{
 
 use crate::plan::{PlanError, plan_events, release_all_events};
 
-/// Model-facing text when the user took over while a command ran.
-
 /// Plans commands into OS events and, when `live`, posts them to a backend.
 pub struct EventExecutor {
     backend: Box<dyn InputBackend>,

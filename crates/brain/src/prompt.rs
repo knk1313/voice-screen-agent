@@ -115,7 +115,7 @@ pub fn system_prompt(space: CoordinateSpace, elements: bool, guide: bool) -> Str
 
 /// Everything one turn's user message is built from.
 #[derive(Clone, Copy, Debug)]
-pub struct ContextInput<'a> {
+pub(crate) struct ContextInput<'a> {
     pub task: &'a str,
     pub mode: Mode,
     /// False: commands are recorded, not executed.
@@ -146,7 +146,7 @@ fn to_grid(v: i32, size: u32) -> i64 {
 /// Prompt lines for an element table: `#2 button "Search" @734,144`. The
 /// point is the element's centre in the space the model writes. At most
 /// [`MAX_ELEMENT_LINES`].
-pub fn element_lines(table: &ElementTable, space: CoordinateSpace) -> Vec<String> {
+pub(crate) fn element_lines(table: &ElementTable, space: CoordinateSpace) -> Vec<String> {
     table
         .elements
         .iter()
@@ -198,7 +198,7 @@ fn quoted_list(items: &[String]) -> String {
 }
 
 /// The user message for one turn.
-pub fn build_context(c: &ContextInput<'_>) -> String {
+pub(crate) fn build_context(c: &ContextInput<'_>) -> String {
     let guide = c.mode == Mode::Guide;
     let grid = c.space == CoordinateSpace::Norm1000;
     let frame = c.frame;

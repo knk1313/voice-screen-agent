@@ -1832,6 +1832,7 @@ dependencies = [
 name = "vsa-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "image",
  "serde_json",

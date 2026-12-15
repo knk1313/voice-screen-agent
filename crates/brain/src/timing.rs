@@ -40,7 +40,7 @@ pub struct ActionTiming {
 
 /// Derived milliseconds for one command. `None` when a mark is missing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Clocks {
+pub(crate) struct Clocks {
     /// Frame seen -> request sent (age of what the model looked at).
     pub observation: Option<f64>,
     /// Request sent -> first text of the reply.
@@ -85,7 +85,7 @@ impl ActionTiming {
         }
     }
 
-    pub fn clocks(&self) -> Clocks {
+    pub(crate) fn clocks(&self) -> Clocks {
         Clocks {
             observation: Some(ms(self.frame_t, self.request_t)),
             ttft: self.first_token_t.map(|t| ms(self.request_t, t)),
