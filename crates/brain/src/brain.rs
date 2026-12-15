@@ -284,7 +284,7 @@ impl Brain {
                     None
                 };
                 result.verified_p = p;
-                if sh.cfg.verify_done && sh.cfg.mode.acts() && p.is_none() {
+                if sh.cfg.verify_done && sh.cfg.acts() && p.is_none() {
                     // The action may have worked: a missing verdict is no
                     // reason to repeat it.
                     result.set(RunStatus::Unverified, summary);
@@ -295,7 +295,7 @@ impl Brain {
                 if let Some(p) = p
                     && p < sh.cfg.done_threshold
                 {
-                    let dry = sh.cfg.mode == Mode::DryRun;
+                    let dry = !sh.cfg.live;
                     if !dry && turn < sh.cfg.max_turns {
                         sh.log("not_done", json!({ "turn": turn, "p": p }));
                         run.feedback.push(format!(

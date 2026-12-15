@@ -66,13 +66,29 @@ pub enum CaptureError {
     Failed(String),
 }
 
+impl RawImage {
+    /// An empty image, as a reusable buffer for [`ScreenGrabber::grab_into`].
+    pub fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        }
+    }
+}
+
 /// Platform screen capture: one image per call, already scaled so its long
-/// edge is at most `max_edge` (never upscaled). Called from a dedicated
-/// thread, so it may block.
+/// edge is at most `max_edge` (never upscaled; see
+/// [`crate::geometry::fit_size`]). Called from a dedicated thread, so it may
+/// block.
 pub trait ScreenGrabber: Send {
     fn name(&self) -> &str;
     fn display(&self) -> DisplayGeometry;
-    fn grab(&mut self, max_edge: u32) -> Result<RawImage, CaptureError>;
+    /// Grab into `out`, replacing its size and pixels. The caller keeps one
+    /// buffer for the whole session, so implementations should reuse
+    /// `out.rgba`'s allocation (`clear` then fill) rather than build a new
+    /// `Vec`. On error `out` is unspecified and must not be used.
+    fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError>;
 }
 
 /// The planner's view of the screen.
@@ -89,4 +105,10 @@ pub trait FrameFeed: Send + Sync {
     async fn wait_first(&self, timeout: Duration) -> Option<SharedFrame>;
     /// First kept frame marked `changed` with capture time after `t`.
     async fn wait_change_after(&self, t: f64, timeout: Duration) -> Option<SharedFrame>;
+    /// The most recent capture error while capture is failing, `None` once
+    /// grabs succeed again (or when the feed cannot tell). Lets the planner
+    /// refuse to act on a stale screen.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
 }

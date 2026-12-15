@@ -51,6 +51,11 @@ pub enum ModelError {
     Timeout(u64),
     #[error("not supported: {0}")]
     Unsupported(String),
+    /// The reply hit the token limit. A provider yields it as the last
+    /// stream item; the caller must discard the unterminated tail rather
+    /// than run it (a cut `click 640 80` reads as `click 640 8`).
+    #[error("reply cut off at the token limit")]
+    Truncated,
 }
 
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, ModelError>> + Send>>;

@@ -74,7 +74,7 @@ impl ScreenGrabber for ReplayGrabber {
         self.display.clone()
     }
 
-    fn grab(&mut self, max_edge: u32) -> Result<RawImage, CaptureError> {
+    fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
         let idx = self.index_at(self.started.elapsed());
         if self.cached.as_ref().is_none_or(|(i, _)| *i != idx) {
             let path = self
@@ -87,7 +87,16 @@ impl ScreenGrabber for ReplayGrabber {
             .cached
             .as_ref()
             .ok_or_else(|| CaptureError::Failed("replay image missing".into()))?;
-        Ok(resized(img, max_edge).unwrap_or_else(|| img.clone()))
+        match resized(img, max_edge) {
+            Some(scaled) => *out = scaled,
+            None => {
+                out.width = img.width;
+                out.height = img.height;
+                out.rgba.clear();
+                out.rgba.extend_from_slice(&img.rgba);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -133,8 +142,9 @@ mod tests {
         let mut g = ReplayGrabber::new(vec![p], Duration::from_millis(10)).unwrap();
         assert_eq!(g.name(), "replay");
         assert_eq!((g.display().width_pt, g.display().scale), (8.0, 1.0));
+        let mut img = RawImage::empty();
         for _ in 0..3 {
-            let img = g.grab(1280).unwrap();
+            g.grab_into(1280, &mut img).unwrap();
             assert_eq!((img.width, img.height), (8, 4));
             assert_eq!(&img.rgba[..4], &[255, 0, 0, 255]);
             std::thread::sleep(Duration::from_millis(12));
@@ -152,8 +162,9 @@ mod tests {
         let mut g = ReplayGrabber::new(paths, Duration::from_millis(40)).unwrap();
         let mut seen = std::collections::HashSet::new();
         let end = Instant::now() + Duration::from_secs(3);
+        let mut img = RawImage::empty();
         while seen.len() < 2 && Instant::now() < end {
-            let img = g.grab(20).unwrap();
+            g.grab_into(20, &mut img).unwrap();
             assert_eq!((img.width, img.height), (20, 10));
             seen.insert(img.rgba[0]);
             std::thread::sleep(Duration::from_millis(5));

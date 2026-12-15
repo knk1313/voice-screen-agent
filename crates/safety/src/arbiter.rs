@@ -22,7 +22,7 @@ const MOVE_WINDOW: f64 = 0.3;
 /// What user input does to a running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
-    /// User input interrupts the turn (drive and dry-run modes).
+    /// User input interrupts the turn (live drive mode).
     Interrupt,
     /// User input is only recorded; the agent keeps going (background and
     /// guide modes, where it does not share the pointer with the user).

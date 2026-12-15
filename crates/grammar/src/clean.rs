@@ -1,23 +1,5 @@
-//! Text-level helpers shared by the parser: line decoration, quoting.
-
-/// Double-quoted text with `\\`, `\"`, `\n`, `\r` and `\t` escaped, so it
-/// stays on one line and reads back through the parser unchanged.
-pub fn quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+//! Text-level helpers shared by the parser: line decoration, quoted strings.
+//! Quoting (the inverse) is `vsa_types::quote`.
 
 const BULLETS: &str = "-*\u{2022}>";
 
@@ -172,6 +154,7 @@ fn unescape<'a>(chars: impl Iterator<Item = &'a char>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vsa_types::quote;
 
     #[test]
     fn quote_escapes() {

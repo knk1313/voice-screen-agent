@@ -16,10 +16,11 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent,
     SCStreamConfiguration,
 };
+use vsa_types::fit_size;
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
 use crate::GrabOptions;
-use crate::pixels::{fit_size, layout_from_bitmap_info, to_rgba};
+use crate::pixels::{layout_from_bitmap_info, to_rgba_into};
 
 /// How long to wait for a ScreenCaptureKit completion handler.
 const SCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,8 +236,8 @@ impl ScreenshotGrabber {
     }
 }
 
-/// Copy a `CGImage` into packed RGBA8.
-fn image_to_rgba(img: &CGImage) -> Result<RawImage, CaptureError> {
+/// Copy a `CGImage` into packed RGBA8, reusing `out`'s buffer.
+fn image_to_rgba(img: &CGImage, out: &mut RawImage) -> Result<(), CaptureError> {
     let w = CGImage::width(Some(img));
     let h = CGImage::height(Some(img));
     let bpr = CGImage::bytes_per_row(Some(img));
@@ -253,16 +254,16 @@ fn image_to_rgba(img: &CGImage) -> Result<RawImage, CaptureError> {
     // SAFETY: `data` is our own immutable copy (CGDataProviderCopyData) and
     // is not mutated while the slice is alive.
     let bytes = unsafe { data.as_bytes_unchecked() };
-    let rgba = to_rgba(bytes, w, h, bpr, layout).ok_or_else(|| {
+    let width =
+        u32::try_from(w).map_err(|_| CaptureError::Failed("screenshot too wide".to_owned()))?;
+    let height =
+        u32::try_from(h).map_err(|_| CaptureError::Failed("screenshot too tall".to_owned()))?;
+    to_rgba_into(bytes, w, h, bpr, layout, &mut out.rgba).ok_or_else(|| {
         CaptureError::Failed("screenshot buffer is smaller than its geometry".to_owned())
     })?;
-    Ok(RawImage {
-        width: u32::try_from(w)
-            .map_err(|_| CaptureError::Failed("screenshot too wide".to_owned()))?,
-        height: u32::try_from(h)
-            .map_err(|_| CaptureError::Failed("screenshot too tall".to_owned()))?,
-        rgba,
-    })
+    out.width = width;
+    out.height = height;
+    Ok(())
 }
 
 impl ScreenGrabber for ScreenshotGrabber {
@@ -274,7 +275,7 @@ impl ScreenGrabber for ScreenshotGrabber {
         self.display.clone()
     }
 
-    fn grab(&mut self, max_edge: u32) -> Result<RawImage, CaptureError> {
+    fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
         let px_w = (self.display.width_pt * self.display.scale)
             .round()
             .max(1.0) as u32;
@@ -288,6 +289,6 @@ impl ScreenGrabber for ScreenshotGrabber {
             // The display or the apps may have changed: rebuild next time.
             self.filter = None;
         }
-        image_to_rgba(&*result?)
+        image_to_rgba(&*result?, out)
     }
 }

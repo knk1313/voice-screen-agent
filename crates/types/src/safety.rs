@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 
 use crate::command::ParsedCommand;
+use crate::event::HeldState;
 use crate::frame::SharedFrame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,10 +79,19 @@ pub trait SafetyGate: Send + Sync {
     ) -> Assessment;
 
     /// Turn an assessment into the final verdict, asking the user when it
-    /// says `Confirm`. Called in command order. The result is `Allow` or
-    /// `Deny` when the gate can ask; a gate that cannot ask (dry-run)
-    /// returns `Confirm` unchanged and the caller reports "would ask".
-    async fn finalize(&self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment;
+    /// says `Confirm`. Called in command order, just before the command
+    /// would run, so `held` is what the agent holds at that moment (keys a
+    /// rule may combine with this command).
+    ///
+    /// The result is `Allow` or `Deny` when the gate can ask. A result of
+    /// `Confirm` means "could not ask": when not live the caller reports
+    /// "would ask"; when live the caller must not execute the command.
+    async fn finalize(
+        &self,
+        cmd: &ParsedCommand,
+        assessment: Assessment,
+        held: &HeldState,
+    ) -> Assessment;
 }
 
 /// Asks the user whether a command may run. No answer means no.

@@ -336,6 +336,15 @@ mod tests {
     use futures_util::StreamExt;
     use vsa_types::decide;
 
+    /// A generic pick-one question (no standard question uses `Choice`).
+    fn choice_question(options: Vec<String>) -> vsa_types::Question {
+        vsa_types::Question {
+            name: "target".to_owned(),
+            kind: vsa_types::QuestionKind::Choice { options },
+            instructions: "Which candidate element does the user mean?".to_owned(),
+        }
+    }
+
     fn req(user: &str) -> ChatRequest {
         ChatRequest {
             system: "sys".into(),
@@ -432,7 +441,7 @@ mod tests {
         let qs = [
             decide::step_done(),
             decide::risk(5),
-            decide::target(vec!["a".into(), "b".into()]),
+            choice_question(vec!["a".into(), "b".into()]),
             decide::needs_replan(),
         ];
         let out = d.decide(&qs, "ctx", &[]).await.unwrap();
@@ -448,7 +457,7 @@ mod tests {
             [
                 decide::STEP_DONE,
                 decide::RISK,
-                decide::TARGET,
+                "target",
                 decide::NEEDS_REPLAN
             ]
         );

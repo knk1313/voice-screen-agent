@@ -13,8 +13,8 @@ use vsa_macos_ax::{AxElementSource, BackgroundExecutor};
 use vsa_models::{LocalDecider, ModelConfig, split_spec};
 use vsa_safety::{GateConfig, InputArbiter, RuleGate, Takeover, TerminalConfirmer};
 use vsa_types::{
-    AppOpener, CommandSink, Decider, Mode, PostTarget, Provider, ScreenGrabber, SessionClock,
-    StopFlag, Stt,
+    AppOpener, CommandSink, Decider, InputBackend, Mode, PostTarget, Provider, ScreenGrabber,
+    SessionClock, StopFlag, Stt,
 };
 
 use crate::args::{CaptureKind, ModelArgs, parse_key_env};
@@ -143,28 +143,28 @@ pub fn start_capture(
     (ring, capturer)
 }
 
-/// Who receives user takeover in each mode. Only Drive shares the pointer
-/// with the user, so only Drive is interrupted by the user's input.
-pub fn takeover(mode: Mode) -> Takeover {
+/// Who receives user takeover. Only live Drive shares the pointer with the
+/// user, so only it is interrupted by the user's input.
+pub fn takeover(mode: Mode, live: bool) -> Takeover {
     match mode {
-        Mode::Drive => Takeover::Interrupt,
-        Mode::DryRun | Mode::Background | Mode::Guide => Takeover::Ignore,
+        Mode::Drive if live => Takeover::Interrupt,
+        Mode::Drive | Mode::Background | Mode::Guide => Takeover::Ignore,
     }
 }
 
-/// Safety gate settings for a mode.
-pub fn gate_config(mode: Mode, no_confirm: bool) -> GateConfig {
+/// Safety gate settings: the user is asked only when the run acts.
+pub fn gate_config(mode: Mode, live: bool, no_confirm: bool) -> GateConfig {
     GateConfig {
         confirmations: !no_confirm,
-        can_ask: mode.acts(),
+        can_ask: live && mode != Mode::Guide,
         ..GateConfig::default()
     }
 }
 
 /// The rule gate with the offline decider as fallback and the terminal as
-/// the confirmer in acting modes.
-pub fn gate(mode: Mode, no_confirm: bool, decider: Arc<dyn Decider>) -> Arc<RuleGate> {
-    let cfg = gate_config(mode, no_confirm);
+/// the confirmer when the run acts.
+pub fn gate(mode: Mode, live: bool, no_confirm: bool, decider: Arc<dyn Decider>) -> Arc<RuleGate> {
+    let cfg = gate_config(mode, live, no_confirm);
     let confirmer: Option<Arc<dyn vsa_types::Confirmer>> = if cfg.can_ask {
         Some(Arc::new(TerminalConfirmer::new()))
     } else {
@@ -213,17 +213,19 @@ pub struct SinkParts {
     pub elements: Option<Arc<AxElementSource>>,
 }
 
-/// The command sink for `mode`. Dry-run and guide plan only; drive posts to
-/// the system stream; background acts inside one app.
+/// The command sink for `mode`. Guide and runs that are not live plan only;
+/// live drive posts to the system stream; background acts inside one app
+/// (not live: it decides its accessibility routes without taking them).
 pub fn sink(
     mode: Mode,
+    live: bool,
     target: Option<&TargetApp>,
     clock: SessionClock,
     stop: &StopFlag,
 ) -> Result<SinkParts, String> {
     let opener: Arc<dyn AppOpener> = Arc::new(MacOpener::new());
-    match mode {
-        Mode::DryRun | Mode::Guide => {
+    match (mode, live) {
+        (Mode::Guide, _) | (Mode::Drive, false) => {
             let exec = EventExecutor::new(
                 Box::new(RecordingBackend::new()),
                 PostTarget::Hid,
@@ -237,7 +239,7 @@ pub fn sink(
                 elements: None,
             })
         }
-        Mode::Drive => {
+        (Mode::Drive, true) => {
             let backend = CgEventBackend::new().map_err(|e| format!("cannot post input: {e}"))?;
             let exec = EventExecutor::new(
                 Box::new(backend),
@@ -252,15 +254,19 @@ pub fn sink(
                 elements: None,
             })
         }
-        Mode::Background => {
+        (Mode::Background, _) => {
             let app = target.ok_or("background mode needs a target app")?;
-            let backend = CgEventBackend::new().map_err(|e| format!("cannot post input: {e}"))?;
+            let backend: Box<dyn InputBackend> = if live {
+                Box::new(CgEventBackend::new().map_err(|e| format!("cannot post input: {e}"))?)
+            } else {
+                Box::new(RecordingBackend::new())
+            };
             let fallback = EventExecutor::new(
-                Box::new(backend),
+                backend,
                 PostTarget::Process(app.pid),
                 clock,
                 stop.clone(),
-                true,
+                live,
             )
             .with_opener(Arc::clone(&opener));
             let source = Arc::new(AxElementSource::new(app.pid));
@@ -271,6 +277,7 @@ pub fn sink(
                 opener,
                 clock,
                 stop.clone(),
+                live,
             );
             Ok(SinkParts {
                 sink: Box::new(exec),
@@ -372,21 +379,28 @@ mod tests {
 
     #[test]
     fn mode_settings() {
-        assert_eq!(takeover(Mode::Drive), Takeover::Interrupt);
-        for m in [Mode::DryRun, Mode::Background, Mode::Guide] {
-            assert_eq!(takeover(m), Takeover::Ignore);
-        }
-        for (mode, can_ask) in [
-            (Mode::DryRun, false),
-            (Mode::Guide, false),
-            (Mode::Drive, true),
+        assert_eq!(takeover(Mode::Drive, true), Takeover::Interrupt);
+        for (m, live) in [
+            (Mode::Drive, false),
             (Mode::Background, true),
+            (Mode::Background, false),
+            (Mode::Guide, false),
         ] {
-            let g = gate_config(mode, false);
-            assert_eq!(g.can_ask, can_ask, "{mode}");
+            assert_eq!(takeover(m, live), Takeover::Ignore, "{m} live={live}");
+        }
+        for (mode, live, can_ask) in [
+            (Mode::Drive, false, false),
+            (Mode::Guide, false, false),
+            (Mode::Guide, true, false),
+            (Mode::Drive, true, true),
+            (Mode::Background, true, true),
+            (Mode::Background, false, false),
+        ] {
+            let g = gate_config(mode, live, false);
+            assert_eq!(g.can_ask, can_ask, "{mode} live={live}");
             assert!(g.confirmations);
         }
-        assert!(!gate_config(Mode::Drive, true).confirmations);
+        assert!(!gate_config(Mode::Drive, true, true).confirmations);
     }
 
     #[test]
@@ -403,18 +417,27 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_sink_posts_nothing() {
-        let Ok(parts) = sink(Mode::DryRun, None, SessionClock::new(), &StopFlag::new()) else {
+        let Ok(parts) = sink(
+            Mode::Drive,
+            false,
+            None,
+            SessionClock::new(),
+            &StopFlag::new(),
+        ) else {
             panic!("dry-run sink");
         };
         assert!(parts.elements.is_none());
-        assert!(
-            sink(
-                Mode::Background,
-                None,
-                SessionClock::new(),
-                &StopFlag::new()
-            )
-            .is_err()
-        );
+        for live in [false, true] {
+            assert!(
+                sink(
+                    Mode::Background,
+                    live,
+                    None,
+                    SessionClock::new(),
+                    &StopFlag::new()
+                )
+                .is_err()
+            );
+        }
     }
 }

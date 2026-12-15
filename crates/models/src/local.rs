@@ -141,6 +141,15 @@ mod tests {
     use super::*;
     use vsa_types::decide;
 
+    /// A generic pick-one question (no standard question uses `Choice`).
+    fn choice_question(options: Vec<String>) -> vsa_types::Question {
+        vsa_types::Question {
+            name: "target".to_owned(),
+            kind: vsa_types::QuestionKind::Choice { options },
+            instructions: "Which candidate element does the user mean?".to_owned(),
+        }
+    }
+
     async fn ask(q: Question, text: &str) -> Answer {
         let mut out = LocalDecider.decide(&[q], text, &[]).await.unwrap();
         out.remove(0)
@@ -203,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn target_choice_by_word_overlap() {
-        let q = decide::target(vec![
+        let q = choice_question(vec![
             "button Cancel".into(),
             "button Search".into(),
             "link Help".into(),
@@ -216,7 +225,7 @@ mod tests {
             ask(q.clone(), "nothing relevant").await.choice(),
             Some("button Cancel")
         );
-        let empty = decide::target(vec![]);
+        let empty = choice_question(vec![]);
         assert!(LocalDecider.decide(&[empty], "x", &[]).await.is_err());
     }
 

@@ -3,6 +3,7 @@
 //! Everything here is pure so the rules are unit-tested; the subcommands
 //! only read the validated values.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -74,7 +75,7 @@ pub struct RunArgs {
     pub voice_file: Option<PathBuf>,
     /// dry-run (default), background, drive or guide.
     #[arg(long, default_value = "dry-run", value_parser = parse_mode)]
-    pub mode: Mode,
+    pub mode: ModeArg,
     /// Allow an acting mode (drive, background) to post real input.
     #[arg(long)]
     pub live: bool,
@@ -139,8 +140,46 @@ pub struct ReplayArgs {
     pub log_dir: PathBuf,
 }
 
-fn parse_mode(s: &str) -> Result<Mode, String> {
-    s.parse()
+/// `--mode` as written. Whether input is posted is `--live`, not the mode;
+/// `dry-run` is a deprecated alias for "drive, not live" kept until the
+/// command line is reworked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeArg {
+    DryRun,
+    Mode(Mode),
+}
+
+impl ModeArg {
+    /// The mode the agent runs in (`dry-run` previews Drive).
+    pub fn mode(self) -> Mode {
+        match self {
+            Self::DryRun => Mode::Drive,
+            Self::Mode(m) => m,
+        }
+    }
+
+    /// A mode that would post input when live (drive, background).
+    pub fn can_act(self) -> bool {
+        matches!(self, Self::Mode(Mode::Drive | Mode::Background))
+    }
+}
+
+impl fmt::Display for ModeArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DryRun => f.write_str("dry-run"),
+            Self::Mode(m) => m.fmt(f),
+        }
+    }
+}
+
+fn parse_mode(s: &str) -> Result<ModeArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "dry-run" | "dryrun" | "dry_run" => Ok(ModeArg::DryRun),
+        other => other.parse().map(ModeArg::Mode).map_err(|_| {
+            format!("unknown mode {other:?}: use dry-run, background, drive or guide")
+        }),
+    }
 }
 
 /// Where the task comes from.
@@ -154,9 +193,9 @@ pub enum InputSource {
 /// Check that the `run` flags make sense together and say where the task
 /// comes from. The message is for people.
 pub fn validate_run(a: &RunArgs) -> Result<InputSource, String> {
-    let acting = a.mode.acts();
+    let acting = a.mode.can_act();
     if acting && !a.live {
-        let what = match a.mode {
+        let what = match a.mode.mode() {
             Mode::Drive => "moves your real pointer and types on your keyboard",
             _ => "posts real input to the target app",
         };
@@ -171,7 +210,7 @@ pub fn validate_run(a: &RunArgs) -> Result<InputSource, String> {
             a.mode
         ));
     }
-    if a.target_app.is_some() && a.mode != Mode::Background {
+    if a.target_app.is_some() && a.mode != ModeArg::Mode(Mode::Background) {
         return Err("--target-app only applies to --mode background.".to_owned());
     }
     let text = a.text.as_deref().map(str::trim);
@@ -233,7 +272,8 @@ mod tests {
     #[test]
     fn defaults_are_dry_run_and_the_default_models() {
         let a = run_args(&["--text", "hi"]).expect("parses");
-        assert_eq!(a.mode, Mode::DryRun);
+        assert_eq!(a.mode, ModeArg::DryRun);
+        assert_eq!(a.mode.mode(), Mode::Drive);
         assert!(!a.live);
         assert_eq!(a.models.provider, DEFAULT_PROVIDER);
         assert_eq!(a.models.decider, DEFAULT_DECIDER);
@@ -264,6 +304,24 @@ mod tests {
     #[test]
     fn unknown_mode_is_a_parse_error() {
         assert!(run_args(&["--text", "x", "--mode", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn dry_run_is_an_alias_for_drive_not_live() {
+        for (arg, want) in [
+            ("dry-run", ModeArg::DryRun),
+            ("DryRun", ModeArg::DryRun),
+            ("drive", ModeArg::Mode(Mode::Drive)),
+            ("background", ModeArg::Mode(Mode::Background)),
+            ("guide", ModeArg::Mode(Mode::Guide)),
+        ] {
+            let a = run_args(&["--text", "x", "--mode", arg]).expect("parses");
+            assert_eq!(a.mode, want, "{arg}");
+        }
+        assert_eq!(ModeArg::DryRun.mode(), Mode::Drive);
+        assert!(!ModeArg::DryRun.can_act());
+        assert_eq!(ModeArg::DryRun.to_string(), "dry-run");
+        assert_eq!(ModeArg::Mode(Mode::Guide).to_string(), "guide");
     }
 
     #[test]

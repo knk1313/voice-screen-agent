@@ -5,8 +5,7 @@ use vsa_types::{
     Point, ReleaseTarget,
 };
 
-/// Screenshot pixels that make one scroll "line".
-pub const SCROLL_PX_PER_LINE: i32 = 40;
+pub use vsa_types::limits::SCROLL_PX_PER_LINE;
 /// Most UTF-16 units one `Unicode` event may carry (the OS limit).
 pub const TYPE_CHUNK_UNITS: usize = 20;
 

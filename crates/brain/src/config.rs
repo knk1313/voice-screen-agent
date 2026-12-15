@@ -26,6 +26,9 @@ pub struct BrainConfig {
     /// How long to wait for the screen to react after an action.
     pub app_response_timeout: Duration,
     pub mode: Mode,
+    /// Whether commands reach the OS. Off by default: the run plans, judges
+    /// and records exactly what the mode would do, and posts nothing.
+    pub live: bool,
     /// Ask the decider `step_done` when the model writes `done`.
     pub verify_done: bool,
     /// `step_done` below this: keep going, or report unverified.
@@ -34,7 +37,7 @@ pub struct BrainConfig {
     /// the next planner turn starts; at or above this the run ends verified
     /// and that turn's commands never run. `None` disables it.
     pub early_done_threshold: Option<f64>,
-    /// Mid-stream stale-plan check. `None`: on in acting modes only.
+    /// Mid-stream stale-plan check. `None`: on only when the run acts.
     pub replan_check: Option<bool>,
     /// Screen changes smaller than this share of the frame never ask
     /// `needs_replan`.
@@ -59,7 +62,8 @@ impl Default for BrainConfig {
             max_seconds: 120.0,
             max_tokens: 600,
             app_response_timeout: Duration::from_millis(1500),
-            mode: Mode::DryRun,
+            mode: Mode::Drive,
+            live: false,
             verify_done: true,
             done_threshold: 0.5,
             early_done_threshold: Some(0.8),
@@ -75,9 +79,14 @@ impl Default for BrainConfig {
 }
 
 impl BrainConfig {
+    /// True when commands can reach the OS: live, and not Guide mode.
+    pub fn acts(&self) -> bool {
+        self.live && self.mode != Mode::Guide
+    }
+
     /// Whether the mid-stream stale-plan check runs (never in Guide mode).
     pub fn replan_enabled(&self) -> bool {
-        self.mode != Mode::Guide && self.replan_check.unwrap_or(self.mode.acts())
+        self.mode != Mode::Guide && self.replan_check.unwrap_or(self.acts())
     }
 }
 

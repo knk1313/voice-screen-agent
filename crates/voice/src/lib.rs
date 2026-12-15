@@ -13,7 +13,9 @@ mod utterance;
 mod vad;
 mod wav;
 
-pub use pipeline::{VoiceConfig, VoiceEvent, VoicePipeline};
+pub use pipeline::{VoiceConfig, VoicePipeline};
 pub use utterance::Utterance;
 pub use vad::{EnergyVad, VadConfig, VadEvent, rms_dbfs};
+/// Defined in `vsa-types` so the brain can route it; re-exported here.
+pub use vsa_types::VoiceEvent;
 pub use wav::WavFileSource;

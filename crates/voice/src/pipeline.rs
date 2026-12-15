@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
 use vsa_types::decide::{ADDRESSED_TO_AGENT, INTENT_COMPLETE, addressed_to_agent, intent_complete};
-use vsa_types::{AudioChunk, AudioStream, Decider, Question, Stt};
+use vsa_types::{AudioChunk, AudioStream, Decider, Question, Stt, VoiceEvent};
 
 use crate::utterance::Utterance;
 use crate::vad::{EnergyVad, VadEvent};
@@ -39,21 +39,6 @@ impl Default for VoiceConfig {
             decide_timeout: Duration::from_secs(5),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum VoiceEvent {
-    /// A transcript of the utterance so far.
-    Partial { text: String },
-    /// The request is clear and addressed to the agent before the speaker has
-    /// finished. Sent at most once per utterance.
-    Intent { text: String, probability: f64 },
-    /// The full transcript of an utterance that was addressed to the agent.
-    /// Always follows an `Intent` for the same utterance.
-    Final { text: String },
-    /// Speech that was not acted on (not addressed, a failed check or a
-    /// failed transcription).
-    Ignored { text: String, reason: String },
 }
 
 /// Turns audio into [`VoiceEvent`]s.

@@ -1925,9 +1925,9 @@ dependencies = [
  "bitflags",
  "bytes",
  "futures-core",
- "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

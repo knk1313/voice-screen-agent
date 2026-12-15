@@ -1,6 +1,5 @@
 //! Small helpers: task guards, deadlines, and pure command/element logic.
 
-use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +7,10 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
-use vsa_grammar::{MAX_LABEL_CHARS, format_command, quote};
+use vsa_types::limits::MAX_LABEL_CHARS;
 use vsa_types::{
     Command, CommandSink, Element, ElementTable, EventLog, GlobalPoint, Mapping, ParsedCommand,
-    Point,
+    Point, quote,
 };
 
 /// A spawned task that is aborted when its handle is dropped, so a cancelled
@@ -131,7 +130,7 @@ pub(crate) fn snap_point(cmd: ParsedCommand, table: Option<&ElementTable>) -> Pa
         label: label.clone(),
     };
     ParsedCommand {
-        line: format_command(&command),
+        line: command.to_string(),
         source: Some(cmd.as_written().to_owned()),
         command,
         index: cmd.index,
@@ -159,13 +158,7 @@ const GLOBAL_COMBOS: &[&[&str]] = &[
 
 /// True for a `press` of a system-wide shortcut such as cmd+space.
 pub(crate) fn global_shortcut(cmd: &Command) -> bool {
-    let Command::Press { keys } = cmd else {
-        return false;
-    };
-    let pressed: BTreeSet<&str> = keys.iter().map(|k| k.base_name()).collect();
-    GLOBAL_COMBOS
-        .iter()
-        .any(|combo| combo.iter().copied().collect::<BTreeSet<_>>() == pressed)
+    GLOBAL_COMBOS.iter().any(|combo| cmd.is_combo(combo))
 }
 
 /// Where a pointer command acts, in frame pixels.

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use vsa_types::{AgentState, GlobalPoint, Ink};
 
 /// Longest marker label, in characters (the grammar's label limit).
-pub const MAX_LABEL_CHARS: usize = 40;
+pub use vsa_types::limits::MAX_LABEL_CHARS;
 /// Longest state line, in characters.
 pub const MAX_STATE_CHARS: usize = 80;
 /// Longest `say` text shown, in characters.

@@ -9,8 +9,8 @@ use vsa_types::{CoordinateSpace, ElementTable, Frame, Mode, Point};
 
 use crate::util::{cut, element_name, role_name};
 
-/// Most element lines a context carries.
-pub const MAX_ELEMENT_LINES: usize = 150;
+/// Most element lines a context carries (as many as a table holds).
+pub const MAX_ELEMENT_LINES: usize = vsa_types::limits::MAX_TABLE_ELEMENTS;
 /// Longest element name or value in a prompt line.
 pub const PROMPT_VALUE_CHARS: usize = 60;
 
@@ -118,6 +118,8 @@ pub fn system_prompt(space: CoordinateSpace, elements: bool, guide: bool) -> Str
 pub struct ContextInput<'a> {
     pub task: &'a str,
     pub mode: Mode,
+    /// False: commands are recorded, not executed.
+    pub live: bool,
     pub space: CoordinateSpace,
     pub frame: &'a Frame,
     pub turn: u32,
@@ -259,14 +261,16 @@ pub fn build_context(c: &ContextInput<'_>) -> String {
              \"App Name\" to launch or switch apps."
                 .to_owned(),
         ),
-        Mode::DryRun => lines.push(
+        Mode::Drive => {}
+    }
+    if !c.live && c.mode != Mode::Guide {
+        lines.push(
             "Mode: dry-run. Commands are recorded, not executed, so the screenshot keeps \
              showing the original screen. Assume every confirmed command worked. Do NOT repeat \
              confirmed commands: continue with the next steps of the task, and write done \
              \"summary\" once all steps are emitted."
                 .to_owned(),
-        ),
-        Mode::Drive => {}
+        );
     }
     lines.push(format!(
         "Turn {} of {}. Reply with command lines only.",
@@ -347,6 +351,7 @@ mod tests {
         ContextInput {
             task: "rename the file",
             mode,
+            live: true,
             space: CoordinateSpace::Pixels,
             frame,
             turn: 2,
@@ -421,13 +426,28 @@ mod tests {
     #[test]
     fn context_mode_notes() {
         let frame = jpeg_frame(100, 80, 1);
-        let dry = build_context(&input(&frame, Mode::DryRun));
+        let dry = build_context(&ContextInput {
+            live: false,
+            ..input(&frame, Mode::Drive)
+        });
         assert!(dry.contains("Mode: dry-run. Commands are recorded, not executed"));
         assert!(dry.contains("Confirmed commands: none"));
         assert!(!dry.contains("Tasks:"));
         assert!(!dry.contains("Feedback"));
         let bg = build_context(&input(&frame, Mode::Background));
         assert!(bg.contains("Mode: background."));
+        assert!(!bg.contains("Mode: dry-run."));
+        let dry_bg = build_context(&ContextInput {
+            live: false,
+            ..input(&frame, Mode::Background)
+        });
+        assert!(dry_bg.contains("Mode: background."));
+        assert!(dry_bg.contains("Mode: dry-run."));
+        let dry_guide = build_context(&ContextInput {
+            live: false,
+            ..input(&frame, Mode::Guide)
+        });
+        assert!(!dry_guide.contains("Mode: dry-run."));
         let guide = build_context(&input(&frame, Mode::Guide));
         assert!(guide.starts_with("User asks: rename the file"));
         assert!(guide.contains("Mode: guide."));

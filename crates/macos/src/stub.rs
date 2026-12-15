@@ -61,7 +61,7 @@ impl ScreenGrabber for ScreenshotGrabber {
         self.display.clone()
     }
 
-    fn grab(&mut self, _max_edge: u32) -> Result<RawImage, CaptureError> {
+    fn grab_into(&mut self, _max_edge: u32, _out: &mut RawImage) -> Result<(), CaptureError> {
         Err(CaptureError::Failed(UNSUPPORTED.to_owned()))
     }
 }

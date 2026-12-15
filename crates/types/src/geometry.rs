@@ -2,6 +2,21 @@
 
 use crate::frame::{DisplayGeometry, Frame};
 
+/// The size of an image scaled so its long edge is at most `max_edge`,
+/// keeping the aspect ratio (rounded to whole pixels). Never upscales;
+/// `max_edge == 0` means no limit. Edges are at least 1, so a degenerate
+/// size (a zero edge) becomes 1 rather than an empty image.
+pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let (w, h) = (width.max(1), height.max(1));
+    let long = w.max(h);
+    if max_edge == 0 || long <= max_edge {
+        return (w, h);
+    }
+    let s = f64::from(max_edge) / f64::from(long);
+    let fit = |v: u32| ((f64::from(v) * s).round() as u32).clamp(1, max_edge);
+    (fit(w), fit(h))
+}
+
 /// A point in screenshot pixels (the space the model writes), origin top-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Point {
@@ -145,6 +160,26 @@ mod tests {
             origin_y: 0.0,
             width_pt: 1440.0,
             height_pt: 900.0,
+        }
+    }
+
+    #[test]
+    fn fit_size_caps_the_long_edge_and_never_upscales() {
+        for (w, h, m, want) in [
+            (2560, 1600, 1280, (1280, 800)),
+            (2880, 1800, 1280, (1280, 800)),
+            (1600, 2560, 1280, (800, 1280)),
+            (1000, 500, 1280, (1000, 500)),
+            (1280, 720, 1280, (1280, 720)),
+            (1919, 1079, 1280, (1280, 720)),
+            (3000, 1, 1280, (1280, 1)),
+            (5120, 10, 1280, (1280, 3)),
+            (1, 3000, 100, (1, 100)),
+            (100, 100, 0, (100, 100)),
+            (0, 0, 100, (1, 1)),
+            (0, 500, 100, (1, 100)),
+        ] {
+            assert_eq!(fit_size(w, h, m), want, "{w}x{h} max {m}");
         }
     }
 

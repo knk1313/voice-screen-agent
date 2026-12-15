@@ -1,23 +1,21 @@
 //! The event executor: runs commands as OS input (Drive) or only plans them
-//! (dry-run). Implements [`CommandSink`].
+//! (not live). Implements [`CommandSink`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use vsa_types::{
-    AppOpener, Command, CommandSink, ExecOutcome, Frame, HeldState, InputBackend, Mapping, OsEvent,
-    ParsedCommand, PostTarget, SessionClock, StopFlag, Via,
+    AppOpener, Command, CommandSink, ExecError, ExecOutcome, Frame, HeldState, InputBackend,
+    Mapping, OsEvent, ParsedCommand, PostTarget, SessionClock, StopFlag, Via,
 };
 
-use crate::plan::{plan_events, release_all_events};
+use crate::plan::{PlanError, plan_events, release_all_events};
 
 /// Pause between moving the pointer and pressing, so the target sees hover.
 const HOVER_MS: u32 = 15;
 /// Long sleeps are cut into slices this long so a stop is noticed promptly.
 const SLEEP_SLICE: Duration = Duration::from_millis(50);
-
-const STOPPED: &str = "stopped";
 
 /// Plans commands into OS events and, when `live`, posts them to a backend.
 pub struct EventExecutor {
@@ -68,7 +66,7 @@ impl EventExecutor {
         events: Vec<OsEvent>,
         via: Via,
         injected: bool,
-        error: Option<String>,
+        error: Option<ExecError>,
     ) -> ExecOutcome {
         ExecOutcome {
             events,
@@ -111,11 +109,11 @@ impl EventExecutor {
 
     async fn open(&mut self, name: &str) -> ExecOutcome {
         if self.live && self.stop.is_stopped() {
-            return ExecOutcome::failed(STOPPED);
+            return ExecOutcome::failed(ExecError::Stopped);
         }
         let Some(opener) = self.opener.clone() else {
             if self.live {
-                return ExecOutcome::failed("open needs an app opener");
+                return ExecOutcome::failed(ExecError::Failed("open needs an app opener".into()));
             }
             return self.outcome(Vec::new(), Via::DryRun, false, None);
         };
@@ -129,7 +127,12 @@ impl EventExecutor {
         } else {
             (Via::DryRun, false)
         };
-        self.outcome(Vec::new(), via, injected, result.err())
+        self.outcome(
+            Vec::new(),
+            via,
+            injected,
+            result.err().map(ExecError::Failed),
+        )
     }
 
     async fn run_live(&mut self, events: Vec<OsEvent>) -> ExecOutcome {
@@ -138,12 +141,12 @@ impl EventExecutor {
         let mut prev_was_move = false;
         for event in events {
             if self.stop.is_stopped() {
-                error = Some(STOPPED.to_owned());
+                error = Some(ExecError::Stopped);
                 break;
             }
             if let OsEvent::Sleep { ms } = event {
                 if !Self::sleep_checked(&self.stop, ms).await {
-                    error = Some(STOPPED.to_owned());
+                    error = Some(ExecError::Stopped);
                     break;
                 }
                 done.push(event);
@@ -153,11 +156,11 @@ impl EventExecutor {
                 && matches!(event, OsEvent::MouseDown { .. })
                 && !Self::sleep_checked(&self.stop, HOVER_MS).await
             {
-                error = Some(STOPPED.to_owned());
+                error = Some(ExecError::Stopped);
                 break;
             }
             if let Err(e) = self.backend.post(&event, self.target) {
-                error = Some(e.to_string());
+                error = Some(ExecError::Failed(e.to_string()));
                 break;
             }
             self.track(&event);
@@ -177,10 +180,10 @@ impl CommandSink for EventExecutor {
     async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
         let command = &cmd.command;
         if command.is_show() {
-            return ExecOutcome::failed("guide commands need an overlay");
+            return ExecOutcome::failed(ExecError::WrongSink("guide"));
         }
         if command.element_id().is_some() {
-            return ExecOutcome::failed("element commands need the background executor");
+            return ExecOutcome::failed(ExecError::WrongSink("element"));
         }
         match command {
             Command::Open { name } => return self.open(name).await,
@@ -199,7 +202,7 @@ impl CommandSink for EventExecutor {
         let mut planned_held = self.held.clone();
         let events = match plan_events(command, mapping.as_ref(), &mut planned_held) {
             Ok(events) => events,
-            Err(e) => return ExecOutcome::failed(e.to_string()),
+            Err(PlanError::NoMapping) => return ExecOutcome::failed(ExecError::NoMapping),
         };
 
         if !self.live {
@@ -431,7 +434,10 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(out.error.as_deref(), Some("no app named Nope"));
+        assert_eq!(
+            out.error,
+            Some(ExecError::Failed("no app named Nope".into()))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -604,7 +610,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(out.error.as_deref(), Some("stopped"));
+        assert_eq!(out.error, Some(ExecError::Stopped));
         assert!(out.injected);
         assert!(ex.held().is_empty());
 
@@ -629,7 +635,7 @@ mod tests {
         let (mut ex, backend, stop) = exec(true);
         stop.trigger("Esc pressed twice");
         let out = run(&mut ex, click(1, 1)).await;
-        assert_eq!(out.error.as_deref(), Some("stopped"));
+        assert_eq!(out.error, Some(ExecError::Stopped));
         assert!(!out.injected);
         assert!(backend.posted().is_empty());
     }
@@ -643,7 +649,7 @@ mod tests {
             stop.trigger("stop");
         };
         let (out, ()) = tokio::join!(run(&mut ex, Command::Wait { ms: 10_000 }), stopper);
-        assert_eq!(out.error.as_deref(), Some("stopped"));
+        assert_eq!(out.error, Some(ExecError::Stopped));
         assert!(start.elapsed() < Duration::from_millis(300));
     }
 
@@ -671,7 +677,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(out.error.as_deref(), Some("stopped"));
+        assert_eq!(out.error, Some(ExecError::Stopped));
         let posted = inner.posted();
         assert!(matches!(
             posted.last(),
@@ -700,7 +706,7 @@ mod tests {
         )
         .await;
         // posted: shift down, move, down; the first MouseDrag fails.
-        let err = out.error.expect("error");
+        let err = out.error.expect("error").to_string();
         assert!(err.contains("tap died"), "{err}");
         assert!(out.injected);
         let posted = backend.posted();
@@ -757,12 +763,18 @@ mod tests {
         let (ex, _, _) = exec(true);
         let mut ex = ex.with_opener(opener);
         let out = run(&mut ex, Command::Open { name: "Zzz".into() }).await;
-        assert_eq!(out.error.as_deref(), Some("no app named Zzz"));
+        assert_eq!(
+            out.error,
+            Some(ExecError::Failed("no app named Zzz".into()))
+        );
         assert!(!out.injected);
 
         let (mut bare, _, _) = exec(true);
         let out = run(&mut bare, Command::Open { name: "Zzz".into() }).await;
-        assert_eq!(out.error.as_deref(), Some("open needs an app opener"));
+        assert_eq!(
+            out.error,
+            Some(ExecError::Failed("open needs an app opener".into()))
+        );
     }
 
     // ---- rejected and no-op commands (both modes) ----
@@ -780,10 +792,7 @@ mod tests {
                 Command::FocusElement { id: 3 },
             ] {
                 let out = run(&mut ex, c).await;
-                assert_eq!(
-                    out.error.as_deref(),
-                    Some("element commands need the background executor")
-                );
+                assert_eq!(out.error, Some(ExecError::WrongSink("element")));
                 assert!(out.events.is_empty());
                 assert!(!out.injected);
             }
@@ -810,7 +819,7 @@ mod tests {
                 Command::Clear,
             ] {
                 let out = run(&mut ex, c).await;
-                assert_eq!(out.error.as_deref(), Some("guide commands need an overlay"));
+                assert_eq!(out.error, Some(ExecError::WrongSink("guide")));
             }
             assert!(backend.posted().is_empty());
         }
@@ -847,8 +856,7 @@ mod tests {
         for live in [false, true] {
             let (mut ex, backend, _) = exec(live);
             let out = ex.execute(&pc(click(5, 5)), None).await;
-            let err = out.error.expect("error");
-            assert!(err.contains("frame"), "{err}");
+            assert_eq!(out.error, Some(ExecError::NoMapping));
             assert!(!out.injected);
             assert!(backend.posted().is_empty());
             // Keyboard commands need no frame.

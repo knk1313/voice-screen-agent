@@ -12,6 +12,7 @@
 //! of these ("open the settings and turn on dark mode", "type a reply to
 //! Anna") is not matched and goes to the model.
 
+use vsa_types::limits::SCROLL_PX_PER_LINE;
 use vsa_types::{Command, Key, MouseButton, Point};
 
 use crate::format::format_command;
@@ -24,8 +25,8 @@ pub const REPEAT_WINDOW_S: f64 = 15.0;
 pub const NOTCH_PX: i32 = 120;
 pub const DEFAULT_NOTCHES: i32 = 3;
 pub const MAX_NOTCHES: i32 = 30;
-/// The smallest scroll a repeat produces: one 40 px line.
-const MIN_REPEAT_PX: i32 = 40;
+/// The smallest scroll a repeat produces: one scroll line.
+const MIN_REPEAT_PX: i32 = SCROLL_PX_PER_LINE;
 
 /// The last scroll that ran in the session, for "again".
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -71,6 +71,22 @@ pub fn to_rgba(
     bytes_per_row: usize,
     layout: PixelLayout,
 ) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    to_rgba_into(data, width, height, bytes_per_row, layout, &mut out)?;
+    Some(out)
+}
+
+/// [`to_rgba`] into an existing buffer: `out` is cleared and refilled, so a
+/// grabber can reuse one allocation for every frame. On `None` its content
+/// is unspecified.
+pub fn to_rgba_into(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    layout: PixelLayout,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let row_bytes = width.checked_mul(4)?;
     if bytes_per_row < row_bytes {
         return None;
@@ -85,7 +101,8 @@ pub fn to_rgba(
     if data.len() < needed {
         return None;
     }
-    let mut out = Vec::with_capacity(row_bytes.checked_mul(height)?);
+    out.clear();
+    out.reserve(row_bytes.checked_mul(height)?);
     for y in 0..height {
         let start = y * bytes_per_row;
         let row = data.get(start..start + row_bytes)?;
@@ -98,7 +115,7 @@ pub fn to_rgba(
             out.extend_from_slice(&[r, g, b, 255]);
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// BGRA rows (ScreenCaptureKit's default) -> packed RGBA8.
@@ -109,20 +126,6 @@ pub fn bgra_to_rgba(
     bytes_per_row: usize,
 ) -> Option<Vec<u8>> {
     to_rgba(data, width, height, bytes_per_row, PixelLayout::BGRA)
-}
-
-/// Output size whose long edge is at most `max_edge`, keeping the aspect
-/// ratio and never upscaling. Sides are at least 1.
-pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
-    let (w, h) = (width.max(1), height.max(1));
-    let long = w.max(h);
-    if max_edge == 0 || long <= max_edge {
-        return (w, h);
-    }
-    let s = f64::from(max_edge) / f64::from(long);
-    let fw = (f64::from(w) * s).round().max(1.0) as u32;
-    let fh = (f64::from(h) * s).round().max(1.0) as u32;
-    (fw.min(max_edge), fh.min(max_edge))
 }
 
 #[cfg(test)]
@@ -205,12 +208,9 @@ mod tests {
     }
 
     #[test]
-    fn fit_size_caps_the_long_edge() {
-        assert_eq!(fit_size(2880, 1800, 1280), (1280, 800));
-        assert_eq!(fit_size(1800, 2880, 1280), (800, 1280));
-        assert_eq!(fit_size(1000, 500, 1280), (1000, 500));
-        assert_eq!(fit_size(5120, 10, 1280), (1280, 3));
-        assert_eq!(fit_size(0, 0, 1280), (1, 1));
-        assert_eq!(fit_size(3000, 2000, 0), (3000, 2000));
+    fn to_rgba_into_replaces_the_buffer_content() {
+        let mut out = vec![9; 64];
+        to_rgba_into(&[1, 2, 3, 4], 1, 1, 4, PixelLayout::RGBA, &mut out).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 255]);
     }
 }

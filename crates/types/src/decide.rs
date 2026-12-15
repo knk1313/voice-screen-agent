@@ -83,7 +83,6 @@ pub trait Decider: Send + Sync {
 
 pub const ADDRESSED_TO_AGENT: &str = "addressed_to_agent";
 pub const INTENT_COMPLETE: &str = "intent_complete";
-pub const TARGET: &str = "target";
 pub const STEP_DONE: &str = "step_done";
 pub const RISK: &str = "risk";
 pub const NEEDS_REPLAN: &str = "needs_replan";
@@ -112,16 +111,6 @@ pub fn intent_complete() -> Question {
          already contain a complete, actionable request (what to do and on what), so an \
          assistant could start acting now without waiting for the rest?",
     )
-}
-
-pub fn target(options: Vec<String>) -> Question {
-    Question {
-        name: TARGET.to_owned(),
-        kind: QuestionKind::Choice { options },
-        instructions: "The user referred to something on screen (for example 'this' or \
-                       'that'). Which candidate element do they most likely mean?"
-            .to_owned(),
-    }
 }
 
 pub fn step_done() -> Question {

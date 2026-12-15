@@ -18,7 +18,7 @@ use crate::node::{
 use crate::text::clean_opt;
 
 /// Most elements a table carries (what the prompt may hold).
-pub(crate) const MAX_ELEMENTS: usize = 150;
+pub(crate) use vsa_types::limits::MAX_TABLE_ELEMENTS as MAX_ELEMENTS;
 
 /// Frames may differ by this many points from rounding alone.
 pub(crate) const FRAME_TOLERANCE: f64 = 1.0;

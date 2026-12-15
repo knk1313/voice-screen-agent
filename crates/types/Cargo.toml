@@ -13,6 +13,10 @@ async-trait.workspace = true
 bitflags.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Only the sync primitives (no runtime): the stop and interrupt flags are awaitable.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

@@ -41,8 +41,11 @@ pub fn exit_code(status: RunStatus) -> u8 {
     }
 }
 
-/// What to say before an acting mode starts; the user must answer "yes".
-pub fn acting_warning(mode: Mode, app: Option<&str>) -> Option<String> {
+/// What to say before a live acting mode starts; the user must answer "yes".
+pub fn acting_warning(mode: Mode, live: bool, app: Option<&str>) -> Option<String> {
+    if !live {
+        return None;
+    }
     match mode {
         Mode::Drive => Some(
             "LIVE drive mode: the agent will move your real pointer and type on your keyboard. \
@@ -54,7 +57,7 @@ pub fn acting_warning(mode: Mode, app: Option<&str>) -> Option<String> {
              without moving your pointer. Press Esc twice (or Ctrl-C) to stop it.",
             app.unwrap_or("the target app")
         )),
-        Mode::DryRun | Mode::Guide => None,
+        Mode::Guide => None,
     }
 }
 
@@ -262,7 +265,9 @@ async fn run_inner(
     source: InputSource,
     overlay: Option<OverlayHandle>,
 ) -> Result<u8, String> {
-    let mode = args.mode;
+    let mode = args.mode.mode();
+    let live = args.live;
+    let acts = live && mode != Mode::Guide;
     let clock = SessionClock::new();
     let printer = Printer::new(clock);
     let stop = StopFlag::new();
@@ -271,8 +276,8 @@ async fn run_inner(
     printer.line(&format!(
         "vsa {} | mode {}{}",
         env!("CARGO_PKG_VERSION"),
-        mode,
-        if mode.acts() {
+        args.mode,
+        if acts {
             " (LIVE)"
         } else {
             " (nothing is posted)"
@@ -304,7 +309,7 @@ async fn run_inner(
     let arbiter = Arc::new(InputArbiter::new(
         stop.clone(),
         interrupt.clone(),
-        wiring::takeover(mode),
+        wiring::takeover(mode, live),
     ));
     // Kept alive for the whole session: dropping it stops the tap.
     let _tap = match wiring::input_tap(&arbiter) {
@@ -312,7 +317,7 @@ async fn run_inner(
             printer.line("input tap on: Esc twice within 1 s stops everything");
             Some(tap)
         }
-        Err(e) if mode.acts() => {
+        Err(e) if acts => {
             return Err(format!(
                 "refusing to act without the kill switch: the input tap could not start ({e})"
             ));
@@ -338,7 +343,7 @@ async fn run_inner(
     } else {
         None
     };
-    if let Some(warning) = acting_warning(mode, target.as_ref().map(|t| t.name.as_str()))
+    if let Some(warning) = acting_warning(mode, live, target.as_ref().map(|t| t.name.as_str()))
         && !ask_yes(warning).await
     {
         return Err("not started (answer was not yes)".to_owned());
@@ -379,11 +384,11 @@ async fn run_inner(
         display.width_pt, display.height_pt, display.scale
     ));
 
-    let parts = wiring::sink(mode, target.as_ref(), clock, &stop)?;
+    let parts = wiring::sink(mode, live, target.as_ref(), clock, &stop)?;
     if let Some(t) = &target {
         printer.line(&format!("target app: {} (pid {})", t.name, t.pid));
     }
-    let gate = wiring::gate(mode, args.no_confirm, Arc::clone(&decider));
+    let gate = wiring::gate(mode, live, args.no_confirm, Arc::clone(&decider));
 
     let feed: Arc<dyn FrameFeed> = ring;
     let mut deps = BrainDeps::new(provider, Arc::clone(&feed), parts.sink, gate);
@@ -399,6 +404,7 @@ async fn run_inner(
     deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
     let cfg = BrainConfig {
         mode,
+        live,
         ..BrainConfig::default()
     };
     let mut session = Session {
@@ -555,17 +561,18 @@ mod tests {
     #[test]
     fn acting_modes_warn_and_need_yes() {
         assert!(
-            acting_warning(Mode::Drive, None)
+            acting_warning(Mode::Drive, true, None)
                 .expect("drive warns")
                 .contains("real pointer")
         );
         assert!(
-            acting_warning(Mode::Background, Some("Notes"))
+            acting_warning(Mode::Background, true, Some("Notes"))
                 .expect("background warns")
                 .contains("Notes")
         );
-        assert!(acting_warning(Mode::DryRun, None).is_none());
-        assert!(acting_warning(Mode::Guide, None).is_none());
+        assert!(acting_warning(Mode::Drive, false, None).is_none());
+        assert!(acting_warning(Mode::Background, false, Some("Notes")).is_none());
+        assert!(acting_warning(Mode::Guide, true, None).is_none());
         assert!(is_yes("yes\n"));
         assert!(is_yes(" YES "));
         for no in ["y", "", "no", "yes please"] {

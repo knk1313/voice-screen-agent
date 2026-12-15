@@ -127,7 +127,7 @@ pub(crate) async fn step_done(sh: &Shared, task: &str, expected: &str) -> Option
 /// Unknown (no report, dry run) is `None`: `step_done` still judges.
 pub(crate) fn app_check(sh: &Shared, opened: Option<&str>) -> Option<String> {
     let opened = opened?;
-    if !sh.cfg.mode.acts() {
+    if !sh.cfg.acts() {
         return None;
     }
     let front = sh.frontmost_app.as_ref().and_then(|f| f())?;

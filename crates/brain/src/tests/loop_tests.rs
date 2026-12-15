@@ -20,15 +20,12 @@ const INTERRUPTED: &str = "The user interrupted; re-check the screen before acti
 
 #[tokio::test(start_paused = true)]
 async fn lines_dispatch_as_their_newline_arrives_before_the_stream_ends() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::chunks(&[
-            (0, "click 1 1\nclick 2"),
-            (100, " 2\n"),
-            (200, "wait 5\n"),
-            (300, "done \"ok\"\n"),
-        ])],
-    );
+    let h = Harness::dry(vec![Reply::chunks(&[
+        (0, "click 1 1\nclick 2"),
+        (100, " 2\n"),
+        (200, "wait 5\n"),
+        (300, "done \"ok\"\n"),
+    ])]);
     let t0 = Instant::now();
     let r = h.brain().run("click twice").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
@@ -56,10 +53,9 @@ async fn lines_dispatch_as_their_newline_arrives_before_the_stream_ends() {
 
 #[tokio::test(start_paused = true)]
 async fn assessments_start_before_earlier_commands_finish() {
-    let mut h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("click 1 1\nclick 2 2\nclick 3 3\ndone \"x\"\n")],
-    );
+    let mut h = Harness::dry(vec![Reply::text(
+        "click 1 1\nclick 2 2\nclick 3 3\ndone \"x\"\n",
+    )]);
     h.sink_cfg.delay = ms(200);
     let t0 = Instant::now();
     let r = h.brain().run("t").await;
@@ -89,10 +85,9 @@ async fn assessments_start_before_earlier_commands_finish() {
 
 #[tokio::test(start_paused = true)]
 async fn lines_after_done_are_ignored() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("click 1 1\ndone \"x\"\nclick 2 2\nbogus 1\n")],
-    );
+    let h = Harness::dry(vec![Reply::text(
+        "click 1 1\ndone \"x\"\nclick 2 2\nbogus 1\n",
+    )]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.summary, "x");
@@ -110,13 +105,10 @@ async fn lines_after_done_are_ignored() {
 
 #[tokio::test(start_paused = true)]
 async fn rejected_lines_become_feedback() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::text("click 9999 1\nwait 10\n"),
-            Reply::text("done \"x\"\n"),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("click 9999 1\nwait 10\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.turns, 2);
@@ -137,13 +129,10 @@ async fn rejected_lines_become_feedback() {
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_without_commands_is_feedback() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::text("I will click the button now.\n"),
-            Reply::text("done \"x\"\n"),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("I will click the button now.\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
     assert!(
@@ -156,7 +145,7 @@ async fn a_reply_without_commands_is_feedback() {
 
 #[tokio::test(start_paused = true)]
 async fn a_tail_without_newline_still_runs() {
-    let h = Harness::new(Mode::DryRun, vec![Reply::text("wait 5\ndone \"x\"")]);
+    let h = Harness::dry(vec![Reply::text("wait 5\ndone \"x\"")]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.summary, "x");
@@ -213,7 +202,7 @@ async fn done_without_a_verdict_in_an_acting_mode_is_unverified() {
 
 #[tokio::test(start_paused = true)]
 async fn dry_run_cannot_verify() {
-    let h = Harness::new(Mode::DryRun, vec![Reply::text("click 1 1\ndone \"x\"\n")])
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")])
         .decide("step_done", &[Some(0.1)]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Unverified);
@@ -223,7 +212,7 @@ async fn dry_run_cannot_verify() {
     assert!(e.contains("dry-run: the screen never changes"), "{e}");
 
     // Without a decider dry-run reports done.
-    let h = Harness::new(Mode::DryRun, vec![Reply::text("done \"x\"\n")]);
+    let h = Harness::dry(vec![Reply::text("done \"x\"\n")]);
     let r = h.brain().run("t").await;
     assert_eq!((r.status, r.verified_p), (RunStatus::Done, None));
 }
@@ -321,12 +310,9 @@ async fn early_not_done_releases_the_held_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn a_turn_of_only_say_asks_the_user() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text(
-            "say \"Which file?\"\nnote \"asked about the file\"\n",
-        )],
-    );
+    let h = Harness::dry(vec![Reply::text(
+        "say \"Which file?\"\nnote \"asked about the file\"\n",
+    )]);
     let mut b = h.brain();
     let r = b.run("rename it").await;
     assert_eq!(r.status, RunStatus::Asked);
@@ -345,13 +331,10 @@ async fn a_turn_of_only_say_asks_the_user() {
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_stops_the_turn_releases_input_and_replans_when_idle() {
-    let mut h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::chunks(&[(0, "hold shift\n"), (500, "click 5 5\n")]),
-            Reply::text("done \"ok\"\n"),
-        ],
-    );
+    let mut h = Harness::dry(vec![
+        Reply::chunks(&[(0, "hold shift\n"), (500, "click 5 5\n")]),
+        Reply::text("done \"ok\"\n"),
+    ]);
     let t0 = Instant::now();
     h.activity = Some(Arc::new(FakeActivity {
         busy_until: std::sync::Mutex::new(t0 + ms(1000)),
@@ -583,7 +566,7 @@ async fn background_refuses_global_shortcuts_and_skips_the_rest_of_the_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn max_turns() {
-    let mut h = Harness::new(Mode::DryRun, vec![Reply::text("wait 10\n")]);
+    let mut h = Harness::dry(vec![Reply::text("wait 10\n")]);
     h.cfg.max_turns = 3;
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::MaxTurns);
@@ -595,7 +578,7 @@ async fn max_turns() {
 
 #[tokio::test(start_paused = true)]
 async fn the_run_times_out_and_cancels_the_stream() {
-    let mut h = Harness::new(Mode::DryRun, vec![Reply::chunks(&[(5000, "wait 10\n")])]);
+    let mut h = Harness::dry(vec![Reply::chunks(&[(5000, "wait 10\n")])]);
     h.cfg.max_seconds = 1.0;
     let t0 = Instant::now();
     let r = h.brain().run("t").await;
@@ -606,7 +589,7 @@ async fn the_run_times_out_and_cancels_the_stream() {
 
 #[tokio::test(start_paused = true)]
 async fn no_frames_is_an_error() {
-    let mut h = Harness::new(Mode::DryRun, vec![Reply::text("done \"x\"\n")]);
+    let mut h = Harness::dry(vec![Reply::text("done \"x\"\n")]);
     h.feed = super::fakes::FakeFeed::new(h.clock, 10, 10);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Error);
@@ -618,14 +601,11 @@ async fn no_frames_is_an_error() {
 
 #[tokio::test(start_paused = true)]
 async fn provider_error_before_the_stream() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::start_error(ModelError::Http {
-            vendor: "anthropic".to_owned(),
-            status: 529,
-            message: "overloaded".to_owned(),
-        })],
-    );
+    let h = Harness::dry(vec![Reply::start_error(ModelError::Http {
+        vendor: "anthropic".to_owned(),
+        status: 529,
+        message: "overloaded".to_owned(),
+    })]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Error);
     let e = r.error.unwrap_or_default();
@@ -638,13 +618,10 @@ async fn provider_error_before_the_stream() {
 
 #[tokio::test(start_paused = true)]
 async fn provider_error_mid_stream_keeps_what_ran() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::chunks(&[(0, "click 1 1\n")])
-                .then_fail(50, ModelError::Transport("connection reset".to_owned())),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::chunks(&[(0, "click 1 1\n")])
+            .then_fail(50, ModelError::Transport("connection reset".to_owned())),
+    ]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Error);
     assert_eq!(
@@ -659,13 +636,10 @@ async fn provider_error_mid_stream_keeps_what_ran() {
 
 #[tokio::test(start_paused = true)]
 async fn a_denied_command_is_recorded_and_later_commands_run() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::text("click 9 9\nclick 2 2\n"),
-            Reply::text("done \"x\"\n"),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("click 9 9\nclick 2 2\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     h.gate.rule("click 9 9", Assessment::deny("too risky"));
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
@@ -682,10 +656,10 @@ async fn a_denied_command_is_recorded_and_later_commands_run() {
 
 #[tokio::test(start_paused = true)]
 async fn dry_run_confirm_is_reported_and_still_executes() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("click 3 3\n"), Reply::text("done \"x\"\n")],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("click 3 3\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     h.gate
         .rule("click 3 3", Assessment::confirm("sends a message"));
     let r = h.brain().run("t").await;
@@ -726,11 +700,34 @@ async fn a_live_confirmation_the_user_declines_is_denied() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_command_is_feedback() {
-    let mut h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("click 1 1\n"), Reply::text("done \"x\"\n")],
+async fn a_live_confirm_the_gate_could_not_ask_is_not_executed() {
+    let h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("click 3 3\nclick 4 4\n"),
+            Reply::text("done \"x\"\n"),
+        ],
+    )
+    .decide("step_done", &[Some(0.0), Some(0.9)]);
+    h.gate
+        .rule("click 3 3", Assessment::confirm("sends a message"));
+    h.gate.can_ask.store(false, Ordering::SeqCst);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done);
+    assert_eq!(h.lines(), ["click 4 4 left"]);
+    assert!(
+        h.provider
+            .user(1)
+            .contains("click 3 3 (denied: sends a message (not confirmed: could not ask))")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_command_is_feedback() {
+    let mut h = Harness::dry(vec![
+        Reply::text("click 1 1\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     h.sink_cfg
         .errors
         .insert("click 1 1 left".to_owned(), "no_target_app".to_owned());
@@ -786,10 +783,7 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
 
 #[tokio::test(start_paused = true)]
 async fn element_lines_without_a_table_are_rejected() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("press #1\n"), Reply::text("done \"x\"\n")],
-    );
+    let h = Harness::dry(vec![Reply::text("press #1\n"), Reply::text("done \"x\"\n")]);
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done);
     assert!(h.lines().is_empty());
@@ -805,7 +799,7 @@ async fn element_lines_without_a_table_are_rejected() {
 
 #[tokio::test(start_paused = true)]
 async fn context_and_system_prompt_of_a_turn() {
-    let h = Harness::new(Mode::DryRun, vec![Reply::text("done \"x\"\n")]);
+    let h = Harness::dry(vec![Reply::text("done \"x\"\n")]);
     let r = h.brain().run("open the report").await;
     assert_eq!(r.status, RunStatus::Done);
     let calls = h.call(0);
@@ -832,13 +826,10 @@ async fn context_and_system_prompt_of_a_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn held_keys_and_confirmed_commands_carry_into_the_next_turn() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::text("hold shift\nnote \"remember me\"\ntask add \"later\"\n"),
-            Reply::text("release shift\ndone \"x\"\n"),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("hold shift\nnote \"remember me\"\ntask add \"later\"\n"),
+        Reply::text("release shift\ndone \"x\"\n"),
+    ]);
     let r = h.brain().run("select").await;
     assert_eq!(r.status, RunStatus::Done);
     let user = h.provider.user(1);
@@ -855,7 +846,7 @@ async fn held_keys_and_confirmed_commands_carry_into_the_next_turn() {
 async fn norm1000_lines_are_converted_to_frame_pixels() {
     let mut p = ScriptedProvider::new(vec![Reply::text("click 500 500\ndone \"x\"\n")]);
     p.space = CoordinateSpace::Norm1000;
-    let h = Harness::with_provider(Mode::DryRun, p);
+    let h = Harness::with_provider_dry(p);
     let mut brain = h.brain();
     assert_eq!(brain.coordinate_space(), CoordinateSpace::Norm1000);
     let r = brain.run("t").await;
@@ -872,13 +863,10 @@ async fn norm1000_lines_are_converted_to_frame_pixels() {
 
 #[tokio::test(start_paused = true)]
 async fn inspect_attaches_a_second_image_next_turn() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![
-            Reply::text("inspect 10 20 100 50\n"),
-            Reply::text("done \"x\"\n"),
-        ],
-    );
+    let h = Harness::dry(vec![
+        Reply::text("inspect 10 20 100 50\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
     let r = h.brain().run("read the label").await;
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.turns, 2);
@@ -898,10 +886,7 @@ async fn inspect_attaches_a_second_image_next_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn inbox_transcripts_reach_the_context_and_upgrade_a_partial_task() {
-    let h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("wait 5\n"), Reply::text("done \"x\"\n")],
-    );
+    let h = Harness::dry(vec![Reply::text("wait 5\n"), Reply::text("done \"x\"\n")]);
     let mut brain = h.brain();
     let inbox = brain.inbox();
     assert!(inbox.push("open the report in Pages"));
@@ -949,7 +934,7 @@ async fn presenter_sees_states_and_targets_before_pointer_commands() {
 
 #[tokio::test(start_paused = true)]
 async fn run_lines_gates_and_executes_without_a_model() {
-    let h = Harness::new(Mode::DryRun, vec![]);
+    let h = Harness::dry(vec![]);
     let mut brain = h.brain();
     let lines = vec!["scroll 400 300 0 360".to_owned(), "press cmd+t".to_owned()];
     let r = brain.run_lines(&lines).await;
@@ -972,7 +957,7 @@ async fn run_lines_gates_and_executes_without_a_model() {
 
 #[tokio::test(start_paused = true)]
 async fn run_lines_refuses_bad_lines_and_reports_denials() {
-    let h = Harness::new(Mode::DryRun, vec![]);
+    let h = Harness::dry(vec![]);
     let mut brain = h.brain();
     let r = brain
         .run_lines(&["click 1 1".to_owned(), "click 99999 1".to_owned()])
@@ -1054,10 +1039,7 @@ async fn the_jsonl_log_has_one_json_object_per_line() {
         std::process::id(),
         std::time::SystemTime::now()
     ));
-    let mut h = Harness::new(
-        Mode::DryRun,
-        vec![Reply::text("click 1 1\nThis is prose.\ndone \"x\"\n")],
-    );
+    let mut h = Harness::dry(vec![Reply::text("click 1 1\nThis is prose.\ndone \"x\"\n")]);
     let log = Arc::new(crate::JsonlLog::in_dir(&dir, h.clock).expect("log"));
     h.event_log = Some(log.clone());
     let r = h.brain().run("t").await;
@@ -1108,7 +1090,7 @@ async fn the_jsonl_log_has_one_json_object_per_line() {
 #[test]
 fn the_run_future_is_send() {
     fn assert_send<T: Send>(_: &T) {}
-    let h = Harness::new(Mode::DryRun, vec![]);
+    let h = Harness::dry(vec![]);
     let mut brain = h.brain();
     let fut = brain.run("t");
     assert_send(&fut);
@@ -1124,7 +1106,8 @@ fn config_defaults_match_the_design() {
     assert_eq!((c.max_turns, c.max_tokens), (6, 600));
     assert_eq!(c.max_seconds, 120.0);
     assert_eq!(c.app_response_timeout, ms(1500));
-    assert_eq!(c.mode, Mode::DryRun);
+    assert_eq!((c.mode, c.live), (Mode::Drive, false));
+    assert!(!c.acts());
     assert!(c.verify_done);
     assert_eq!(c.done_threshold, 0.5);
     assert_eq!(c.early_done_threshold, Some(0.8));
@@ -1132,10 +1115,18 @@ fn config_defaults_match_the_design() {
     assert!(!c.replan_enabled());
     assert!(
         BrainConfig {
-            mode: Mode::Drive,
+            live: true,
             ..c.clone()
         }
         .replan_enabled()
+    );
+    assert!(
+        !BrainConfig {
+            mode: Mode::Guide,
+            live: true,
+            ..c.clone()
+        }
+        .acts()
     );
     assert!(
         !BrainConfig {

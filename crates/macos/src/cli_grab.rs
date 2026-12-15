@@ -9,9 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
+use vsa_types::fit_size;
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
-
-use crate::pixels::fit_size;
 
 const SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
 const GRAB_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,11 +92,12 @@ impl ScreenGrabber for CliGrabber {
         self.display.clone()
     }
 
-    fn grab(&mut self, max_edge: u32) -> Result<RawImage, CaptureError> {
+    fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
         let path = self.temp_path();
         let result = run_and_read(&screencapture_args(&self.display, &path), &path);
         let _ = std::fs::remove_file(&path);
-        decode_and_fit(&result?, max_edge)
+        *out = decode_and_fit(&result?, max_edge)?;
+        Ok(())
     }
 }
 

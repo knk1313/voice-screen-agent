@@ -367,6 +367,10 @@ impl ElementSource for AxElementSource {
         let table = blocking(move || core.read(mapping, seq)).await.flatten()?;
         table.fits(frame).then_some(table)
     }
+
+    fn latest(&self) -> Option<Arc<ElementTable>> {
+        self.core.latest().map(|stored| Arc::clone(&stored.table))
+    }
 }
 
 /// Background mode: acts on the target app without moving the user's
@@ -380,7 +384,10 @@ pub struct BackgroundExecutor {
 impl BackgroundExecutor {
     /// `fallback` runs whatever accessibility cannot: the CLI passes an
     /// event executor that posts to `PostTarget::Process(pid)`. `source`
-    /// must read the same app (its newest table resolves `#N`).
+    /// must read the same app (its newest table resolves `#N`). With
+    /// `live == false` accessibility routes are decided but not performed
+    /// (`Via::DryRun`), `open` only resolves the name, and `fallback` must
+    /// not be live either.
     pub fn new(
         pid: i32,
         fallback: Box<dyn CommandSink>,
@@ -388,11 +395,19 @@ impl BackgroundExecutor {
         opener: Arc<dyn AppOpener>,
         clock: SessionClock,
         stop: StopFlag,
+        live: bool,
     ) -> Self {
         set_messaging_timeout();
         Self {
             pid,
-            core: ExecCore::new(Arc::clone(&source.core), fallback, opener, clock, stop),
+            core: ExecCore::new(
+                Arc::clone(&source.core),
+                fallback,
+                opener,
+                clock,
+                stop,
+                live,
+            ),
         }
     }
 

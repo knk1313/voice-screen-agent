@@ -17,4 +17,4 @@ pub use capturer::{CaptureConfig, CaptureStats, Capturer};
 pub use gate::{ChangeGate, GateDecision};
 pub use replay::ReplayGrabber;
 pub use ring::FrameRing;
-pub use scale::{downscale, encode_jpeg, fit_size};
+pub use scale::{downscale, encode_jpeg};

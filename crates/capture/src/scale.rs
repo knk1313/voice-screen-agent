@@ -3,19 +3,7 @@
 use bytes::Bytes;
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
-use vsa_types::{CaptureError, RawImage};
-
-/// Size with the long edge capped at `max_edge`, aspect kept, never upscaled.
-/// A degenerate input (zero edge or `max_edge`) is returned unchanged.
-pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
-    let long = width.max(height);
-    if long == 0 || max_edge == 0 || long <= max_edge {
-        return (width, height);
-    }
-    let scale = f64::from(max_edge) / f64::from(long);
-    let fit = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
-    (fit(width), fit(height))
-}
+use vsa_types::{CaptureError, RawImage, fit_size};
 
 /// True when the buffer really holds `width * height` RGBA pixels.
 pub(crate) fn is_valid(img: &RawImage) -> bool {
@@ -126,23 +114,6 @@ mod tests {
                 .cycle()
                 .take((w * h * 4) as usize)
                 .collect(),
-        }
-    }
-
-    #[test]
-    fn fit_size_table() {
-        for (w, h, m, want) in [
-            (2560, 1600, 1280, (1280, 800)),
-            (1600, 2560, 1280, (800, 1280)),
-            (1000, 500, 1280, (1000, 500)),
-            (1280, 720, 1280, (1280, 720)),
-            (3000, 1, 1280, (1280, 1)),
-            (1, 3000, 100, (1, 100)),
-            (0, 0, 100, (0, 0)),
-            (100, 100, 0, (100, 100)),
-            (1919, 1079, 1280, (1280, 720)),
-        ] {
-            assert_eq!(fit_size(w, h, m), want, "{w}x{h} max {m}");
         }
     }
 

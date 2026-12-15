@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use vsa_types::{
-    AppOpener, CommandSink, ElementSource, ElementTable, ExecOutcome, Frame, HeldState, OsEvent,
-    ParsedCommand, SessionClock, StopFlag,
+    AppOpener, CommandSink, ElementSource, ElementTable, ExecError, ExecOutcome, Frame, HeldState,
+    OsEvent, ParsedCommand, SessionClock, StopFlag,
 };
 
 /// Reads nothing on this OS: every `table_for` is `None`.
@@ -46,6 +46,7 @@ impl BackgroundExecutor {
         _opener: Arc<dyn AppOpener>,
         _clock: SessionClock,
         _stop: StopFlag,
+        _live: bool,
     ) -> Self {
         Self { pid, fallback }
     }
@@ -58,7 +59,7 @@ impl BackgroundExecutor {
 #[async_trait]
 impl CommandSink for BackgroundExecutor {
     async fn execute(&mut self, _cmd: &ParsedCommand, _frame: Option<&Frame>) -> ExecOutcome {
-        ExecOutcome::failed("unsupported")
+        ExecOutcome::failed(ExecError::Unsupported)
     }
 
     fn held(&self) -> HeldState {
@@ -85,13 +86,7 @@ mod tests {
     #[async_trait]
     impl CommandSink for NoSink {
         async fn execute(&mut self, _: &ParsedCommand, _: Option<&Frame>) -> ExecOutcome {
-            ExecOutcome {
-                events: Vec::new(),
-                posted_t: None,
-                injected: false,
-                via: vsa_types::Via::Noop,
-                error: None,
-            }
+            ExecOutcome::noop(None)
         }
         fn held(&self) -> HeldState {
             HeldState::default()
@@ -131,6 +126,7 @@ mod tests {
             Arc::new(NoOpener),
             SessionClock::new(),
             StopFlag::new(),
+            true,
         );
         let cmd = ParsedCommand {
             command: Command::Say { text: "hi".into() },
@@ -139,7 +135,7 @@ mod tests {
             index: 0,
         };
         let out = exec.execute(&cmd, Some(&frame)).await;
-        assert_eq!(out.error.as_deref(), Some("unsupported"));
+        assert_eq!(out.error, Some(ExecError::Unsupported));
         assert!(exec.held().is_empty());
         assert!(exec.release_all().is_empty());
         assert!(!is_trusted(false));

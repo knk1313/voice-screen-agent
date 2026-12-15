@@ -2,7 +2,8 @@
 //!
 //! Every other crate depends on this one and on nothing "sideways": the value
 //! types and traits here are the only way crates talk to each other. The crate
-//! does no I/O and has no async runtime.
+//! does no I/O and has no async runtime (only tokio's sync primitives, so
+//! the stop and interrupt flags can be awaited).
 //!
 //! Layout:
 //! - [`geometry`], [`frame`]: what the screen looks like and where it sits.
@@ -12,6 +13,7 @@
 //! - [`safety`], [`control`]: verdicts, the stop flag and user-input signals.
 //! - [`element`]: accessibility element tables.
 //! - [`present`], [`log`], [`mode`], [`clock`]: presentation, telemetry, modes, time.
+//! - [`limits`]: sizes several crates must agree on.
 
 pub mod audio;
 pub mod clock;
@@ -24,24 +26,27 @@ pub mod exec;
 pub mod frame;
 pub mod geometry;
 pub mod key;
+pub mod limits;
 pub mod log;
 pub mod mode;
 pub mod model;
 pub mod present;
 pub mod safety;
 
-pub use audio::{AudioChunk, AudioError, AudioSource, AudioStream, Stt};
+pub use audio::{AudioChunk, AudioError, AudioSource, AudioStream, Stt, VoiceEvent};
 pub use clock::SessionClock;
-pub use command::{Command, HoldTarget, Parsed, ParsedCommand, Rejected, ReleaseTarget, TaskOp};
+pub use command::{
+    Command, HoldTarget, Parsed, ParsedCommand, Rejected, ReleaseTarget, TaskOp, quote,
+};
 pub use control::{Activity, InputKind, InterruptFlag, ObservedInput, StopFlag};
 pub use decide::{Answer, AnswerValue, Decider, Question, QuestionKind};
 pub use element::{Element, ElementSource, ElementTable};
 pub use event::{HeldState, InputBackend, InputError, OsEvent, PostTarget};
-pub use exec::{AppOpener, CommandSink, ExecOutcome, Via};
+pub use exec::{AppOpener, CommandSink, ExecError, ExecOutcome, Via};
 pub use frame::{
     CaptureError, DisplayGeometry, Frame, FrameFeed, RawImage, ScreenGrabber, SharedFrame,
 };
-pub use geometry::{GlobalPoint, Mapping, Point, Rect};
+pub use geometry::{GlobalPoint, Mapping, Point, Rect, fit_size};
 pub use key::{Key, Modifiers, MouseButton};
 pub use log::{EventLog, NullLog};
 pub use mode::Mode;

@@ -166,7 +166,7 @@ pub(crate) fn refused_by_mode(mode: Mode, cmd: &Command) -> bool {
     match mode {
         Mode::Guide => !cmd.allowed_in_guide(),
         Mode::Background => global_shortcut(cmd),
-        Mode::DryRun | Mode::Drive => false,
+        Mode::Drive => false,
     }
 }
 
@@ -375,6 +375,7 @@ pub(crate) async fn play_turn(
     let context = build_context(&ContextInput {
         task: &run.task,
         mode: sh.cfg.mode,
+        live: sh.cfg.live,
         space: sh.space,
         frame: &frame,
         turn: n,
@@ -525,7 +526,7 @@ pub(crate) async fn step_turn(
     let threshold = sh
         .cfg
         .early_done_threshold
-        .filter(|_| run.turn_mutated && sh.decider.is_some() && sh.cfg.mode.acts());
+        .filter(|_| run.turn_mutated && sh.decider.is_some() && sh.cfg.acts());
     run.turn_mutated = false;
     let Some(threshold) = threshold else {
         let (_hold_tx, hold_rx) = watch::channel(true);

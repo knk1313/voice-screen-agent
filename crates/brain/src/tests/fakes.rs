@@ -17,10 +17,10 @@ use tokio::time::{Instant, sleep, timeout};
 use vsa_types::Command;
 use vsa_types::{
     Activity, AgentState, Answer, AnswerValue, Assessment, ChatRequest, CommandSink,
-    CoordinateSpace, Decider, Element, ElementSource, ElementTable, EventLog, ExecOutcome, Frame,
-    FrameFeed, GlobalPoint, HeldState, HoldTarget, Ink, InterruptFlag, Mode, ModelError, OsEvent,
-    ParsedCommand, Presenter, Provider, Question, Rect, ReleaseTarget, SafetyGate, SessionClock,
-    SharedFrame, StopFlag, TextStream, Verdict, Via,
+    CoordinateSpace, Decider, Element, ElementSource, ElementTable, EventLog, ExecError,
+    ExecOutcome, Frame, FrameFeed, GlobalPoint, HeldState, HoldTarget, Ink, InterruptFlag, Mode,
+    ModelError, OsEvent, ParsedCommand, Presenter, Provider, Question, Rect, ReleaseTarget,
+    SafetyGate, SessionClock, SharedFrame, StopFlag, TextStream, Verdict, Via,
 };
 
 use crate::{Brain, BrainConfig, BrainDeps};
@@ -408,7 +408,7 @@ pub(crate) struct SinkState {
 pub(crate) struct SinkCfg {
     /// Each execute takes this long.
     pub delay: Duration,
-    /// Exact line -> error.
+    /// Exact line -> error (reported as `ExecError::Failed`).
     pub errors: HashMap<String, String>,
     /// Report `Via::DryRun` (else `HidEvents`).
     pub dry: bool,
@@ -461,7 +461,11 @@ impl CommandSink for RecordingSink {
             } else {
                 Via::HidEvents
             },
-            error: self.cfg.errors.get(&cmd.line).cloned(),
+            error: self
+                .cfg
+                .errors
+                .get(&cmd.line)
+                .map(|e| ExecError::Failed(e.clone())),
         }
     }
 
@@ -562,7 +566,7 @@ impl SafetyGate for ScriptedGate {
             .map_or_else(Assessment::allow, |(_, a)| a.clone())
     }
 
-    async fn finalize(&self, cmd: &ParsedCommand, a: Assessment) -> Assessment {
+    async fn finalize(&self, cmd: &ParsedCommand, a: Assessment, _held: &HeldState) -> Assessment {
         lock(&self.finalized).push(cmd.line.clone());
         if a.verdict != Verdict::Confirm || !self.can_ask.load(Ordering::SeqCst) {
             return a;
@@ -784,20 +788,35 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    /// One initial frame; the sink reports dry-run in dry-run mode and
-    /// pushes a changed frame after each mutating command otherwise.
+    /// A live run in `mode` with one initial frame; the sink pushes a
+    /// changed frame after each mutating command when the run acts.
     pub(crate) fn new(mode: Mode, replies: Vec<Reply>) -> Self {
         Self::with_provider(mode, ScriptedProvider::new(replies))
     }
 
+    /// A drive run that is not live: the sink reports `Via::DryRun` and the
+    /// screen never reacts.
+    pub(crate) fn dry(replies: Vec<Reply>) -> Self {
+        Self::with_provider_dry(ScriptedProvider::new(replies))
+    }
+
     pub(crate) fn with_provider(mode: Mode, provider: ScriptedProvider) -> Self {
+        Self::build(mode, true, provider)
+    }
+
+    pub(crate) fn with_provider_dry(provider: ScriptedProvider) -> Self {
+        Self::build(Mode::Drive, false, provider)
+    }
+
+    fn build(mode: Mode, live: bool, provider: ScriptedProvider) -> Self {
         let clock = SessionClock::new();
         let feed = FakeFeed::new(clock, W, H);
         feed.push(true, None);
         let journal: Journal = Arc::default();
+        let acts = live && mode != Mode::Guide;
         let sink_cfg = SinkCfg {
-            dry: mode == Mode::DryRun,
-            react: mode.acts().then(|| Arc::clone(&feed)),
+            dry: !live,
+            react: acts.then(|| Arc::clone(&feed)),
             ..SinkCfg::default()
         };
         Self {
@@ -806,7 +825,7 @@ impl Harness {
             interrupt: InterruptFlag::new(),
             feed,
             provider: Arc::new(provider),
-            gate: Arc::new(ScriptedGate::new(mode.acts())),
+            gate: Arc::new(ScriptedGate::new(acts)),
             decider: Arc::new(ScriptedDecider::default()),
             with_decider: false,
             presenter: Arc::new(RecordingPresenter {
@@ -823,6 +842,7 @@ impl Harness {
             frontmost: None,
             cfg: BrainConfig {
                 mode,
+                live,
                 ..BrainConfig::default()
             },
         }

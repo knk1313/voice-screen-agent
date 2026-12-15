@@ -28,7 +28,7 @@ pub struct Element {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementTable {
-    /// Identifies this read; element commands are checked against it.
+    /// Identifies this read in logs.
     pub table_id: u64,
     /// The frame this table was read for.
     pub frame_seq: u64,
@@ -57,4 +57,9 @@ pub trait ElementSource: Send + Sync {
     /// The table for this frame, or `None` when there is no target app, the
     /// read failed, or it would not match the frame's size.
     async fn table_for(&self, frame: &Frame) -> Option<Arc<ElementTable>>;
+    /// The newest table already read; never walks the tree. Use it to look
+    /// at the table element commands resolve against without replacing it.
+    fn latest(&self) -> Option<Arc<ElementTable>> {
+        None
+    }
 }

@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use vsa_types::decide::{self, Decider};
-use vsa_types::{Assessment, Confirmer, ParsedCommand, SafetyGate, SharedFrame, Verdict};
+use vsa_types::{
+    Assessment, Confirmer, HeldState, ParsedCommand, SafetyGate, SharedFrame, Verdict,
+};
 
 use crate::rules::{needs_risk_check, rule_check};
 
@@ -20,7 +22,8 @@ pub struct GateConfig {
     pub levels: u8,
     /// When false, `Confirm` becomes `Allow` in `finalize`. Deny rules hold.
     pub confirmations: bool,
-    /// Whether the user can be asked (live modes). False in dry-run.
+    /// Whether the user can be asked. The CLI sets it from `live`: a run
+    /// that is not live never asks and reports "would ask".
     pub can_ask: bool,
 }
 
@@ -175,7 +178,15 @@ impl SafetyGate for RuleGate {
         Assessment::allow()
     }
 
-    async fn finalize(&self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment {
+    /// `held` is accepted but not yet used: the rules still judge one command
+    /// at a time. Judging `press` and `type` against held modifiers (S-C2)
+    /// builds on it.
+    async fn finalize(
+        &self,
+        cmd: &ParsedCommand,
+        assessment: Assessment,
+        _held: &HeldState,
+    ) -> Assessment {
         if assessment.verdict != Verdict::Confirm {
             return assessment;
         }
@@ -552,9 +563,13 @@ mod tests {
     async fn finalize_passes_allow_and_deny_through() {
         let c = FakeConfirmer::new(true);
         let g = live_gate(GateConfig::default(), Some(c.clone()));
-        let allow = g.finalize(&click(), Assessment::allow()).await;
+        let allow = g
+            .finalize(&click(), Assessment::allow(), &HeldState::default())
+            .await;
         assert_eq!(allow.verdict, Verdict::Allow);
-        let deny = g.finalize(&click(), Assessment::deny("no")).await;
+        let deny = g
+            .finalize(&click(), Assessment::deny("no"), &HeldState::default())
+            .await;
         assert_eq!(deny.verdict, Verdict::Deny);
         assert_eq!(c.asked(), 0);
     }
@@ -563,7 +578,9 @@ mod tests {
     async fn finalize_confirmer_yes_allows() {
         let c = FakeConfirmer::new(true);
         let g = live_gate(GateConfig::default(), Some(c.clone()));
-        let a = g.finalize(&click(), Assessment::confirm("risk")).await;
+        let a = g
+            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .await;
         assert_eq!(a.verdict, Verdict::Allow);
         assert_eq!(a.reason, "risk (confirmed by user)");
         assert_eq!(c.asked(), 1);
@@ -573,7 +590,9 @@ mod tests {
     async fn finalize_confirmer_no_denies() {
         let c = FakeConfirmer::new(false);
         let g = live_gate(GateConfig::default(), Some(c));
-        let a = g.finalize(&click(), Assessment::confirm("risk")).await;
+        let a = g
+            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .await;
         assert_eq!(a.verdict, Verdict::Deny);
         assert_eq!(a.reason, "risk (not confirmed)");
     }
@@ -581,7 +600,9 @@ mod tests {
     #[tokio::test]
     async fn finalize_without_confirmer_denies() {
         let g = live_gate(GateConfig::default(), None);
-        let a = g.finalize(&click(), Assessment::confirm("risk")).await;
+        let a = g
+            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .await;
         assert_eq!(a.verdict, Verdict::Deny);
     }
 
@@ -594,7 +615,9 @@ mod tests {
         };
         let g = live_gate(cfg, Some(c.clone()));
         let input = Assessment::confirm("risk");
-        let a = g.finalize(&click(), input.clone()).await;
+        let a = g
+            .finalize(&click(), input.clone(), &HeldState::default())
+            .await;
         assert_eq!(a, input);
         assert_eq!(c.asked(), 0);
     }
@@ -607,11 +630,19 @@ mod tests {
             ..GateConfig::default()
         };
         let g = live_gate(cfg.clone(), Some(c.clone()));
-        let a = g.finalize(&click(), Assessment::confirm("risk")).await;
+        let a = g
+            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .await;
         assert_eq!(a.verdict, Verdict::Allow);
         assert_eq!(a.reason, "risk (confirmations off)");
         assert_eq!(c.asked(), 0);
-        let d = g.finalize(&click(), Assessment::deny("dangerous")).await;
+        let d = g
+            .finalize(
+                &click(),
+                Assessment::deny("dangerous"),
+                &HeldState::default(),
+            )
+            .await;
         assert_eq!(d.verdict, Verdict::Deny);
 
         // Also when it cannot ask.
@@ -622,7 +653,9 @@ mod tests {
             },
             None,
         );
-        let a = g.finalize(&click(), Assessment::confirm("risk")).await;
+        let a = g
+            .finalize(&click(), Assessment::confirm("risk"), &HeldState::default())
+            .await;
         assert_eq!(a.verdict, Verdict::Allow);
     }
 
@@ -635,6 +668,9 @@ mod tests {
         let g = live_gate(cfg, None);
         let cmd = typed("sudo ls");
         let a = g.assess(&cmd, None, "").await;
-        assert_eq!(g.finalize(&cmd, a).await.verdict, Verdict::Deny);
+        assert_eq!(
+            g.finalize(&cmd, a, &HeldState::default()).await.verdict,
+            Verdict::Deny
+        );
     }
 }

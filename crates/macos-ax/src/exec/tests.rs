@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use vsa_types::{
-    AppOpener, Command, CommandSink, ExecOutcome, Frame, HeldState, HoldTarget, Key, Mapping,
-    MouseButton, OsEvent, ParsedCommand, Point, SessionClock, StopFlag, Via,
+    AppOpener, Command, CommandSink, ExecError, ExecOutcome, Frame, HeldState, HoldTarget, Key,
+    Mapping, MouseButton, OsEvent, ParsedCommand, Point, SessionClock, StopFlag, Via,
 };
 
 use super::{ExecConfig, ExecCore};
@@ -69,7 +69,7 @@ impl CommandSink for Sink {
             g.executed.push((cmd.clone(), frame.map(|f| f.seq)));
         }
         if self.fail_verb == Some(cmd.command.verb()) {
-            return ExecOutcome::failed("fallback_failed");
+            return ExecOutcome::failed(ExecError::Failed("fallback_failed".into()));
         }
         ExecOutcome {
             events: vec![marker(cmd)],
@@ -220,6 +220,10 @@ struct Rig {
 }
 
 fn rig_with(sink: Sink) -> Rig {
+    rig_live(sink, true)
+}
+
+fn rig_live(sink: Sink, live: bool) -> Rig {
     let (tree, ids) = world();
     let source = Arc::new(SourceCore::new(
         Some(tree.node(ids.app)),
@@ -233,6 +237,7 @@ fn rig_with(sink: Sink) -> Rig {
         Arc::clone(&opener) as Arc<dyn AppOpener>,
         SessionClock::new(),
         stop.clone(),
+        live,
     );
     exec.set_config(ExecConfig {
         insert_settle: std::time::Duration::from_millis(20),
@@ -368,7 +373,7 @@ async fn a_failed_fallback_outcome_is_returned_unchanged() {
     });
     let f = frame();
     let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
-    assert_eq!(out.error.as_deref(), Some("fallback_failed"));
+    assert_eq!(out.error, Some(ExecError::Failed("fallback_failed".into())));
     assert_eq!(out.via, Via::Noop);
 }
 
@@ -403,7 +408,10 @@ async fn an_unconfirmed_insert_is_an_error_not_a_second_typing() {
         .exec
         .execute(&pc(Command::Type { text: "x".into() }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("ax_insert_unconfirmed"));
+    assert_eq!(
+        out.error,
+        Some(ExecError::Failed("ax_insert_unconfirmed".into()))
+    );
     assert!(r.sink.executed().is_empty());
 }
 
@@ -524,20 +532,29 @@ async fn a_changed_element_is_stale() {
         .exec
         .execute(&pc(Command::PressElement { id: send }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        out.error,
+        Some(ExecError::StaleTarget("the element's name changed".into()))
+    );
     r.tree.set_string(r.ids.send, "AXTitle", "Send");
     r.tree.set_frame(r.ids.send, 100.0, 400.0, 80.0, 40.0);
     let out = r
         .exec
         .execute(&pc(Command::PressElement { id: send }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        out.error,
+        Some(ExecError::StaleTarget("the element moved".into()))
+    );
     r.tree.remove(r.ids.send);
     let out = r
         .exec
         .execute(&pc(Command::PressElement { id: send }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        out.error,
+        Some(ExecError::StaleTarget("the element is gone".into()))
+    );
     assert!(r.tree.performed().is_empty());
     assert!(r.sink.executed().is_empty());
 }
@@ -550,19 +567,19 @@ async fn element_errors() {
         .exec
         .execute(&pc(Command::PressElement { id: 1 }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("no_element_table"));
+    assert_eq!(out.error, Some(ExecError::NoElementTable));
     assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
     let out = r
         .exec
         .execute(&pc(Command::PressElement { id: 99 }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("unknown_element"));
+    assert_eq!(out.error, Some(ExecError::UnknownElement(99)));
     let archive = element_id(&r, "Archive");
     let out = r
         .exec
         .execute(&pc(Command::PressElement { id: archive }), Some(&f))
         .await;
-    assert_eq!(out.error.as_deref(), Some("element_disabled"));
+    assert_eq!(out.error, Some(ExecError::ElementDisabled));
     assert!(r.sink.executed().is_empty());
     let _ = r.ids.off;
 }
@@ -678,7 +695,7 @@ async fn type_element_stops_when_the_fallback_click_fails() {
             Some(&f),
         )
         .await;
-    assert_eq!(out.error.as_deref(), Some("fallback_failed"));
+    assert_eq!(out.error, Some(ExecError::Failed("fallback_failed".into())));
     assert_eq!(r.sink.executed().len(), 1);
 }
 
@@ -704,7 +721,7 @@ async fn open_never_activates_and_guide_is_refused() {
             None,
         )
         .await;
-    assert_eq!(out.error.as_deref(), Some("open_not_found"));
+    assert_eq!(out.error, Some(ExecError::Failed("open_not_found".into())));
     let calls = r.opener.calls.lock().map(|g| g.clone()).unwrap_or_default();
     assert_eq!(
         calls,
@@ -714,7 +731,7 @@ async fn open_never_activates_and_guide_is_refused() {
         ]
     );
     let out = r.exec.execute(&pc(Command::Clear), None).await;
-    assert_eq!(out.error.as_deref(), Some("guide commands need an overlay"));
+    assert_eq!(out.error, Some(ExecError::WrongSink("guide")));
     assert!(r.sink.executed().is_empty());
 }
 
@@ -738,7 +755,7 @@ async fn stop_refuses_every_ax_action() {
     ];
     for cmd in &cmds {
         let out = r.exec.execute(cmd, Some(&f)).await;
-        assert_eq!(out.error.as_deref(), Some("stopped"), "{cmd:?}");
+        assert_eq!(out.error, Some(ExecError::Stopped), "{cmd:?}");
     }
     assert!(r.tree.performed().is_empty());
     assert!(r.sink.executed().is_empty());
@@ -762,4 +779,88 @@ fn fallback_lines_are_canonical() {
         super::type_command("a\"b\\c\nd\re\tf", 0).line,
         r#"type "a\"b\\c\nd\re\tf""#
     );
+}
+
+#[tokio::test]
+async fn not_live_decides_ax_routes_without_performing_them() {
+    let mut r = rig_live(Sink::default(), false);
+    let f = frame();
+    // A button under the pointer: the AX press is the route, not taken.
+    let out = r.exec.execute(&click(120, 110), Some(&f)).await;
+    assert_eq!((out.via, out.error.clone()), (Via::DryRun, None));
+    assert!(!out.injected);
+    assert!(r.sink.executed().is_empty());
+
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let send = element_id(&r, "Send");
+    let to = element_id(&r, "To");
+    let value_before = r.tree.string(r.ids.field, "AXValue");
+    for cmd in [
+        Command::PressElement { id: send },
+        Command::PressElement { id: to },
+        Command::FocusElement { id: to },
+        Command::TypeElement {
+            id: to,
+            text: "Jev".into(),
+        },
+    ] {
+        let out = r.exec.execute(&pc(cmd.clone()), Some(&f)).await;
+        assert_eq!((out.via, out.error.clone()), (Via::DryRun, None), "{cmd:?}");
+        assert!(!out.injected, "{cmd:?}");
+    }
+    assert!(r.tree.performed().is_empty());
+    assert_eq!(r.tree.string(r.ids.field, "AXValue"), value_before);
+    assert!(r.sink.executed().is_empty());
+
+    // Checks still run: a disabled element is refused as it would be live.
+    let archive = element_id(&r, "Archive");
+    let out = r
+        .exec
+        .execute(&pc(Command::PressElement { id: archive }), Some(&f))
+        .await;
+    assert_eq!(out.error, Some(ExecError::ElementDisabled));
+}
+
+#[tokio::test]
+async fn not_live_open_only_resolves_the_name() {
+    let mut r = rig_live(Sink::default(), false);
+    let out = r
+        .exec
+        .execute(
+            &pc(Command::Open {
+                name: "Notes".into(),
+            }),
+            None,
+        )
+        .await;
+    assert_eq!((out.via, out.error.clone()), (Via::DryRun, None));
+    assert!(!out.injected);
+    let out = r
+        .exec
+        .execute(
+            &pc(Command::Open {
+                name: "Nope".into(),
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(out.error, Some(ExecError::Failed("open_not_found".into())));
+    let calls = r.opener.calls.lock().map(|g| g.clone()).unwrap_or_default();
+    assert_eq!(
+        calls,
+        vec![
+            ("Notes".to_owned(), false, true),
+            ("Nope".to_owned(), false, true)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn not_live_hands_commands_without_an_ax_route_to_the_fallback() {
+    let mut r = rig_live(Sink::default(), false);
+    let f = frame();
+    let cmd = click(1500, 800);
+    let out = r.exec.execute(&cmd, Some(&f)).await;
+    assert_delegated(&out, &cmd);
+    assert!(r.tree.performed().is_empty());
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use vsa_types::{CaptureError, DisplayGeometry, Frame, ScreenGrabber, SessionClock};
+use vsa_types::{CaptureError, DisplayGeometry, Frame, RawImage, ScreenGrabber, SessionClock};
 
 use crate::gate::ChangeGate;
 use crate::ring::FrameRing;
@@ -150,6 +150,8 @@ struct Pipeline<'a> {
     cfg: &'a CaptureConfig,
     gate: ChangeGate,
     display: DisplayGeometry,
+    /// The one grab buffer, reused for every grab of the session.
+    buf: RawImage,
 }
 
 impl Pipeline<'_> {
@@ -160,11 +162,12 @@ impl Pipeline<'_> {
     ) -> Result<(), CaptureError> {
         let t = self.clock.now();
         let started = Instant::now();
-        let raw = grabber.grab(self.cfg.max_edge)?;
+        grabber.grab_into(self.cfg.max_edge, &mut self.buf)?;
         let grab_ms = started.elapsed().as_secs_f64() * 1000.0;
-        // Normally a no-op: grabbers already scale to `max_edge`.
-        let img = resized(&raw, self.cfg.max_edge).unwrap_or(raw);
-        let d = self.gate.check(&img, t);
+        // Normally `None`: grabbers already scale to `max_edge`.
+        let scaled = resized(&self.buf, self.cfg.max_edge);
+        let img = scaled.as_ref().unwrap_or(&self.buf);
+        let d = self.gate.check(img, t);
         {
             let mut s = lock(&shared.stats);
             s.grabs += 1;
@@ -181,7 +184,7 @@ impl Pipeline<'_> {
             return Ok(());
         }
         let enc_start = Instant::now();
-        let jpeg = encode_jpeg(&img, self.cfg.jpeg_quality)?;
+        let jpeg = encode_jpeg(img, self.cfg.jpeg_quality)?;
         let encode_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
         self.ring.push(Frame {
             jpeg,
@@ -221,6 +224,7 @@ fn run(
         cfg,
         gate: ChangeGate::new(cfg.threshold, cfg.heartbeat),
         display: grabber.display(),
+        buf: RawImage::empty(),
     };
     let mut reported_permission = false;
     while !is_stopped(shared) {
@@ -256,7 +260,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vsa_types::{FrameFeed, RawImage};
+    use vsa_types::FrameFeed;
 
     fn solid(v: u8) -> RawImage {
         RawImage {
@@ -294,16 +298,17 @@ mod tests {
                 scale: 2.0,
             }
         }
-        fn grab(&mut self, _max_edge: u32) -> Result<RawImage, CaptureError> {
+        fn grab_into(&mut self, _max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
             if std::mem::take(&mut self.panic_once) {
                 panic!("boom");
             }
             let mut s = self.script.lock().unwrap();
-            if s.is_empty() {
-                Ok(solid(self.fallback))
+            *out = if s.is_empty() {
+                solid(self.fallback)
             } else {
-                s.remove(0)
-            }
+                s.remove(0)?
+            };
+            Ok(())
         }
     }
 

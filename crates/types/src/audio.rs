@@ -7,6 +7,23 @@ use futures_core::Stream;
 
 use crate::model::ModelError;
 
+/// What the voice pipeline reports about one utterance. The brain routes
+/// these (start a task, add to the inbox, ignore).
+#[derive(Clone, Debug, PartialEq)]
+pub enum VoiceEvent {
+    /// A transcript of the utterance so far.
+    Partial { text: String },
+    /// The request is clear and addressed to the agent before the speaker has
+    /// finished. Sent at most once per utterance.
+    Intent { text: String, probability: f64 },
+    /// The full transcript of an utterance that was addressed to the agent.
+    /// Always follows an `Intent` for the same utterance.
+    Final { text: String },
+    /// Speech that was not acted on (not addressed, a failed check or a
+    /// failed transcription).
+    Ignored { text: String, reason: String },
+}
+
 /// Mono PCM16 samples.
 #[derive(Clone, Debug)]
 pub struct AudioChunk {

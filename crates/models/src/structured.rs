@@ -247,10 +247,19 @@ mod tests {
     use crate::fake::FakeProvider;
     use vsa_types::decide;
 
+    /// A generic pick-one question (no standard question uses `Choice`).
+    fn choice_question(options: Vec<String>) -> vsa_types::Question {
+        vsa_types::Question {
+            name: "target".to_owned(),
+            kind: vsa_types::QuestionKind::Choice { options },
+            instructions: "Which candidate element does the user mean?".to_owned(),
+        }
+    }
+
     fn qs() -> Vec<Question> {
         vec![
             decide::step_done(),
-            decide::target(vec!["a".into(), "b".into()]),
+            choice_question(vec!["a".into(), "b".into()]),
             decide::risk(5),
         ]
     }
@@ -341,7 +350,7 @@ mod tests {
         assert!(check_questions(&qs()).is_ok());
         assert!(check_questions(&[decide::risk(1)]).is_err());
         assert!(check_questions(&[decide::risk(11)]).is_err());
-        assert!(check_questions(&[decide::target(vec!["a".into()])]).is_err());
+        assert!(check_questions(&[choice_question(vec!["a".into()])]).is_err());
         assert!(check_questions(&[decide::step_done(), decide::step_done()]).is_err());
     }
 

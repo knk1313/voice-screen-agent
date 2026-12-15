@@ -35,8 +35,12 @@ Design decisions that everything else follows from:
    still writing; execution is strictly in order through one dispatcher.
 3. **The planner only plans.** Bounded judgments (is this speech for me, is
    the step done, is this risky, is the plan stale) go to a `Decider`.
-4. **Dry-run is the default.** Planning command -> OS events is pure, so
-   dry-run shows exactly what a live run would post.
+4. **Not live is the default.** The mode (`Drive` by default, `Background`,
+   `Guide`) says how the agent works; a separate `live: bool` says whether
+   anything reaches the OS. Planning command -> OS events is pure, so a run
+   that is not live (a dry run) shows exactly what the same mode would post
+   live; Background reports the accessibility route it would take as
+   `Via::DryRun`. A run acts only when `live && mode != Guide`.
 5. **Models are specs.** `vendor:model` strings build providers, deciders and
    STT backends. Nothing outside `vsa-models` knows a vendor name. The default
    planner is `anthropic:claude-haiku-5-5` and the default decider
@@ -49,7 +53,7 @@ vsa-cli  (bin `vsa`: wiring only, no logic)
   |
   +-- vsa-brain      planner loop, prompt, context, tasks, timing   -> grammar
   +-- vsa-grammar    line parser, key names, instant commands
-  +-- vsa-act        command -> OS events, event executor (dry-run, drive)
+  +-- vsa-act        command -> OS events, event executor (drive, live or not)
   +-- vsa-safety     rules, risk gate, Esc-twice, input arbiter
   +-- vsa-capture    change gate, JPEG, frame ring, capture thread, replay
   +-- vsa-models     providers, deciders, STT (HTTP), fakes
@@ -67,6 +71,23 @@ Rules:
   dependency (`vsa-grammar`). Only `vsa-cli` depends on everything. No other
   sideways dependencies: if two crates need to share something, it belongs in
   `vsa-types`.
+- Contracts as of review round 1 (`docs/review/round1-decisions.md`), in
+  `vsa-types`:
+  - `ScreenGrabber::grab_into(&mut self, max_edge, out: &mut RawImage) -> Result<(), CaptureError>`
+    (the caller owns one reusable buffer); `geometry::fit_size` is the one
+    size rule.
+  - `SafetyGate::finalize(&self, cmd, assessment, held: &HeldState)`; a
+    result of `Confirm` means "could not ask" and is never executed live.
+  - `ExecOutcome.error: Option<ExecError>` (typed; its `Display` is the
+    model's feedback), `ExecOutcome::noop(posted_t)`.
+  - `impl Display for Command` is the canonical line; `quote`,
+    `ParsedCommand::canonical(command, index)`, `Command::is_combo(names)`.
+  - `Presenter::{turn, command, refused}`, `ElementSource::latest`,
+    `FrameFeed::last_error` (all with default bodies), `ModelError::Truncated`,
+    `VoiceEvent`, `limits::{MAX_LABEL_CHARS, MAX_TABLE_ELEMENTS,
+    SCROLL_PX_PER_LINE, MAX_TYPE_CHARS}`.
+  - `StopFlag::stopped().await`, `InterruptFlag::wait_set().await` (tokio
+    `sync` only; `vsa-types` has no runtime and no `serde`).
 - `vsa-types` is frozen during implementation. If a contract is wrong or
   missing something, do not edit it: write what you need and why to
   `docs/contract-requests/<your-crate>.md`, and work around it inside your
@@ -136,8 +157,8 @@ impl LineParser {
     pub fn prose(&self) -> &[String];                    // ignored non-command lines
 }
 pub fn parse_all(text: &str, cfg: &ParserConfig) -> Vec<Parsed>;
-pub fn format_command(cmd: &Command) -> String;          // canonical line, round-trips through parse_line
-pub fn quote(text: &str) -> String;                      // "..." with \" \\ \n escaped
+pub fn format_command(cmd: &Command) -> String;          // = cmd.to_string() (Display lives in vsa-types)
+pub use vsa_types::quote;                                // "..." with \" \\ \n \r \t escaped
 pub mod keys {
     pub fn normalize_key(name: &str) -> Option<Key>;     // aliases: enter, esc, command, ctrl, alt, opt, backspace, ⌘ ...
     pub fn parse_combo(text: &str) -> Option<Vec<Key>>;  // "cmd+shift+t": modifiers first, in written order
@@ -219,15 +240,14 @@ impl EventExecutor {
   is held is a drag.
 - Pointer commands without a mapping are a `PlanError`. Element and guide
   commands are not this executor's: it reports
-  `error: "element commands need the background executor"` /
-  `"guide commands need an overlay"`.
+  `ExecError::WrongSink("element")` / `WrongSink("guide")`.
 - Non-input commands (say, note, task, done, inspect) return `Via::Noop`.
 - `live == false`: nothing is posted, `via: DryRun`, events are returned,
   `Sleep` events are skipped (no waiting in dry-run). `open` in dry-run calls
   the opener with `check_only`.
 - `live == true`: posts in order to `target`; sleeps on `Sleep`; 15 ms pause
   between a move and the following mouse-down so the target sees hover;
-  checks `StopFlag` before every event and stops with `error: "stopped"`;
+  checks `StopFlag` before every event and stops with `ExecError::Stopped`;
   on any error or stop, releases everything held. Tracks held keys/button
   from what was actually posted. `open` uses the opener (`activate: true`).
 - The executor blocks briefly (sleeps, posting): do the posting inside
@@ -241,7 +261,7 @@ Reference: `safety/gate.py`, `safety/killswitch.py`, `act/interrupt.py`
 
 ```rust
 pub struct GateConfig { pub threshold: f64 /*0.6*/, pub timeout: Duration /*2.5 s*/, pub levels: u8 /*5*/,
-                        pub confirmations: bool /*true*/, pub can_ask: bool /* live modes */ }
+                        pub confirmations: bool /*true*/, pub can_ask: bool /* live && mode != Guide */ }
 pub struct RuleGate;  // impl SafetyGate
 impl RuleGate {
     pub fn new(cfg: GateConfig, decider: Option<Arc<dyn Decider>>, fallback: Option<Arc<dyn Decider>>,
@@ -274,8 +294,10 @@ pub struct TerminalConfirmer; // impl Confirmer: y/N on stdin, 60 s timeout, def
   With neither, a command that needs a risk check is `Confirm` (fail closed).
 - A low score never overrides rules 1-2. `confirmations == false` turns
   `Confirm` into `Allow` in `finalize`; deny rules still hold.
-- `finalize`: `Confirm` + `can_ask` -> ask the confirmer (none, error or no
-  answer = deny). `Confirm` + `!can_ask` -> returned unchanged.
+- `finalize(cmd, assessment, held)`: `Confirm` + `can_ask` -> ask the
+  confirmer (none, error or no answer = deny). `Confirm` + `!can_ask` ->
+  returned unchanged (the brain reports "would ask" when not live and denies
+  it when live). `held` is not used yet (S-C2 builds on it).
 - `InputArbiter::handle`: tagged events are ignored entirely. A second Esc
   key-down within 1 s triggers `StopFlag` ("Esc pressed twice"). Any other
   untagged event records user activity and, with `Takeover::Interrupt`, sets
@@ -289,8 +311,7 @@ Reference: `capture/gate.py`, `ring.py`, `capturer.py`; Swift `FrameGate.swift`
 for the changed rectangle.
 
 ```rust
-pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32);
-pub fn downscale(img: RawImage, max_edge: u32) -> RawImage;
+pub fn downscale(img: RawImage, max_edge: u32) -> RawImage;   // target size: vsa_types::fit_size
 pub fn encode_jpeg(img: &RawImage, quality: u8) -> Result<Bytes, CaptureError>;
 pub struct ChangeGate;        // new(threshold /*1.5*/, heartbeat /*2 s*/)
 pub struct GateDecision { pub keep: bool, pub changed: bool, pub score: f32, pub changed_rect: Option<Rect> }
@@ -378,7 +399,7 @@ Reference: `audio/vad.py`, `audio/voice.py`, `audio/sources.py`.
 pub struct EnergyVad;   // new(rate); feed(&[i16]) -> Vec<VadEvent>; flush() -> Vec<VadEvent>
 pub enum VadEvent { Start { t: f64 }, Speech { pcm: Arc<[i16]>-like, t: f64 }, End { pcm, t: f64 } }
 pub struct VoiceConfig { pub partial_every: Duration /*1 s*/, pub act_threshold: f64 /*0.7*/, pub min_words: usize /*4*/ }
-pub enum VoiceEvent { Partial{..}, Intent{ text, probability }, Final{ text }, Ignored{ text, reason } }
+pub use vsa_types::VoiceEvent; // Partial{..}, Intent{ text, probability }, Final{ text }, Ignored{ text, reason }
 pub struct VoicePipeline;  // new(stt, decider: Option<Arc<dyn Decider>>, cfg)
 impl VoicePipeline { pub async fn run(self, audio: AudioStream, events: tokio::sync::mpsc::Sender<VoiceEvent>); }
 pub struct WavFileSource;  // impl AudioSource: PCM16 mono/stereo WAV -> 20 ms chunks (stereo is mixed down)
@@ -405,8 +426,9 @@ arrives as trait objects.
 
 ```rust
 pub struct BrainConfig { /* max_turns 6, max_seconds 120, max_tokens 600, app_response_timeout 1.5 s,
-    mode: Mode, verify_done true, done_threshold 0.5, early_done_threshold Some(0.8),
-    replan_check (default: acting modes only), replan_min_area 0.02, coordinate_space: Option<CoordinateSpace> */ }
+    mode: Mode (Drive), live: bool (false), verify_done true, done_threshold 0.5, early_done_threshold Some(0.8),
+    replan_check (default: only when the run acts), replan_min_area 0.02, coordinate_space: Option<CoordinateSpace> */ }
+// BrainConfig::acts() == live && mode != Guide
 pub struct BrainDeps {
     pub provider: Arc<dyn Provider>, pub decider: Option<Arc<dyn Decider>>,
     pub feed: Arc<dyn FrameFeed>, pub sink: Box<dyn CommandSink>, pub gate: Arc<dyn SafetyGate>,
@@ -446,8 +468,9 @@ Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
   frame after the last mutating dispatch, then next turn.
 - `done "summary"`: settle, then ask `step_done` with the task, the summary
   and (when present) element names/values marked as untrusted. p < 0.5 and
-  turns left: feedback, continue. No verdict in an acting mode: `Unverified`.
-  Dry-run cannot verify: p < threshold is `Unverified` with a clear reason.
+  turns left: feedback, continue. No verdict when the run acts: `Unverified`.
+  A run that is not live cannot verify: p < threshold is `Unverified` with a
+  clear reason.
 - Early done: after a turn that mutated, start the next planner turn and a
   `step_done` question in parallel; hold that turn's dispatch until the
   answer; p >= 0.8 cancels the turn and ends `Done`.
@@ -461,7 +484,7 @@ Behaviour (follow `loop.py`; these are the parts that are easy to get wrong):
   that turn is skipped.
 - `point X Y` on an element of this turn's table snaps to `point #N`
   (smallest element under the point).
-- Replan watch (acting modes): while a turn streams, a changed frame that is
+- Replan watch (when the run acts): while a turn streams, a changed frame that is
   not within 1 s of our own dispatch and covers >= 2 % of the frame asks
   `needs_replan`; p >= 0.6 interrupts with feedback.
 - `inspect`: crop the newest frame, upscale up to 4x toward 640 px, attach
@@ -544,7 +567,10 @@ impl BackgroundExecutor {
     // `fallback` runs whatever accessibility cannot: an event executor that
     // posts to PostTarget::Process(pid). The background executor is a decorator.
     pub fn new(pid: i32, fallback: Box<dyn CommandSink>, source: Arc<AxElementSource>,
-               opener: Arc<dyn AppOpener>, clock: SessionClock, stop: StopFlag) -> Self;
+               opener: Arc<dyn AppOpener>, clock: SessionClock, stop: StopFlag, live: bool) -> Self;
+    // live == false: AX routes are decided from reads only and reported as
+    // Via::DryRun; open only resolves the name (check_only); the fallback
+    // must not be live either.
 }
 pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
 ```
@@ -557,7 +583,7 @@ pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
   cleaned to one printable line, capped at 200 chars.
 - The source remembers the live AX handles for the newest table so the
   executor can act on `#N`. Before acting, re-read role, name and frame; a
-  difference is `error: "stale_target"`.
+  difference is `ExecError::StaleTarget(detail)`.
 - Background execution order for pixel commands: AX first (left single click
   on a pressable element -> `AXPress`, on a text element -> focus; `type` ->
   set selected text on the focused field and confirm the value changed;
@@ -567,7 +593,7 @@ pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
   fields), `type #N` -> focus then insert, `focus #N` -> focus.
 - `open` goes to the opener with `activate: false`.
 - Non-macOS stub: `table_for` returns `None`; `execute` returns
-  `error: "unsupported"`.
+  `ExecError::Unsupported`.
 - Put the pure parts (text cleaning, ordering, capping, rect conversion,
   staleness comparison) in platform-free modules with unit tests.
 
@@ -611,8 +637,10 @@ Wiring only. Subcommands:
 - `vsa capture [--seconds N]`: capture stats (grabs, kept, diff scores).
 - `vsa replay <log-dir>`: timing table of the last run.
 
-Rules: `--mode` other than dry-run requires `--live` and an interactive yes
-(Drive additionally says the real pointer will move). Acting modes refuse to
+Rules: `--live` is the switch that posts input. `--mode dry-run` (the
+default) is a deprecated alias for "drive, not live" until the command line
+is reworked; drive and background still require `--live` and an interactive
+yes (Drive additionally says the real pointer will move). Live runs refuse to
 start when the input tap cannot be created (no kill switch = no acting).
 Without `--frames`, non-macOS systems cannot capture: say so. With the
 overlay, the tokio runtime runs on a worker thread and the main thread runs

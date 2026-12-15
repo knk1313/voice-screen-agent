@@ -116,9 +116,9 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
 }
 
 /// Wait (bounded) until the screen shows a reaction to the last action.
-/// Only in acting modes: in dry-run the screen never changes.
+/// Only when the run acts: otherwise the screen never changes.
 pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
-    if let (true, Some(t)) = (sh.cfg.mode.acts(), last_dispatch_t) {
+    if let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) {
         let _ = sh
             .feed
             .wait_change_after(t, sh.cfg.app_response_timeout)

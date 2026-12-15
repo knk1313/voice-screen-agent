@@ -14,13 +14,13 @@ mod stream;
 pub mod instant;
 pub mod keys;
 
-pub use clean::quote;
 pub use format::format_command;
 pub use parse::{
     MAX_ELEMENT_ID, MAX_LABEL_CHARS, MAX_OPEN_CHARS, MAX_TYPE_CHARS, MAX_WAIT_MS, ParserConfig,
     parse_line,
 };
 pub use stream::{LineParser, parse_all};
+pub use vsa_types::quote;
 
 /// A parser could not be built from its configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

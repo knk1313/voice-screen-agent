@@ -3,7 +3,10 @@
 //! The terminal printer, the on-screen overlay and speech are all
 //! [`Presenter`]s. Calls must return quickly and never fail the run.
 
+use crate::command::ParsedCommand;
+use crate::exec::ExecOutcome;
 use crate::geometry::GlobalPoint;
+use crate::safety::Assessment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
@@ -45,6 +48,16 @@ pub trait Presenter: Send + Sync {
     fn ink(&self, _ink: Ink) {}
     /// Erase ink and the target marker.
     fn clear(&self) {}
+    /// A planner turn started on the frame with sequence number `frame_seq`.
+    fn turn(&self, _turn: u32, _frame_seq: u64) {}
+    /// A command was judged and handed to the executor (or not, when the
+    /// final verdict was not `Allow`): the line, the verdict and what
+    /// happened. `outcome.events` includes `Sleep`s; presenters filter them
+    /// for display.
+    fn command(&self, _cmd: &ParsedCommand, _verdict: &Assessment, _outcome: &ExecOutcome) {}
+    /// A line was not run before reaching the gate (rejected by the parser,
+    /// refused by the mode, skipped after an interrupt); `reason` says why.
+    fn refused(&self, _line: &str, _reason: &str) {}
 }
 
 /// Shows nothing.

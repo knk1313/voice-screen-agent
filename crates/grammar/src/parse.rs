@@ -11,10 +11,7 @@ use crate::clean::{Str, clean_line, read_string, split_verb};
 use crate::format::format_command;
 use crate::keys::{normalize_key, parse_combo};
 
-/// Longest text a `type` command may carry (characters).
-pub const MAX_TYPE_CHARS: usize = 2000;
-/// Longest label on `point` (characters).
-pub const MAX_LABEL_CHARS: usize = 40;
+pub use vsa_types::limits::{MAX_LABEL_CHARS, MAX_TYPE_CHARS};
 /// Longest name in `open` (characters).
 pub const MAX_OPEN_CHARS: usize = 60;
 /// Highest element id a line may name.

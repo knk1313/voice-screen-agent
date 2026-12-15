@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use vsa_types::{
-    AgentState, Assessment, Command, CommandSink, ExecOutcome, Ink, Mode, ParsedCommand, TaskOp,
-    Verdict, Via,
+    AgentState, Assessment, Command, CommandSink, ExecError, ExecOutcome, Ink, Mode, ParsedCommand,
+    TaskOp, Verdict, Via,
 };
 
 use crate::brain::Shared;
@@ -37,13 +37,7 @@ pub(crate) struct Dispatcher<'a> {
 }
 
 fn noop() -> ExecOutcome {
-    ExecOutcome {
-        events: Vec::new(),
-        posted_t: None,
-        injected: false,
-        via: Via::Noop,
-        error: None,
-    }
+    ExecOutcome::noop(None)
 }
 
 fn overlay() -> ExecOutcome {
@@ -150,7 +144,14 @@ impl Dispatcher<'_> {
                 .presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
         }
-        let verdict = self.sh.gate.finalize(&cmd, assessment).await;
+        let held = self.sink.held();
+        let mut verdict = self.sh.gate.finalize(&cmd, assessment, &held).await;
+        if verdict.verdict == Verdict::Confirm && self.sh.cfg.acts() {
+            // The gate could not ask: a live run never runs an unconfirmed
+            // command.
+            verdict.verdict = Verdict::Deny;
+            verdict.reason.push_str(" (not confirmed: could not ask)");
+        }
         if asking {
             self.sh
                 .presenter
@@ -226,7 +227,7 @@ impl Dispatcher<'_> {
             self.run.opened = Some(name.clone());
         }
         if let Some(e) = &outcome.error {
-            timing.error = Some(e.clone());
+            timing.error = Some(e.to_string());
             self.run.feedback.push(format!("{written} failed: {e}"));
         }
         self.finish(timing);
@@ -369,7 +370,7 @@ impl Dispatcher<'_> {
             }
             Command::PointElement { id, label } => {
                 let Some(el) = self.turn.table.as_deref().and_then(|t| t.get(*id)) else {
-                    return ExecOutcome::failed(format!("unknown element #{id}"));
+                    return ExecOutcome::failed(ExecError::UnknownElement(*id));
                 };
                 let label = point_label(label.as_deref(), el);
                 p.target(m.to_global(el.rect.center()), &label);
