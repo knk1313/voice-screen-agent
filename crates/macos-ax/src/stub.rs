@@ -51,6 +51,11 @@ impl BackgroundExecutor {
         Self { pid, fallback }
     }
 
+    /// Nothing runs on this OS, so there is nothing to check.
+    pub fn with_front_check(self, _front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
+        self
+    }
+
     pub fn pid(&self) -> i32 {
         self.pid
     }

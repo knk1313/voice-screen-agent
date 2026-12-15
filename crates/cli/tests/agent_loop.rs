@@ -290,3 +290,27 @@ async fn an_approval_on_an_unchanged_screen_runs_without_costing_a_turn() {
     assert_eq!(yes.asked.load(Ordering::SeqCst), 4);
     assert_eq!(rig.clicks(), 4);
 }
+
+#[tokio::test]
+async fn an_approval_asked_by_a_finalize_rule_is_not_run_on_a_changed_screen() {
+    // The decider allows the click; the held-key rule in `finalize` asks
+    // ("click with cmd held"), and the screen changes before the answer.
+    let yes = yes_after(300);
+    let mut rig = rig(
+        vec!["hold cmd\nclick 640 360\n".into()],
+        Arc::new(Always(0.0)),
+        yes.clone(),
+        1,
+    );
+    let ring = Arc::clone(&rig.ring);
+    let clock = rig.clock;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        ring.push(frame(clock.now()));
+    });
+    let capture = rig.verify_continuously();
+    rig.brain.run("t").await;
+    capture.abort();
+    assert_eq!(yes.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.clicks(), 0, "{:?}", lock(&rig.posted));
+}

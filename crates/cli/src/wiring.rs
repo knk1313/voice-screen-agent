@@ -450,7 +450,10 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
                 d.clock,
                 d.stop.clone(),
                 plan.acts(),
-            );
+            )
+            // Pixel clicks are judged on the screenshot, which shows the app
+            // in front: they only run while the target app is that app.
+            .with_front_check(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.pid)));
             Ok(SinkParts {
                 sink: Box::new(exec),
                 elements: Some(source),

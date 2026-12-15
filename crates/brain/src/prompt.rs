@@ -277,7 +277,9 @@ pub(crate) fn build_context(c: &ContextInput<'_>) -> String {
         Mode::Background => lines.push(
             "Mode: background. Your keys and clicks reach only the app in front, never the \
              system: Spotlight, cmd+tab and other system shortcuts are refused. Use open \
-             \"App Name\" to launch or switch apps."
+             \"App Name\" to launch or switch apps. Clicks at X Y (click, double, drag, hold \
+             mouse) only run while the target app is in front, since the screenshot shows \
+             whatever is in front; otherwise use press #N, type #N and focus #N."
                 .to_owned(),
         ),
         Mode::Drive => {}
@@ -458,6 +460,7 @@ mod tests {
         assert!(!dry.contains("Feedback"));
         let bg = build_context(&input(&frame, Mode::Background));
         assert!(bg.contains("Mode: background."));
+        assert!(bg.contains("only run while the target app is in front"));
         assert!(!bg.contains("Mode: dry-run."));
         let dry_bg = build_context(&ContextInput {
             live: false,

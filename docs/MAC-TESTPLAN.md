@@ -42,12 +42,12 @@ Set-up:
    prompt.
 4. `env | grep -E '__CFBundleIdentifier|TERM_PROGRAM'` in each terminal you
    use (Terminal, iTerm2, VS Code, Ghostty, inside tmux). Note the values.
-   [H1]
+   [round 2: H1]
 5. `$P apps 3`. Expect `host terminal:` to name this terminal with its
    bundle identifier (`com.apple.Terminal`, not the name `ターミナル`), also
    inside tmux started from it if the parent chain reaches it, and `none`
    over ssh. `frontmost:` is the terminal; `default target:` is the app
-   behind it. [H1, F1]
+   behind it. [round 2: H1, F1]
 6. `printf 'press cmd+a\ntype "x"\n' | $V parse`. Expect the planned
    events.
 
@@ -55,14 +55,14 @@ Set-up:
 
 1. `$V doctor --request`. Expect three system dialogs that name the
    terminal, not `vsa`, then the microphone prompt; the command waits up
-   to 60 s for that answer and prints it. [M7]
+   to 60 s for that answer and prints it. [round 2: M7]
 2. Grant everything, quit and reopen the terminal, and run `$V doctor`.
    Expect every line to be yes.
 3. `$P perms`. Expect `nothing missing`. Revoke Accessibility and Input
    Monitoring and run it again. Expect both to be listed in one go, each
    with its System Settings pane. Then start a live run
    (`$L --fake-reply 'done "ok"'`): it must name both at once and stop
-   before "Type yes to start". [L10]
+   before "Type yes to start". [round 2: L10]
 4. Screen Recording is decided by ScreenCaptureKit, not by the preflight:
    if `$P perms` lists Screen Recording in a terminal where `$P grab
    /tmp/s.png` works, a live run (`$L --fake-reply 'done "ok"'`) must not
@@ -71,22 +71,22 @@ Set-up:
 5. With Input Monitoring revoked, run the dry-run demo of the README
    (`$V run --provider fake:demo --text t --fake-reply 'done "ok"'`).
    Expect "kill switch off in this dry run" and no Input Monitoring prompt.
-   [L8]
+   [round 2: L8]
 
 ## 3. Capture (5 min)
 
 1. `$V capture --seconds 10 --save /tmp/frames`. Expect about 4 grabs a
    second, the last grab under 100 ms, no errors, and one
    `frame-NNNNNN.jpg` per kept frame in `/tmp/frames` (what the planner
-   gets). [L12]
+   gets). [round 2: L12]
 2. `$P grab /tmp/shot.png` and open it. Expect the display under the
    pointer at 1280 px, with the pointer drawn and correct colours. Compare
    a saturated red or green with the screen. The colours must not be
-   shifted towards P3 (oversaturated). [L1] Also check that the bitmap is
+   shifted towards P3 (oversaturated). [round 2: L1] Also check that the bitmap is
    still read (no "unsupported screenshot pixel format" error).
 3. Revoke Screen Recording for the terminal, then run
    `$V capture --seconds 5` and `$P grab /tmp/x.png`. Expect a permission
-   message, not "timed out". [L2]
+   message, not "timed out". [round 2: L2]
 4. `$V capture --seconds 5 --capture cli`. Expect it to work, but slower.
    With a second display left of or above the main one, move the pointer
    there and repeat. The frame must show that display (`screencapture -R`
@@ -126,7 +126,7 @@ Set-up:
    held input released", the shell's job-stopped message, and after `fg`
    the run ends with exit code 3, and the overlay closed before the shell
    stopped the job (it must not stay on screen, frozen). Repeat with Ctrl-\
-   (SIGQUIT): the release line, then the process quits. [F13; round 3: L5]
+   (SIGQUIT): the release line, then the process quits. [round 2: F13; round 3: L5]
 
 ## 5. Drive mode in TextEdit (15 min)
 
@@ -158,14 +158,14 @@ comes back by itself).
    Japanese mode. If the menu bar shows the Japanese mode but you get
    Latin letters until you click elsewhere, restoring a CJK input mode
    does not take on this macOS (H2.3). Note it: the fallback is typing
-   through the pasteboard. [H2.1, H2.3, L4]
+   through the pasteboard. [round 2: H2.1, H2.3, L4]
 4. Run `--fake-reply $'type "abc"\nwait 10000\ndone "ok"'` and watch the
    input menu during the wait. Expect it back on the Japanese mode within
-   half a second of the text, not after 10 s. [H2.1]
+   half a second of the text, not after 10 s. [round 2: H2.1]
 5. `$P type "kana test"` with hiragana selected, then type yourself. Expect
    the same as in item 3. With only the Japanese input source installed (no
    ABC), check whether the text passes through the IME's Romaji mode
-   unchanged, with live conversion and auto-correction on and off. [L6]
+   unchanged, with live conversion and auto-correction on and off. [round 2: L6]
 6. Ctrl-\ during typing: hiragana selected, run
    `$L --fake-reply $'type "a long line of text that takes a moment to type, a long line of text that takes a moment to type"\ndone "ok"'`
    and press Ctrl-\ in the terminal while it types. Expect the input
@@ -177,7 +177,7 @@ comes back by itself).
 8. Leave the terminal in front (do not click TextEdit). Expect the run to
    refuse to start, naming the terminal. On a Japanese system this is the
    localized-name case. Inside tmux, expect a refusal too ("cannot tell"
-   counts as the terminal). [H1, F2]
+   counts as the terminal). [round 2: H1, F2]
 9. Run `--fake-reply $'press cmd+tab\ntype "y"\npress return\ndone "ok"'`
    after starting from the terminal (so the terminal is the previous app).
    Expect `press cmd+tab` to ask (answer `y`), and the `type` and `press
@@ -185,16 +185,18 @@ comes back by itself).
    go into the terminal that runs vsa", without a question. With
    `--no-confirm` instead, `press cmd+tab` is refused as unjudged and the
    terminal never comes to the front; then `press return` is refused as
-   unjudged too: either denial reason is right. [F3, L5; round 3: T1]
+   unjudged too: either denial reason is right. [round 2: F3, L5; round 3: T1]
 10. Another terminal as the receiver: start `vsa` from iTerm2 (or any
    terminal but Terminal.app), click a Terminal.app window during the
-   countdown, and run `--fake-reply $'press c\npress control+m\npress cmd+v\ndone "ok"'`.
-   Expect every one of them to ask "Terminal is a terminal: this runs as
-   shell"; answer `n`. [round 3: H1]
+   countdown, and run `--fake-reply $'press c\npress control+m\npress cmd+v\nclick 640 400 middle\ndone "ok"'`.
+   Expect every key press to ask "Terminal is a terminal: this runs as
+   shell" and the middle click to ask "Terminal is a terminal: a click
+   there can paste, and a paste runs as shell"; answer `n` to all.
+   [round 3: H1; round 4: M4]
 11. During `--fake-reply $'wait 10000\ntype "x"\ndone "ok"'`, click into a
    password field (Safari's login page, or Terminal with Secure Keyboard
    Entry on) so Secure Input turns on. Expect "Secure Input is on" and the
-   `type` to be skipped with that reason. [F5]
+   `type` to be skipped with that reason. [round 2: F5]
 12. Run `--fake-reply $'wait 10000\npress cmd+a\ndone "ok"'` and switch the
    layout (ABC to French or Dvorak) during the wait; answer `y` when
    `press cmd+a` asks. Expect select-all anyway. [round 1: M6]
@@ -223,7 +225,7 @@ comes back by itself).
    pointer and your input source stay as they are. If the run falls back
    to posting events while hiragana is active, expect the command to fail
    with "the active input method would compose this text" and the
-   keyboard to be left alone. [H2.2]
+   keyboard to be left alone. [round 2: H2.2]
 2. The same with `$P type-to <TextEdit pid> "abc"`, hiragana selected,
    and another app left in front (the probe says so). Expect "refused:
    ... would compose this text". With ABC selected, expect the text in
@@ -232,11 +234,11 @@ comes back by itself).
    click TextEdit during the 3 s countdown. Expect "target app: TextEdit".
    Leave the terminal in front instead: expect the app behind it, or a
    refusal asking for `--target-app`. It must never target the terminal.
-   [F1, M2]
+   [round 2: F1, M2]
 4. Run a screen-annotation or recording tool that puts a transparent
    full-screen window up, and run `$P apps 10` while switching apps.
    Expect `frontmost:` to follow the app you click, never the annotation
-   tool. [M2]
+   tool. [round 2: M2]
 5. Use Safari, Finder and one Electron app (VS Code or Slack) as the target
    with a real provider. Read the log for the table size and `truncated`.
    Expect more than a handful of elements within 1 s, `press #N` and
@@ -244,10 +246,17 @@ comes back by itself).
    M8]
 6. Use Terminal or a long TextEdit document as the target. Expect the walk
    not to slow down with the length of the text (a text area's value is
-   read only when it has 2,000 characters or fewer). [L5]
+   read only when it has 2,000 characters or fewer). [round 2: L5]
 7. After a run against VS Code, quit `vsa` and watch VS Code's memory in
    Activity Monitor. `AXManualAccessibility` is set back to false when the
-   source is dropped, so the extra tree can be released. [L7]
+   source is dropped, so the extra tree can be released. [round 2: L7]
+8. Target TextEdit and keep another app (Safari) in front, covering
+   TextEdit's window. Run `--fake-reply $'click 300 300\ndone "ok"'`
+   without `--no-confirm` and answer `y`. Expect "failed: the target app
+   is not in front: use #N" and nothing to happen in TextEdit. Bring
+   TextEdit to the front and run it again: expect the click to land.
+   Note how soon after a switch the frontmost app is reported right.
+   [round 4: M5]
 
 ## 7. Confirmations and activation (5 min)
 
@@ -255,7 +264,7 @@ comes back by itself).
    Expect TextEdit in front and `in front: true` within about 1 s. If it
    only comes forward after the `open` fallback, the first try (the
    activation request) is ignored for a process that is not active. Note
-   which one worked. [L6 design decision, F2]
+   which one worked. [round 2: L6 design decision, F2]
 2. A live drive run with a risky command and no `--no-confirm`, e.g.
    `$L --fake-reply $'click 300 300\ndone "ok"'` (the offline decider
    makes every click ask). Click TextEdit during the countdown, switch to
@@ -264,16 +273,26 @@ comes back by itself).
    not in the terminal. Run it again, and this time quit TextEdit (cmd+Q)
    before answering `y`: expect "could not return to ...: not run".
    (Closing only its window is not enough: an app without windows still
-   comes to the front.) [F2, L6; round 3: T2, M1]
+   comes to the front.) [round 2: F2, L6; round 3: T2, M1]
 3. Run step 2 again, and while the question is open, change what is under
    the click target (type into the document from another window, or
    scroll it with the trackpad). Answer `y`. Expect "skipped: the screen
    around it changed while you were asked" and the next turn to ask again.
-   [round 3: F9 redesign]
+   The same with `press return` instead of the click, and a dialog brought
+   up while the question is open: expect "skipped: the screen changed
+   while you were asked". [round 3: F9 redesign; round 4: M2, M3]
+5. The screen check against real frames: `$L --fake-reply $'click 300 300\nclick 300 340\nclick 300 380\ndone "ok"'`
+   on a still TextEdit document, answering `y` each time. Expect all three
+   clicks to run in one turn. Count how many end as "skipped: the screen
+   ... changed" with nothing visibly changed (the pointer in the frame,
+   the terminal coming forward for each question): each one costs a turn.
+   Then run it on a page with a running animation (a video) under the
+   clicks: expect "skipped: the screen around it changed while you were
+   asked" rather than a click on a moving target. [round 4: H1, residual risk 2]
 4. `$V run --live --provider fake:demo --text t` must be refused naming
    `--allow-fake-live`; `$L --decider fake` must be refused for the
    decider; and `$L --fake-reply 'done "ok"' > /tmp/out.txt` must be
-   refused because the prompts would go into the file. [F4, F23; round 3:
+   refused because the prompts would go into the file. [round 2: F4, F23; round 3:
    M3]
 
 ## 8. Voice (5 min)
@@ -287,12 +306,12 @@ comes back by itself).
    is still heard (a request spoken then must be recognised; if listening
    goes on but nothing is ever heard, the tap is dropping buffers at the
    new rate). Then plug in or unplug wired headphones mid-session. Expect
-   listening to go on with at most a short gap. [M4; round 3: M3]
+   listening to go on with at most a short gap. [round 2: M4; round 3: M3]
 3. Select an input device that then disappears, or unplug a USB
    microphone that is the only input. Expect "the microphone stopped: the
    input device went away or could not be restarted ..." after about 6 s
    (three failed restarts, 3 s apart), then "no request addressed to the
-   agent was heard", and no crash. [M4, M5; round 3: M3, T5]
+   agent was heard", and no crash. [round 2: M4, M5; round 3: M3, T5]
 
 ## What to report
 

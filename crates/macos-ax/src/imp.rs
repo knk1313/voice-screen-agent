@@ -524,6 +524,17 @@ impl BackgroundExecutor {
         }
     }
 
+    /// Fail every pixel pointer press (`click`, `double`, `drag`, `hold
+    /// mouse` at screenshot coordinates) unless `front` says the target app
+    /// is the app in front: the screenshot, and so the planner and the
+    /// safety check, show the app in front at that point, not the target.
+    /// `front` returns the frontmost app's pid (`None`: cannot tell, which
+    /// fails too). Element commands (`press #N`) are not affected.
+    pub fn with_front_check(mut self, front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
+        self.core.set_front_check(self.pid, front);
+        self
+    }
+
     /// The target app's process id.
     pub fn pid(&self) -> i32 {
         self.pid

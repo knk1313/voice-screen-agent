@@ -1230,7 +1230,7 @@ async fn input_into_the_terminal_that_runs_the_agent_is_refused() {
         assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
     }
     // Another terminal emulator (by bundle id, never by name): typed text
-    // and key presses ask; safe keys and clicks do not.
+    // and key presses ask; safe keys do not.
     let other = AppRef {
         pid: 7,
         name: "Notes".into(),
@@ -1250,7 +1250,7 @@ async fn input_into_the_terminal_that_runs_the_agent_is_refused() {
             .await;
         assert_eq!(f.verdict, Verdict::Confirm, "{}", c.line);
     }
-    for c in [press(&["up"]), press(&["cmd", "c"]), click()] {
+    for c in [press(&["up"]), press(&["cmd", "c"])] {
         let f = g
             .finalize(&c, Assessment::allow(), &situation(&none, Some(&other)))
             .await;
@@ -1469,4 +1469,113 @@ async fn every_pid_of_the_own_terminal_is_refused() {
         assert_eq!(f.verdict, Verdict::Deny, "{pid}");
         assert_eq!(f.reason, "this would go into the terminal that runs vsa");
     }
+}
+
+#[tokio::test]
+async fn pointer_presses_into_another_terminal_ask() {
+    // A middle click pastes in many terminals, and a click can reach a
+    // Paste menu item: whatever the decider thinks of the screen.
+    let cfg = GateConfig {
+        can_ask: false,
+        own_terminal: vec![300],
+        ..GateConfig::default()
+    };
+    let terminal = terminal_app();
+    let asks = [
+        click(),
+        cmd(Command::Click {
+            at: pt(640, 400),
+            button: MouseButton::Middle,
+            count: 1,
+        }),
+        cmd(Command::Click {
+            at: pt(640, 400),
+            button: MouseButton::Right,
+            count: 1,
+        }),
+        cmd(Command::Double { at: pt(640, 400) }),
+        cmd(Command::Drag {
+            from: pt(100, 100),
+            to: pt(640, 400),
+        }),
+        cmd(Command::Hold(HoldTarget::Mouse(MouseButton::Left))),
+        cmd(Command::PressElement { id: 1 }),
+    ];
+    let pass = [
+        cmd(Command::Move { at: pt(640, 400) }),
+        cmd(Command::Scroll {
+            at: pt(640, 400),
+            dx: 0,
+            dy: 200,
+        }),
+        cmd(Command::Release(ReleaseTarget::Mouse)),
+    ];
+    let seeing = FakeDecider::new("seeing", Behaviour::Score(0.0));
+    let g = RuleGate::new(cfg, Some(seeing), None, None);
+    let held = HeldState::default();
+    for c in &asks {
+        let a = g.assess(c, Some(frame()), "Task: tidy up\nRecent: ").await;
+        let f = g.finalize(c, a, &situation(&held, Some(&terminal))).await;
+        assert_eq!(f.verdict, Verdict::Confirm, "{}: {}", c.line, f.reason);
+        assert!(
+            f.reason.starts_with("Terminal is a terminal"),
+            "{}",
+            f.reason
+        );
+    }
+    for c in &pass {
+        let a = g.assess(c, Some(frame()), "Task: tidy up\nRecent: ").await;
+        let f = g.finalize(c, a, &situation(&held, Some(&terminal))).await;
+        assert_eq!(f.verdict, Verdict::Allow, "{}: {}", c.line, f.reason);
+    }
+}
+
+#[tokio::test]
+async fn an_assessment_says_whether_the_user_was_asked() {
+    let c = FakeConfirmer::new(true);
+    let g = live_gate(GateConfig::default(), Some(c.clone()));
+    let held = HeldState::default();
+    let asked = g
+        .finalize(
+            &click(),
+            Assessment::confirm("risk"),
+            &Situation::held(&held),
+        )
+        .await;
+    assert!(asked.asked);
+    // A rule in `finalize` that raises the verdict asks too.
+    let raised = g
+        .finalize(
+            &click(),
+            Assessment::allow(),
+            &Situation::held(&holding(&["cmd"])),
+        )
+        .await;
+    assert_eq!(raised.verdict, Verdict::Allow, "{}", raised.reason);
+    assert!(raised.asked);
+    let no = live_gate(GateConfig::default(), Some(FakeConfirmer::new(false)));
+    let refused = no
+        .finalize(
+            &click(),
+            Assessment::confirm("risk"),
+            &Situation::held(&held),
+        )
+        .await;
+    assert_eq!(refused.verdict, Verdict::Deny);
+    assert!(refused.asked);
+    let passed = g
+        .finalize(&click(), Assessment::allow(), &Situation::held(&held))
+        .await;
+    assert!(!passed.asked);
+    // Nobody to ask: not asked.
+    let alone = live_gate(GateConfig::default(), None);
+    let unasked = alone
+        .finalize(
+            &click(),
+            Assessment::confirm("risk"),
+            &Situation::held(&held),
+        )
+        .await;
+    assert!(!unasked.asked);
+    assert_eq!(c.asked(), 2);
 }

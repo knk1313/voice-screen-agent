@@ -1,7 +1,6 @@
 //! The run loop: turns until done, asked, out of turns or time, or stopped.
 
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -488,7 +487,7 @@ impl Brain {
         let frame_t = frame.t.min(now);
         let mut turn = Turn::new(0, Arc::clone(&frame), table);
         {
-            let abort = AtomicBool::new(false);
+            let abort = crate::util::Abort::default();
             let mut dispatcher =
                 Dispatcher::new(&sh, sink.sink(), tasks, &mut run, &mut turn, &abort);
             for (i, cmd) in commands.into_iter().enumerate() {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, sleep_until};
 use vsa_types::limits::MAX_LABEL_CHARS;
@@ -36,6 +36,34 @@ impl<T: Send + 'static> AbortOnDrop<T> {
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// "Nothing more of this reply runs": set by the dispatcher (the screen
+/// moved, `open` ran, the agent may not act) or by the producer (the reply
+/// failed). Queued commands are dropped, and the producer stops reading
+/// the reply as soon as it is set instead of reading it to the end.
+pub(crate) struct Abort(watch::Sender<bool>);
+
+impl Default for Abort {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
+}
+
+impl Abort {
+    pub(crate) fn set(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the reply is aborted (at once if it already is).
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|aborted| *aborted).await;
     }
 }
 

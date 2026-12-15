@@ -15,7 +15,6 @@
 
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::StreamExt;
 use serde_json::json;
@@ -35,7 +34,7 @@ use crate::prompt::{ContextInput, build_context, system_prompt};
 use crate::run::{Run, View, fill_app_responses};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
-use crate::util::{AbortOnDrop, cut, describe_element, global_shortcut, halted, snap_point};
+use crate::util::{Abort, AbortOnDrop, cut, describe_element, global_shortcut, halted, snap_point};
 
 pub(crate) const NO_COMMANDS: &str =
     "Your last reply had no valid command lines. Reply with commands only.";
@@ -220,7 +219,7 @@ struct Producer<'a> {
     obs_t: f64,
     tx: mpsc::UnboundedSender<Item>,
     parser: LineParser,
-    abort: &'a AtomicBool,
+    abort: &'a Abort,
     commands: u32,
     done_queued: bool,
     over_limit: bool,
@@ -243,7 +242,7 @@ impl Producer<'_> {
             kinds::PROVIDER_ERROR,
             json!({ "turn": self.n, "error": cut(&e.to_string(), 500) }),
         );
-        self.abort.store(true, Ordering::SeqCst);
+        self.abort.set();
         format!("provider error: {e}")
     }
 
@@ -280,6 +279,8 @@ impl Producer<'_> {
                     stopped = true;
                     break;
                 }
+                // Nothing more of this reply runs: stop reading it.
+                () = self.abort.wait() => break,
                 item = stream.next() => item,
             };
             let end = match next {
@@ -533,7 +534,7 @@ pub(crate) async fn play_turn(
     };
 
     let mut turn = Turn::new(n, Arc::clone(&frame), table.clone());
-    let abort = AtomicBool::new(false);
+    let abort = Abort::default();
     let (tx, rx) = mpsc::unbounded_channel();
     let producer = Producer {
         sh,

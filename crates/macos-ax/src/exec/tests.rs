@@ -953,3 +953,77 @@ async fn dry_never_performs_any_ax_action_or_write() {
     assert!(r.tree.performed().is_empty());
     assert!(r.tree.sets().is_empty());
 }
+
+#[tokio::test]
+async fn pixel_pointer_presses_need_the_target_app_in_front() {
+    // The frame shows whatever app is in front at X Y; a pixel press would
+    // land on what the hidden target app has there, which nobody judged.
+    let front = Arc::new(Mutex::new(Some(99)));
+    let reads = Arc::clone(&front);
+    let mut r = rig();
+    r.exec
+        .set_front_check(42, Arc::new(move || reads.lock().ok().and_then(|g| *g)));
+    let f = frame();
+    let presses = [
+        click(120, 110),
+        click(1500, 800),
+        pc(Command::Double {
+            at: Point::new(120, 110),
+        }),
+        pc(Command::Drag {
+            from: Point::new(10, 10),
+            to: Point::new(120, 110),
+        }),
+        pc(Command::Hold(HoldTarget::Mouse(MouseButton::Left))),
+    ];
+    for cmd in &presses {
+        let out = r.exec.execute(cmd, Some(&f)).await;
+        assert_eq!(
+            out.error,
+            Some(ExecError::Failed(
+                "the target app is not in front: use #N".into()
+            )),
+            "{}",
+            cmd.line
+        );
+    }
+    // Cannot tell which app is in front: the same.
+    if let Ok(mut g) = front.lock() {
+        *g = None;
+    }
+    let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
+    assert!(out.error.is_some());
+    assert!(r.sink.executed().is_empty());
+    assert!(r.tree.performed().is_empty());
+    // Commands that do not press at a point, and element commands, still run.
+    let others = [
+        pc(Command::Move {
+            at: Point::new(120, 110),
+        }),
+        pc(Command::Scroll {
+            at: Point::new(120, 110),
+            dx: 0,
+            dy: 100,
+        }),
+        pc(Command::Press {
+            keys: vec![key("down")],
+        }),
+    ];
+    for cmd in &others {
+        let out = r.exec.execute(cmd, Some(&f)).await;
+        assert_eq!(out.error, None, "{}", cmd.line);
+    }
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let custom = element_id(&r, "Custom");
+    let out = r
+        .exec
+        .execute(&pc(Command::PressElement { id: custom }), Some(&f))
+        .await;
+    assert_eq!(out.error, None);
+    // With the target app in front, pixel presses run.
+    if let Ok(mut g) = front.lock() {
+        *g = Some(42);
+    }
+    let out = r.exec.execute(&click(1500, 800), Some(&f)).await;
+    assert_eq!(out.error, None);
+}

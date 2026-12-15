@@ -76,6 +76,27 @@ pub(crate) fn other_jpeg(w: u32, h: u32) -> Bytes {
     Bytes::from(out.into_inner())
 }
 
+/// [`jpeg`]'s picture with only the top-left 96 x 96 pixels changed: a
+/// change in one corner.
+pub(crate) fn corner_jpeg(w: u32, h: u32) -> Bytes {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        if x < 96 && y < 96 {
+            image::Rgb([255 - (x % 251) as u8, 255 - (y % 241) as u8, 40])
+        } else {
+            image::Rgb([
+                (x % 251) as u8,
+                (y % 241) as u8,
+                ((x / 7 + y / 5) % 256) as u8,
+            ])
+        }
+    });
+    let mut out = Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70)
+        .encode_image(&img)
+        .expect("encode test jpeg");
+    Bytes::from(out.into_inner())
+}
+
 /// A real JPEG of this size (cached per size).
 pub(crate) fn jpeg(w: u32, h: u32) -> Bytes {
     static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Bytes>>> = OnceLock::new();
@@ -680,10 +701,14 @@ impl SafetyGate for ScriptedGate {
         if self.user_says_yes.load(Ordering::SeqCst) {
             Assessment {
                 verdict: Verdict::Allow,
+                asked: true,
                 ..a
             }
         } else {
-            Assessment::deny("the user said no")
+            Assessment {
+                asked: true,
+                ..Assessment::deny("the user said no")
+            }
         }
     }
 }

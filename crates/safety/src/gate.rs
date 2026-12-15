@@ -173,11 +173,14 @@ impl RuleGate {
         if !self.cfg.can_ask {
             return assessment;
         }
+        let mut a = assessment;
         let approved = match &self.confirmer {
-            Some(c) => c.confirm(cmd, &assessment).await,
+            Some(c) => {
+                a.asked = true;
+                c.confirm(cmd, &a).await
+            }
             None => false,
         };
-        let mut a = assessment;
         if approved {
             a.verdict = Verdict::Allow;
             a.reason.push_str(" (confirmed by user)");

@@ -41,6 +41,10 @@ pub struct Assessment {
     /// confirmations turned off such a `Confirm` becomes `Deny`, never
     /// `Allow`.
     pub unjudged: bool,
+    /// True when the gate asked the user about this command (the confirmer
+    /// was called), whatever the answer. The screen may have changed while
+    /// the question was open.
+    pub asked: bool,
 }
 
 impl Assessment {
@@ -52,6 +56,7 @@ impl Assessment {
             decision_ms: None,
             backend: String::new(),
             unjudged: false,
+            asked: false,
         }
     }
 

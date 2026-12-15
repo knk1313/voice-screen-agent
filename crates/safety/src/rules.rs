@@ -89,14 +89,19 @@ fn sends_input(cmd: &Command) -> bool {
 /// What the terminal rule asks about: everything that types or presses
 /// keys (`type`, `type #N`, and every `press` that is not a safe press:
 /// `press c`, `press control+m` (a line feed), `press cmd+v` (paste) run as
-/// shell just like `type` and Return). Pointer commands, scrolling and safe
-/// keys (arrows, Tab, Escape, the safe combos) are not covered.
-fn reaches_shell(cmd: &Command) -> bool {
-    match cmd {
-        Command::Type { .. } | Command::TypeElement { .. } => true,
-        Command::Press { .. } => !cmd.is_safe_press(),
-        _ => false,
-    }
+/// shell just like `type` and Return), and every pointer press (`click`,
+/// `double`, `drag`, `hold mouse`, `press #N`): a middle click pastes in
+/// many terminals, and a click can reach a Paste menu item. Moving the
+/// pointer, scrolling, releasing and safe keys (arrows, Tab, Escape, the
+/// safe combos) are not covered: exactly the commands judged on screen
+/// ([`Command::judged_on_screen`]) plus typed text.
+fn asks_in_terminal(cmd: &Command) -> bool {
+    types_text(cmd) || cmd.judged_on_screen()
+}
+
+/// `type` and `type #N`.
+fn types_text(cmd: &Command) -> bool {
+    matches!(cmd, Command::Type { .. } | Command::TypeElement { .. })
 }
 
 /// The app that would receive the input, as far as the gate knows.
@@ -114,7 +119,7 @@ pub(crate) enum Receiver<'a> {
 /// the pids of the terminal that runs the agent (the one found from the
 /// process tree or the environment and the one the user typed "yes" in):
 /// every command that sends input there is refused. Any other terminal
-/// emulator: every command that [`reaches_shell`] asks. A receiver the run
+/// emulator: every command that [`asks_in_terminal`] covers asks. A receiver the run
 /// could not read fails closed: every command that sends input is refused.
 pub(crate) fn receiver_check(
     cmd: &Command,
@@ -137,11 +142,16 @@ pub(crate) fn receiver_check(
             "this would go into the terminal that runs vsa",
         )));
     }
-    if !is_terminal_app(app) || !reaches_shell(cmd) {
+    if !is_terminal_app(app) || !asks_in_terminal(cmd) {
         return None;
     }
+    let why = if !types_text(cmd) && !matches!(cmd, Command::Press { .. }) {
+        "a click there can paste, and a paste runs as shell"
+    } else {
+        "this runs as shell"
+    };
     Some(backend(Assessment::confirm(format!(
-        "{} is a terminal: this runs as shell",
+        "{} is a terminal: {why}",
         vsa_types::text::escape_hidden(&app.name)
     ))))
 }

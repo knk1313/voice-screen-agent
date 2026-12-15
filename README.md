@@ -1,54 +1,36 @@
 # voice-screen-agent
 
-`vsa` is a voice and screen agent for macOS, written in Rust. You type or say
-what you want; a planner model looks at the screen and writes one command per
-line (`click 640 360`, `type "hello"`, `press cmd+t`); each line passes a
-safety gate and runs as soon as it is complete; fresh screenshots flow back
-until the task is done.
+[English](README.en.md)
 
-It is an independent implementation of the behaviour of
-[Freefall](https://github.com/walidboulanouar/freefall) (MIT): the command
-grammar, the planner prompt, the decision questions, the safety rules and the
-default thresholds follow it. See [NOTICE](NOTICE). The design is in
-[docs/DESIGN.md](docs/DESIGN.md).
+`vsa` は、Rust で書いた macOS 向けの音声・画面エージェントです。やりたいことを文字か声で伝えると、プランナー(計画を立てるモデル)が画面を見て、1行に1つずつコマンドを書きます(`click 640 360`、`type "hello"`、`press cmd+t`)。各行は安全ゲートを通り、1行が書き終わるとすぐ実行されます。作業が終わるまで、新しいスクリーンショットが返り続けます。
 
-## Status
+これは [Freefall](https://github.com/walidboulanouar/freefall)(MIT)の動作を、独立して実装し直したものです。コマンド文法、プランナーのプロンプト、判定の質問、安全ルール、既定のしきい値は Freefall に従います。[NOTICE](NOTICE) を見てください。設計は [docs/DESIGN.md](docs/DESIGN.md) にあります。
 
-Be clear about what has been checked:
+## 現在の状態
 
-- The logic is unit-tested on Linux (parser, event planning, safety gate,
-  planner loop with fake models, capture pipeline, voice routing, command
-  line rules) and the binary is tested end to end on Linux with replayed
-  screenshots.
-- The macOS code (screen capture, input posting, the input tap, accessibility,
-  the overlay, the microphone) is type-checked and linted for
-  `aarch64-apple-darwin`, but **nothing has been run on a Mac yet**. Expect
-  bugs there. Start with `vsa doctor` and dry runs.
+確認できていることと、できていないことをはっきり書きます。Mac で最初にやることは [docs/MAC-TESTPLAN.md](docs/MAC-TESTPLAN.md) です。
 
-## Build and run
+- ロジックは Linux 上で単体テスト済みです。対象は、パーサー、イベントの計画、安全ゲート、偽のモデルを使ったプランナーのループ、キャプチャの流れ、音声のルーティング、コマンドラインの規則です。バイナリも、保存した画面を再生して Linux 上でエンドツーエンドにテストしています。
+- macOS のコードは、`aarch64-apple-darwin` 向けに型検査と lint を通しています。対象は、画面キャプチャ、入力の送信、入力タップ、アクセシビリティ、オーバーレイ、マイクです。ただし、**Mac ではまだ何も実行していません**。バグが残っている前提で使ってください。最初に `vsa doctor` とドライラン(実際には何も操作せず、計画だけを見せる実行)を試してください。
 
-Requires macOS 14 or later and a Rust toolchain (1.90 or later).
+## ビルドと実行
+
+macOS 14 以降と、Rust のツールチェーン(1.90 以降)が必要です。
 
 ```sh
 cargo build --release
 ./target/release/vsa doctor
 ```
 
-The binary embeds an `Info.plist` (bundle identifier and the microphone
-usage text), so macOS can ask for the microphone even when it is not started
-from a terminal.
+バイナリには `Info.plist`(バンドル識別子とマイクの使用目的の文)を埋め込んでいます。そのため、ターミナルから起動しなくても、macOS がマイクの許可を求められます。
 
-### A first dry run (no API key, no permissions)
+### 最初のドライラン(API キーも権限も不要)
 
 ```sh
 vsa run --provider fake:demo --text "search for Jev" --frames a.png b.png
 ```
 
-`fake:demo` is a scripted planner and `--frames` replays saved screenshots
-(any PNG or JPEG, ideally 1280x800), so this works offline and on any OS.
-The output shows each command, its safety verdict and the exact input
-events it *would* post. This is the real output on Linux, without the
-timing table and the two closing lines (capture statistics, log path):
+`fake:demo` は台本どおりに動くプランナーです。`--frames` は保存したスクリーンショットを再生します(PNG か JPEG なら何でもよく、1280x800 が理想です)。そのため、オフラインでも、どの OS でも動きます。出力には、各コマンド、安全ゲートの判定、そして実行したら送るはずの入力イベントが出ます。次は Linux での実際の出力です。ただし、時間の表と、最後の2行(キャプチャの統計とログの場所)は省いています。
 
 ```
 [  0.000] vsa 0.1.0 | mode drive, dry run (nothing reaches the OS; add --live to act)
@@ -73,19 +55,17 @@ timing table and the two closing lines (capture statistics, log path):
 [  0.425] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
 ```
 
-The click says `would ask user`: the offline `local` decider cannot see the
-screen, so nobody could judge the click, and a live run would ask you.
+クリックの行に `would ask user` と出ているのは、オフラインの判定モデル `local` が画面を見られないためです。誰もクリックの危険度を判断できないので、実際の実行(live)では確認を求めます。
 
-Add `--save-frames DIR` to `vsa run` to keep every frame the planner could
-see as a JPEG file (owner-only), to check what the model was shown.
+`vsa run` に `--save-frames DIR` を付けると、プランナーが見られたフレームをすべて JPEG ファイルとして残せます(自分だけが読める権限で保存します)。モデルに何を見せたかを確かめるときに使います。
 
-Other tools: `vsa parse` (command lines on stdin -> events),
-`vsa capture --seconds 10` (capture statistics; add `--save frames/` to
-keep every kept frame as a JPEG file and see what the model sees),
-`vsa replay` (outcome and timing table of the last run; pass a folder if
-you used `--log-dir`).
+そのほかのツールは次のとおりです。
 
-## Picking models: one string each
+- `vsa parse`: 標準入力のコマンド行をイベントに変換します。
+- `vsa capture --seconds 10`: キャプチャの統計を出します。`--save frames/` を付けると、残したフレームを JPEG として保存するので、モデルに見えているものを確認できます。
+- `vsa replay`: 直近の実行の結果と時間の表を出します。`--log-dir` を使った場合は、そのフォルダを渡してください。
+
+## モデルは文字列1つで選ぶ
 
 ```sh
 vsa run --provider anthropic:claude-haiku-5-5 --text "..."   # the default
@@ -95,130 +75,71 @@ vsa run --provider ollama:qwen3-vl:8b --text "..."            # local, no key
 vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 --text "..."
 ```
 
-- The decision model (risk, "is it done", "is this for me") follows the
-  planner (`structured:<planner>`) unless you pass `--decider`. Without its
-  key it falls back to the offline keyword heuristic `local`, with a notice.
-  The decider must be a model that accepts images: risk checks for clicks
-  and key presses send it the screenshot, and `vsa` cannot tell whether a
-  model behind `structured:` actually looks at it (only `local` is known
-  to be blind).
-- `--key-env VENDOR=ENV` reads a key from another variable;
-  `--base-url VENDOR=URL` points a vendor at another endpoint
-  (`openai-compatible:<model>` needs one).
-- `--coords pixels|norm1000` overrides how the planner writes coordinates.
-- Voice: `--voice --stt openai:gpt-4o-mini-transcribe`, or a local whisper
-  with `--stt "command:whisper-cli -m model.bin -nt -f"`.
+- 判定モデル(危険度、「終わったか」、「自分への指示か」を判断するモデル)は、`--decider` を渡さない限り、プランナーに合わせて決まります(`structured:<planner>`)。キーがないときは、オフラインのキーワード判定 `local` に切り替わり、その旨が表示されます。判定モデルは、画像を受け取れるモデルでなければなりません。クリックやキー入力の危険度を調べるときに、スクリーンショットを送るからです。`structured:` の先のモデルが画像を実際に見ているかどうかは、`vsa` にはわかりません(画像を見られないとわかっているのは `local` だけです)。
+- `--key-env VENDOR=ENV` は、別の環境変数からキーを読みます。`--base-url VENDOR=URL` は、そのベンダーを別のエンドポイントに向けます(`openai-compatible:<model>` には必須です)。
+- `--coords pixels|norm1000` は、プランナーが座標を書く方式を上書きします。
+- 音声は、`--voice --stt openai:gpt-4o-mini-transcribe` で使います。ローカルの whisper を使う場合は `--stt "command:whisper-cli -m model.bin -nt -f"` です。
 
-## Modes and `--live`
+## モードと `--live`
 
-| Mode | What it does |
+結論として、OS に実際に届く操作を許すスイッチは `--live` だけです。モードは、エージェントの働き方を決めます。
+
+| モード | できること |
 | --- | --- |
-| `drive` (default) | Moves your real pointer and types on your keyboard. |
-| `background` | Works inside one app (`--target-app NAME`; without it, the app you bring to the front during a 3 s countdown, never the terminal running `vsa`) through accessibility; your pointer does not move. |
-| `guide` | Only points and draws (`--overlay`); never acts. |
+| `drive`(既定) | 本物のポインターを動かし、本物のキーボードに入力します。 |
+| `background` | 1つのアプリの中だけで、アクセシビリティ経由で作業します。ポインターは動きません。対象は `--target-app NAME` で指定します。指定しない場合は、3秒のカウントダウン中に前面へ出したアプリが対象です(`vsa` を実行しているターミナルは対象にしません)。画面座標のクリックは、そのアプリが前面にあるときだけ実行します(スクリーンショットに前面のアプリが映ります)。それ以外では、モデルはアプリのコントロールを使います(`press #N`)。 |
+| `guide` | 指し示す・描くだけです(`--overlay`)。操作はしません。 |
 
-**`--live` is the only switch that lets anything reach the OS.** Without it
-every mode is a dry run of that mode: it plans, asks the safety gate and shows
-what it would post. A live run:
+**`--live` がないと、どのモードもそのモードのドライランになります。** 計画を立て、安全ゲートに問い合わせ、送るはずの入力を表示するだけです。live の実行では、次のことが起きます。
 
-- needs a real terminal on stdin and stdout, asks for every missing
-  permission at once, and asks you to type `yes`;
-- in drive mode, waits 3 s for you to bring the target app to the front and
-  refuses to start while the terminal running `vsa` is in front, or while
-  it cannot tell (`--allow-terminal-focus` overrides). The terminal is
-  recognised by its process and bundle identifier, so a translated name
-  (`ターミナル`) does not fool it;
-- never sends input to the terminal that runs `vsa`: every command is
-  checked against the app it would reach, and asks first when that app is
-  another terminal (typed text, and every key press except arrows, Tab,
-  Escape and a few safe shortcuts: `press c` or `press control+m` reach a
-  shell as surely as Return). When it cannot tell which app would receive
-  the input, the command is refused. Apps with a built-in terminal (VS
-  Code, JetBrains IDEs, Zed) are not treated as terminals: listing them
-  would ask on every keystroke in the editor;
-- judges each click or key press on a screenshot taken after the previous
-  command of the same reply took effect (it waits for the screen to settle
-  first), and ends the reply after `open`, so the next command sees the
-  app that opened;
-- asks `[y/N]` in the terminal before risky actions (60 s, default no;
-  pending input is discarded before the question and again just after it,
-  and an answer is ignored if the agent typed while the question was open).
-  In drive mode, after a yes `vsa` brings back the app you were in; if it
-  cannot, the command does not run. A click you approved runs at once if
-  the screen around its target still looks as it did when it was judged;
-  if it changed while you were asked, it is skipped and asked about again;
-- refuses to start without the kill switch, and posts nothing while the
-  kill switch is blind (Secure Input).
+- 標準入力と標準出力が実際のターミナルであることが必要です。足りない権限をまとめて一度に求め、`yes` と入力するよう求めます。
+- drive モードでは、対象のアプリを前面に出すよう、3秒待ちます。`vsa` を実行しているターミナルが前面にあるとき、または判別できないときは、開始を拒否します(`--allow-terminal-focus` で上書きできます)。ターミナルは、プロセスとバンドル識別子で見分けるため、翻訳された名前(`ターミナル`)にはだまされません。
+- `vsa` を実行しているターミナルには、入力を送りません。すべてのコマンドを、届く先のアプリに照らして調べ、その先が別のターミナルなら先に確認を求めます。対象は、入力するテキスト、クリック、そして矢印・Tab・Escape・いくつかの安全なショートカットを除くすべてのキー入力です。`press c` や `press control+m` は、Return と同じようにシェルに届きます。中クリックや「ペースト」メニューも、貼り付けになります。どのアプリに入力が届くか判別できないときは、そのコマンドを拒否します。ターミナルを内蔵したアプリ(VS Code、JetBrains の IDE、Zed)はターミナル扱いにしません。扱うと、エディタでキーを打つたびに確認が出てしまうからです。
+- クリックやキー入力は、同じ返答の中で前のコマンドが効いたあとのスクリーンショットで判定します。そして、判定したときと画面が同じように見える間だけ実行します。その間に画面が変わった場合は、新しい画面で判定し直します(最大2回)。それでも変わるときは、その返答の残りごと捨てます。`open` のあとで返答を打ち切るので、次のコマンドは、開いたアプリを見た状態で判定されます。
+- 危険な操作の前に、ターミナルで `[y/N]` と尋ねます(60秒、既定は no)。質問の前と直後に、たまっていた入力を捨てます。質問が開いている間にエージェントが入力した場合、その答えは無視します。drive モードでは、yes のあとに `vsa` が元のアプリを前面に戻します。戻せないときは、そのコマンドを実行しません。承認したクリックやキー入力は、判定したときと画面(クリックの場合はその対象のまわり)が同じように見えれば、すぐ実行します。尋ねている間に画面が変わった場合は、そのコマンドと返答の残りを飛ばします。モデルが同じコマンドをもう一度書けば、また尋ねます。
+- キルスイッチなしでは開始しません。キルスイッチが働かない間(Secure Input)は、何も送りません。
 
-`--live` is refused with `guide`, with `--frames` (saved images must never
-drive real input), without a terminal, and with a test-double decider
-(`--decider fake`). A scripted planner or speech-to-text (`fake:`, and the
-hidden `--fake-reply`) is refused too unless you add `--allow-fake-live`,
-for testing the input path on purpose. When the decider cannot see the
-screen (the offline `local` one, however you spell it), a live run says so:
-risk checks are keyword-only, and clicks, drags, element presses and every
-key press except arrows, Tab, Escape and a few safe shortcuts ask you every
-time. With `--no-confirm` nothing asks: commands a model judged run, and
-commands nobody could judge (those same clicks and keys, or anything while
-the decider is down) are refused.
+`--live` は、`guide` と一緒には使えません。`--frames` とも使えません(保存した画像で本物の入力を動かしてはいけないためです)。ターミナルがないときと、テスト用の判定モデル(`--decider fake`)のときも拒否します。台本どおりのプランナーや音声認識(`fake:` と、隠しオプションの `--fake-reply`)も、`--allow-fake-live` を付けない限り拒否します。これは、入力の経路を意図してテストするためのものです。判定モデルが画面を見られないとき(オフラインの `local`。指定の書き方は問いません)、live の実行はそのことを知らせます。危険度の確認はキーワードだけになり、クリック、ドラッグ、要素の press、矢印・Tab・Escape・いくつかの安全なショートカット以外のすべてのキー入力は、毎回確認を求めます。`--no-confirm` を付けると、何も尋ねません。モデルが判定できたコマンドは実行し、誰も判定できなかったコマンド(先ほどのクリックとキー入力、または判定モデルが落ちているときのすべて)は拒否します。
 
-## The kill switch
+## キルスイッチ
 
-- **Esc twice** within one second stops everything. It works through a
-  listen-only input tap (Input Monitoring permission). A live run will not
-  start without it, and stops if the tap dies.
-- While a password field or a terminal's Secure Keyboard Entry has focus,
-  macOS hides keys from the tap: `vsa` tells you, and posts no input until
-  it is off. Ctrl-C in the terminal still works.
-- **Ctrl-C, SIGTERM, SIGHUP** stop the run and give it 2 s to release held
-  keys and buttons; after that, or on a second Ctrl-C, `vsa` releases them
-  itself and exits. **SIGQUIT and Ctrl-Z** stop the run and release at
-  once, then quit or suspend. A panic releases them too; a hard crash
-  (killed with SIGKILL, a crash in system code) cannot.
-- Exit codes: 0 done, 2 asked a question or not verified, 3 stopped, 1 error,
-  out of turns or time.
+結論として、**Esc を1秒以内に2回**押すと、すべてを止められます。
 
-## What leaves the machine
+- **Esc 2回**は、受信専用の入力タップ(Input Monitoring の権限)で検知します。live の実行は、これがないと始まらず、タップが止まると実行も止まります。
+- パスワード欄や、ターミナルの Secure Keyboard Entry にフォーカスがあるときは、macOS がタップからキーを隠します。そのときは `vsa` が知らせ、解除されるまで入力を送りません。ターミナルでの Ctrl-C は、そのまま使えます。
+- **Ctrl-C、SIGTERM、SIGHUP** は、実行を止め、押さえているキーとボタンを離すまで2秒待ちます。2秒たつか、Ctrl-C を2回押すと、`vsa` 自身が離して終了します。**SIGQUIT と Ctrl-Z** は、実行を止めてすぐに離し、そのあと終了または一時停止します。パニックでも離します。ただし、SIGKILL で強制終了したときや、システムコードの中でのクラッシュでは、離せません。
+- 終了コードは、0 が完了、2 が質問した(または未検証)、3 が停止、1 がエラー・ターン切れ・時間切れです。
 
-- The planner and decider get the screenshot (JPEG, long edge 1280 px), the
-  task, recent transcripts, notes and the commands so far, and in background
-  mode the names and values of the target app's controls (never password
-  fields). Risk questions send the screenshot only for commands judged on
-  screen.
-- Speech-to-text gets the recorded audio of each utterance.
-- With `ollama:`, `lmstudio:` or a `command:` speech model, nothing leaves the
-  machine.
-- API keys are read from the environment when a request is made and are
-  never printed or logged.
-- **Run logs** (JSON lines) hold what the agent read and typed, including
-  text it typed into fields. They go to a folder only you can read:
-  `~/Library/Logs/vsa` on macOS, `$XDG_STATE_HOME/vsa` or
-  `~/.local/state/vsa` elsewhere, or `--log-dir DIR`. Keep them out of
-  synced or shared folders and delete them when you are done.
+## マシンの外に出るもの
 
-## Permissions
+結論として、モデルと音声認識に何を送るかは、選んだ指定で決まります。
 
-Grant them to the terminal app you run `vsa` from (System Settings >
-Privacy & Security), then reopen the terminal:
+- プランナーと判定モデルには、スクリーンショット(JPEG、長辺 1280 px)、タスク、最近の文字起こし、メモ、これまでのコマンドを送ります。background モードでは、対象アプリのコントロールの名前と値も送ります(パスワード欄は送りません)。危険度の質問にスクリーンショットを付けるのは、画面で判定するコマンドだけです。
+- 音声認識には、発話ごとの録音した音声を送ります。
+- `ollama:`、`lmstudio:`、`command:` の音声モデルを使う場合は、何もマシンの外に出ません。
+- API キーは、リクエストを送るときに環境変数から読みます。表示もログ出力もしません。
+- **実行ログ**(JSON Lines)には、エージェントが読んだものと入力したものが残ります。欄に入力したテキストも含みます。ログは、自分だけが読めるフォルダに書きます。macOS では `~/Library/Logs/vsa`、それ以外では `$XDG_STATE_HOME/vsa` または `~/.local/state/vsa` です。`--log-dir DIR` でも指定できます。同期フォルダや共有フォルダには置かず、使い終わったら削除してください。
 
-| Permission | Needed for |
+## 権限
+
+結論として、権限は `vsa` を実行しているターミナルアプリに与えます(システム設定 > プライバシーとセキュリティ)。与えたあとは、ターミナルを開き直してください。
+
+| 権限 | 使う場面 |
 | --- | --- |
-| Screen & System Audio Recording | screenshots |
-| Accessibility | posting input (live), background mode |
-| Input Monitoring | the Esc-twice kill switch (live runs) |
+| Screen & System Audio Recording | スクリーンショット |
+| Accessibility | 入力の送信(live)、background モード |
+| Input Monitoring | Esc 2回のキルスイッチ(live の実行) |
 | Microphone | `--voice` |
 
-`vsa doctor` says what is missing and how to fix it; `vsa doctor --request`
-asks macOS for each one so the terminal shows up in those lists (it waits up
-to 60 s for your answer to the microphone prompt). A first live run also
-asks for every missing one at once. Dry runs do not ask for Input
-Monitoring.
+`vsa doctor` は、足りないものと直し方を表示します。`vsa doctor --request` は、各権限を macOS に求めるので、ターミナルが各一覧に現れます(マイクの確認には、答えを最大60秒待ちます)。最初の live の実行でも、足りない権限をまとめて求めます。ドライランでは、Input Monitoring は求めません。
 
-## Verification scripts
+## 検証スクリプト
 
 ```sh
 scripts/verify.sh        # fmt check, clippy -D warnings, all tests, macOS type-check and clippy
 scripts/check-macos.sh   # type-check for aarch64-apple-darwin from another OS (no linking)
 ```
 
-The repository is maintained by `knk1313`.
+このプロジェクト自身のコードには、ライセンスをまだ決めていません。Freefall の帰属表示は [NOTICE](NOTICE) にあります。
+
+このリポジトリは `knk1313` が管理しています。

@@ -40,14 +40,21 @@ Design decisions that everything else follows from:
    whose risk depends on the screen (`Command::judged_on_screen`: pointer
    presses, element presses, every key press that is not a safe one) is
    assessed by the dispatcher, in order, on the newest frame after the
-   screen settled (a changed frame after the last action, at most
-   `app_response_timeout`); a frame of another size or display ends the
-   reply. Trade-off: such a command waits for the screen to settle and for
-   its decider call instead of having its verdict ready, so a reply of
-   several clicks runs slower (up to `app_response_timeout` plus one
-   decider call per click when the screen does not change). It is judged
-   on what the screen shows when it runs, which the dispatcher stays simple
-   for: one in-order wait, no speculative re-checks.
+   screen settled (a changed frame after the last action, or two captures
+   that confirmed it unchanged, at most `app_response_timeout`); no frame
+   that shows the screen after the action, or a frame of another size or
+   display, ends the reply. Invariant: such a command runs only on a screen
+   that was judged for it. After the verdict and before the run, one check
+   compares the frame it was judged on with the newest frame (after a
+   prompt: the first frame that shows the screen after the answer): around
+   its target points, or the whole frame for a key press
+   (`replan_min_area`). Changed without a prompt: judged again on the new
+   frame, at most twice, then dropped with the rest of the reply. Changed
+   after a prompt, or no frame: dropped with the rest of the reply, and
+   asked again when written again. Dry runs skip the check (their screen
+   never changes). Trade-off: a reply of several clicks runs slower (one
+   decider call per click, more when the screen keeps changing), and an
+   animated screen can cost a turn.
 3. **The planner only plans.** Bounded judgments (is this speech for me, is
    the step done, is this risky, is the plan stale) go to a `Decider`.
 4. **Not live is the default.** The mode (`Drive` by default, `Background`,
@@ -98,7 +105,9 @@ Rules:
     agent holds and the app the input would reach right now;
     `AppRef { pid, name, bundle_id }`). A result of `Confirm` means "could
     not ask" and is never executed live. `Assessment.unjudged` marks a
-    `Confirm` nobody could judge (`Assessment::unjudged(reason)`).
+    `Confirm` nobody could judge (`Assessment::unjudged(reason)`), and
+    `Assessment.asked` one the gate asked the user about (the confirmer was
+    called), whichever rule raised it.
   - `Command::judged_on_screen()` and `Command::is_safe_press()`, over the
     one list of safe keys and combos (`key::{SAFE_KEYS, SAFE_COMBOS}`): the
     gate and the brain share the predicate.
@@ -342,9 +351,11 @@ which commands get a risk check), `gate.rs`, `arbiter.rs`, `esc.rs`,
   verdict: input to any of `own_terminal` is `Deny` (every command that
   sends input; `open`, `move`, `wait` and `release` do not); with
   `receiver_expected` and no receiver, every command that sends input is
-  `Deny` (the receiver could be a terminal); `type`, `type #N` and every
-  `press` that is not a safe press into any other terminal emulator ask
-  (`press c`, `press control+m` and `press cmd+v` reach a shell too); with cmd, control or option held
+  `Deny` (the receiver could be a terminal); `type`, `type #N`, every
+  `press` that is not a safe press and every pointer press (`click`,
+  `double`, `drag`, `hold mouse`, `press #N`) into any other terminal
+  emulator ask (`press c`, `press control+m` and `press cmd+v` reach a
+  shell too, and a middle click or a Paste menu item pastes); with cmd, control or option held
   (or added by the press itself) `press` and `type` are the combined
   shortcut and ask unless it is a safe combo; pointer presses with those
   held ask ("click with cmd held"); with a mouse button held `move`,
@@ -352,7 +363,7 @@ which commands get a risk check), `gate.rs`, `arbiter.rs`, `esc.rs`,
   also judged joined to the `type` commands before it (the sequence ends at
   a pointer press, `open` or an element command, not at a key press).
   Then `Confirm` + `can_ask` asks the confirmer (none, error or no answer
-  = deny); `Confirm` + `!can_ask` is returned unchanged (the brain reports
+  = deny; `asked` is set when it was called); `Confirm` + `!can_ask` is returned unchanged (the brain reports
   "would ask" when not live and denies it when live).
   `confirmations == false` turns a judged `Confirm` into `Allow` and an
   unjudged one into `Deny`; deny rules hold.
@@ -564,16 +575,21 @@ Behaviour (as `loop.py`, with the safety additions described here):
 - Once the turn has acted, a command judged on screen is assessed on a
   fresh frame (decision 2 in section 1); the producer does not start an
   assessment for it.
+- The screen check of decision 2 (`Dispatcher::screen_still_as_judged`)
+  runs for every allowed command judged on screen in a run that acts. When
+  the gate asked (`Assessment.asked`, also for a prompt raised by a
+  `finalize` rule) it waits (at most `app_response_timeout`) for a frame
+  that shows the screen after the answer (newer than it, or confirmed
+  unchanged by the capture's `verified_t`); otherwise it takes the newest
+  frame. The same frame: run. Otherwise it compares a 96 px box around
+  each target point (both ends of a drag), or for a key press the share of
+  96 px tiles that changed against `replan_min_area` (mean luma
+  difference). No approval is carried to a later turn.
 - Time spent at a confirmation prompt does not count against
-  `max_seconds`. An approved pointer command is checked when the answer
-  arrives, and no approval is carried to a later turn: the dispatcher waits
-  (at most `app_response_timeout`) for a frame that shows the screen after
-  the answer (newer than it, or confirmed unchanged by the capture's
-  `verified_t`), and compares a 96 px box around each target point (both
-  ends of a drag) with the frame the command was judged on (mean luma
-  difference). Unchanged: it runs now, in the same turn. Changed, or no
-  fresh frame: it is skipped with feedback, and written again it is
-  judged and asked again. `Paused` is reported only by a run that can ask.
+  `max_seconds`: every `finalize` of a run that acts holds the pause guard.
+  `Paused` is reported only by a run that can ask.
+- When the dispatcher drops the rest of a reply (screen moved, `open`,
+  `can_act`), the producer stops reading the reply at once.
 - In a live drive run, a successful `open` ends the turn: the opened app
   comes to the front some time after `open` returns, and input written
   after it in the same reply could reach the app that was in front.
@@ -581,7 +597,8 @@ Behaviour (as `loop.py`, with the safety additions described here):
   verification) is older than `stale_frame_limit`, with or without a
   capture error (the error, when there is one, explains it).
 - After a turn that acted: wait (<= `app_response_timeout`) for a changed
-  frame after the last mutating dispatch, then next turn.
+  frame after the last mutating dispatch, or two captures that confirmed
+  the screen unchanged after it, then next turn.
 - `done "summary"`: settle, read a fresh element table, then ask
   `step_done` with the task, the summary and (when the table fits the
   frame) element names/values marked as untrusted. p < 0.5 and turns left:
@@ -718,6 +735,7 @@ impl BackgroundExecutor {
     // posts to PostTarget::Process(pid). The background executor is a decorator.
     pub fn new(pid: i32, fallback: Box<dyn CommandSink>, source: Arc<AxElementSource>,
                opener: Arc<dyn AppOpener>, clock: SessionClock, stop: StopFlag, live: bool) -> Self;
+    pub fn with_front_check(self, front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self;
     // live == false: AX routes are decided from reads only and reported as
     // Via::DryRun; open only resolves the name (check_only); the fallback
     // must not be live either.
@@ -739,7 +757,11 @@ pub fn is_trusted(prompt: bool) -> bool;   // AXIsProcessTrustedWithOptions
   set selected text on the focused field and confirm the value changed;
   single non-modified key presses that have an AX equivalent), else hand
   the command to the fallback sink unchanged. The real pointer never
-  moves. Element commands: `press #N` -> `AXPress` (or focus for text
+  moves. With `with_front_check(f)` (the CLI passes the frontmost app's
+  pid), a pointer press at screenshot coordinates (`click`, `double`,
+  `drag`, `hold mouse`) fails with "the target app is not in front: use
+  #N" unless the target app is in front: the screenshot shows the app in
+  front, so the planner and the gate judged another app's pixels. Element commands: `press #N` -> `AXPress` (or focus for text
   fields), `type #N` -> focus then insert, `focus #N` -> focus.
 - `open` goes to the opener with `activate: false`.
 - Non-macOS stub: `table_for` returns `None`; `execute` returns

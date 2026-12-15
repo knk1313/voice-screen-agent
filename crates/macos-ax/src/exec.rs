@@ -28,6 +28,26 @@ pub(crate) mod reason {
     pub const OPEN_FAILED: &str = "open_failed";
 }
 
+/// The process id of the app in front right now (`None`: cannot tell).
+pub(crate) type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
+
+/// What a pixel pointer press fails with when the target app is not in
+/// front (or nobody can tell which app is).
+pub(crate) const NOT_IN_FRONT: &str = "the target app is not in front: use #N";
+
+/// Pointer presses at a screenshot point: `click`, `double`, `drag` and
+/// `hold mouse`. Moving the pointer and scrolling do not press anything;
+/// element commands name their target from the app's own tree.
+fn presses_at_a_point(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Click { .. }
+            | Command::Double { .. }
+            | Command::Drag { .. }
+            | Command::Hold(vsa_types::HoldTarget::Mouse(_))
+    )
+}
+
 /// Tunables; the defaults follow the reference client.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExecConfig {
@@ -342,6 +362,10 @@ pub(crate) struct ExecCore<N: AxNode> {
     live: bool,
     last_focused: Option<N>,
     cfg: ExecConfig,
+    /// The target app's pid and how to read the app in front: a pixel
+    /// pointer press needs the target app in front (see
+    /// [`ExecCore::set_front_check`]). `None`: no check.
+    front: Option<(i32, FrontPid)>,
 }
 
 impl<N: AxNode> ExecCore<N> {
@@ -362,7 +386,29 @@ impl<N: AxNode> ExecCore<N> {
             live,
             last_focused: None,
             cfg: ExecConfig::default(),
+            front: None,
         }
+    }
+
+    /// Require the app `pid` to be in front for every pixel pointer press
+    /// (`click`, `double`, `drag`, `hold mouse` at screenshot coordinates).
+    /// The screenshot shows the app in front: when the target app is
+    /// covered, the planner and the safety check saw another app at X Y,
+    /// and the press would reach whatever the hidden target app has there.
+    pub fn set_front_check(&mut self, pid: i32, front: FrontPid) {
+        self.front = Some((pid, front));
+    }
+
+    /// `Err` when `cmd` presses at a screenshot point and the target app is
+    /// not known to be in front.
+    fn check_front(&self, cmd: &Command) -> Result<(), ExecError> {
+        let Some((pid, front)) = &self.front else {
+            return Ok(());
+        };
+        if !presses_at_a_point(cmd) || front() == Some(*pid) {
+            return Ok(());
+        }
+        Err(ExecError::Failed(NOT_IN_FRONT.to_owned()))
     }
 
     fn acting(&self) -> Acting {
@@ -387,6 +433,9 @@ impl<N: AxNode> ExecCore<N> {
     }
 
     pub async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
+        if let Err(e) = self.check_front(&cmd.command) {
+            return ExecOutcome::failed(e);
+        }
         match route(&cmd.command, &self.fallback.held()) {
             Route::Delegate => self.fallback.execute(cmd, frame).await,
             Route::Guide => ExecOutcome::failed(ExecError::WrongSink("guide")),

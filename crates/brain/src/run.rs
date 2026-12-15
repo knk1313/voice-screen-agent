@@ -1,7 +1,7 @@
 //! State of one run (one task), owned by the run and lent to each turn.
 
 use tokio::sync::watch;
-use vsa_types::{SharedFrame, Via, quote};
+use vsa_types::{Frame, SharedFrame, Via, quote};
 
 use crate::brain::Shared;
 use crate::timing::ActionTiming;
@@ -142,16 +142,46 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
     }
 }
 
-/// Wait (bounded) until the screen shows a reaction to the last action.
-/// Only when the run acts: otherwise the screen never changes. Callers race
-/// it against the stop and interrupt flags.
+/// Wait (bounded) until the screen shows a reaction to the last action: a
+/// changed frame taken after it, or two later captures that confirmed the
+/// screen unchanged (an action with no visible effect does not cost the
+/// whole app-response timeout). Only when the run acts: otherwise the
+/// screen never changes. Callers race it against the stop and interrupt
+/// flags.
 pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
-    if let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) {
-        let _ = sh
+    let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + sh.cfg.app_response_timeout;
+    let mut first_verified: Option<f64> = None;
+    loop {
+        if let Some(v) = sh.feed.verified_t().filter(|v| *v > t) {
+            match first_verified {
+                Some(first) if v > first => return,
+                Some(_) => {}
+                None => first_verified = Some(v),
+            }
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if sh
             .feed
-            .wait_change_after(t, sh.cfg.app_response_timeout)
-            .await;
+            .wait_change_after(t, left.min(FRESH_POLL))
+            .await
+            .is_some()
+        {
+            return;
+        }
     }
+}
+
+/// Whether `frame` is known to show the screen after session time `t`:
+/// taken after it, or confirmed unchanged by the capture after it
+/// (`FrameFeed::verified_t`).
+pub(crate) fn shows_screen_after(sh: &Shared, frame: &Frame, t: f64) -> bool {
+    frame.t > t || sh.feed.verified_t().is_some_and(|v| v > t)
 }
 
 /// How often [`fresh_frame`] looks at the capture's verification time.
@@ -166,7 +196,7 @@ pub(crate) async fn fresh_frame(sh: &Shared, t: f64) -> Option<SharedFrame> {
     let deadline = tokio::time::Instant::now() + sh.cfg.app_response_timeout;
     loop {
         if let Some(f) = sh.feed.newest()
-            && (f.t > t || sh.feed.verified_t().is_some_and(|v| v > t))
+            && shows_screen_after(sh, &f, t)
         {
             return Some(f);
         }

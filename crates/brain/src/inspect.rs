@@ -1,4 +1,6 @@
-//! `inspect X Y W H`: a zoomed crop of the frame for the next turn.
+//! `inspect X Y W H`: a zoomed crop of the frame for the next turn; and the
+//! frame comparisons the dispatcher uses to tell whether the screen a
+//! command was judged on is still the screen.
 
 use std::io::Cursor;
 
@@ -59,60 +61,109 @@ pub(crate) fn crop(frame: &Frame, rect: Rect) -> Result<Frame, String> {
     })
 }
 
-/// Side of the square compared around a target point after a prompt.
+/// Side of the square compared around a target point, and of the tiles
+/// [`changed_area`] compares.
 pub(crate) const COMPARE_BOX: i32 = 96;
-/// Mean absolute luma difference (0..=255) above which the box counts as
+/// Mean absolute luma difference (0..=255) above which a box counts as
 /// changed. JPEG noise between two encodings of the same screen and a
 /// blinking caret stay well below it; a new button, dialog or page does not.
 const CHANGED_LUMA: f64 = 4.0;
 
-/// Whether the screen around any of `points` differs between `before` and
-/// `after` (a [`COMPARE_BOX`] square around each, clamped to the frame).
-/// Frames of different sizes, and frames that cannot be decoded, count as
-/// changed. Blocking (decodes JPEGs): call it off the async runtime.
-pub(crate) fn region_changed(before: &Frame, after: &Frame, points: &[Point]) -> bool {
-    if before.seq == after.seq && before.jpeg == after.jpeg {
-        return false;
-    }
+type Luma = image::ImageBuffer<image::Luma<u8>, Vec<u8>>;
+
+/// Both frames decoded to grayscale, or `None` when they cannot be
+/// compared pixel for pixel (another size, a JPEG that does not decode):
+/// callers count that as changed.
+fn decode_pair(before: &Frame, after: &Frame) -> Option<(Luma, Luma)> {
     if (before.width, before.height) != (after.width, after.height) {
-        return true;
+        return None;
     }
     let decode = |f: &Frame| {
         load_from_memory_with_format(&f.jpeg, ImageFormat::Jpeg)
             .ok()
             .map(|img| img.to_luma8())
     };
-    let (Some(a), Some(b)) = (decode(before), decode(after)) else {
-        return true;
-    };
-    if a.dimensions() != b.dimensions() {
-        return true;
-    }
-    let (w, h) = a.dimensions();
-    let half = COMPARE_BOX / 2;
-    points.iter().any(|p| {
-        let clamp = |v: i32, max: u32| u32::try_from(v.max(0)).unwrap_or(0).min(max);
-        let (x0, x1) = (clamp(p.x - half, w), clamp(p.x + half, w));
-        let (y0, y1) = (clamp(p.y - half, h), clamp(p.y + half, h));
-        let mut sum = 0.0;
-        let mut n = 0.0;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if let (Some(pa), Some(pb)) = (a.get_pixel_checked(x, y), b.get_pixel_checked(x, y))
-                {
-                    sum += f64::from(pa.0[0].abs_diff(pb.0[0]));
-                    n += 1.0;
-                }
+    let (a, b) = (decode(before)?, decode(after)?);
+    (a.dimensions() == b.dimensions()).then_some((a, b))
+}
+
+/// Whether the box `x0..x1` x `y0..y1` differs by more than
+/// [`CHANGED_LUMA`] on average. An empty box counts as changed.
+fn box_changed(a: &Luma, b: &Luma, (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> bool {
+    let mut sum = 0.0;
+    let mut n = 0.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let (Some(pa), Some(pb)) = (a.get_pixel_checked(x, y), b.get_pixel_checked(x, y)) {
+                sum += f64::from(pa.0[0].abs_diff(pb.0[0]));
+                n += 1.0;
             }
         }
-        n == 0.0 || sum / n > CHANGED_LUMA
+    }
+    n == 0.0 || sum / n > CHANGED_LUMA
+}
+
+/// The same frame: nothing to decode.
+fn same_frame(before: &Frame, after: &Frame) -> bool {
+    before.seq == after.seq && before.jpeg == after.jpeg
+}
+
+/// Whether the screen around any of `points` differs between `before` and
+/// `after` (a [`COMPARE_BOX`] square around each, clamped to the frame).
+/// Frames of different sizes, and frames that cannot be decoded, count as
+/// changed. Blocking (decodes JPEGs): call it off the async runtime.
+pub(crate) fn region_changed(before: &Frame, after: &Frame, points: &[Point]) -> bool {
+    if same_frame(before, after) {
+        return false;
+    }
+    let Some((a, b)) = decode_pair(before, after) else {
+        return true;
+    };
+    let (w, h) = a.dimensions();
+    let half = COMPARE_BOX / 2;
+    let clamp = |v: i32, max: u32| u32::try_from(v.max(0)).unwrap_or(0).min(max);
+    points.iter().any(|p| {
+        let xs = (clamp(p.x - half, w), clamp(p.x + half, w));
+        let ys = (clamp(p.y - half, h), clamp(p.y + half, h));
+        box_changed(&a, &b, xs, ys)
     })
+}
+
+/// The share (0..=1) of the frame's [`COMPARE_BOX`] tiles whose mean luma
+/// differs between `before` and `after` by more than the noise threshold.
+/// 1.0 for frames of different sizes and frames that cannot be decoded.
+/// Blocking (decodes JPEGs): call it off the async runtime.
+pub(crate) fn changed_area(before: &Frame, after: &Frame) -> f64 {
+    if same_frame(before, after) {
+        return 0.0;
+    }
+    let Some((a, b)) = decode_pair(before, after) else {
+        return 1.0;
+    };
+    let (w, h) = a.dimensions();
+    let side = COMPARE_BOX.unsigned_abs();
+    let mut tiles = 0u32;
+    let mut changed = 0u32;
+    for y0 in (0..h).step_by(side as usize) {
+        for x0 in (0..w).step_by(side as usize) {
+            tiles += 1;
+            let xs = (x0, x0.saturating_add(side).min(w));
+            let ys = (y0, y0.saturating_add(side).min(h));
+            if box_changed(&a, &b, xs, ys) {
+                changed += 1;
+            }
+        }
+    }
+    if tiles == 0 {
+        return 1.0;
+    }
+    f64::from(changed) / f64::from(tiles)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fakes::{jpeg_frame, other_jpeg};
+    use crate::tests::fakes::{corner_jpeg, jpeg_frame, other_jpeg};
 
     #[test]
     fn the_same_screen_is_unchanged_and_a_new_one_is_changed() {
@@ -134,6 +185,31 @@ mod tests {
             ..jpeg_frame(400, 300, 5)
         };
         assert!(region_changed(&before, &broken, &p));
+    }
+
+    #[test]
+    fn changed_area_is_the_share_of_tiles_that_differ() {
+        let before = jpeg_frame(400, 300, 1);
+        assert_eq!(changed_area(&before, &before), 0.0);
+        assert_eq!(changed_area(&before, &jpeg_frame(400, 300, 2)), 0.0);
+        let other = Frame {
+            jpeg: other_jpeg(400, 300),
+            ..jpeg_frame(400, 300, 3)
+        };
+        assert_eq!(changed_area(&before, &other), 1.0);
+        assert_eq!(changed_area(&before, &jpeg_frame(200, 150, 4)), 1.0);
+        let broken = Frame {
+            jpeg: bytes::Bytes::new(),
+            ..jpeg_frame(400, 300, 5)
+        };
+        assert_eq!(changed_area(&before, &broken), 1.0);
+        // One changed corner tile out of 5 x 4.
+        let corner = Frame {
+            jpeg: corner_jpeg(400, 300),
+            ..jpeg_frame(400, 300, 6)
+        };
+        let area = changed_area(&before, &corner);
+        assert!((area - 1.0 / 20.0).abs() < 1e-9, "{area}");
     }
 
     #[test]

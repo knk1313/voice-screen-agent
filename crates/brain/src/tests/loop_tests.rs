@@ -791,7 +791,7 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
         "Task: find rust\nRecent: press #1 (ok)"
     );
     // The turn's table was read before the commands changed the screen:
-    // verification reads a fresh one for the settled frame (L9), once.
+    // verification reads a fresh one for the settled frame, once.
     let done = &h.decider.calls_for("step_done")[0];
     assert!(done.text.contains("App state"), "{}", done.text);
     assert_eq!(

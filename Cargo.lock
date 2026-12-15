@@ -1867,7 +1867,6 @@ dependencies = [
  "dispatch2",
  "futures-channel",
  "futures-core",
- "futures-util",
  "image",
  "libc",
  "objc2",
@@ -1948,7 +1947,6 @@ name = "vsa-voice"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "futures-core",
  "futures-util",
  "tokio",
  "vsa-types",
