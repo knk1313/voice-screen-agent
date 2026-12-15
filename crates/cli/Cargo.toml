@@ -27,3 +27,6 @@ serde_json.workspace = true
 [[bin]]
 name = "vsa"
 path = "src/main.rs"
+
+[dev-dependencies]
+image.workspace = true

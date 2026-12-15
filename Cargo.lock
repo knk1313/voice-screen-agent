@@ -1823,6 +1823,7 @@ name = "vsa-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "image",
  "serde_json",
  "tokio",
  "vsa-act",
