@@ -1,4 +1,4 @@
-//! vsa-macos: macOS のプラットフォーム層(docs/DESIGN.md の4.8節を参照)。
+//! vsa-macos: macOS のプラットフォーム層(docs/design/macos.md を参照)。
 //!
 //! ディスプレイとカーソル、画面の grab(ScreenCaptureKit のワンショットスクリーンショット。
 //! フォールバックは `/usr/sbin/screencapture`)、`CGEvent` による入力の post(システム全体、

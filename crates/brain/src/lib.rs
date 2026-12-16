@@ -10,7 +10,7 @@
 //!
 //! プランナーの外にあるもの（モデル、キャプチャ、実行、安全、表示、ログ）は、
 //! すべて [`BrainDeps`] のトレイトオブジェクトとして届く。
-//! `docs/DESIGN.md` の 4.7 節を参照。
+//! `docs/design/turn-loop.md` を参照。
 //!
 //! フロントエンドが呼ぶのは、[`Brain::run`]（プランナーへのタスク）、
 //! [`Brain::run_instant`] / [`Brain::run_request`]（"scroll down" のような

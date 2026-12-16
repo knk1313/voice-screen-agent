@@ -68,10 +68,9 @@ APIキーや許可が足りないと、パネルにそのことが出る。「�
 | [docs/API.md](docs/API.md) | ローカルAPI。接続先、守りの決まり、エンドポイント、実行中の指示の扱い、エラー。例は[docs/API-EXAMPLES.md](docs/API-EXAMPLES.md) |
 | [docs/CLI.md](docs/CLI.md) | コマンド`vsa`。ドライラン、自律モード、モードと`--live`、キルスイッチ、終了コード、権限 |
 | [docs/MODELS.md](docs/MODELS.md) | モデルの選び方、APIキーの環境変数、音声、マシンの外に出るもの、実行ログ |
-| [docs/DESIGN.md](docs/DESIGN.md) | エージェント本体の設計（英語） |
-| [docs/PHASE2.md](docs/PHASE2.md) | フェーズ2で決めたこと（英語）。メニューバーのアプリの作りは、その後[docs/APP.md](docs/APP.md)の形に変わった |
-| [docs/MAC-TESTPLAN.md](docs/MAC-TESTPLAN.md) | 実機のMacで確かめる手順（英語） |
-| [docs/review/](docs/review/) | 設計のレビューの記録（英語） |
+| [docs/DESIGN.md](docs/DESIGN.md) | エージェント本体の設計の入口。全体の方針、クレートの構成、各部の文書（[docs/design/](docs/design/)）の一覧 |
+| [docs/MAC-TESTPLAN.md](docs/MAC-TESTPLAN.md) | 実機のMacで確かめる手順 |
+| [docs/review/](docs/review/) | ローカルAPIと引き継ぎのレビューの記録（第5回、第6回）。それより前の記録はgitの履歴にある |
 | [LOG.md](LOG.md) | 作業ログと、実機で未確認のこと |
 | [AGENTS.md](AGENTS.md) | コーディングエージェント向けの決まりと、ビルド・テストのコマンド |
 

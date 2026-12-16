@@ -20,7 +20,7 @@
 
 #### 実行中の指示と新しい指示
 
-`POST /v1/tasks` には `if_busy` を付けない。サーバーの既定（`follow`）で、前の指示を区切りのよい所で終わらせ、その結末を引き継いで新しい指示を始める（[round5-busy-design.md](review/round5-busy-design.md)）。Return の1回ごとに `request_id`（UUID）を作り、通信に失敗したときは同じ値で1回だけ送り直す。
+`POST /v1/tasks` には `if_busy` を付けない。サーバーの既定（`follow`）で、前の指示を区切りのよい所で終わらせ、その結末を引き継いで新しい指示を始める（[design/handover.md](design/handover.md)）。Return の1回ごとに `request_id`（UUID）を作り、通信に失敗したときは同じ値で1回だけ送り直す。
 
 | 返事・イベント | 状態の1行 |
 | --- | --- |

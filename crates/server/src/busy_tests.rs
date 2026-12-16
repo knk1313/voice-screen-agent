@@ -338,10 +338,12 @@ async fn busy_08_a_third_request_while_closing_drops_the_queued_one() {
     let mut c = req("C を頼む");
     c.if_busy = IfBusy::Replace;
     let (_, cq) = r.send(c).await;
-    assert_eq!(
-        cq,
-        json!({ "id": "t_3", "state": "queued", "disposition": "queued", "replaces": "t_1" })
-    );
+    // replace は A をすぐ止めるので、返事を作る時点で C がもう始まっていることがある。
+    // state は queued と running のどちらでもよい。
+    assert_eq!(cq["id"], "t_3");
+    assert_eq!(cq["disposition"], "queued");
+    assert_eq!(cq["replaces"], "t_1");
+    assert!(cq["state"] == "queued" || cq["state"] == "running", "{cq}");
     let b = r.agent.task("t_2").expect("known");
     assert_eq!(b["status"], "stopped");
     assert_eq!(b["replaced_by"], "t_3");
