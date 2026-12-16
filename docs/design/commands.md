@@ -53,7 +53,7 @@ circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear   (an `ink ` pre
 | `open`のURL | 2048文字 |
 | クリックの回数 | 1〜3 |
 | 要素の番号 | 1〜9999 |
-| `wait` | 0〜10000ミリ秒 |
+| `wait` | 0〜10000ミリ秒（上限。画面が落ち着けば早く返る） |
 
 `hold`は修飾キーと`mouse`だけを受け付ける。ほかのキーは理由を付けて断る。キーを押したままにして、安全のルールをすり抜けられないようにするためである。
 
@@ -65,6 +65,7 @@ circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear   (an `ink ` pre
 - `MacOpener`は、URLを`OpenTarget::Url`にして`/usr/bin/open <url>`を動かす。前面に出さないときは`-g`を付ける。引数は1つで、シェルを通さず、`-`で始めない。ドライランでは確かめるだけにする
 - ブレインは、`done`のときにURLの名前のアプリが前面にあることを期待しない
 - プロンプトは、Webアプリに操作用の直接のURLがあればそれを使うよう勧める。例はGoogleカレンダーの`render?action=TEMPLATE`である。複数の手順のWeb作業では、長い`wait`より次のスクリーンショットを見るよう勧める
+- `wait N`は、画面が300ミリ秒変わらなくなるまで待つ。N以上は待たない。ライブでの実行だけで、ドライランは待たない。`open`のあとは自動で最大2秒、画面が落ち着くのを待つので、モデルは`wait`を書かなくてよい。コマンドの記録には`wait_requested_ms`と`wait_actual_ms`（`wait`）、`settle_ms`（`open`）を残す
 
 ## 正規の1行
 

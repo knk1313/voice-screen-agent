@@ -219,6 +219,42 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     .await;
 }
 
+/// 画面が [`crate::chain::QUIET`] の間変わらなくなるまで、最大 `max` 待つ。
+/// 待った時間を返す（`max` を超えない）。`since` のあとに変化したフレームが
+/// 来るたびに、静けさの数え直しになる。`await_first` なら、先に最初の変化を
+/// 待つ（アプリの起動のように、反応が遅れて始まるもの）。操作する実行でだけ使う。
+/// 呼び出し側は、これを stop と interrupt のフラグと競わせる。
+pub(crate) async fn settle_quiet(
+    sh: &Shared,
+    since: f64,
+    max: std::time::Duration,
+    await_first: bool,
+) -> std::time::Duration {
+    let started = tokio::time::Instant::now();
+    let deadline = started + max;
+    let mut since = since;
+    let mut first = await_first;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let slice = if first {
+            left
+        } else {
+            left.min(crate::chain::QUIET)
+        };
+        match sh.feed.wait_change_after(since, slice).await {
+            Some(f) => {
+                since = f.t;
+                first = false;
+            }
+            None => break,
+        }
+    }
+    started.elapsed().min(max)
+}
+
 /// 実行の最初のターンの前に、前の実行(別のタスク)がセッション時刻 `t` に送った入力への
 /// 反応を待つ([`settle`] と同じ判断)。待つのは `t` からアプリの応答の時間切れまでで、
 /// それより前の入力なら待たない。待ったあとは、`t` のあとの画面を写すフレームを

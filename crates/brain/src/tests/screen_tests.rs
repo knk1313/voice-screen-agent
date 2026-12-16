@@ -193,11 +193,11 @@ async fn an_approval_without_a_fresh_frame_is_not_run() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn open_ends_the_turn_in_a_live_drive_run() {
+async fn open_followed_by_a_click_ends_the_turn_in_a_live_drive_run() {
     let mut h = Harness::new(
         Mode::Drive,
         vec![
-            Reply::text("open \"Notes\"\ntype \"hi\"\n"),
+            Reply::text("open \"Notes\"\nclick 5 5\ntype \"hi\"\n"),
             Reply::text("done \"x\"\n"),
         ],
     );
@@ -207,7 +207,7 @@ async fn open_ends_the_turn_in_a_live_drive_run() {
     assert_eq!(h.lines(), ["open \"Notes\""]);
     let next = h.provider.user(1);
     assert!(
-        next.contains("open \"Notes\" ran; the rest of that reply was not run"),
+        next.contains("open \"Notes\" ran; click 5 5 and the rest of that reply were not run"),
         "{next}"
     );
     // dry-run では行わない。どのアプリにも何も届かない。
@@ -443,12 +443,12 @@ async fn an_action_with_no_visible_effect_does_not_wait_the_whole_response_timeo
 
 #[tokio::test(start_paused = true)]
 async fn the_reply_is_not_read_further_once_the_rest_of_it_will_not_run() {
-    // live の drive の実行では、`open` が返信を終わらせる。ストリームは、
-    // 5 秒後に最後まで読まれるのではなく、すぐに drop される。
+    // live の drive の実行では、`open` のあとの座標のクリックが返信を終わらせる。
+    // ストリームは、5 秒後に最後まで読まれるのではなく、すぐに drop される。
     let mut h = Harness::new(
         Mode::Drive,
         vec![
-            Reply::chunks(&[(0, "open \"Notes\"\n"), (5000, "done \"x\"\n")]),
+            Reply::chunks(&[(0, "open \"Notes\"\nclick 5 5\n"), (5000, "done \"x\"\n")]),
             Reply::text("done \"x\"\n"),
         ],
     );

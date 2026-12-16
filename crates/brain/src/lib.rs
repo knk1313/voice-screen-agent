@@ -20,6 +20,7 @@
 //! [`status_text`] は、コマンドの結果を表す唯一の言い回し。
 
 mod brain;
+mod chain;
 mod config;
 mod decide;
 mod dispatch;

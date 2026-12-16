@@ -24,9 +24,10 @@ use vsa_types::{
 };
 
 use crate::brain::Shared;
+use crate::chain;
 use crate::inspect;
 use crate::log::kinds;
-use crate::run::{MAX_CONFIRMED, Run, fresh_frame, settle, shows_screen_after};
+use crate::run::{MAX_CONFIRMED, Run, fresh_frame, settle, settle_quiet, shows_screen_after};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
@@ -64,6 +65,13 @@ pub(crate) struct Dispatcher<'a> {
     abort: &'a Abort,
     /// stop または割り込みを見て、押されていた入力を離した。
     halt_seen: bool,
+    /// このターンで成功した `open` の行（[`chain::open_needs_look`]）。あるあいだは、
+    /// [`chain::may_follow_open`] が許すコマンドだけを続ける。
+    after_open: Option<String>,
+    /// 直前の `wait` の（求めた、実際に待った）ミリ秒。ログ用。
+    waited: Option<(u32, u64)>,
+    /// 直前の `open` のあとの自動の待ちのミリ秒。ログ用。
+    settled: Option<u64>,
 }
 
 fn noop() -> ExecOutcome {
@@ -99,6 +107,9 @@ impl<'a> Dispatcher<'a> {
             turn,
             abort,
             halt_seen: false,
+            after_open: None,
+            waited: None,
+            settled: None,
         }
     }
 
@@ -202,6 +213,13 @@ impl<'a> Dispatcher<'a> {
             return;
         }
         self.turn.verbs.push(cmd.command.verb());
+        if let Some(opened) = self.after_open.clone()
+            && !chain::may_follow_open(&cmd.command)
+        {
+            drop(assess);
+            self.needs_look(&cmd, &written, &opened, timing);
+            return;
+        }
         if let Some(refusal) = self.refusal(&cmd.command) {
             drop(assess);
             self.refuse(refusal, &written, timing);
@@ -569,6 +587,22 @@ impl<'a> Dispatcher<'a> {
             self.turn.mutated = true;
         }
         let finished = outcome.error.is_none() && !cut_short;
+        if finished
+            && matches!(cmd.command, Command::Open { .. })
+            && sh.cfg.acts()
+            && outcome.via != Via::DryRun
+        {
+            let since = outcome.posted_t.unwrap_or(dispatched);
+            let spent = tokio::select! {
+                biased;
+                () = halted(&sh.stop, &sh.interrupt) => {
+                    self.on_halt();
+                    None
+                }
+                d = settle_quiet(sh, since, chain::OPEN_SETTLE_MAX, true) => Some(d),
+            };
+            self.settled = spent.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        }
         self.run.retype.ran(&cmd.command, finished);
         if finished && cmd.command.is_mutating() && outcome.via != Via::DryRun {
             push_capped(&mut self.run.acted, written.to_owned(), MAX_CONFIRMED);
@@ -589,22 +623,27 @@ impl<'a> Dispatcher<'a> {
             .filter(|e| !e.is_sleep())
             .map(ToString::to_string)
             .collect();
-        sh.log(
-            kinds::COMMAND,
-            json!({
-                "turn": self.turn.n,
-                "index": timing.index,
-                "line": cmd.line,
-                "written": written,
-                "verdict": verdict.verdict.name(),
-                "risk": verdict.risk,
-                "status": status,
-                "via": outcome.via.name(),
-                "injected": outcome.injected,
-                "events": events,
-                "clocks": timing.format(),
-            }),
-        );
+        let mut record = json!({
+            "turn": self.turn.n,
+            "index": timing.index,
+            "line": cmd.line,
+            "written": written,
+            "verdict": verdict.verdict.name(),
+            "risk": verdict.risk,
+            "status": status,
+            "via": outcome.via.name(),
+            "injected": outcome.injected,
+            "events": events,
+            "clocks": timing.format(),
+        });
+        if let Some((requested, actual)) = self.waited.take() {
+            record["wait_requested_ms"] = json!(requested);
+            record["wait_actual_ms"] = json!(actual);
+        }
+        if let Some(ms) = self.settled.take() {
+            record["settle_ms"] = json!(ms);
+        }
+        sh.log(kinds::COMMAND, record);
         if cut_short {
             sh.log(
                 kinds::SKIPPED,
@@ -621,15 +660,12 @@ impl<'a> Dispatcher<'a> {
                     // URL はブラウザで開く。`done` のときに最前面で
                     // 探すべき、その名前のアプリはない。
                     self.run.opened = (!vsa_types::url::is_web_url(name)).then(|| name.clone());
-                    if sh.cfg.mode == Mode::Drive && sh.cfg.acts() {
-                        // 開いたアプリは、`open` が返ってからしばらくして前面に出る。
-                        // 同じ返信でそのあとに書かれた入力は、それまで最前面にあった
-                        // ものに届いてしまうかもしれない。
-                        self.abort.set();
-                        self.run.feedback(format!(
-                            "{written} ran; the rest of that reply was not run. Look at the new \
-                             screenshot before typing or clicking."
-                        ));
+                    if chain::open_needs_look(
+                        &cmd.command,
+                        sh.cfg.mode == Mode::Drive,
+                        sh.cfg.acts(),
+                    ) {
+                        self.after_open = Some(written.to_owned());
                     }
                 }
                 Command::Scroll { dx, dy, .. } => self.run.scrolled = Some((dispatched, *dx, *dy)),
@@ -639,7 +675,10 @@ impl<'a> Dispatcher<'a> {
         if let Some(e) = &outcome.error {
             timing.error = Some(e.to_string());
             if !cut_short {
-                self.run.feedback(format!("{written} failed: {e}"));
+                self.abort.set();
+                self.run.feedback(format!(
+                    "{written} failed: {e}. The rest of that reply was not run."
+                ));
             }
         }
         let typed = matches!(
@@ -652,6 +691,30 @@ impl<'a> Dispatcher<'a> {
                 push_capped(&mut self.run.typed, text.to_owned(), MAX_CONFIRMED);
             }
         }
+        self.finish(timing);
+    }
+
+    /// `open` のあとの画面を見ないと書けないコマンド。実行せず、返信の残りも実行しない。
+    fn needs_look(
+        &mut self,
+        cmd: &ParsedCommand,
+        written: &str,
+        opened: &str,
+        mut timing: ActionTiming,
+    ) {
+        self.abort.set();
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        let reason = "not run: needs a fresh screenshot after open";
+        self.run.confirm(format!("{written} ({reason})"));
+        self.run.feedback(format!(
+            "{opened} ran; {written} and the rest of that reply were not run. Look at the new \
+             screenshot before clicking or using #N."
+        ));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, reason);
         self.finish(timing);
     }
 
@@ -934,6 +997,7 @@ impl<'a> Dispatcher<'a> {
                 noop()
             }
             c if c.is_show() => self.show(c),
+            Command::Wait { ms } if self.sh.cfg.acts() => return self.wait_stable(cmd, *ms).await,
             c => {
                 self.sh.presenter.acting(cmd);
                 if let Some(p) = pointer_target(c) {
@@ -950,6 +1014,35 @@ impl<'a> Dispatcher<'a> {
                 };
             }
         };
+        Some(outcome)
+    }
+
+    /// `wait N`: 画面が落ち着くまで、最大 N ミリ秒待つ。待った実際の時間は
+    /// 記録に残す。シンクには、待ち終えた `wait 0` として渡す。
+    async fn wait_stable(&mut self, cmd: &ParsedCommand, ms: u32) -> Option<ExecOutcome> {
+        let sh = self.sh;
+        let since = self.run.last_dispatch_t.unwrap_or_else(|| sh.clock.now());
+        let max = std::time::Duration::from_millis(u64::from(ms));
+        let spent = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => return None,
+            d = settle_quiet(sh, since, max, false) => d,
+        };
+        let actual = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
+        self.waited = Some((ms, actual));
+        let mut forwarded = cmd.clone();
+        forwarded.command = Command::Wait { ms: 0 };
+        let frame = Arc::clone(&self.turn.frame);
+        let mut outcome = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => return None,
+            o = self.sink.execute(&forwarded, Some(&frame)) => o,
+        };
+        for e in &mut outcome.events {
+            if let vsa_types::OsEvent::Sleep { ms } = e {
+                *ms = u32::try_from(actual).unwrap_or(u32::MAX);
+            }
+        }
         Some(outcome)
     }
 
