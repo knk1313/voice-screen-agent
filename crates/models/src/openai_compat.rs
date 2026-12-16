@@ -3,17 +3,18 @@
 //! 1つの実装で、OpenAI、OpenRouter、Ollama、LM Studio、および互換サーバーのすべてを
 //! 扱う。違いは base URL、キーの変数、キーが必要かどうかだけである。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use vsa_types::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
+use vsa_types::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream, UsageSlot};
 
 use crate::config::{KeySource, ModelConfig};
 use crate::http::{
-    EventHandler, Step, check_status, finished_cleanly, map_error, sse_events, text_stream,
+    EventHandler, Step, WarmState, check_status, count, finished_cleanly, map_error,
+    record_headers_ms, sse_events, text_stream, warm_up,
 };
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
@@ -43,6 +44,7 @@ pub(crate) struct OpenAiCompatProvider {
     keys: KeySource,
     client: reqwest::Client,
     timeout: Duration,
+    pub(crate) warm: WarmState,
 }
 
 impl OpenAiCompatProvider {
@@ -75,6 +77,7 @@ impl OpenAiCompatProvider {
             keys: cfg.key_source(),
             client: cfg.client()?,
             timeout: cfg.timeout(),
+            warm: WarmState::default(),
         })
     }
 
@@ -157,20 +160,28 @@ impl Provider for OpenAiCompatProvider {
         if self.flavor == Flavor::OpenRouter {
             req = req.header("x-title", "voice-screen-agent");
         }
+        let sent = Instant::now();
         let resp = tokio::time::timeout(self.timeout, req.send())
             .await
             .map_err(|_| {
                 ModelError::Timeout(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX))
             })?
             .map_err(|e| map_error(&e, self.timeout, &secrets))?;
+        record_headers_ms(request.usage.as_ref(), sent);
+        self.warm.touch();
         let resp = check_status(&self.vendor, resp, self.timeout, &secrets).await?;
         let handler = ChatEvents {
             vendor: self.vendor.clone(),
             key: key.unwrap_or_default(),
             finished: false,
             truncated: false,
+            usage: request.usage,
         };
         Ok(text_stream(sse_events(resp, self.timeout), handler))
+    }
+
+    async fn warm_up(&self) -> Option<f64> {
+        warm_up(&self.client, &self.url, &self.warm, self.timeout).await
     }
 }
 
@@ -183,6 +194,31 @@ struct ChatEvents {
     finished: bool,
     /// `finish_reason` が `length` だった: 返信がトークンの上限で止まった。
     truncated: bool,
+    usage: Option<UsageSlot>,
+}
+
+impl ChatEvents {
+    fn record(&self, value: &Value, reason: Option<&str>) {
+        let Some(slot) = &self.usage else {
+            return;
+        };
+        let usage = value.get("usage").filter(|u| u.is_object());
+        slot.update(|u| {
+            if let Some(reason) = reason {
+                u.stop_reason = Some(reason.to_owned());
+            }
+            if let Some(usage) = usage {
+                u.input_tokens = count(usage.get("prompt_tokens")).or(u.input_tokens);
+                u.output_tokens = count(usage.get("completion_tokens")).or(u.output_tokens);
+                u.cache_read_input_tokens = count(
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens")),
+                )
+                .or(u.cache_read_input_tokens);
+            }
+        });
+    }
 }
 
 impl EventHandler for ChatEvents {
@@ -221,6 +257,10 @@ impl EventHandler for ChatEvents {
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|c| c.first());
+        let reason = choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(Value::as_str);
+        self.record(&value, reason);
         let Some(choice) = choice else {
             return Step::Skip;
         };

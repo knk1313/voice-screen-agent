@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::Notify;
-use vsa_types::{ChatRequest, Frame, ModelError, Provider, SharedFrame, Stt, TextStream};
+use vsa_types::{
+    ChatRequest, Frame, ModelError, Provider, SharedFrame, Stt, TextStream, UsageSlot,
+};
 
 use crate::anthropic::AnthropicProvider;
+use crate::http::WarmState;
 use crate::openai_compat::OpenAiCompatProvider;
 use crate::stt::{CommandStt, HttpStt};
 use crate::testutil::{Canned, Piece, TestServer};
@@ -49,6 +52,7 @@ fn request(with_image: bool) -> ChatRequest {
             vec![]
         },
         max_tokens: 321,
+        usage: None,
     }
 }
 
@@ -126,7 +130,8 @@ async fn anthropic_streams_deltas_incrementally_and_sends_the_right_request() {
     assert_eq!(body["model"], "claude-haiku-5-5");
     assert_eq!(body["max_tokens"], 321);
     assert_eq!(body["stream"], true);
-    assert_eq!(body["system"], "You are the planner.");
+    assert_eq!(body["system"][0]["type"], "text");
+    assert_eq!(body["system"][0]["text"], "You are the planner.");
     let content = &body["messages"][0]["content"];
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(content[0]["type"], "image");
@@ -916,4 +921,251 @@ async fn every_abnormal_stop_reason_is_truncated() {
             "{reason}: {err:?}"
         );
     }
+}
+
+fn cache_marks(body: &serde_json::Value) -> usize {
+    body.to_string().matches("cache_control").count()
+}
+
+#[tokio::test]
+async fn anthropic_marks_only_the_system_prompt_as_a_cache_breakpoint() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    drain(p.stream(request(true)).await.unwrap()).await;
+    let body = server.captured()[0].json();
+    assert_eq!(
+        body["system"],
+        serde_json::json!([{
+            "type": "text",
+            "text": "You are the planner.",
+            "cache_control": {"type": "ephemeral"},
+        }])
+    );
+    assert_eq!(
+        cache_marks(&body),
+        1,
+        "nothing after the system block is marked"
+    );
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert!(content.iter().all(|c| c.get("cache_control").is_none()));
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_without_a_system_prompt_marks_nothing() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let mut req = request(true);
+    req.system.clear();
+    drain(p.stream(req).await.unwrap()).await;
+    assert_eq!(cache_marks(&server.captured()[0].json()), 0);
+}
+
+#[tokio::test]
+async fn openai_keeps_the_system_prompt_first_and_sends_no_cache_marks() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text("data: [DONE]\n\n")])]).await;
+    let p = OpenAiCompatProvider::new("openai", "m", &cfg("openai", &server.base)).unwrap();
+    drain(p.stream(request(true)).await.unwrap()).await;
+    let body = server.captured()[0].json();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(cache_marks(&body), 0);
+}
+
+fn usage_stream(start_usage: &str, delta: &str) -> String {
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"usage\":{start_usage}}}}}\n\n{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{delta}}}\n\n{MESSAGE_STOP}",
+        anthropic_delta("done\n"),
+    )
+}
+
+async fn usage_after(provider: &dyn Provider) -> vsa_types::ModelUsage {
+    let slot = UsageSlot::new();
+    let mut req = request(false);
+    req.usage = Some(slot.clone());
+    drain(provider.stream(req).await.unwrap()).await;
+    slot.get()
+}
+
+#[tokio::test]
+async fn anthropic_usage_and_stop_reason_are_read_from_the_stream() {
+    let body = usage_stream(
+        r#"{"input_tokens":12,"cache_creation_input_tokens":1300,"cache_read_input_tokens":0,"output_tokens":1}"#,
+        r#"{"stop_reason":"end_turn"},"usage":{"output_tokens":42}"#,
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.input_tokens, Some(12));
+    assert_eq!(
+        usage.output_tokens,
+        Some(42),
+        "the final output count replaces the first"
+    );
+    assert_eq!(usage.cache_creation_input_tokens, Some(1300));
+    assert_eq!(usage.cache_read_input_tokens, Some(0));
+    assert_eq!(usage.stop_reason.as_deref(), Some("end_turn"));
+    assert!(usage.headers_ms.is_some_and(|ms| ms >= 0.0));
+}
+
+#[tokio::test]
+async fn anthropic_missing_usage_fields_stay_unreported() {
+    let body = usage_stream(r#"{"input_tokens":5}"#, r#"{"stop_reason":"max_tokens"}"#);
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.input_tokens, Some(5));
+    assert_eq!(usage.output_tokens, None);
+    assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(usage.cache_creation_input_tokens, None);
+    assert_eq!(usage.stop_reason.as_deref(), Some("max_tokens"));
+
+    let bare = format!("{MESSAGE_START}{MESSAGE_STOP}");
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&bare)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.stop_reason, None);
+}
+
+#[tokio::test]
+async fn anthropic_ignores_malformed_usage_values() {
+    let body = usage_stream(
+        r#"{"input_tokens":"many","cache_read_input_tokens":-3,"output_tokens":null}"#,
+        r#"{"stop_reason":null}"#,
+    );
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(&body)])]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(usage.output_tokens, None);
+    assert_eq!(usage.stop_reason, None);
+}
+
+#[tokio::test]
+async fn openai_stop_reason_and_usage_are_recorded_when_reported() {
+    let usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n";
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&chat_chunk("ok\n")),
+        Piece::text(&finish_chunk("stop")),
+        Piece::text(usage_chunk),
+        Piece::text("data: [DONE]\n\n"),
+    ])])
+    .await;
+    let p = OpenAiCompatProvider::new("openai", "m", &cfg("openai", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.stop_reason.as_deref(), Some("stop"));
+    assert_eq!(usage.input_tokens, Some(30));
+    assert_eq!(usage.output_tokens, Some(4));
+    assert_eq!(usage.cache_read_input_tokens, Some(20));
+    assert_eq!(usage.cache_creation_input_tokens, None);
+
+    let server = TestServer::start(vec![Canned::sse(vec![
+        Piece::text(&chat_chunk("ok\n")),
+        Piece::text(&finish_chunk("stop")),
+        Piece::text("data: [DONE]\n\n"),
+    ])])
+    .await;
+    let p = OpenAiCompatProvider::new("openai", "m", &cfg("openai", &server.base)).unwrap();
+    let usage = usage_after(&p).await;
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.stop_reason.as_deref(), Some("stop"));
+}
+
+fn warm_server() -> Canned {
+    Canned {
+        keep_alive: true,
+        ..Canned::json(404, "{}")
+    }
+}
+
+#[tokio::test]
+async fn warm_up_opens_a_connection_once_and_is_skipped_while_recent() {
+    let server = TestServer::start(vec![warm_server()]).await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    let first = p.warm_up().await;
+    assert!(
+        first.is_some_and(|ms| ms >= 0.0),
+        "the first call reports connect time"
+    );
+    assert_eq!(
+        p.warm_up().await,
+        None,
+        "a second call within the window is skipped"
+    );
+    let seen = server.captured();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "HEAD");
+    assert_eq!(
+        seen[0].header("x-api-key"),
+        None,
+        "the key is not sent by a warm-up"
+    );
+    assert_eq!(
+        server.connections.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn warm_up_runs_again_once_the_connection_may_have_gone_stale() {
+    let server = TestServer::start(vec![warm_server()]).await;
+    let mut p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    p.warm = WarmState::new(Duration::ZERO);
+    assert!(p.warm_up().await.is_some());
+    assert!(p.warm_up().await.is_some());
+    assert_eq!(server.captured().len(), 2);
+}
+
+#[tokio::test]
+async fn warm_up_is_skipped_right_after_a_real_request() {
+    let server = TestServer::start(vec![Canned {
+        keep_alive: true,
+        ..Canned::sse(vec![Piece::text(MESSAGE_STOP)])
+    }])
+    .await;
+    let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert_eq!(p.warm_up().await, None);
+    assert_eq!(server.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_warm_up_is_harmless_and_does_not_mark_the_connection_fresh() {
+    let p = AnthropicProvider::new("m", &cfg("anthropic", "http://127.0.0.1:1")).unwrap();
+    assert_eq!(p.warm_up().await, None);
+    assert!(!p.warm.is_recent());
+}
+
+#[tokio::test]
+async fn openai_warm_up_uses_the_same_rules() {
+    let server = TestServer::start(vec![warm_server()]).await;
+    let p = OpenAiCompatProvider::new("openai", "m", &cfg("openai", &server.base)).unwrap();
+    assert!(p.warm_up().await.is_some());
+    assert_eq!(p.warm_up().await, None);
+    assert_eq!(server.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn warm_up_and_requests_share_one_connection_across_turns_and_providers() {
+    let reply = Canned {
+        keep_alive: true,
+        ..Canned::sse(vec![Piece::text(MESSAGE_STOP)])
+    };
+    let server = TestServer::start(vec![warm_server(), reply]).await;
+    let c = cfg("anthropic", &server.base);
+    let first = provider("anthropic:m", &c).unwrap();
+    let second = provider("anthropic:m", &c).unwrap();
+    assert!(first.warm_up().await.is_some());
+    for p in [&first, &second, &first] {
+        drain(p.stream(request(false)).await.unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(server.captured().len(), 4);
+    assert_eq!(
+        server.connections.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the warm-up and three turns ride one kept-alive connection"
+    );
 }

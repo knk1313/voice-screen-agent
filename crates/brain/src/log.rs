@@ -30,8 +30,13 @@ pub mod kinds {
     /// `context`、`images`、`elements`。
     pub const TURN: &str = "turn";
     /// プランナーのターンが終わった。`turn`、`commands`、`text`、`prose`、`ttft_ms`、
-    /// `stopped`。
+    /// `stopped`、`usage`(`input_tokens`、`output_tokens`、`cache_read_input_tokens`、
+    /// `cache_creation_input_tokens`、`stop_reason`、`headers_ms`。報告のない項目は
+    /// `null`)。
     pub const TURN_DONE: &str = "turn_done";
+    /// タスクを受けたとき、モデルへの接続を先に開いた。`connect_ms`。直近に使った
+    /// 接続があって省いたときは書かない。
+    pub const WARM_UP: &str = "warm_up";
     /// 完結したコマンド行をキューに入れた。`turn`、`index`、`line`、`written`。
     pub const LINE: &str = "line";
     /// パーサーが行を却下した。`turn`、`raw`、`reason`。

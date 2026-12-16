@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use vsa_grammar::{LineParser, ParserConfig};
 use vsa_types::{
     AgentState, Assessment, ChatRequest, Command, CommandSink, ElementTable, Mapping, Mode,
-    ModelError, Parsed, ParsedCommand, Rejected, SharedFrame, TextStream, quote,
+    ModelError, Parsed, ParsedCommand, Rejected, SharedFrame, TextStream, UsageSlot, quote,
 };
 
 use crate::brain::Shared;
@@ -538,11 +538,13 @@ pub(crate) async fn play_turn(
         elements: table.clone(),
     })
     .map_err(|e| e.to_string())?;
+    let usage = UsageSlot::new();
     let request = ChatRequest {
         system,
         user: context,
         images,
         max_tokens: sh.cfg.max_tokens,
+        usage: Some(usage.clone()),
     };
 
     let mut turn = Turn::new(n, Arc::clone(&frame), table.clone());
@@ -642,6 +644,7 @@ pub(crate) async fn play_turn(
             "prose": produced.prose,
             "ttft_ms": produced.first_token_t.map(|t| ((t - request_t) * 10_000.0).round() / 10.0),
             "stopped": produced.stopped,
+            "usage": usage.get().to_json(),
         }),
     );
     if let Some(e) = produced.error {

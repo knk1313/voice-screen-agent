@@ -5,12 +5,13 @@
 use std::collections::VecDeque;
 use std::error::Error as _;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
 use futures_util::stream;
-use vsa_types::{ModelError, TextStream};
+use vsa_types::{ModelError, TextStream, UsageSlot};
 
 use crate::redact::{error_text, scrub};
 use crate::sse::{SseDecoder, SseEvent};
@@ -47,9 +48,89 @@ pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, ModelEr
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(15)))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
         .user_agent(concat!("vsa-models/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| ModelError::Transport(describe(&e, &[])))
+}
+
+/// 直近に接続を使った時刻。ウォームアップを省いてよいかの判断に使う。
+#[derive(Debug)]
+pub(crate) struct WarmState {
+    window: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+/// この時間内に使った接続は、まだ開いているとみなして、ウォームアップしない。
+pub(crate) const WARM_WINDOW: Duration = Duration::from_secs(60);
+
+/// ウォームアップのリクエストを待つ上限。本番のリクエストは待たせない。
+const WARM_LIMIT: Duration = Duration::from_secs(5);
+
+impl WarmState {
+    pub(crate) fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// 接続を使った、または開いた。
+    pub(crate) fn touch(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn is_recent(&self) -> bool {
+        self.last
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_some_and(|t| t.elapsed() < self.window)
+    }
+}
+
+impl Default for WarmState {
+    fn default() -> Self {
+        Self::new(WARM_WINDOW)
+    }
+}
+
+/// `url` に、キーも本文もない `HEAD` を送って、接続(DNS、TCP、TLS)を先に開く。
+/// トークンは使わない。応答のステータスは見ない(接続が開けばよい)。直近に使った
+/// 接続があるとき、または失敗したときは `None`。送ったときは、かかったミリ秒。
+pub(crate) async fn warm_up(
+    client: &reqwest::Client,
+    url: &str,
+    state: &WarmState,
+    timeout: Duration,
+) -> Option<f64> {
+    if state.is_recent() {
+        return None;
+    }
+    let started = Instant::now();
+    let sent = tokio::time::timeout(timeout.min(WARM_LIMIT), client.head(url).send()).await;
+    let resp = sent.ok()?.ok()?;
+    drop(resp);
+    state.touch();
+    Some(started.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// 使用量の数値。数でない値(文字列、負数、null)は報告なしとして扱う。
+pub(crate) fn count(value: Option<&serde_json::Value>) -> Option<u64> {
+    value.and_then(serde_json::Value::as_u64)
+}
+
+/// リクエストを送ってから応答のヘッダが届くまでの時間を、使用量に書く。
+pub(crate) fn record_headers_ms(usage: Option<&UsageSlot>, sent: Instant) {
+    if let Some(slot) = usage {
+        let ms = sent.elapsed().as_secs_f64() * 1000.0;
+        slot.update(|u| u.headers_ms = Some(ms));
+    }
 }
 
 /// トランスポートエラーを1行で説明する。URL は含めず、スクラブ済み。
@@ -220,6 +301,22 @@ pub(crate) trait EventHandler: Send + 'static {
     fn end_of_stream(&mut self) -> Option<ModelError>;
 }
 
+/// 返信が完結したあとの、本文の残り(終端のチャンクなど)を、裏で最後まで読む。
+/// 読み切らずに drop すると、HTTP/1.1 の接続が閉じられ、次のターンが接続と TLS を
+/// 張り直すことになる。待たせないために、読むのは別のタスクで、時間も短く区切る。
+fn release_connection(rest: EventStream) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let mut rest = rest;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while rest.next().await.is_some() {}
+        })
+        .await;
+    });
+}
+
 struct TextState<H> {
     events: EventStream,
     handler: H,
@@ -264,7 +361,13 @@ pub(crate) fn text_stream<H: EventHandler>(events: EventStream, handler: H) -> T
                         }
                         return Some((Ok(t), st));
                     }
-                    Step::Done => return None,
+                    Step::Done => {
+                        release_connection(std::mem::replace(
+                            &mut st.events,
+                            Box::pin(stream::empty()),
+                        ));
+                        return None;
+                    }
                     Step::Truncated => {
                         st.done = true;
                         return Some((Err(ModelError::Truncated), st));

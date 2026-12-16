@@ -19,7 +19,7 @@ futures-util.workspace = true
 # だけで書く。
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde_json.workspace = true
-tokio = { version = "1", default-features = false, features = ["time", "process", "fs", "io-util"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "process", "fs", "io-util"] }
 
 # TLS: macOS ではシステムのスタックを使う(小さく、システムの信頼ストアを使え、
 # Linux からも型検査できる)。それ以外では rustls を使う。

@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 
 use crate::frame::SharedFrame;
-use crate::model::ModelError;
+use crate::model::{ModelError, ModelUsage};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuestionKind {
@@ -86,6 +86,15 @@ pub trait Decider: Send + Sync {
         text: &str,
         images: &[SharedFrame],
     ) -> Result<Vec<Answer>, ModelError>;
+    /// [`Decider::decide`] と同じ。モデルを呼んだバックエンドは、その使用量も返す。
+    async fn decide_with_usage(
+        &self,
+        questions: &[Question],
+        text: &str,
+        images: &[SharedFrame],
+    ) -> Result<(Vec<Answer>, Option<ModelUsage>), ModelError> {
+        Ok((self.decide(questions, text, images).await?, None))
+    }
 }
 
 pub const ADDRESSED_TO_AGENT: &str = "addressed_to_agent";

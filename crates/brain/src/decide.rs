@@ -27,11 +27,11 @@ pub(crate) async fn decide(
     let names: Vec<&str> = questions.iter().map(|q| q.name.as_str()).collect();
     match timeout(
         sh.cfg.decision_timeout,
-        decider.decide(questions, text, images),
+        decider.decide_with_usage(questions, text, images),
     )
     .await
     {
-        Ok(Ok(answers)) => {
+        Ok(Ok((answers, usage))) => {
             let shown: Vec<_> = answers
                 .iter()
                 .map(|a| {
@@ -46,7 +46,12 @@ pub(crate) async fn decide(
                 .collect();
             sh.log(
                 kinds::DECISION,
-                json!({ "backend": decider.name(), "questions": names, "answers": shown }),
+                json!({
+                    "backend": decider.name(),
+                    "questions": names,
+                    "answers": shown,
+                    "usage": usage.map(|u| u.to_json()),
+                }),
             );
             Some(answers)
         }

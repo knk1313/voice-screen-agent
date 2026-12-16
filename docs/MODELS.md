@@ -48,6 +48,7 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 - コントロールの名前と値も送る。driveモードでは前面のアプリのもの（ブラウザのページのリンクや入力欄の文字を含む）、backgroundモードでは対象アプリのものである。パスワード欄は送らない
 - 危険度の質問にスクリーンショットを付けるのは、画面で判定するコマンドだけである
 - 音声認識には、発話ごとに録音した音声を送る
+- タスクを受けたとき、接続先に、キーも本文もない`HEAD`を1回送って接続を先に開く（60秒以内に使った接続があれば送らない）
 - プランナーに`ollama:`か`lmstudio:`を既定の接続先のまま使い、音声認識に`command:`を使う場合は、何もマシンの外に出ない
 
 ## 実行ログ
@@ -55,5 +56,7 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 実行ログ（JSON Lines）には、エージェントが読んだものと入力したものが残る。欄に入力したテキストも含む。
 
 ログは、自分だけが読めるフォルダに書く。macOSでは`~/Library/Logs/vsa`、それ以外では`$XDG_STATE_HOME/vsa`か`~/.local/state/vsa`である。`--log-dir DIR`でも指定できる。同期フォルダや共有フォルダには置かず、使い終わったら削除する。
+
+プランナーの`turn_done`と判定モデルの`decision`には、`usage`（トークン数、キャッシュの読み書き、`stop_reason`、`headers_ms`）が入る。数と理由だけで、画面の文字は入らない。`warm_up`には`connect_ms`が入る。詳しくは[モデルと音声](design/models-and-voice.md)。
 
 直近の実行の結果と時間の表は、`vsa replay`で見られる（[CLI.md](CLI.md)）。

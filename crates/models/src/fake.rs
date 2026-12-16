@@ -3,13 +3,14 @@
 //! どちらの fake も clone が軽く、clone は記録した呼び出しを共有する。そのため、
 //! テストは clone をテスト対象のコードに渡し、自分用に1つ残して中身を検査できる。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream;
 use vsa_types::decide::{Answer, AnswerValue, Decider, Question, QuestionKind};
-use vsa_types::{ChatRequest, ModelError, Provider, SharedFrame, TextStream};
+use vsa_types::{ChatRequest, ModelError, ModelUsage, Provider, SharedFrame, TextStream};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -70,6 +71,8 @@ pub struct FakeProvider {
     chunk_delay: Duration,
     first_token_delay: Duration,
     requests: Arc<Mutex<Vec<ChatRequest>>>,
+    usage: Option<ModelUsage>,
+    warm_ups: Arc<AtomicUsize>,
 }
 
 impl FakeProvider {
@@ -89,7 +92,20 @@ impl FakeProvider {
             chunk_delay: Duration::ZERO,
             first_token_delay,
             requests: Arc::default(),
+            usage: None,
+            warm_ups: Arc::default(),
         }
+    }
+
+    /// 返信のたびに、リクエストの使用量の書き込み先へ `usage` を書く。
+    pub fn with_usage(mut self, usage: ModelUsage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// `warm_up` が呼ばれた回数。
+    pub fn warm_up_count(&self) -> usize {
+        self.warm_ups.load(Ordering::SeqCst)
     }
 
     /// 台本を、呼び出し1回につき1つのこれらの返信に置き換える。
@@ -155,7 +171,16 @@ impl Provider for FakeProvider {
         &self.name
     }
 
+    async fn warm_up(&self) -> Option<f64> {
+        self.warm_ups.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
     async fn stream(&self, request: ChatRequest) -> Result<TextStream, ModelError> {
+        if let (Some(slot), Some(usage)) = (&request.usage, &self.usage) {
+            let usage = usage.clone();
+            slot.update(|u| *u = usage);
+        }
         let index = {
             let mut seen = lock(&self.requests);
             seen.push(request);
@@ -359,6 +384,7 @@ mod tests {
             user: user.into(),
             images: vec![],
             max_tokens: 10,
+            usage: None,
         }
     }
 
