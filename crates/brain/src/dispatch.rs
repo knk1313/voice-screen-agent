@@ -19,21 +19,26 @@ use std::sync::Arc;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use vsa_types::{
-    AgentState, Assessment, Command, CommandSink, ExecError, ExecOutcome, Frame, Ink, Mode,
-    ParsedCommand, Point, SharedFrame, Situation, TaskOp, Verdict, Via,
+    AgentState, Assessment, Autonomy, Command, CommandSink, ExecError, ExecOutcome, FocusedField,
+    Frame, Ink, Mode, ParsedCommand, Point, SharedFrame, Situation, TaskOp, Verdict, Via,
 };
 
 use crate::brain::Shared;
 use crate::chain;
 use crate::inspect;
 use crate::log::kinds;
-use crate::run::{MAX_CONFIRMED, Run, fresh_frame, settle, settle_quiet, shows_screen_after};
+use crate::run::{
+    FocusMove, MAX_CONFIRMED, Run, fresh_frame, settle, settle_quiet, shows_screen_after,
+};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
 use crate::util::{
     Abort, AbortOnDrop, corner, halted, point_label, pointer_target, push_capped, release,
 };
+
+const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const FOCUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// executor に渡したコマンド（dry-run なら渡すはずだったコマンド）がどうなったか。
 /// ログ、モデルのコンテキスト、ターミナルが使う言葉で表す。`ok`、
@@ -420,7 +425,8 @@ impl<'a> Dispatcher<'a> {
         // 尋ねられるのは、操作する実行だけ。dry-run は「尋ねることになる」と報告する。
         // `finalize` の中のルールが尋ねることもある。そのときは、あとで
         // `Assessment::asked` が示す。
-        let prompting = acts && assessment.verdict == Verdict::Confirm;
+        let prompting =
+            acts && assessment.verdict == Verdict::Confirm && sh.cfg.autonomy != Autonomy::Auto;
         if prompting {
             sh.presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
@@ -430,9 +436,7 @@ impl<'a> Dispatcher<'a> {
         // ターミナルへの入力を拒否する。
         let receiver = sh.receiver.as_ref().and_then(|f| f());
         let keyboard = sh.keyboard.as_ref().and_then(|f| f());
-        let focus = (assessment.pause && cmd.command.typed_text().is_some())
-            .then(|| sh.focus.as_ref().and_then(|f| f()))
-            .flatten();
+        let focus = Self::focus_for(sh, self.run.focus_move, cmd, &assessment).await?;
         let now = Situation {
             held: &held,
             receiver: receiver.as_ref(),
@@ -466,6 +470,49 @@ impl<'a> Dispatcher<'a> {
             return Err(NotRun::Halted);
         }
         Ok((verdict, answered_t))
+    }
+
+    /// 一時停止を省いてよいかの判断に使う、焦点の入力欄。`type`（要素の指定なし）だけが読む。
+    /// 直前に焦点を動かしうるコマンドがあれば、そのあとに変化したフレームを
+    /// [`FOCUS_FRAME_WAIT`] まで待つ。来なければ不明。クリックなら、欄がその点を含むことも
+    /// 確かめる。読み取りは別のスレッドで、[`FOCUS_READ_TIMEOUT`] で打ち切る。
+    async fn focus_for(
+        sh: &Shared,
+        moved: Option<FocusMove>,
+        cmd: &ParsedCommand,
+        assessment: &Assessment,
+    ) -> Result<Option<FocusedField>, NotRun> {
+        let (true, Command::Type { .. }, Some(read)) =
+            (assessment.pause, &cmd.command, sh.focus.clone())
+        else {
+            return Ok(None);
+        };
+        let work = async move {
+            if let Some(m) = moved
+                && sh
+                    .feed
+                    .wait_change_after(m.t, FOCUS_FRAME_WAIT)
+                    .await
+                    .is_none()
+            {
+                return None;
+            }
+            let read = tokio::task::spawn_blocking(move || read());
+            let field = tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
+                .await
+                .ok()?
+                .ok()??;
+            let clicked = moved.and_then(|m| m.click);
+            match clicked {
+                Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
+                _ => Some(field),
+            }
+        };
+        tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => Err(NotRun::Halted),
+            f = work => Ok(f),
+        }
     }
 
     /// `Autonomy::Auto`: 固定のルールなら尋ねるはずのコマンド
@@ -586,6 +633,17 @@ impl<'a> Dispatcher<'a> {
             .max(timing.line_done_t);
         timing.dispatched_t = Some(dispatched);
         timing.via = Some(outcome.via);
+        if cmd.command.may_move_focus() {
+            let click = match &cmd.command {
+                Command::Click { at, .. } | Command::Double { at } => Some(*at),
+                Command::Drag { to, .. } => Some(*to),
+                _ => None,
+            };
+            self.run.focus_move = Some(FocusMove {
+                t: dispatched,
+                click: click.map(|p| self.turn.mapping.to_global(p)),
+            });
+        }
         if cmd.command.is_mutating() {
             self.run.last_dispatch_t = Some(dispatched);
             self.turn.mutated = true;

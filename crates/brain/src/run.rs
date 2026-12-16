@@ -38,6 +38,12 @@ pub(crate) struct DoneChecked {
     pub p: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FocusMove {
+    pub t: f64,
+    pub click: Option<vsa_types::GlobalPoint>,
+}
+
 pub(crate) struct Run {
     pub task: String,
     /// タスクは途中までの書き起こしから始まった。異なる最初の final の
@@ -57,6 +63,9 @@ pub(crate) struct Run {
     /// 最後に実行したスクロール。セッション時刻、dx、dy。
     pub scrolled: Option<(f64, i32, i32)>,
     pub last_dispatch_t: Option<f64>,
+    /// 最後に、キーボードの焦点を動かしうるコマンド（[`vsa_types::Command::may_move_focus`]）を
+    /// ディスパッチした時刻と、それがクリックなら押した点。
+    pub focus_move: Option<FocusMove>,
     /// 前のターンが何かを変えた（早期の `step_done` が意味を持つ）。
     pub turn_mutated: bool,
     pub view: watch::Sender<View>,
@@ -99,6 +108,7 @@ impl Run {
             opened: None,
             scrolled: None,
             last_dispatch_t: None,
+            focus_move: None,
             turn_mutated: false,
             view: watch::Sender::new(View::default()),
             earlier: Vec::new(),

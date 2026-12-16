@@ -1013,6 +1013,8 @@ pub(crate) struct Harness {
     pub focus: Option<vsa_types::FocusedField>,
     /// 焦点の入力欄のフックが呼ばれた回数。
     pub focus_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// 焦点の入力欄のフックが答えるまでにかかる、実時間のブロック。
+    pub focus_block: Duration,
     /// `can_act` のフック（`None` はフックなし）。
     pub can_act: Option<crate::CanActFn>,
     /// 区切りフラグ(次の指示が来たときにサーバーが立てる)。
@@ -1078,6 +1080,7 @@ impl Harness {
             receiver: None,
             focus: None,
             focus_calls: Arc::default(),
+            focus_block: Duration::ZERO,
             can_act: None,
             wrap_up: InterruptFlag::new(),
             cfg: BrainConfig {
@@ -1136,8 +1139,12 @@ impl Harness {
         }
         if let Some(f) = self.focus.clone() {
             let calls = Arc::clone(&self.focus_calls);
+            let block = self.focus_block;
             deps.focus = Some(Arc::new(move || {
                 calls.fetch_add(1, Ordering::SeqCst);
+                if !block.is_zero() {
+                    std::thread::sleep(block);
+                }
                 Some(f.clone())
             }));
         }

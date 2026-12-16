@@ -1786,8 +1786,6 @@ async fn auto_does_not_pause_for_one_line_and_return_in_a_search_field() {
     let edit = text_edit();
     let chrome = app("com.google.Chrome");
     let safari = app("com.apple.Safari");
-    let mut id_only = field("AXTextField", None, None);
-    id_only.identifier = Some("search-input".into());
     let mut desc_only = field("AXTextField", None, None);
     desc_only.role_description = Some("search text field".into());
     let cases: Vec<(FocusedField, &AppRef)> = vec![
@@ -1799,8 +1797,10 @@ async fn auto_does_not_pause_for_one_line_and_return_in_a_search_field() {
             field("AXComboBox", None, Some("Search or enter address")),
             &chrome,
         ),
-        (id_only, &chrome),
         (desc_only, &chrome),
+        (field("AXTextField", None, Some("Search in page")), &chrome),
+        (field("AXTextField", None, Some("ProductSearch")), &chrome),
+        (field("AXTextField", None, Some("検索")), &chrome),
         (
             field("AXTextField", None, Some("Address and search bar")),
             &chrome,
@@ -1831,6 +1831,8 @@ async fn auto_keeps_the_pause_when_the_focus_is_unknown_or_not_a_search_field() 
     assert!(a.pause, "unknown focus");
     let mut address_id = field("AXTextField", None, None);
     address_id.identifier = Some("WEB_BROWSER_ADDRESS_FIELD".into());
+    let mut id_only = field("AXTextField", None, None);
+    id_only.identifier = Some("search-input".into());
     let cases: Vec<(FocusedField, &AppRef)> = vec![
         (field("AXTextArea", None, Some("Search")), &chrome),
         (field("AXTextArea", Some("AXSearchField"), None), &chrome),
@@ -1851,6 +1853,23 @@ async fn auto_keeps_the_pause_when_the_focus_is_unknown_or_not_a_search_field() 
         (field("AXTextField", None, Some("Address")), &chrome),
         (field("AXTextField", None, Some("Address bar")), &edit),
         (address_id, &edit),
+        (id_only, &chrome),
+        (field("AXTextField", None, Some("Research")), &chrome),
+        (field("AXTextField", None, Some("Research notes")), &chrome),
+        (field("AXTextField", None, Some("researcher")), &chrome),
+        (field("AXTextField", None, Some("Searchlight")), &chrome),
+        (
+            field("AXTextField", None, Some("Research or message")),
+            &chrome,
+        ),
+        (field("AXTextField", None, Some("Posts search")), &chrome),
+        (field("AXTextField", None, Some("Search chats")), &chrome),
+        (field("AXTextField", None, Some("Search or reply")), &chrome),
+        (
+            field("AXTextField", None, Some("メッセージを検索")),
+            &chrome,
+        ),
+        (field("AXTextField", None, Some("コメント 検索")), &chrome),
     ];
     for (focus, receiver) in &cases {
         let a = auto_finalize("rust\n", Some(focus), receiver).await;
@@ -1943,4 +1962,32 @@ async fn ask_still_asks_for_return_in_a_search_field() {
     let cmd = typed("rust\n");
     let a = g.assess(&cmd, None, "").await;
     assert_eq!(g.finalize(&cmd, a, &now).await.verdict, Verdict::Confirm);
+}
+
+#[tokio::test]
+async fn auto_keeps_the_pause_for_type_into_an_element_even_when_the_earlier_focus_is_a_search_field()
+ {
+    let chrome = app("com.google.Chrome");
+    let search = field("AXTextField", Some("AXSearchField"), None);
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(false),
+    );
+    let none = HeldState::default();
+    let now = Situation {
+        held: &none,
+        receiver: Some(&chrome),
+        keyboard: None,
+        focus: Some(&search),
+    };
+    let cmd = parsed(
+        Command::TypeElement {
+            id: 3,
+            text: "rust\n".to_owned(),
+        },
+        "type #3 \"rust\\n\"",
+    );
+    let a = g.assess(&cmd, None, "").await;
+    let f = g.finalize(&cmd, a, &now).await;
+    assert!(f.pause, "{f:?}");
 }

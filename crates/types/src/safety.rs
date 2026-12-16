@@ -102,7 +102,7 @@ pub struct AppRef {
 
 /// キーボードの焦点を持つ入力欄について、アクセシビリティが答えた分類の材料。
 /// 文字列はアプリの文字なので信頼しない。分類に使うだけで、表示や記録には使わない。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FocusedField {
     /// `AXRole`。例: "AXTextField"。
     pub role: String,
@@ -114,6 +114,23 @@ pub struct FocusedField {
     pub label: Option<String>,
     /// `AXIdentifier`。
     pub identifier: Option<String>,
+    /// 欄の位置と大きさ（`AXPosition`、`AXSize`）。直前のクリックの点を含むかの確認に使う。
+    pub frame: Option<FieldFrame>,
+}
+
+/// グローバルなポイントでの矩形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl FieldFrame {
+    pub fn contains(&self, p: crate::GlobalPoint) -> bool {
+        p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
+    }
 }
 
 /// コマンドを実行する時点で成り立っていること。それに依存するルールが使う。

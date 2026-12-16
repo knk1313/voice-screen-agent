@@ -20,13 +20,18 @@ const BROWSERS: &[&str] = &[
 
 const SEARCH_WORDS: &[&str] = &["search", "検索"];
 
-const ADDRESS_BAR_PHRASES: &[&str] = &["address bar", "アドレスバー", "アドレスと検索バー"];
+const ADDRESS_BAR_PHRASES: &[&[&str]] = &[
+    &["address", "bar"],
+    &["アドレスバー"],
+    &["アドレスと検索バー"],
+];
 
 const WRITING_WORDS: &[&str] = &[
     "message",
     "compose",
     "comment",
     "reply",
+    "replies",
     "chat",
     "post",
     "メッセージ",
@@ -38,16 +43,65 @@ const WRITING_WORDS: &[&str] = &[
 
 const FIELD_ROLES: &[&str] = &["AXTextField", "AXComboBox", "AXSearchField"];
 
-fn texts(f: &FocusedField) -> Vec<String> {
-    [&f.label, &f.identifier, &f.role_description]
+fn names(f: &FocusedField) -> Vec<&str> {
+    [&f.label, &f.role_description]
         .into_iter()
         .flatten()
-        .map(|s| s.to_lowercase())
+        .map(String::as_str)
         .collect()
 }
 
-fn mentions(texts: &[String], words: &[&str]) -> bool {
-    texts.iter().any(|t| words.iter().any(|w| t.contains(w)))
+fn splits_camel(prev: char, c: char) -> bool {
+    prev.is_lowercase() && c.is_uppercase()
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        let word = c.is_alphanumeric() && c.is_ascii();
+        let boundary = !word || prev.is_some_and(|p| splits_camel(p, c));
+        if boundary && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        if word {
+            cur.extend(c.to_lowercase());
+        }
+        prev = Some(c);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn ascii(word: &str) -> bool {
+    word.is_ascii()
+}
+
+fn has_word(texts: &[&str], words: &[&str], prefix: bool) -> bool {
+    texts.iter().any(|t| {
+        let toks = tokens(t);
+        words.iter().any(|w| {
+            if ascii(w) {
+                toks.iter()
+                    .any(|k| if prefix { k.starts_with(w) } else { k == w })
+            } else {
+                t.contains(w)
+            }
+        })
+    })
+}
+
+fn has_phrase(texts: &[&str], phrases: &[&[&str]]) -> bool {
+    texts.iter().any(|t| {
+        let toks = tokens(t);
+        phrases.iter().any(|p| match p {
+            [one] if !ascii(one) => t.contains(one),
+            _ => toks.windows(p.len()).any(|w| w == *p),
+        })
+    })
 }
 
 /// 検索欄か、既知のブラウザーのアドレスバーなら true。
@@ -55,8 +109,11 @@ pub(crate) fn is_search_or_address_bar(focus: &FocusedField, receiver: Option<&A
     if focus.role == "AXTextArea" || !FIELD_ROLES.contains(&focus.role.as_str()) {
         return false;
     }
-    let texts = texts(focus);
-    if mentions(&texts, WRITING_WORDS) {
+    let mut writing = names(focus);
+    if let Some(id) = &focus.identifier {
+        writing.push(id);
+    }
+    if has_word(&writing, WRITING_WORDS, true) {
         return false;
     }
     if focus.role == "AXSearchField" || focus.subrole.as_deref() == Some("AXSearchField") {
@@ -65,7 +122,8 @@ pub(crate) fn is_search_or_address_bar(focus: &FocusedField, receiver: Option<&A
     let in_browser = receiver
         .and_then(|r| r.bundle_id.as_deref())
         .is_some_and(|b| BROWSERS.contains(&b));
-    mentions(&texts, SEARCH_WORDS) || (in_browser && mentions(&texts, ADDRESS_BAR_PHRASES))
+    let names = names(focus);
+    has_word(&names, SEARCH_WORDS, false) || (in_browser && has_phrase(&names, ADDRESS_BAR_PHRASES))
 }
 
 /// 本文が空でなく、改行も制御文字もなく、最後に Return が1回だけ付くテキストなら true。

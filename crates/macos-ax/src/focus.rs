@@ -1,9 +1,9 @@
 //! キーボードの焦点を持つ入力欄を、安全ゲートの分類の材料（[`FocusedField`]）に読む。
 //! 値（打ったテキスト）は読まない。読むのは役割と名前の属性だけである。
 
-use vsa_types::FocusedField;
+use vsa_types::{FieldFrame, FocusedField};
 
-use crate::node::{AxNode, attr};
+use crate::node::{AttrValue, AxNode, attr, frame_from};
 
 const MAX_PART_CHARS: usize = 200;
 
@@ -17,6 +17,7 @@ pub(crate) struct RawFocus {
     pub description: Option<String>,
     pub placeholder: Option<String>,
     pub identifier: Option<String>,
+    pub frame: Option<FieldFrame>,
 }
 
 fn clean(v: Option<String>) -> Option<String> {
@@ -41,6 +42,7 @@ pub(crate) fn map_focus(raw: RawFocus) -> Option<FocusedField> {
         role_description: clean(raw.role_description),
         label: (!parts.is_empty()).then(|| parts.join(" / ")),
         identifier: clean(raw.identifier),
+        frame: raw.frame,
     })
 }
 
@@ -57,11 +59,13 @@ pub(crate) fn read_focused_field<N: AxNode>(app: &N) -> Option<FocusedField> {
             attr::DESCRIPTION,
             attr::PLACEHOLDER,
             attr::IDENTIFIER,
+            attr::POSITION,
+            attr::SIZE,
         ])
         .ok()?
         .into_iter();
     let mut next = || v.next().and_then(|a| a.text());
-    map_focus(RawFocus {
+    let mut raw = RawFocus {
         role: next(),
         subrole: next(),
         role_description: next(),
@@ -69,6 +73,23 @@ pub(crate) fn read_focused_field<N: AxNode>(app: &N) -> Option<FocusedField> {
         description: next(),
         placeholder: next(),
         identifier: next(),
+        frame: None,
+    };
+    let (pos, size) = (v.next(), v.next());
+    raw.frame = match (pos, size) {
+        (Some(p), Some(s)) => frame_of(&p, &s),
+        _ => None,
+    };
+    map_focus(raw)
+}
+
+fn frame_of<N>(pos: &AttrValue<N>, size: &AttrValue<N>) -> Option<FieldFrame> {
+    let r = frame_from(pos, size)?;
+    Some(FieldFrame {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
     })
 }
 
@@ -166,6 +187,7 @@ mod tests {
         tree.set_string(field, "AXRoleDescription", "search text field");
         tree.set_focused(Some(field));
         let f = read_focused_field(&tree.node(app)).expect("field");
+        assert_eq!(f.frame, None);
         assert_eq!(f.subrole.as_deref(), Some("AXSearchField"));
         assert_eq!(f.identifier.as_deref(), Some("q"));
         assert_eq!(f.role_description.as_deref(), Some("search text field"));
@@ -181,5 +203,29 @@ mod tests {
         tree.set_focused(Some(field));
         tree.set_not_answering(field);
         assert!(read_focused_field(&tree.node(app)).is_none());
+    }
+
+    #[test]
+    fn the_reader_returns_the_fields_position_and_size_in_the_same_batched_read() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let field = tree.add(
+            NodeSpec::new("AXTextField")
+                .frame(10.0, 20.0, 300.0, 40.0)
+                .value("secret"),
+        );
+        tree.set_focused(Some(field));
+        let f = read_focused_field(&tree.node(app)).expect("field");
+        assert_eq!(
+            f.frame,
+            Some(FieldFrame {
+                x: 10.0,
+                y: 20.0,
+                w: 300.0,
+                h: 40.0
+            })
+        );
+        assert_eq!(tree.calls_for(field).len(), 1);
+        assert!(!tree.value_requested(field));
     }
 }
