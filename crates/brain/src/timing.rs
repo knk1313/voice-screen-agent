@@ -201,10 +201,12 @@ impl ActionTiming {
     }
 }
 
-/// 導出した時計の固定幅の表。コマンドごとに 1 行。
+/// `text` を表示幅 `width` 桁に収める(長ければ "..." で切り、短ければ空白で埋める)。
+///
+/// 導出した時計の固定幅の表(コマンドごとに 1 行)も、これで桁をそろえる。
 /// `text` は（"..." を付けて）切り詰め、ターミナルでちょうど `width` 桁になるよう
 /// パディングする。東アジアの全角・半角幅の文字は 2 桁と数える。
-fn fit_columns(text: &str, width: usize) -> String {
+pub fn fit_columns(text: &str, width: usize) -> String {
     use vsa_types::text::{char_width, display_width};
     let mut out = String::new();
     let mut used = 0;

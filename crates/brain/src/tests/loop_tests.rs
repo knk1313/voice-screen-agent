@@ -1467,3 +1467,43 @@ async fn a_run_without_a_done_check_has_no_done_check_latency() {
     assert_eq!(r.done_check_ms, None);
     assert!(h.log.of("done_check_timing").is_empty());
 }
+
+#[tokio::test]
+async fn a_run_writes_one_run_summary_after_run_done_with_numbers_only() {
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
+    *lock(&h.provider.usage) = Some(sample_usage());
+    h.brain().run("secret task text").await;
+    let all = h.log.of("run_summary");
+    assert_eq!(all.len(), 1);
+    let s = &all[0];
+    assert_eq!(s["turns"], 1);
+    assert_eq!(s["input_tokens"], 31);
+    assert_eq!(s["cache_read_tokens"], 1200);
+    assert_eq!(s["cache_write_tokens"], 0);
+    assert_eq!(s["output_tokens"], 12);
+    assert_eq!(s["max_tokens_cuts"], 0);
+    assert_eq!(s["wait_actual_ms"], 0.0);
+    assert!(s["total_ms"].is_number());
+    assert!(!s.to_string().contains("secret"));
+    let kinds: Vec<String> = lock(&h.log.events).iter().map(|e| e.0.clone()).collect();
+    let done = kinds
+        .iter()
+        .rposition(|k| k == "run_done")
+        .expect("run_done");
+    assert_eq!(kinds.get(done + 1).map(String::as_str), Some("run_summary"));
+}
+
+#[tokio::test]
+async fn a_second_run_in_the_same_session_does_not_inherit_the_first_runs_numbers() {
+    let h = Harness::dry(vec![
+        Reply::text("click 1 1\ndone \"x\"\n"),
+        Reply::text("click 1 1\ndone \"x\"\n"),
+    ]);
+    *lock(&h.provider.usage) = Some(sample_usage());
+    let mut brain = h.brain();
+    brain.run("a").await;
+    brain.run("b").await;
+    let all = h.log.of("run_summary");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1]["input_tokens"], 31);
+}

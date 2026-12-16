@@ -21,8 +21,10 @@ cargo build --release
 | `vsa doctor` | 権限、ディスプレイ、キー、モデルを調べ、足りないものと直し方を出す |
 | `vsa parse` | 標準入力のコマンド行を、OSのイベントに変換して出す |
 | `vsa capture --seconds 10` | 画面を取得し、取得の統計を出す。`--save DIR`を付けると、残したフレームをJPEGで保存し、モデルに見えているものを確かめられる |
-| `vsa replay [LOG_DIR]` | 直近の実行の結果と時間の表を出す。`--log-dir`を使った場合は、そのフォルダを渡す |
+| `vsa replay [DIR\|FILE]` | 実行ごとの時間の内訳の表（合計・平均つき）を出す。`--last N`、`--json`、`--detail`（最新の実行のコマンドごとの時計）。読み方は[ログと検証](design/logging-and-verification.md) |
 | `vsa serve` | ローカルAPIを動かす。`--live`がなければドライラン。例：`vsa serve --provider fake:demo --frames a.png b.png` |
+
+`vsa replay`の表は1行が1回の実行で、速度の変更が効いているかは次で見る。`cr`（キャッシュ読み出し）が2ターン目から0より大きい、`conn`（接続）が小さい、`wait r/a`の実際が頼んだ時間より小さい、検索欄への入力だけの実行で`pause`が0、`chk`（`done`の確認）が短い。列の意味と`run_summary`の項目は[ログと検証](design/logging-and-verification.md)にある。
 
 ## 環境変数
 
