@@ -31,7 +31,7 @@ pub struct RunStats {
     /// 自動の一時停止(autonomy auto)の合計。中断した分も予定の長さで数える。
     pub auto_pause_ms: Option<f64>,
     /// 観測(キャプチャと要素の表)にかかった時間。ターンごとの、フレームを確認した時刻から
-    /// リクエストを送る時刻までの合計。
+    /// リクエストを送る時刻までの合計([`observation_ms`]の説明を参照)。
     pub observation_ms: Option<f64>,
     /// プランナーのトークン数の合計(decider の分は含まない)。
     pub input_tokens: Option<u64>,
@@ -123,11 +123,7 @@ impl RunStats {
         cut_turns.dedup();
         let planner_ran = of(kinds::TURN_DONE).next().is_some();
 
-        let observation = sum(of(kinds::TURN).map(|e| {
-            f(e, "request_t")
-                .zip(f(e, "frame_t"))
-                .map(|(r, fr)| (r - fr) * 1000.0)
-        }));
+        let observation = observation_ms(run);
 
         Self {
             total_ms,
@@ -206,13 +202,64 @@ impl RunStats {
     }
 }
 
+/// ターンごとの観測の時間の合計。ターンの `observation_ms`(新しいログ)、なければその
+/// ターンの最初の `timing` の `clocks.observation`、なければ最初の `command` の
+/// `clocks` 行の `obs=`(古いログ)を使う。`request_t - frame_t` は使わない。フレームが
+/// リングで待った時間や割り込みのあとの待ちを含み、観測の時間より何倍も長くなるためである。
+fn observation_ms(run: &[Value]) -> Option<f64> {
+    let mut turns: std::collections::BTreeMap<u64, Option<f64>> = std::collections::BTreeMap::new();
+    let mut from_timing: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
+    let mut from_command: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
+    for e in run {
+        match kind(e) {
+            Some(kinds::TURN) => {
+                if let Some(n) = u(e, "turn") {
+                    turns.insert(n, f(e, "observation_ms"));
+                }
+            }
+            Some(kinds::TIMING) => {
+                let obs = e
+                    .get("clocks")
+                    .and_then(|c| c.get("observation"))
+                    .and_then(Value::as_f64);
+                if let (Some(n), Some(v)) = (u(e, "turn"), obs) {
+                    from_timing.entry(n).or_insert(v);
+                }
+            }
+            Some(kinds::COMMAND) => {
+                let obs = e
+                    .get("clocks")
+                    .and_then(Value::as_str)
+                    .and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("obs=")))
+                    .and_then(|v| v.parse::<f64>().ok());
+                if let (Some(n), Some(v)) = (u(e, "turn"), obs) {
+                    from_command.entry(n).or_insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids: Vec<u64> = turns.keys().copied().collect();
+    ids.extend(from_timing.keys().chain(from_command.keys()));
+    ids.sort_unstable();
+    ids.dedup();
+    sum(ids.into_iter().map(|n| {
+        turns
+            .get(&n)
+            .copied()
+            .flatten()
+            .or_else(|| from_timing.get(&n).copied())
+            .or_else(|| from_command.get(&n).copied())
+    }))
+}
+
 /// 実行中にためておく、数字だけのイベント。画面の文字、入力した文字、コマンドの行は
 /// 持たない。`summary` の計算に要る項目だけを写す。
 pub(crate) fn lean_event(kind: &str, fields: &Value, t: f64) -> Option<Value> {
     let keep: &[&str] = match kind {
         kinds::RUN_START => &[],
         kinds::RUN_DONE => &["turns", "commands", "done_check_ms"],
-        kinds::TURN => &["turn", "frame_t", "request_t"],
+        kinds::TURN => &["turn", "frame_t", "request_t", "observation_ms"],
         kinds::TURN_DONE => &["turn", "ttft_ms"],
         kinds::WARM_UP => &["connect_ms"],
         kinds::COMMAND => &["wait_requested_ms", "wait_actual_ms", "settle_ms"],
@@ -281,7 +328,7 @@ mod tests {
             ev(
                 "turn",
                 1.2,
-                json!({"turn": 1, "frame_t": 1.1, "request_t": 1.2}),
+                json!({"turn": 1, "frame_t": 1.1, "request_t": 1.2, "observation_ms": 100.0}),
             ),
             ev(
                 "turn_done",
@@ -298,7 +345,7 @@ mod tests {
             ev(
                 "turn",
                 3.0,
-                json!({"turn": 2, "frame_t": 2.9, "request_t": 3.0}),
+                json!({"turn": 2, "frame_t": 2.0, "request_t": 3.0, "observation_ms": 100.0}),
             ),
             ev(
                 "turn_done",
@@ -366,7 +413,11 @@ mod tests {
             ),
             ev("turn_done", 1.0, json!({"turn": 1, "ttft_ms": 800.0})),
             ev("auto_pause", 1.1, json!({"seconds": 3.0})),
-            ev("command", 4.5, json!({})),
+            ev(
+                "command",
+                4.5,
+                json!({"turn": 1, "index": 1, "clocks": "obs=100 ttft=800 line=5 disp=3 app=- total=910 ms"}),
+            ),
             ev("run_done", 6.0, json!({"turns": 1, "commands": 1})),
         ];
         let s = RunStats::from_events(&run);
@@ -406,5 +457,78 @@ mod tests {
         assert!(!lean.to_string().contains("SECRET"));
         assert_eq!(lean["settle_ms"], 5.0);
         assert!(lean_event(kinds::LINE, &json!({"line": "SECRET"}), 1.0).is_none());
+    }
+
+    #[test]
+    fn observation_ignores_how_long_a_frame_waited_before_the_request() {
+        let turn = |n: u64, frame_t: f64, request_t: f64| {
+            ev(
+                "turn",
+                request_t,
+                json!({"turn": n, "frame_t": frame_t, "request_t": request_t}),
+            )
+        };
+        let command = |n: u64, i: u64, obs: &str| {
+            ev(
+                "command",
+                0.0,
+                json!({"turn": n, "index": i,
+                       "clocks": format!("obs={obs} ttft=1700 line=40 disp=16 app=- total=2760 ms")}),
+            )
+        };
+        let run = vec![
+            ev("run_start", 0.0, json!({})),
+            turn(1, 589.0, 591.1),
+            command(1, 1, "1030"),
+            command(1, 2, "1030"),
+            turn(2, 590.0, 597.0),
+            command(2, 1, "80"),
+            command(2, 2, "80"),
+            turn(3, 591.0, 600.0),
+            command(3, 1, "-"),
+            turn(4, 592.0, 606.0),
+            ev("run_done", 7.0, json!({"turns": 4, "commands": 5})),
+        ];
+        let s = RunStats::from_events(&run);
+        assert_eq!(s.observation_ms, Some(1110.0));
+    }
+
+    #[test]
+    fn a_turn_prefers_its_own_observation_then_timing_then_the_command_line() {
+        let run = vec![
+            ev("turn", 1.0, json!({"turn": 1, "observation_ms": 70.0})),
+            ev(
+                "command",
+                1.1,
+                json!({"turn": 1, "index": 1, "clocks": "obs=999 ttft=1 line=1 disp=1 app=- total=1 ms"}),
+            ),
+            ev("turn", 2.0, json!({"turn": 2})),
+            ev(
+                "timing",
+                2.1,
+                json!({"turn": 2, "index": 1, "clocks": {"observation": 30.5}}),
+            ),
+            ev(
+                "command",
+                2.2,
+                json!({"turn": 2, "index": 1, "clocks": "obs=888 ttft=1 line=1 disp=1 app=- total=1 ms"}),
+            ),
+            ev(
+                "timing",
+                2.3,
+                json!({"turn": 2, "index": 2, "clocks": {"observation": 31.0}}),
+            ),
+        ];
+        assert_eq!(RunStats::from_events(&run).observation_ms, Some(100.5));
+    }
+
+    #[test]
+    fn a_run_without_any_observation_record_leaves_it_blank() {
+        let run = vec![ev(
+            "turn",
+            1.0,
+            json!({"turn": 1, "frame_t": 0.1, "request_t": 5.0}),
+        )];
+        assert_eq!(RunStats::from_events(&run).observation_ms, None);
     }
 }

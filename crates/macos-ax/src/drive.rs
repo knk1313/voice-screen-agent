@@ -18,8 +18,8 @@
 use std::sync::{Arc, Mutex};
 
 use vsa_types::{
-    Command, CommandSink, ElementTable, ExecError, ExecOutcome, Frame, GlobalPoint, HeldState,
-    Mapping, OsEvent, ParsedCommand, SessionClock, StopFlag, Via,
+    Command, CommandSink, ExecError, ExecOutcome, Frame, GlobalPoint, HeldState, Mapping, OsEvent,
+    ParsedCommand, SessionClock, StopFlag, Via,
 };
 
 use crate::exec::{FrontPid, blocking, click_command, ok, type_command};
@@ -109,21 +109,8 @@ impl<N: AxNode> DriveSourceCore<N> {
 
     /// ブロッキング。このフレームの、最前面のアプリのテーブル。最前面のアプリが
     /// ホスト(または不明)の場合や、ウィンドウがない場合は `None`。
-    #[cfg(test)]
-    pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
-        self.read_seen(mapping, frame_seq, None)
-    }
-
-    /// [`Self::read`]。`picture` は絵の鍵。前のテーブルを使い回してよいかの判断に使う
-    /// ([`SourceCore::read_seen`])。
-    pub fn read_seen(
-        &self,
-        mapping: Mapping,
-        frame_seq: u64,
-        picture: Option<u64>,
-    ) -> Option<Arc<ElementTable>> {
-        self.core_for_front()?
-            .read_seen(mapping, frame_seq, picture)
+    pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<vsa_types::ElementTable>> {
+        self.core_for_front()?.read(mapping, frame_seq)
     }
 
     /// 最後に読んだアプリの、ハンドルつきの最新テーブル。

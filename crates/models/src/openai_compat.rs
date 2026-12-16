@@ -106,8 +106,12 @@ impl OpenAiCompatProvider {
         messages.push(json!({"role": "user", "content": user}));
         let mut body = json!({"model": self.model, "messages": messages, "stream": true});
         match self.flavor {
-            Flavor::OpenAi => body["max_completion_tokens"] = json!(req.max_tokens),
+            Flavor::OpenAi => {
+                body["max_completion_tokens"] = json!(req.max_tokens);
+                body["stream_options"] = json!({"include_usage": true});
+            }
             Flavor::OpenRouter => {
+                body["stream_options"] = json!({"include_usage": true});
                 body["max_tokens"] = json!(req.max_tokens);
                 body["temperature"] = json!(0.2);
                 body["reasoning"] = json!({"enabled": false});
@@ -160,6 +164,7 @@ impl Provider for OpenAiCompatProvider {
         if self.flavor == Flavor::OpenRouter {
             req = req.header("x-title", "voice-screen-agent");
         }
+        self.warm.settle().await;
         let sent = Instant::now();
         let resp = tokio::time::timeout(self.timeout, req.send())
             .await

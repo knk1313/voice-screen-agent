@@ -6,13 +6,12 @@
 //! そのため、スクリーンショットに写らないものがテーブル経由でモデルに届くことはない。
 
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vsa_types::limits::DEFAULT_TABLE_ELEMENTS;
-use vsa_types::{Element, ElementTable, Frame, GlobalPoint, Mapping, Rect};
+use vsa_types::{Element, ElementTable, GlobalPoint, Mapping, Rect};
 
 use crate::node::{
     AttrValue, AxNode, CONTEXT_ROLES, GlobalRect, ReadError, attr, frame_from, is_actionable,
@@ -886,116 +885,13 @@ impl<N: AxNode> Drop for FullTree<N> {
     }
 }
 
-/// 同じ絵と同じウィンドウの形のとき、続けて前のテーブルを使い回してよい回数。内容が
-/// 少しずつ変わっても、この回数のあとには必ず読み直す。
-pub(crate) const MAX_CONSECUTIVE_REUSE: u32 = 3;
-
-/// 形を調べるウィンドウの数(フォーカス中のものから)。
-const SHAPE_WINDOWS: usize = 4;
-
-/// ウィンドウ1つの形。タイトル、位置と大きさ、直下の子の数。
-#[derive(Clone, Debug, PartialEq)]
-struct WindowShape {
-    title: Option<String>,
-    frame: Option<GlobalRect>,
-    children: usize,
-}
-
-/// フォーカス中の要素の形。値はテキストの欄だけ読む。メモリの中で比べるだけで、
-/// 外には出さない。
-#[derive(Clone, Debug, PartialEq)]
-struct FocusShape {
-    snapshot: Snapshot,
-    value: Option<String>,
-}
-
-/// ツリーを走査せずに読める、アプリの外形。前のテーブルを読んだときと同じなら、
-/// ウィンドウの並びと、フォーカス中のウィンドウと要素が変わっていない。
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Shape {
-    windows: Vec<WindowShape>,
-    focus: Option<FocusShape>,
-}
-
-/// アプリの外形を読む(ウィンドウごとに1回、フォーカス中の要素に数回の呼び出し)。
-/// 読めなかったら `None`。そのときは使い回さない。
-fn shape_of<N: AxNode>(roots: &[N], focused: Option<&N>) -> Option<Shape> {
-    let mut windows = Vec::new();
-    for w in roots.iter().take(SHAPE_WINDOWS) {
-        let mut v = w
-            .read_attrs(&[attr::TITLE, attr::POSITION, attr::SIZE, attr::CHILDREN])
-            .ok()?
-            .into_iter();
-        let mut next = || v.next().unwrap_or(AttrValue::Missing);
-        let title = next().text();
-        let pos = next();
-        let size = next();
-        let children = next().into_nodes().len();
-        windows.push(WindowShape {
-            title,
-            frame: frame_from(&pos, &size),
-            children,
-        });
-    }
-    let focus = focused.and_then(|f| {
-        let snapshot = snapshot_of(f)?;
-        let value = if is_text_role(&snapshot.role) {
-            f.read_attrs(&[attr::VALUE])
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .and_then(|v| v.text())
-        } else {
-            None
-        };
-        Some(FocusShape { snapshot, value })
-    });
-    Some(Shape { windows, focus })
-}
-
-/// 前のテーブルを読んだときの状態。
-#[derive(Clone, Debug)]
-pub(crate) struct Seen {
-    /// そのときのスクリーンショットの鍵([`picture_key`])。形を読めなかったときは `None`。
-    pub picture: Option<u64>,
-    pub mapping: Mapping,
-    pub shape: Shape,
-    /// そのテーブルを、続けて使い回した回数。
-    pub reused: u32,
-}
-
-/// スクリーンショットの鍵。同じ JPEG なら同じ値。絵が変わっていなければ、画面に見える
-/// 内容も変わっていない。形だけでは分からないページの中の変化(ウィンドウは同じで、
-/// 中身だけが変わる)を、この鍵が受け持つ。
-pub(crate) fn picture_key(frame: &Frame) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    frame.width.hash(&mut h);
-    frame.height.hash(&mut h);
-    frame.jpeg.hash(&mut h);
-    h.finish()
-}
-
-/// 前のテーブルを、今回の読み取りに使い回してよいか。絵(鍵があるときだけ)、
-/// mapping、外形がすべて同じで、続けて使い回した回数が上限未満のとき。
-pub(crate) fn can_reuse(
-    prev: &Seen,
-    picture: Option<u64>,
-    mapping: &Mapping,
-    shape: &Shape,
-) -> bool {
-    prev.picture.is_some()
-        && prev.picture == picture
-        && prev.mapping == *mapping
-        && prev.shape == *shape
-        && prev.reused < MAX_CONSECUTIVE_REUSE
-}
-
 /// 1つのアプリのテーブルを読み、最新のものを、生きたハンドルとともに覚えておく。
 pub(crate) struct SourceCore<N> {
     app: Option<N>,
     limits: WalkLimits,
     next_id: AtomicU64,
     latest: Mutex<Option<Arc<StoredTable<N>>>>,
-    seen: Mutex<Option<Seen>>,
+    walked: AtomicBool,
 }
 
 impl<N: AxNode> SourceCore<N> {
@@ -1005,7 +901,7 @@ impl<N: AxNode> SourceCore<N> {
             limits,
             next_id: AtomicU64::new(1),
             latest: Mutex::new(None),
-            seen: Mutex::new(None),
+            walked: AtomicBool::new(false),
         }
     }
 
@@ -1015,25 +911,13 @@ impl<N: AxNode> SourceCore<N> {
 
     /// ブロッキング。ツリーを走査し、結果を最新のテーブルとして保存する。`#N` は
     /// このテーブルに対して解決される。アプリやウィンドウがなく、読めないときは `None`。
-    /// 絵の鍵を渡さないので、使い回さない([`SourceCore::read_seen`])。
+    /// 新しいフレームでは毎回走査する。前のテーブルを使い回さない。絵が同じでも、小さな
+    /// 変化(切り替えの状態、バッジ)が表に出なくなるためである。
     ///
     /// 最新のテーブルを読んだフレームと同じフレーム(同じ `frame_seq` と mapping)への
     /// 2回目の読み取りは、再走査も置き換えもせずにそのテーブルを返す。そのため、
     /// プランナーにすでに見せた id は、同じ要素を指し続ける。
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
-        self.read_seen(mapping, frame_seq, None)
-    }
-
-    /// [`SourceCore::read`]。`picture` は今のフレームの絵の鍵([`picture_key`])。
-    /// 前のテーブルと絵、mapping、アプリの外形が同じなら([`can_reuse`])、走査せずに
-    /// 前のテーブルを新しいフレームのものとして返す。要素の番号とハンドルは変わらない。
-    /// 使い回しは、操作の前の確かめ直しがあるので、古い要素を押すことはない。
-    pub fn read_seen(
-        &self,
-        mapping: Mapping,
-        frame_seq: u64,
-        picture: Option<u64>,
-    ) -> Option<Arc<ElementTable>> {
         let app = self.app.as_ref()?;
         if let Some(stored) = self.latest()
             && stored.table.frame_seq == frame_seq
@@ -1045,28 +929,7 @@ impl<N: AxNode> SourceCore<N> {
         if roots.is_empty() {
             return None;
         }
-        let shape = shape_of(&roots, focused.as_ref());
-        let prior = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let (Some(prior), Some(shape), Some(stored)) = (&prior, &shape, self.latest())
-            && can_reuse(prior, picture, &mapping, shape)
-        {
-            let table = Arc::new(ElementTable {
-                frame_seq,
-                ..(*stored.table).clone()
-            });
-            let reused = StoredTable {
-                table: Arc::clone(&table),
-                mapping,
-                entries: stored.entries.clone(),
-            };
-            *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(reused));
-            *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen {
-                reused: prior.reused + 1,
-                ..prior.clone()
-            });
-            return Some(table);
-        }
-        let deadline = Instant::now() + self.limits.walk_time(prior.is_none());
+        let deadline = Instant::now() + self.limits.walk_time(!self.walked.load(Ordering::Relaxed));
         let result = walk_focused(roots, focused.as_ref(), &mapping, &self.limits, deadline);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let stored = build_table(result, id, frame_seq, mapping, self.limits.max_elements);
@@ -1074,13 +937,7 @@ impl<N: AxNode> SourceCore<N> {
         let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(Arc::new(stored));
         drop(slot);
-        let readable = shape.is_some();
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen {
-            picture: picture.filter(|_| readable),
-            mapping,
-            shape: shape.unwrap_or_default(),
-            reused: 0,
-        });
+        self.walked.store(true, Ordering::Relaxed);
         Some(table)
     }
 
@@ -2357,173 +2214,21 @@ mod tests {
     }
 
     #[test]
-    fn the_same_picture_and_window_shape_reuse_the_table_without_walking() {
+    fn a_new_frame_with_identical_pixels_and_window_shape_still_walks_again() {
         let (tree, app, _win, ok, _field) = two_button_app();
         let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let first = core.read(mapping(), 1).expect("first");
         let walked = tree.calls_for(ok).len();
-        assert!(walked > 0);
-        let second = core.read_seen(mapping(), 2, Some(7)).expect("second");
-        assert_eq!(tree.calls_for(ok).len(), walked);
-        assert_eq!(second.frame_seq, 2);
-        assert_eq!(second.table_id, first.table_id);
-        assert_eq!(second.elements, first.elements);
-        let latest = core.latest().expect("latest");
-        assert_eq!(latest.table.frame_seq, 2);
-        assert!(latest.lookup(1).is_some());
-        drop(tree);
-    }
-
-    #[test]
-    fn a_different_picture_walks_again() {
-        let (tree, app, _win, ok, _field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
-        let walked = tree.calls_for(ok).len();
-        let second = core.read_seen(mapping(), 2, Some(8)).expect("second");
+        tree.set_string(ok, attr::TITLE, "OK (on)");
+        let second = core.read(mapping(), 2).expect("second");
         assert!(tree.calls_for(ok).len() > walked);
         assert_ne!(second.table_id, first.table_id);
-        drop(tree);
-    }
-
-    #[test]
-    fn without_a_picture_key_every_new_frame_walks() {
-        let (tree, app, _win, ok, _field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        core.read_seen(mapping(), 1, None).expect("first");
-        let walked = tree.calls_for(ok).len();
-        core.read_seen(mapping(), 2, None).expect("second");
-        assert!(tree.calls_for(ok).len() > walked);
-        drop(tree);
-    }
-
-    #[test]
-    fn a_changed_window_title_walks_again_even_with_the_same_picture() {
-        let (tree, app, win, ok, _field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        core.read_seen(mapping(), 1, Some(7)).expect("first");
-        let walked = tree.calls_for(ok).len();
-        tree.set_string(win, attr::TITLE, "Other");
-        core.read_seen(mapping(), 2, Some(7)).expect("second");
-        assert!(tree.calls_for(ok).len() > walked);
-        drop(tree);
-    }
-
-    #[test]
-    fn a_moved_window_or_new_child_walks_again_even_with_the_same_picture() {
-        let (tree, app, win, ok, field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
-        tree.set_frame(win, 10.0, 0.0, 2000.0, 1000.0);
-        let second = core.read_seen(mapping(), 2, Some(7)).expect("second");
-        assert_ne!(second.table_id, first.table_id);
-        let extra = tree.add(
-            NodeSpec::new("AXButton")
-                .title("New")
-                .frame(500.0, 500.0, 50.0, 50.0),
-        );
-        tree.set_children(win, &[ok, field, extra]);
-        let third = core.read_seen(mapping(), 3, Some(7)).expect("third");
-        assert_ne!(third.table_id, second.table_id);
         assert!(
-            third
+            second
                 .elements
                 .iter()
-                .any(|e| e.name.as_deref() == Some("New"))
+                .any(|e| e.name.as_deref() == Some("OK (on)"))
         );
         drop(tree);
-    }
-
-    #[test]
-    fn a_changed_focused_element_or_its_value_walks_again() {
-        let (tree, app, _win, ok, field) = two_button_app();
-        tree.set_focused(Some(field));
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
-        let again = core.read_seen(mapping(), 2, Some(7)).expect("again");
-        assert_eq!(again.table_id, first.table_id);
-        tree.set_string(field, attr::VALUE, "typed");
-        let second = core.read_seen(mapping(), 3, Some(7)).expect("second");
-        assert_ne!(second.table_id, first.table_id);
-        tree.set_focused(Some(ok));
-        let third = core.read_seen(mapping(), 4, Some(7)).expect("third");
-        assert_ne!(third.table_id, second.table_id);
-        drop(tree);
-    }
-
-    #[test]
-    fn a_different_mapping_walks_again() {
-        let (tree, app, _win, ok, _field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        core.read_seen(mapping(), 1, Some(7)).expect("first");
-        let walked = tree.calls_for(ok).len();
-        let mut other = mapping();
-        other.shot_w = 800;
-        other.shot_h = 400;
-        core.read_seen(other, 2, Some(7)).expect("second");
-        assert!(tree.calls_for(ok).len() > walked);
-        drop(tree);
-    }
-
-    #[test]
-    fn the_table_is_reused_at_most_a_few_times_in_a_row() {
-        let (tree, app, _win, ok, _field) = two_button_app();
-        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
-        core.read_seen(mapping(), 1, Some(7)).expect("first");
-        let walked = tree.calls_for(ok).len();
-        for seq in 2..=(1 + u64::from(MAX_CONSECUTIVE_REUSE)) {
-            core.read_seen(mapping(), seq, Some(7)).expect("reused");
-            assert_eq!(tree.calls_for(ok).len(), walked, "seq {seq}");
-        }
-        core.read_seen(mapping(), 10, Some(7)).expect("fresh");
-        assert!(tree.calls_for(ok).len() > walked);
-        drop(tree);
-    }
-
-    #[test]
-    fn the_reuse_decision_needs_every_condition() {
-        let m = mapping();
-        let shape = Shape::default();
-        let seen = Seen {
-            picture: Some(1),
-            mapping: m,
-            shape: shape.clone(),
-            reused: 0,
-        };
-        assert!(can_reuse(&seen, Some(1), &m, &shape));
-        assert!(!can_reuse(&seen, None, &m, &shape));
-        assert!(!can_reuse(&seen, Some(2), &m, &shape));
-        let mut other = m;
-        other.width_pt += 1.0;
-        assert!(!can_reuse(&seen, Some(1), &other, &shape));
-        let mut tired = seen.clone();
-        tired.reused = MAX_CONSECUTIVE_REUSE;
-        assert!(!can_reuse(&tired, Some(1), &m, &shape));
-        let mut none = seen;
-        none.picture = None;
-        assert!(!can_reuse(&none, None, &m, &shape));
-    }
-
-    fn shot(seq: u64, jpeg: &'static [u8], width: u32) -> Frame {
-        Frame {
-            jpeg: bytes::Bytes::from_static(jpeg),
-            width,
-            height: 500,
-            t: 0.0,
-            seq,
-            display: None,
-            changed: true,
-            diff: 0.0,
-            changed_rect: None,
-            label: String::new(),
-        }
-    }
-
-    #[test]
-    fn the_picture_key_depends_on_the_pixels_and_size_but_not_on_the_frame_number() {
-        let a = picture_key(&shot(1, b"abc", 1000));
-        assert_eq!(a, picture_key(&shot(9, b"abc", 1000)));
-        assert_ne!(a, picture_key(&shot(1, b"abd", 1000)));
-        assert_ne!(a, picture_key(&shot(1, b"abc", 900)));
     }
 }

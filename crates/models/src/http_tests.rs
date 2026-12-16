@@ -1044,6 +1044,33 @@ async fn anthropic_ignores_malformed_usage_values() {
 }
 
 #[tokio::test]
+async fn openai_and_openrouter_ask_for_the_final_usage_chunk_but_local_servers_do_not() {
+    for (vendor, path, asks) in [
+        ("openai", "/v1", true),
+        ("openrouter", "/api/v1", true),
+        ("openai-compatible", "/v1", false),
+        ("ollama", "/v1", false),
+    ] {
+        let server =
+            TestServer::start(vec![Canned::sse(vec![Piece::text("data: [DONE]\n\n")])]).await;
+        let base = format!("{}{path}", server.base);
+        let c = if vendor == "ollama" {
+            ModelConfig::default().with_base_url("ollama", &base)
+        } else {
+            cfg(vendor, &base)
+        };
+        let p = OpenAiCompatProvider::new(vendor, "m", &c).unwrap();
+        drain(p.stream(request(false)).await.unwrap()).await;
+        let body = server.captured()[0].json();
+        if asks {
+            assert_eq!(body["stream_options"]["include_usage"], true, "{vendor}");
+        } else {
+            assert!(body.get("stream_options").is_none(), "{vendor}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_stop_reason_and_usage_are_recorded_when_reported() {
     let usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n";
     let server = TestServer::start(vec![Canned::sse(vec![
@@ -1168,4 +1195,47 @@ async fn warm_up_and_requests_share_one_connection_across_turns_and_providers() 
         1,
         "the warm-up and three turns ride one kept-alive connection"
     );
+}
+
+#[tokio::test]
+async fn a_first_request_waits_for_an_in_flight_warm_up_and_shares_its_connection() {
+    for vendor in ["anthropic", "openai"] {
+        let reply = Canned {
+            keep_alive: true,
+            ..Canned::sse(vec![
+                Piece::text(MESSAGE_STOP),
+                Piece::text("data: [DONE]\n\n"),
+            ])
+        };
+        let server = TestServer::start(vec![warm_server(), reply]).await;
+        let p = provider(&format!("{vendor}:m"), &cfg(vendor, &server.base)).unwrap();
+        let (warm, text) = tokio::join!(p.warm_up(), async {
+            drain(p.stream(request(false)).await.unwrap()).await
+        });
+        assert!(warm.is_some(), "{vendor}");
+        drop(text);
+        let seen = server.captured();
+        assert_eq!(seen.len(), 2, "{vendor}");
+        assert_eq!(seen[0].method, "HEAD", "{vendor}");
+        assert_eq!(
+            server.connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{vendor}: the warm-up and the first request share one connection"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_longer_than_the_bound_for_a_stuck_warm_up() {
+    let p = AnthropicProvider::new("m", &cfg("anthropic", "http://127.0.0.1:1")).unwrap();
+    let guard = p.warm.begin();
+    let started = std::time::Instant::now();
+    p.warm.settle().await;
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(250), "{waited:?}");
+    assert!(waited < Duration::from_millis(1000), "{waited:?}");
+    drop(guard);
+    let started = std::time::Instant::now();
+    p.warm.settle().await;
+    assert!(started.elapsed() < Duration::from_millis(50));
 }
