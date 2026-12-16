@@ -1024,6 +1024,24 @@ async fn conclude(
             ));
             return Next::Finish;
         }
+        // 操作をせずに `done` を書き直すだけのターンが続いた。画面は小さく動き続けることが
+        // あり(時計、入力中の表示)、使い回しの判定には当たらないので、回数で止める。
+        let (n, at) = run.done_rejected;
+        let n = if n > 0 && at == run.acted_at {
+            n + 1
+        } else {
+            1
+        };
+        run.done_rejected = (n, run.acted_at);
+        if n >= DONE_REJECTIONS {
+            result.set(RunStatus::Unverified, summary);
+            result.error = Some(format!(
+                "model said done {n} times without acting in between and step_done p={p:.2} < {:.2} \
+                 each time; stopped instead of using up the turns",
+                sh.cfg.done_threshold
+            ));
+            return Next::Finish;
+        }
         if !dry && turn < sh.cfg.max_turns {
             sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
             run.feedback(format!(
@@ -1099,6 +1117,9 @@ async fn done_then_takeover(sh: &Shared, run: &Run, result: &mut RunResult, summ
         }
     }
 }
+
+/// 操作をはさまずに `done` が確認に断られたら、実行を終える回数。
+const DONE_REJECTIONS: u32 = 3;
 
 /// [`RunResult::recent`] に入れる行の数。
 const RECENT_LINES: usize = 8;
