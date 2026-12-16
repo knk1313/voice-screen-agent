@@ -232,7 +232,9 @@ struct ActivityScheduleTests {
         // 見積もりは実際の字の幅より多め（13ポイントの全角1文字は2桁で13ポイント、11ポイントでは11ポイント）
         #expect(ActivityPhrase.pillMainColumnWidth * 2 >= 13)
         #expect(ActivityPhrase.pillSecondaryColumnWidth * 2 >= 11)
-        #expect(ActivityPhrase.pillTextWidth == 400 - 14 * 2 - 14 - 9)
+        // 右辺を整数と推論させない（CGFloatと整数を比べると、同じ349でも一致しない）
+        let expectedTextWidth: CGFloat = 400 - 14 * 2 - 14 - 9
+        #expect(ActivityPhrase.pillTextWidth == expectedTextWidth)
     }
 
     // MARK: - ピルの置き場所

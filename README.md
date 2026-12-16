@@ -23,7 +23,7 @@ Macの画面を見て、本物のマウスとキーボードを動かすエー�
 
 ## 使い方
 
-1. アプリを作って開く。`build/Voice Screen Agent.app`ができる。`/Applications`に置くときは`--install`を付ける
+1. アプリを作って開く。`build/Voice Screen Agent.app`ができる。`/Applications`に置くときは`--install`を付ける。置いてあるアプリが動いていれば、止めて置き換え、開き直す
 
    ```sh
    scripts/build-app.sh
