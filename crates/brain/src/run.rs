@@ -36,6 +36,8 @@ pub(crate) struct DoneChecked {
     /// 確かめを始めたセッション時刻。これより後に操作していれば、画面は変わっているかもしれない。
     pub started_t: f64,
     pub p: f64,
+    /// 確かめた時点の `say` の数。あとで答えを伝えていれば、同じ主張でも確かめ直す。
+    pub said: usize,
 }
 
 #[derive(Clone, Copy, Debug)]

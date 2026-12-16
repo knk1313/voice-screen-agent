@@ -1365,12 +1365,12 @@ fn screen_points(cmd: &Command) -> Vec<Point> {
     points
 }
 
-/// 履歴の行に添える、`#N` の対象の名前（` [button "次の日"]`）。`#N` の番号は
+/// 履歴の行に添える、`#N` の対象の名前（` [untrusted: button "次の日"]`。アプリの文字）。`#N` の番号は
 /// ターンごとに振り直されるので、番号だけでは前に何を押したのかがモデルにわからない。
 /// 実行したターンの表から引く。`#N` でない行と、表にない番号では空。
 pub(crate) fn target_label(cmd: &Command, table: Option<&ElementTable>) -> String {
     cmd.element_id()
         .and_then(|id| table?.get(id))
-        .map(|el| format!(" [{}]", describe_element(el, 40)))
+        .map(|el| format!(" [untrusted: {}]", describe_element(el, 40)))
         .unwrap_or_default()
 }

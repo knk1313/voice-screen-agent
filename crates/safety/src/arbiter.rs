@@ -179,7 +179,9 @@ impl InputArbiter {
             return;
         }
 
-        let (counts, what) = match input.kind {
+        // active: 利用者が操作中であることを記録する(引き継ぎのあと、手が止まるまで待つ)。
+        // interrupts: 実行中のターンを止める。小さな揺れは止めないが、操作中には数える
+        let (active, interrupts, what) = match input.kind {
             InputKind::MouseMove => {
                 while st
                     .moves
@@ -194,21 +196,26 @@ impl InputArbiter {
                 let span = st.moves.front().map_or(0.0, |&(t, _)| input.t - t);
                 let n = st.moves.len();
                 let path: f64 = st.moves.iter().map(|&(_, d)| d).sum();
+                let active = n >= MOVE_EVENTS;
+                // 移動量を報告しない入力機器(どのイベントも 0)では、距離で判断できないので、
+                // 回数だけで止める
+                let far = path >= MOVE_DISTANCE || path == 0.0;
                 (
-                    n >= MOVE_EVENTS && path >= MOVE_DISTANCE,
+                    active,
+                    active && far,
                     format!("MouseMove x{n} {path:.0}pt in {span:.2}s"),
                 )
             }
             InputKind::KeyDown
             | InputKind::MouseDown
             | InputKind::MouseDrag
-            | InputKind::Scroll => (true, format!("{:?}", input.kind)),
+            | InputKind::Scroll => (true, true, format!("{:?}", input.kind)),
         };
-        if !counts {
+        if !active {
             return;
         }
         st.last_input = Some(now);
-        if self.takeover == Takeover::Interrupt {
+        if interrupts && self.takeover == Takeover::Interrupt {
             self.interrupt_for(&mut st, &input, what);
         }
     }
@@ -521,7 +528,11 @@ mod tests {
         a.handle(nudge(1.005, 2, -1));
         a.handle(nudge(1.010, 6, -4));
         assert!(!intr.is_set());
-        assert_eq!(a.idle_for(), Duration::MAX, "a nudge is not activity");
+        // 止めはしないが、操作中には数える(引き継ぎのあと、手が止まるまで待つため)
+        assert!(
+            a.idle_for() < Duration::from_secs(5),
+            "a nudge is still activity"
+        );
         // 窓の中で合わせて 30 ポイント動けば、操作とみなす
         a.handle(nudge(1.05, 12, 16));
         a.handle(nudge(1.10, 9, 12));
@@ -529,15 +540,24 @@ mod tests {
     }
 
     #[test]
-    fn moves_without_distance_never_count() {
+    fn devices_that_report_no_distance_interrupt_by_count_as_before() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
-        for t in [1.0, 1.05, 1.1, 1.15] {
-            a.handle(input(InputKind::MouseMove, t));
+        a.handle(input(InputKind::MouseMove, 1.0));
+        a.handle(input(InputKind::MouseMove, 1.05));
+        assert!(!intr.is_set());
+        a.handle(input(InputKind::MouseMove, 1.1));
+        assert!(intr.is_set());
+    }
+
+    #[test]
+    fn slow_deliberate_moves_keep_the_user_active_without_interrupting() {
+        // 引き継いだ利用者が、ポインターを 0.3 秒に 15 ポイントほどで合わせている
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        for t in [1.0, 1.1, 1.2] {
+            a.handle(nudge(t, 5, 0));
         }
         assert!(!intr.is_set());
-        // クリックは距離によらずすぐに数える
-        a.handle(input(InputKind::MouseDown, 1.2));
-        assert!(intr.is_set());
+        assert!(a.idle_for() < Duration::from_secs(5));
     }
 
     #[test]

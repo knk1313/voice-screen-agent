@@ -1101,6 +1101,7 @@ async fn verify_done(
             frame_t: frame.t,
             started_t,
             p,
+            said: run.said.len(),
         });
     }
     record_done_check(sh, run, turn, started, p, reuse, false);
@@ -1121,7 +1122,10 @@ async fn turn_frame_is_current(sh: &Shared, run: &Run, frame: &vsa_types::Frame)
 /// 同じ主張を、変わらない画面で確かめ済みなら、そのときの答え。確かめを始めたあとに
 /// 操作したか、確かめたフレームのあとに画面が変化していれば `None`。
 async fn checked_before(sh: &Shared, run: &Run, summary: &str) -> Option<f64> {
-    let before = run.done_checked.as_ref().filter(|c| c.claim == summary)?;
+    let before = run
+        .done_checked
+        .as_ref()
+        .filter(|c| c.claim == summary && c.said == run.said.len())?;
     if run.last_dispatch_t.is_some_and(|d| d > before.started_t) {
         return None;
     }

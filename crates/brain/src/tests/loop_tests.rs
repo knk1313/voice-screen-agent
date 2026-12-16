@@ -785,12 +785,12 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
     assert_eq!(
         assessed[1].context,
         // 履歴の #N には、押した要素の名前を添える（番号はターンごとに振り直される）
-        "Target element (untrusted app text): textfield \"Query\"\nTask: find rust\nRecent: press #1 [button \"Search\"] (ok)"
+        "Target element (untrusted app text): textfield \"Query\"\nTask: find rust\nRecent: press #1 [untrusted: button \"Search\"] (ok)"
     );
     // `done` が `type #2` と一緒に届いた。その評価は、`type #2` が実行される前に始まった。
     assert_eq!(
         assessed[2].context,
-        "Task: find rust\nRecent: press #1 [button \"Search\"] (ok)"
+        "Task: find rust\nRecent: press #1 [untrusted: button \"Search\"] (ok)"
     );
     // ターンのテーブルは、コマンドが画面を変える前に読んだものだった。
     // 検証では、落ち着いたフレームのために、新しいテーブルを 1 度だけ読む。
@@ -1399,6 +1399,21 @@ async fn the_same_claim_on_an_unchanged_screen_is_not_checked_twice() {
         .filter(|e| e["cached"] == true)
         .count();
     assert_eq!(reused, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_claim_is_checked_again_after_a_new_say() {
+    // 答えを伝えてから同じ done を書いたら、前の低い答えを使い回さずに確かめ直す
+    let h = done_harness(
+        vec![
+            Reply::text("done \"answered\"\n"),
+            Reply::text("say \"15時です\"\ndone \"answered\"\n"),
+        ],
+        &[Some(0.2), Some(0.9)],
+    );
+    let r = h.brain().run("何時？").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.decider.calls_for("step_done").len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

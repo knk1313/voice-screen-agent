@@ -471,6 +471,9 @@ pub(crate) struct Observed {
     pub table: Option<Arc<ElementTable>>,
 }
 
+/// ループで考える量を上げたターンの、出力トークンの上限の下限。
+const ESCALATED_MAX_TOKENS: u32 = 4000;
+
 /// ループのフィードバックで並べる、確定した行の最大数。
 const LOOP_LINES: usize = 6;
 /// この回数ループしたら、やり方を変えさせるのをやめ、何が妨げているかを利用者に
@@ -492,10 +495,13 @@ async fn check_progress(
         return base;
     }
     let (f, t) = (Arc::clone(frame), table.cloned());
-    let fp = tokio::task::spawn_blocking(move || progress::fingerprint(&f, t.as_deref()))
+    let Some(fp) = tokio::task::spawn_blocking(move || progress::fingerprint(&f, t.as_deref()))
         .await
         .ok()
-        .flatten()?;
+        .flatten()
+    else {
+        return base;
+    };
     let digest = fp.digest();
     let acted_at = run.acted_at;
     let (found, distances) = run
@@ -639,7 +645,12 @@ pub(crate) async fn play_turn(
         system,
         user: context,
         images,
-        max_tokens: sh.cfg.max_tokens,
+        // 考える量を上げたターンは、思考で上限を使い切らないよう、上限も広げる
+        max_tokens: if effort == sh.cfg.effort {
+            sh.cfg.max_tokens
+        } else {
+            sh.cfg.max_tokens.max(ESCALATED_MAX_TOKENS)
+        },
         effort,
         no_thinking: false,
         usage: Some(usage.clone()),
