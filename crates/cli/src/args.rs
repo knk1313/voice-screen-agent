@@ -35,7 +35,7 @@ pub enum Cmd {
     Parse(ParseArgs),
     /// しばらく画面をキャプチャして、キャプチャの統計を表示する。
     Capture(CaptureArgs),
-    /// フォルダ内の最新の実行ログについて、結果とタイミングの表を表示する。
+    /// 実行ごとの時間の内訳の表(合計・平均つき)を表示する。`--detail` でコマンドごとの時計、`--json` で JSON。
     Replay(ReplayArgs),
     /// docs/API.md のローカル HTTP API を、127.0.0.1 で提供する(メニューバーアプリ向けなど)。
     Serve(ServeArgs),
@@ -349,9 +349,18 @@ pub struct CaptureArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct ReplayArgs {
-    /// 実行ログを置くフォルダ(`vsa run` の `--log-dir`)。
+    /// 実行ログを置くフォルダ(`vsa run` の `--log-dir`)か、ログのファイル 1 つ。
     /// デフォルトは同じユーザーごとのフォルダ。
     pub log_dir: Option<PathBuf>,
+    /// 表に出す実行の数(新しいものから)。
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    pub last: usize,
+    /// 表の代わりに JSON を出す(`runs`、`totals`、`averages`)。
+    #[arg(long)]
+    pub json: bool,
+    /// 表の代わりに、いちばん新しい実行の、コマンドごとの時計を出す。
+    #[arg(long)]
+    pub detail: bool,
 }
 
 pub use vsa_runtime::log_dir;
@@ -967,6 +976,13 @@ mod tests {
             panic!("replay");
         };
         assert_eq!(r.log_dir, None);
+        assert_eq!((r.last, r.json, r.detail), (10, false, false));
+        let r = Cli::try_parse_from(["vsa", "replay", "x.jsonl", "--last", "3", "--json"])
+            .expect("parses");
+        let Cmd::Replay(r) = r.command else {
+            panic!("replay");
+        };
+        assert_eq!((r.last, r.json), (3, true));
     }
 
     #[test]

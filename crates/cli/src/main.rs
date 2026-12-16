@@ -13,6 +13,7 @@ mod link_args;
 mod parse_cmd;
 mod presenters;
 mod replay_cmd;
+mod replay_table;
 mod run;
 mod serve;
 mod session;

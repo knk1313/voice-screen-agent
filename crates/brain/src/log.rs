@@ -100,6 +100,9 @@ pub mod kinds {
     /// キャプチャが失敗していて、画面が古すぎるため操作できない。`error`、
     /// `age_s`。
     pub const STALE_SCREEN: &str = "stale_screen";
+    /// 実行の終わりに 1 つ。時間がどこへ行ったかの内訳(数字だけ。知らない値は `null`)。
+    /// フィールドは [`crate::RunStats::to_json`]。
+    pub const RUN_SUMMARY: &str = "run_summary";
     /// コマンド 1 つ分の時計（[`crate::ActionTiming::to_json`]）。
     /// 実行の終わりに書き出す。
     pub const TIMING: &str = "timing";

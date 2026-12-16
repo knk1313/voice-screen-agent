@@ -27,6 +27,7 @@ use crate::result::{RunResult, RunStatus};
 use crate::run::{
     DoneChecked, Run, fill_app_responses, settle, settle_after_input, shows_screen_after,
 };
+use crate::summary::RunStats;
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Observed, Queued, Step, Turn, TurnEnd, read_table, step_turn};
@@ -64,10 +65,19 @@ pub(crate) struct Shared {
     /// この実行で最新の decider のエラー。`done` を検証できなかったときに、
     /// 結果に使う。
     pub decision_error: Mutex<Option<String>>,
+    /// 今の実行の、数字だけのイベント。`run_summary` を計算するために使う。
+    pub trace: Mutex<Vec<Value>>,
 }
 
 impl Shared {
     pub(crate) fn log(&self, kind: &str, fields: Value) {
+        if let Some(lean) = crate::summary::lean_event(kind, &fields, self.clock.now()) {
+            let mut trace = self.trace.lock().unwrap_or_else(|e| e.into_inner());
+            if kind == kinds::RUN_START {
+                trace.clear();
+            }
+            trace.push(lean);
+        }
         self.log.event(kind, fields);
     }
 
@@ -238,6 +248,7 @@ impl Brain {
                 space,
                 pauses: Pauses::default(),
                 decision_error: Mutex::new(None),
+                trace: Mutex::new(Vec::new()),
             }),
             sink,
             tasks: TaskStore::new(),
@@ -1153,6 +1164,11 @@ fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunRe
             "done_check_ms": result.done_check_ms,
         }),
     );
+    let stats = {
+        let trace = sh.trace.lock().unwrap_or_else(|e| e.into_inner());
+        RunStats::from_events(&trace)
+    };
+    sh.log(kinds::RUN_SUMMARY, stats.to_json());
     let state = match result.status {
         RunStatus::Done | RunStatus::Asked | RunStatus::Unverified => AgentState::Done,
         RunStatus::MaxTurns | RunStatus::Timeout | RunStatus::Stopped | RunStatus::Error => {

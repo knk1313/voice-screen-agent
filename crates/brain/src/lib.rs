@@ -31,6 +31,7 @@ pub mod prompt;
 mod result;
 mod retype;
 mod run;
+mod summary;
 pub mod tasks;
 mod timing;
 mod turn;
@@ -44,8 +45,9 @@ pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};
 pub use prompt::{Earlier, EarlierEnd};
 pub use result::{RunResult, RunStatus};
+pub use summary::RunStats;
 pub use tasks::{Task, TaskStatus, TaskStore};
-pub use timing::{ActionTiming, timing_table};
+pub use timing::{ActionTiming, fit_columns, timing_table};
 pub use voice::{MAX_QUEUED, VoiceNotice, VoiceRouter, VoiceStep, run_voice};
 pub use vsa_grammar::instant::LastScroll;
 

@@ -163,8 +163,39 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
             .all(|e| e["injected"] == false)
     );
 
+    assert_eq!(
+        events.iter().filter(|e| e["type"] == "run_summary").count(),
+        1,
+        "one run_summary per run"
+    );
+    let table = vsa()
+        .arg("replay")
+        .arg(dir.join("runs"))
+        .output()
+        .expect("replay");
+    let (stdout, stderr) = text(&table);
+    assert_eq!(table.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains("search for Jev") && stdout.contains("total"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("sum") && stdout.contains("average"),
+        "{stdout}"
+    );
+    let json = vsa()
+        .arg("replay")
+        .arg(dir.join("runs"))
+        .arg("--json")
+        .output()
+        .expect("replay json");
+    let (stdout, _) = text(&json);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(v["runs"][0]["task"], "search for Jev");
+    assert!(v["totals"]["total_ms"].is_number());
     let replay = vsa()
         .arg("replay")
+        .arg("--detail")
         .arg(dir.join("runs"))
         .output()
         .expect("replay");
@@ -616,7 +647,10 @@ fn logs_go_to_a_per_user_folder_by_default_and_replay_finds_them() {
         .expect("replay");
     let (stdout, stderr) = text(&replay);
     assert_eq!(replay.status.code(), Some(0), "{stderr}");
-    assert!(stdout.contains("task: search for Jev"), "{stdout}");
+    assert!(
+        stdout.contains("search for Jev") && stdout.contains("total"),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
