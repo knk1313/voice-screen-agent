@@ -52,4 +52,14 @@ public struct ServerInfo: Decodable, Equatable, Sendable {
         guard let data = try? Data(contentsOf: paths.serverInfoFile) else { return nil }
         return decode(data)
     }
+
+    /// このファイルが、`pid` のプロセスが `port` で待ち受けていると書いているか。
+    ///
+    /// サーバーはポートで待ち受けを始めてから `server.json` を書く。そのため、アプリが起動した子プロセスの
+    /// プロセスIDと一致すれば、そのポートで答えるのは子プロセスだとわかる。前のサーバーが残したファイルや、
+    /// 待ち受けを始める前の子プロセスでは一致しない。
+    public func isServer(pid expectedPID: Int32, port expectedPort: Int) -> Bool {
+        guard let pid, pid > 0 else { return false }
+        return pid == expectedPID && port == expectedPort
+    }
 }

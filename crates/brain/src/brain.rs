@@ -19,6 +19,7 @@ use crate::decide::{app_check, step_done};
 use crate::dispatch::Dispatcher;
 use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
+use crate::prompt::{Earlier, earlier_lines, follow_up_of};
 use crate::result::{RunResult, RunStatus};
 use crate::run::{Run, fill_app_responses, settle};
 use crate::tasks::TaskStore;
@@ -46,6 +47,9 @@ pub(crate) struct Shared {
     pub frontmost_app: Option<FrontmostAppFn>,
     pub receiver: Option<ReceiverFn>,
     pub can_act: Option<CanActFn>,
+    pub keyboard: Option<ReceiverFn>,
+    /// 区切りフラグ([`BrainDeps::wrap_up`])。
+    pub wrap_up: InterruptFlag,
     pub cfg: BrainConfig,
     /// プランナーが座標を書く座標系。
     pub space: CoordinateSpace,
@@ -125,9 +129,13 @@ pub struct Brain {
     inbox_tx: mpsc::Sender<String>,
     inbox_rx: mpsc::Receiver<String>,
     last_scroll: Option<LastScroll>,
+    /// 次の実行のコンテキストに入れる前の指示([`Brain::set_earlier`])。
+    earlier: Vec<Earlier>,
 }
 
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
+/// 区切りフラグで終えた実行の要約。
+pub(crate) const SUPERSEDED: &str = "superseded";
 const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
 /// コンテキストのために保持する final の書き起こし（直近 5 件を表示する）。
 const MAX_TRANSCRIPT: usize = 50;
@@ -161,6 +169,8 @@ impl Brain {
             frontmost_app,
             receiver,
             can_act,
+            keyboard,
+            wrap_up,
         } = deps;
         let space = cfg
             .coordinate_space
@@ -183,6 +193,8 @@ impl Brain {
                 frontmost_app,
                 receiver,
                 can_act,
+                keyboard,
+                wrap_up,
                 cfg,
                 space,
                 pauses: Pauses::default(),
@@ -194,7 +206,13 @@ impl Brain {
             inbox_tx,
             inbox_rx,
             last_scroll: None,
+            earlier: Vec::new(),
         }
+    }
+
+    /// 次の実行に渡す、同じ利用者の前の指示。次の実行が使い、そのあとは残らない。
+    pub fn set_earlier(&mut self, earlier: Vec<Earlier>) {
+        self.earlier = earlier;
     }
 
     /// `run()` の実行中に、final の書き起こしを入れる。
@@ -302,6 +320,7 @@ impl Brain {
             transcript,
             inbox_rx,
             last_scroll,
+            earlier,
             ..
         } = self;
         let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
@@ -312,6 +331,9 @@ impl Brain {
             tasks.add(task, true);
         }
         let mut run = Run::new(task, from_partial);
+        let earlier = std::mem::take(earlier);
+        run.earlier = earlier_lines(&earlier);
+        run.follow_up = follow_up_of(&earlier);
         let mut result = RunResult::new(RunStatus::MaxTurns);
         // 確認のプロンプトに費やした時間が、この締め切りをずらす（`Pauses` を参照）。
         let deadline = deadline_after(secs(sh.cfg.max_seconds));
@@ -335,6 +357,13 @@ impl Brain {
         let mut replanned = false;
         while first.is_some() {
             if sh.stop.is_stopped() {
+                break;
+            }
+            if sh.wrap_up.is_set() {
+                // 次の指示が来た。実行中のコマンドと確認は終わっている。
+                sh.log(kinds::WRAP_UP, json!({ "turn": turn }));
+                result.set(RunStatus::Stopped, SUPERSEDED);
+                result.error = None;
                 break;
             }
             if turn >= sh.cfg.max_turns {
@@ -396,6 +425,10 @@ impl Brain {
                 }
                 Ok(Step::Played(Ok(end))) => end,
             };
+            if let Some(summary) = &end.done_summary {
+                // 確認の前に入れる。確認の途中で止められても、次の指示に伝わる。
+                result.claimed_done = Some(summary.clone());
+            }
             result.commands += end.commands;
             run.turn_mutated = end.mutated;
             replanned = end.replanned;
@@ -411,6 +444,8 @@ impl Brain {
                     sink.release();
                     continue;
                 }
+                // 次の指示が来ている。画面を待たず、ループの先頭で終える。
+                Next::Settle if sh.wrap_up.is_set() => continue,
                 Next::Settle => {}
             }
             // 次の観測の前に、画面が反応するのを待つ。
@@ -447,6 +482,7 @@ impl Brain {
         let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
         sh.interrupt.clear();
         let mut run = Run::new(label, false);
+        run.follow_up = follow_up_of(&std::mem::take(&mut self.earlier));
         let mut result = RunResult::new(RunStatus::Done);
         let lines: Option<Vec<&str>> = match &batch {
             #[cfg(test)]
@@ -678,6 +714,7 @@ async fn wait_for_idle(sh: &Shared, deadline: Instant) {
         tokio::select! {
             biased;
             () = sh.stop.stopped() => return,
+            () = sh.wrap_up.wait_set() => return,
             () = sleep_until(wake) => {}
         }
     }
@@ -797,6 +834,9 @@ async fn conclude(
     Next::Finish
 }
 
+/// [`RunResult::recent`] に入れる行の数。
+const RECENT_LINES: usize = 8;
+
 /// decider が画面を見られないとき、`done` を検証しない理由。
 const NO_SEEING_DECIDER: &str = "no model that can see the screen checked it";
 
@@ -815,7 +855,8 @@ async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
     }
     let frame = sh.feed.newest()?;
     let table = read_table(sh, &frame).await;
-    step_done(sh, &run.task, summary, &frame, table.as_deref()).await
+    let task = run.judged_task();
+    step_done(sh, &task, summary, &frame, table.as_deref()).await
 }
 
 fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunResult {
@@ -824,6 +865,8 @@ fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunRe
         sh.log(kinds::TIMING, t.to_json());
     }
     result.turns = turns;
+    let start = run.confirmed.len().saturating_sub(RECENT_LINES);
+    result.recent = run.confirmed.get(start..).unwrap_or(&[]).to_vec();
     sh.log(
         kinds::RUN_DONE,
         json!({

@@ -38,16 +38,12 @@ title, date and time), and harder multi-step tasks after that.
    https only, length-capped, no control characters). The prompt says: when a
    web app has a direct URL for the action, prefer it (and gives Google
    Calendar's event-creation URL form as an example), otherwise drive the UI.
-6. **A menu bar app** (`crates/app`, binary `vsa-menubar`, bundled as
-   `VoiceScreenAgent.app` by `scripts/bundle-app.sh`). Status item icon; click
-   opens a small panel with one text field; Return starts; a compact status
-   line shows what the agent is doing; Esc (once, while a task runs) or a Stop
-   button stops it. Settings: API key (stored in the macOS Keychain, never in a
-   file), model spec (default `anthropic:claude-haiku-5-5`), autonomy, limits.
-   The app runs the agent in-process through `vsa-runtime`. Permissions attach
-   to the app bundle, so the "terminal is in front" problem disappears: when a
-   task starts the panel closes and the previously frontmost app gets focus
-   back before the first frame is taken.
+6. **A menu bar app.** Status item icon; click opens a small panel with one
+   text field; Return starts; a status line shows what the agent is doing;
+   Esc or a Stop button stops it. Settings: API key (in the Keychain), model,
+   autonomy, limits. First planned in Rust (`crates/app`, removed); the app is
+   now Swift and runs the agent as a child process (`vsa serve`) over the local
+   API: see [APP.md](APP.md) and [API.md](API.md).
 7. **`vsa-runtime`** (new library crate): the session wiring that lives in
    `crates/cli` today (capture, input tap, gate, sink, brain, presenters,
    logs) moves here so the CLI and the app share it. Each task gets a fresh

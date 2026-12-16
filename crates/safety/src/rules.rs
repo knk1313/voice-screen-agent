@@ -160,6 +160,36 @@ pub(crate) fn sends_image(cmd: &Command) -> bool {
     cmd.judged_on_screen() || matches!(cmd, Command::TypeElement { .. })
 }
 
+/// キーを送るコマンド(`type`、`type #N`、キーの `press`、修飾キーの `hold`)。
+/// ポインタの押下は含まない。
+fn sends_keys(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Type { .. }
+            | Command::TypeElement { .. }
+            | Command::Press { .. }
+            | Command::Hold(HoldTarget::Key(_))
+    )
+}
+
+/// キー入力が届くウィンドウの持ち主に対するルール。持ち主がエージェントが入力しては
+/// いけないプロセス(`own`)なら、キーを送るコマンドを拒否する。前面のアプリを
+/// 切り替えずにキーウィンドウになるパネル(メニューバーのアプリ)は、前面のアプリを
+/// 見る [`receiver_check`] を通ってしまうため、ここで止める。
+pub(crate) fn keyboard_check(
+    cmd: &Command,
+    keyboard: Option<&AppRef>,
+    own: &[i32],
+) -> Option<Assessment> {
+    let app = keyboard?;
+    (own.contains(&app.pid) && sends_keys(cmd)).then(|| {
+        backend(Assessment::deny(format!(
+            "the keys would go into a window of {}, which runs the agent",
+            vsa_types::text::escape_hidden(&app.name)
+        )))
+    })
+}
+
 /// リスクスコアを付けるコマンドかどうか。safe な press([`Command::is_safe_press`])
 /// を除き、クリック、送信、入力、オープンのいずれかができるものすべて。
 pub(crate) fn needs_risk_check(cmd: &Command) -> bool {
@@ -703,5 +733,40 @@ mod tests {
         ] {
             assert!(!sends_image(&c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn keys_are_refused_when_a_protected_window_holds_the_keyboard() {
+        let panel = AppRef {
+            pid: 77,
+            name: "Voice Screen Agent".into(),
+            bundle_id: None,
+        };
+        let own = [77, 12];
+        let click = Command::Click {
+            at: pt(),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        // パネルがキーウィンドウ: キーを送るコマンドはすべて拒否する。
+        for c in [
+            ty("hello"),
+            el_ty("hello"),
+            press(&["return"]),
+            press(&["tab"]),
+            Command::Hold(HoldTarget::Key(key("shift"))),
+        ] {
+            let a = keyboard_check(&c, Some(&panel), &own).expect("refused");
+            assert_eq!(a.verdict, Verdict::Deny, "{c:?}");
+            assert!(a.reason.contains("Voice Screen Agent"), "{}", a.reason);
+        }
+        // ポインタの操作はキーウィンドウに届かない。
+        for c in [click.clone(), Command::PressElement { id: 2 }] {
+            assert!(keyboard_check(&c, Some(&panel), &own).is_none(), "{c:?}");
+        }
+        // 守らないアプリがキーを持つとき、持ち主が不明なときは、このルールは何もしない。
+        let other = AppRef { pid: 5, ..panel };
+        assert!(keyboard_check(&ty("x"), Some(&other), &own).is_none());
+        assert!(keyboard_check(&ty("x"), None, &own).is_none());
     }
 }

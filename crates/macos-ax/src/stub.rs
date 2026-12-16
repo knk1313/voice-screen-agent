@@ -137,6 +137,11 @@ pub fn is_trusted(_prompt: bool) -> bool {
     false
 }
 
+/// この OS では分からない。
+pub fn focused_app_pid() -> Option<i32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

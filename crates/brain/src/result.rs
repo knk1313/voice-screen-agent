@@ -67,6 +67,11 @@ pub struct RunResult {
     pub error: Option<String>,
     /// 実行が検証されたときの、`step_done` の確率。
     pub verified_p: Option<f64>,
+    /// モデルが書いた `done` の要約。`done` の行を実行したときに入れ、止められても
+    /// 消さない(止める前に作業が済んでいたことを、次の指示に伝えるため)。
+    pub claimed_done: Option<String>,
+    /// 最後に確定した行(結果つき、最大8行)。古い順。
+    pub recent: Vec<String>,
 }
 
 impl RunResult {
@@ -87,6 +92,8 @@ impl RunResult {
             timings: Vec::new(),
             error: None,
             verified_p: None,
+            claimed_done: None,
+            recent: Vec::new(),
         }
     }
 

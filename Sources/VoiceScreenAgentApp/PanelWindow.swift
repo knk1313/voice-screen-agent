@@ -16,6 +16,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let margin: CGFloat = 6
 
     var isShown: Bool { panel.isVisible }
+    /// パネルがキーウィンドウか（キー入力を受ける状態か）
+    var isKey: Bool { panel.isKeyWindow }
+
+    /// このプロセスIDから来た入力をパネルで受けない（サーバー、つまりエージェントが送った入力）
+    var blockedSourcePID: (() -> Int32?)? {
+        get { panel.blockedSourcePID }
+        set { panel.blockedSourcePID = newValue }
+    }
 
     init(content: some View) {
         let root = AnyView(
@@ -79,6 +87,8 @@ final class PanelController: NSObject, NSWindowDelegate {
             NSEvent.removeMonitor(eventMonitor)
         }
         eventMonitor = nil
+        // 入力欄の編集を終えてから隠す。隠したウィンドウはキーウィンドウでなくなる
+        _ = panel.makeFirstResponder(nil)
         panel.orderOut(nil)
         lastClosedAt = Date()
         onClose?()
@@ -110,9 +120,20 @@ final class PanelController: NSObject, NSWindowDelegate {
 /// 枠のないパネルは既定ではキーウィンドウになれないため、文字を打てるようにする
 final class KeyablePanel: NSPanel {
     var onCancel: (() -> Void)?
+    /// このプロセスIDが送った入力は捨てる。エージェントのキー入力やクリックが、パネルに届かないようにする
+    var blockedSourcePID: (() -> Int32?)?
+
     override var canBecomeKey: Bool { true }
     /// Esc でパネルを閉じる（実行中の指示を止める Esc は、サーバーが別に受ける）
     override func cancelOperation(_ sender: Any?) { onCancel?() }
+
+    override func sendEvent(_ event: NSEvent) {
+        if let pid = blockedSourcePID?(), pid > 0, let cgEvent = event.cgEvent,
+           cgEvent.getIntegerValueField(.eventSourceUnixProcessID) == Int64(pid) {
+            return
+        }
+        super.sendEvent(event)
+    }
 }
 
 /// 中身の大きさが変わったことを知らせる NSHostingView

@@ -18,7 +18,8 @@
 //!   (エージェントをホストしているアプリは除く)のテーブルを毎ターン読み、`#N` を実際の
 //!   ポインタで操作する。何も押下されていない普通のコントロールには `AXPress`、それ以外は
 //!   要素の中心をポインタでクリックする。`type #N` はクリックしてから入力する。
-//! - [`is_trusted`] は、このプロセスが Accessibility を使えるかを返す。
+//! - [`is_trusted`] は、このプロセスが Accessibility を使えるかを返す。[`focused_app_pid`] は、
+//!   キーボードの焦点を持つアプリの pid を返す。
 //!
 //! 判断はすべてプラットフォーム非依存のモジュールにあり、小さな node trait に対して
 //! 書かれ、メモリ上のツリーですべての OS でテストされる。macOS のモジュールは
@@ -47,8 +48,12 @@ mod imp;
 mod stub;
 
 #[cfg(target_os = "macos")]
-pub use imp::{AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, is_trusted};
+pub use imp::{
+    AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, focused_app_pid,
+    is_trusted,
+};
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
-    AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, is_trusted,
+    AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, focused_app_pid,
+    is_trusted,
 };

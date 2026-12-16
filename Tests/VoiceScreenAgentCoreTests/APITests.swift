@@ -151,16 +151,10 @@ struct APITests {
     @Test func tasksとstopの応答を読む() throws {
         let start = try JSONDecoder().decode(StartTaskResponse.self, from: Data(#"{ "id": "t_4", "state": "running" }"#.utf8))
         #expect(start.id == "t_4")
+        // disposition のない返事は、知らない値として扱う
+        #expect(start.disposition == .unknown(""))
         let stop = try JSONDecoder().decode(StopResponse.self, from: Data(#"{ "stopped": false }"#.utf8))
         #expect(!stop.stopped)
-    }
-
-    @Test func 指示の本文はif_busyを付けて送る() throws {
-        let data = try JSONEncoder().encode(StartTaskRequest(text: "hello", ifBusy: "replace"))
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        #expect(object?["text"] as? String == "hello")
-        #expect(object?["if_busy"] as? String == "replace")
-        #expect(object?["wait"] as? Bool == false)
     }
 
     @Test func エラーの応答を読む() throws {

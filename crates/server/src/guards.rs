@@ -135,10 +135,10 @@ pub fn check_length(headers: &HeaderMap) -> Result<(), ApiError> {
 pub fn check_text(text: &str) -> Result<String, ApiError> {
     let t = text.trim();
     if t.is_empty() {
-        return Err(ApiError::invalid("指示の文が空です"));
+        return Err(ApiError::invalid("指示の文が空"));
     }
     if t.chars().count() > MAX_TEXT_CHARS {
-        return Err(ApiError::invalid("指示の文が長すぎます(4000文字まで)"));
+        return Err(ApiError::invalid("指示の文が長すぎる(4000文字まで)"));
     }
     Ok(t.to_owned())
 }

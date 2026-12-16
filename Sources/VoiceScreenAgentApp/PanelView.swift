@@ -7,6 +7,8 @@ import VoiceScreenAgentCore
 final class PanelModel: ObservableObject {
     @Published var text = ""
     @Published var openCount = 0
+    /// 実行中に「続けて指示する」を押した。押すまでは、実行中の入力欄を閉じておく
+    @Published var followUp = false
 }
 
 /// メニューバーのアイコンを押すと出るパネル。指示の入力欄と、いまの状態の1行
@@ -19,12 +21,22 @@ struct PanelView: View {
 
     @FocusState private var isFocused: Bool
 
+    /// 入力欄を使えるか。実行中は、利用者が「続けて指示する」を押すまで使えない
+    /// （エージェントのキー入力が入力欄に入り、Return で新しい指示として送られるのを防ぐ）
+    private var canType: Bool { !controller.state.isBusy || model.followUp }
+
+    private var placeholder: String {
+        if !controller.state.isBusy { return "何をしますか？" }
+        return model.followUp ? "続けて何をしますか？" : "実行中は入力できません"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField("何をしますか？", text: $model.text)
+            TextField(placeholder, text: $model.text)
                 .textFieldStyle(.plain)
                 .font(.title3)
                 .focused($isFocused)
+                .disabled(!canType)
                 .onSubmit { submit() }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -54,12 +66,20 @@ struct PanelView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                if controller.state.isBusy {
+            if controller.state.isBusy {
+                HStack(spacing: 8) {
                     Button("停止") { controller.stopTask() }
                         .buttonStyle(.settingsDestructive)
                     KeyHint(key: "esc", label: "でも止まる")
+                    Spacer()
+                    if !model.followUp {
+                        Button("続けて指示する") { model.followUp = true }
+                            .buttonStyle(.settings)
+                    }
                 }
+            }
+
+            HStack(spacing: 8) {
                 Spacer()
                 Button("設定…", action: onOpenSettings)
                     .buttonStyle(.settings)
@@ -69,11 +89,20 @@ struct PanelView: View {
         }
         .padding(14)
         .frame(width: 380)
-        .onAppear { isFocused = true }
-        .onChange(of: model.openCount) { isFocused = true }
+        .onAppear { isFocused = canType }
+        .onChange(of: model.openCount) { isFocused = canType }
+        .onChange(of: model.followUp) { isFocused = canType }
+        .onChange(of: controller.state.isBusy) {
+            // 終わったら「続けて指示する」を戻す。始まったら入力欄から焦点を外す
+            if !controller.state.isBusy {
+                model.followUp = false
+            }
+            isFocused = canType
+        }
     }
 
     private func submit() {
+        guard canType else { return }
         let text = model.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         model.text = ""
@@ -83,7 +112,7 @@ struct PanelView: View {
     private var symbol: String {
         switch controller.state.phase {
         case .serverDown, .notReady: return "exclamationmark.circle"
-        case .starting, .running: return "cursorarrow.motionlines"
+        case .starting, .queued, .running: return "cursorarrow.motionlines"
         case .idle, .finished: return "cursorarrow.rays"
         }
     }
@@ -91,7 +120,7 @@ struct PanelView: View {
     private var symbolColor: Color {
         switch controller.state.phase {
         case .serverDown, .notReady: return .orange
-        case .starting, .running: return .accentColor
+        case .starting, .queued, .running: return .accentColor
         case .idle, .finished: return .secondary
         }
     }

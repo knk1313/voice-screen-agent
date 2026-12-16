@@ -945,7 +945,7 @@ See `docs/PHASE2.md` for the decisions.
 
 ### 5.1 vsa-runtime
 
-The public API is `Runtime::{start, run, run_voice, steer, stop, shutdown}` and the setters in `crates/runtime/src/lib.rs`.
+The public API is `Runtime::{start, run, run_with, run_voice, steer, stop, shutdown}` and the setters in `crates/runtime/src/lib.rs`.
 
 
 - Lives for the session: the models, the frame ring and capture thread, the
@@ -961,7 +961,8 @@ The public API is `Runtime::{start, run, run_voice, steer, stop, shutdown}` and 
 - Protected pids: `host_app_pid` (the app hosting the agent's UI) plus what
   the front end adds (the CLI: its terminal and the app the "yes" was typed
   in). A run that acts refuses input to them (`GateConfig::own_terminal`),
-  and no run reads their accessibility tree.
+  and keys while one of them holds keyboard focus (`AXFocusedApplication`:
+  a non-activating panel); no run reads their accessibility tree.
 - The CLI keeps argument rules, the typed "yes", the countdown and the
   terminal-in-front refusal, the y/N `TtyConfirmer` (set with
   `set_confirmer`, only in `--autonomy ask`), signals and the panic hook.
@@ -1029,27 +1030,23 @@ The public API is `Runtime::{start, run, run_voice, steer, stop, shutdown}` and 
   `/usr/bin/open <url>` (`-g <url>` when not activating), one argument, no
   shell, never starting with `-`. A dry run only checks.
 - The brain does not expect an app named after a URL in front at `done`.
-- The prompt: prefer a direct URL when a web app has one, with Google
-  Calendar's `render?action=TEMPLATE&text=..&dates=..&details=..&location=..`
-  form as the example (URL-encoded, local times), and that the event is
-  saved only by clicking Save; for multi-step web tasks, look at the next
-  screenshot instead of long waits, use cmd+l and tab where reliable, and
-  write one or two commands when the next depends on what appears.
+- The prompt prefers a direct URL (Google Calendar's `render?action=TEMPLATE`
+  as the example) and, on multi-step web tasks, the next screenshot over
+  long waits.
 
 ### 5.5 Small fixes
 
 The timing table pads the command column by display width (East Asian
-wide characters count as two, `vsa_types::text::display_width`); the unused
-workspace `regex` entry is gone; `.gitignore` covers `.env*`.
+wide characters count as two, `vsa_types::text::display_width`);
+`.gitignore` covers `.env*`.
 
 ### 5.6 vsa-server(ローカルAPI)
 
 仕様は [API.md](API.md)。`vsa serve` が使い、メニューバーのアプリ(Swift)が子プロセスとして起動する。
 
 - tokio と hyper 1(HTTP/1.1のみ、TLSなし)。待ち受けは `127.0.0.1` だけで、変える手段はない
-- 規則は素の関数にして単体テストする。`guards`(5つの決まり、トークンの一定時間の比較、間違いが続く接続元を待たせる)、`token` と `state`(0600のファイルを一時ファイルと名前の変更で書く)、`tasks`(IDと直近20件)、`agent`(ランタイムの遅延起動、`if_busy`、`ready`)、`events`(`Presenter` からSSEへ)。`http` はつなぐだけ
-- ランタイムは最初の指示で起動し、以後は使い回す。起動に失敗したら `problems` に残し、次の指示でもう一度試す
-- 指示は受けた順に1つずつ動く。止めるときは、待っている指示も含めて取り消し、走っている指示のフラグを、その実行が終わるまで立て直し続ける(実行の始まりで新しいフラグに替わっても止まるように)
-- `steer` は `Runtime::steer` で、走っている指示の受け箱に文を入れる。プランナーには次のターンで「ユーザーの発言」として届く
-- イベントは上限つきの broadcast で配る。遅い購読者は古いイベントを失い、エージェントを待たせない
-- テスト用に `fake:slow`(終わらない台本)を足した。止めるまで走る指示が要るテストで使う
+- 規則は素の関数にして単体テストする。`guards`(5つの決まり、トークンの比較、間違いが続く接続元を待たせる)、`token` と `state`(0600のファイル)、`tasks`(記録、重複、停止の言葉)、`agent`(起動、引き継ぎ、`ready`)、`events`(SSE)。`http` はつなぐだけ
+- 指示は、ランタイムの起動より前に記録する。起動と実行は切り離したタスクで動き、実行のパニックはエラーの結果になる。ランタイムは使い回す
+- 引き継ぎ: 状態は `Idle`、`Running`、`Closing`(順番待ち1件)。実行中に指示が来たら、前の指示の区切りフラグ(`RunContext::wrap_up`)を立てる。ブレインは、まだ始めていないコマンドを始めず、実行中のコマンドと `done` の確認は終えて `Stopped`(`superseded`)で終わる。2.0秒で終わらなければ止め続ける。次の指示は、前の指示の結末(`RunResult::claimed_done` と最後の8行)を `Earlier` として受け取り、プランナーの「Earlier requests」と判定の `Task:` に入る。重複(`request_id`、同じ文)と停止の言葉は状態より先に調べる。設計は [review/round5-busy-design.md](review/round5-busy-design.md)
+- 止めるときは、順番待ちも含めて取り消し、走っている指示のフラグを、その実行が終わるまで立て直し続ける
+- イベントは上限つきの broadcast で配る。遅い購読者は古いイベントを失う

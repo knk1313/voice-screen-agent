@@ -142,7 +142,7 @@ async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
         Err(e) if e.is::<http_body_util::LengthLimitError>() => {
             Err(ApiError::new(ErrorCode::TooLarge))
         }
-        Err(_) => Err(ApiError::invalid("本文を読めませんでした")),
+        Err(_) => Err(ApiError::invalid("本文を読めなかった")),
     }
 }
 

@@ -35,7 +35,7 @@ use vsa_types::{
 use vsa_voice::{MuteGate, VoiceConfig, VoicePipeline};
 
 pub use input::SharedInput;
-pub use vsa_brain::{RunResult, RunStatus, VoiceNotice, timing_table};
+pub use vsa_brain::{Earlier, EarlierEnd, RunResult, RunStatus, VoiceNotice, timing_table};
 pub use vsa_types::{Autonomy, CoordinateSpace, Mode, StopKey};
 pub use wiring::{CaptureKind, InvalidatorSlot, KeyLookup, ModelChoice};
 
@@ -116,6 +116,27 @@ pub struct RuntimeOptions {
     pub notice: Option<Notice>,
     /// overlay が、キャプチャのフィルター invalidator を見つける場所。
     pub invalidator: Option<InvalidatorSlot>,
+    /// テスト用: planner と decider を、spec から作らずこれにする。`provider` は `fake:` の
+    /// spec でなければならない(live のセッションは、ほかの代役と同じく断る)。
+    pub models: Option<TestModels>,
+}
+
+/// テストが渡す planner と decider([`RuntimeOptions::models`])。
+#[derive(Clone)]
+pub struct TestModels {
+    pub planner: Arc<dyn Provider>,
+    pub decider: Arc<dyn Decider>,
+}
+
+/// 1つのタスクを動かすときの、セッションの外から来る文脈([`Runtime::run_with`])。
+#[derive(Clone, Default)]
+pub struct RunContext {
+    /// 同じ利用者が直前に頼んだ指示と、その終わり方。プランナーのコンテキストに入る。
+    pub earlier: Vec<Earlier>,
+    /// 区切りフラグ。立つと、まだ始めていないコマンドを始めず、実行中のコマンドと
+    /// `done` の確認を終えてから止まる。タスクごとに呼び出し側が作る(次のタスクに
+    /// 届かないよう、ランタイムには置かない)。
+    pub wrap_up: InterruptFlag,
 }
 
 impl Default for RuntimeOptions {
@@ -146,6 +167,7 @@ impl Default for RuntimeOptions {
             microphone: false,
             notice: None,
             invalidator: None,
+            models: None,
         }
     }
 }
@@ -446,12 +468,18 @@ impl Runtime {
     /// ログファイル、新しい brain を使う。同時に動くタスクは1つで、2回目の呼び出しは
     /// 最初のものが終わるまで待つ。
     pub async fn run(&self, text: &str) -> RunResult {
+        self.run_with(text, RunContext::default()).await
+    }
+
+    /// [`Runtime::run`] に、前の指示と区切りフラグを渡す。
+    pub async fn run_with(&self, text: &str, ctx: RunContext) -> RunResult {
         let _one = self.run_lock.lock().await;
         let stop = self.stop.begin_task();
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
-        let result = match self.brain(&stop) {
+        let result = match self.brain(&stop, ctx.wrap_up) {
             Ok(mut brain) => {
+                brain.set_earlier(ctx.earlier);
                 *lock(&self.inbox) = Some(brain.inbox());
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
@@ -488,7 +516,9 @@ impl Runtime {
         let _one = self.run_lock.lock().await;
         let stop = self.stop.begin_task();
         self.arbiter.set_stop(stop.clone());
-        let mut brain = self.brain(&stop).map_err(RuntimeError::Other)?;
+        let mut brain = self
+            .brain(&stop, InterruptFlag::new())
+            .map_err(RuntimeError::Other)?;
         self.running.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(32);
         let pipeline = VoicePipeline::new(
@@ -607,7 +637,7 @@ impl Runtime {
     }
 
     /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。
-    fn brain(&self, stop: &StopFlag) -> Result<Brain, String> {
+    fn brain(&self, stop: &StopFlag, wrap_up: InterruptFlag) -> Result<Brain, String> {
         let plan = &self.plan;
         let protected = lock(&self.protected).clone();
         let target = match (plan.brain.mode, lock(&self.target).clone()) {
@@ -637,6 +667,7 @@ impl Runtime {
             },
         )?;
         let own = if plan.acts() { protected } else { Vec::new() };
+        let keyboard = wiring::keyboard(plan, own.clone());
         let receiver = wiring::receiver(plan, target.as_ref());
         let gate = wiring::gate(
             plan,
@@ -658,6 +689,8 @@ impl Runtime {
         deps.cursor = Some(Arc::new(vsa_macos::cursor_position));
         deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
         deps.receiver = receiver;
+        deps.keyboard = keyboard;
+        deps.wrap_up = wrap_up;
         if let (true, Some(tap)) = (plan.acts(), &self.tap) {
             deps.can_act = Some(killswitch::can_act_now(Arc::clone(tap)));
         }
@@ -693,6 +726,19 @@ fn build_models(
     plan: &wiring::SessionPlan,
     say: &dyn Fn(&str),
 ) -> Result<Models, RuntimeError> {
+    if let Some(m) = &o.models {
+        if !vsa_models::is_fake_spec(&o.provider) {
+            return Err(RuntimeError::Other(
+                "test models need a fake: provider spec".to_owned(),
+            ));
+        }
+        say(&format!("planner {} | decider test", m.planner.name()));
+        return Ok(Models {
+            provider: Arc::clone(&m.planner),
+            decider: Arc::clone(&m.decider),
+            stt: None,
+        });
+    }
     let cfg = wiring::model_config(&o.key_envs, &o.base_urls, o.key_lookup.as_ref());
     let present = |n: &str| wiring::key_is_set(o.key_lookup.as_ref(), n);
     if let Some(env) = wiring::missing_key_env(&o.provider, &cfg, &present) {

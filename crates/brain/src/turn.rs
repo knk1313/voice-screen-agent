@@ -261,18 +261,22 @@ impl Producer<'_> {
         let started = tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => None,
-            r = sh.provider.stream(request) => Some(r),
+            () = self.abort.wait() => Some(None),
+            r = sh.provider.stream(request) => Some(Some(r)),
         };
         let mut stream: TextStream = match started {
             None => {
                 stopped = true;
                 Box::pin(futures_util::stream::empty())
             }
-            Some(Ok(stream)) => stream,
-            Some(Err(e)) => {
-                error = Some(self.failed(&e));
-                Box::pin(futures_util::stream::empty())
-            }
+            Some(None) => Box::pin(futures_util::stream::empty()),
+            Some(Some(r)) => match r {
+                Ok(stream) => stream,
+                Err(e) => {
+                    error = Some(self.failed(&e));
+                    Box::pin(futures_util::stream::empty())
+                }
+            },
         };
         while !stopped && error.is_none() {
             let next = tokio::select! {
@@ -494,6 +498,7 @@ pub(crate) async fn play_turn(
     let held = sink.held().describe();
     let context = build_context(&ContextInput {
         task: &run.task,
+        earlier: &run.earlier,
         mode: sh.cfg.mode,
         live: sh.cfg.live,
         space: sh.space,
@@ -546,7 +551,7 @@ pub(crate) async fn play_turn(
         sh,
         frame: Arc::clone(&frame),
         table,
-        task: run.task.clone(),
+        task: run.judged_task(),
         view: run.view.subscribe(),
         n,
         request_t,
@@ -560,7 +565,7 @@ pub(crate) async fn play_turn(
         first_token_t: None,
         acted: false,
     };
-    let task = run.task.clone();
+    let task = run.judged_task();
     let view = run.view.subscribe();
     let replan = async move {
         if sh.cfg.replan_enabled() {
@@ -571,9 +576,21 @@ pub(crate) async fn play_turn(
     };
     let (produced, replanned) = {
         let dispatcher = Dispatcher::new(sh, sink, tasks, &mut *run, &mut turn, &abort);
+        let abort = &abort;
         let main = async move {
-            let (produced, ()) = tokio::join!(producer.run(request), dispatcher.drain(rx, hold));
-            produced
+            let work = async {
+                let (produced, ()) =
+                    tokio::join!(producer.run(request), dispatcher.drain(rx, hold));
+                produced
+            };
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                produced = &mut work => produced,
+                // 次の指示が来た: 返信の残りを読まず、待っているコマンドを捨てる。
+                // 実行中のコマンドは最後まで動く。
+                () = wrap_up_aborts(sh, abort) => work.await,
+            }
         };
         tokio::pin!(main);
         let first = tokio::select! {
@@ -644,6 +661,12 @@ pub(crate) async fn play_turn(
     })
 }
 
+/// 区切りフラグが立つまで待ち、返信の残りを捨てる。
+async fn wrap_up_aborts(sh: &Shared, abort: &Abort) {
+    sh.wrap_up.wait_set().await;
+    abort.set();
+}
+
 /// 前のターンが操作したときは、1 ターンを、早期の `step_done` と競わせる。
 /// プランナーは同じフレームで始まり、その間に decider がそれを判定する。
 /// ターンのコマンドは、その答えを待つ。
@@ -679,7 +702,7 @@ pub(crate) async fn step_turn(
     };
     let early = early_done(
         Arc::clone(sh),
-        run.task.clone(),
+        run.judged_task(),
         run.opened.clone(),
         frame,
         table,

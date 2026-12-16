@@ -65,6 +65,14 @@ struct SettingsTests {
         #expect(AppSettings.modelProblem("claude") != nil)
         #expect(AppSettings.modelProblem("anthropic:") != nil)
         #expect(AppSettings.modelProblem("nanika:model") != nil)
+        #expect(AppSettings.modelProblem("openai-compatible:local-model") == nil)
+    }
+
+    @Test func プランナーに使えない提供元は断る() {
+        // fake は --live では起動しない。structured は判定役、groq は文字起こし用
+        #expect(AppSettings.modelProblem("fake:demo") != nil)
+        #expect(AppSettings.modelProblem("structured:anthropic:claude-haiku-5-5") != nil)
+        #expect(AppSettings.modelProblem("groq:whisper-large-v3") != nil)
     }
 
     @Test func モデルの提供元からキーの名前を決める() {

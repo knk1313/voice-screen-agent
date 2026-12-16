@@ -918,6 +918,7 @@ fn situation<'a>(held: &'a HeldState, app: Option<&'a AppRef>) -> Situation<'a> 
     Situation {
         held,
         receiver: app,
+        keyboard: None,
     }
 }
 
@@ -1611,6 +1612,7 @@ async fn auto_makes_no_risk_calls_and_never_asks() {
     let now = Situation {
         held: &held,
         receiver: Some(&app),
+        keyboard: None,
     };
     for cmd in [
         click(),
@@ -1645,6 +1647,7 @@ async fn auto_keeps_the_hard_deny_rules() {
     let into_app = Situation {
         held: &held,
         receiver: Some(&app),
+        keyboard: None,
     };
     // 危険なシェル文字列。
     let cmd = typed("sudo rm -rf /");
@@ -1669,6 +1672,7 @@ async fn auto_keeps_the_hard_deny_rules() {
     let into_host = Situation {
         held: &held,
         receiver: Some(&own),
+        keyboard: None,
     };
     let unknown = Situation::held(&held);
     for now in [into_host, unknown] {
@@ -1706,6 +1710,7 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
     let now = Situation {
         held: &none,
         receiver: Some(&app),
+        keyboard: None,
     };
     for cmd in [press(&["cmd", "delete"]), typed("hi\n")] {
         let a = g.assess(&cmd, None, "").await;
@@ -1719,6 +1724,7 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
     let with_cmd = Situation {
         held: &cmd_held,
         receiver: Some(&app),
+        keyboard: None,
     };
     let del = press(&["delete"]);
     let a = g.assess(&del, None, "").await;

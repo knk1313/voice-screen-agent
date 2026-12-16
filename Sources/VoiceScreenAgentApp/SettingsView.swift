@@ -212,7 +212,7 @@ struct SettingsView: View {
             }
             SettingsDivider()
             ScrollView {
-                Text(controller.logLines.isEmpty ? "まだ何もない" : controller.logLines.joined(separator: "\n"))
+                Text(controller.logLines.isEmpty ? "まだ何もありません" : controller.logLines.joined(separator: "\n"))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -254,7 +254,7 @@ struct SettingsView: View {
             Button("保存") {
                 controller.save(settings: draft)
                 draft = controller.settings
-                message = "保存した。サーバーを起動し直す"
+                message = "保存しました。サーバーを起動し直します"
             }
             .keyboardShortcut(.defaultAction)
             .disabled(draft == controller.settings || AppSettings.modelProblem(draft.model) != nil)

@@ -48,6 +48,10 @@ pub(crate) struct Run {
     /// 前のターンが何かを変えた（早期の `step_done` が意味を持つ）。
     pub turn_mutated: bool,
     pub view: watch::Sender<View>,
+    /// 前の指示の行([`crate::prompt::earlier_lines`])。毎ターンのコンテキストに入れる。
+    pub earlier: Vec<String>,
+    /// 判定の `Task:` に足す、前の指示の文。
+    pub follow_up: Option<String>,
 }
 
 impl Run {
@@ -65,7 +69,14 @@ impl Run {
             last_dispatch_t: None,
             turn_mutated: false,
             view: watch::Sender::new(View::default()),
+            earlier: Vec::new(),
+            follow_up: None,
         }
+    }
+
+    /// 判定(`step_done` とリスク)に渡す `Task:` の文。前の指示があれば、その文を足す。
+    pub(crate) fn judged_task(&self) -> String {
+        crate::prompt::judged_task(&self.task, self.follow_up.as_deref())
     }
 
     /// 確定した行を記録し、ビューを公開する。

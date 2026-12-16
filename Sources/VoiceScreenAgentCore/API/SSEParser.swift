@@ -116,6 +116,30 @@ public struct SSEParser: Sendable {
     }
 }
 
+/// `task` のイベントの `phase`
+public enum TaskPhase: Equatable, Sendable {
+    /// 前の指示（`replaces`）が終わるのを待っている
+    case queued
+    /// 始まった。`replaces` は前の指示（ないこともある）
+    case started
+    /// 同じ指示が届いた。新しい指示は作っていない
+    case duplicate
+    /// 始まる前に、次の指示（`replaces`）に置き換えられた
+    case dropped
+    /// 知らない値
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "queued": self = .queued
+        case "started": self = .started
+        case "duplicate": self = .duplicate
+        case "dropped": self = .dropped
+        default: self = .unknown(rawValue)
+        }
+    }
+}
+
 /// `/v1/events` で届くイベント
 public enum ServerEvent: Equatable, Sendable {
     /// `thinking`、`working`、`paused`、`done`、`error`
@@ -126,6 +150,8 @@ public enum ServerEvent: Equatable, Sendable {
     /// 破壊的な操作の前の待ち
     case pausing(task: String?, line: String, seconds: Double?)
     case result(TaskResult)
+    /// 指示の順番待ち、始まり、重複、置き換え
+    case task(id: String?, phase: TaskPhase, replaces: String?)
     /// 知らない種類のイベント
     case unknown(name: String)
 
@@ -152,6 +178,9 @@ public enum ServerEvent: Equatable, Sendable {
         case "result":
             guard let r = try? decoder.decode(TaskResult.self, from: data) else { return nil }
             return .result(r)
+        case "task":
+            guard let p = try? decoder.decode(TaskPayload.self, from: data) else { return nil }
+            return .task(id: p.task, phase: TaskPhase(rawValue: p.phase ?? ""), replaces: p.replaces)
         default:
             return .unknown(name: message.event)
         }
@@ -166,6 +195,7 @@ public enum ServerEvent: Equatable, Sendable {
         case let .refused(task, _, _): return task
         case let .pausing(task, _, _): return task
         case let .result(result): return result.id
+        case let .task(id, _, _): return id
         case .unknown: return nil
         }
     }
@@ -199,4 +229,10 @@ private struct PausingPayload: Decodable {
     let task: String?
     let line: String
     let seconds: Double?
+}
+
+private struct TaskPayload: Decodable {
+    let task: String?
+    let phase: String?
+    let replaces: String?
 }

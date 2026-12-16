@@ -1961,6 +1961,7 @@ dependencies = [
 name = "vsa-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -1973,6 +1974,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "vsa-macos",
+ "vsa-models",
  "vsa-runtime",
  "vsa-types",
 ]

@@ -98,6 +98,7 @@ unsafe extern "C" {
         element: *mut AXUIElementRef,
     ) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     fn AXValueGetTypeID() -> CFTypeID;
     fn AXValueGetType(value: CFTypeRef) -> u32;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> u8;
@@ -428,6 +429,24 @@ fn set_messaging_timeout() {
             };
         }
     });
+}
+
+/// キーボードの焦点を持つアプリの pid。システム全体の要素の `AXFocusedApplication` を読む。
+/// 前面のアプリを切り替えずにキーウィンドウになるパネルでは、前面のアプリと違う pid に
+/// なる。Accessibility が許可されていないときや読めないときは `None`。
+pub fn focused_app_pid() -> Option<i32> {
+    set_messaging_timeout();
+    // SAFETY: 引数なし。結果は +1 または null で、`own` がどちらも扱う。
+    let raw = unsafe { AXUIElementCreateSystemWide() };
+    let system = own(raw).and_then(AxRef::from_cf)?;
+    let app = system
+        .copy_attr("AXFocusedApplication")
+        .and_then(AxRef::from_cf)?;
+    let mut pid: i32 = 0;
+    // SAFETY: `app` は呼び出しの間 retain している生きた AXUIElement で、`pid` は有効な
+    // 出力用ポインタである。
+    let err = unsafe { AXUIElementGetPid(app.raw(), &mut pid) };
+    (err == AX_SUCCESS && pid > 0).then_some(pid)
 }
 
 /// 1つのアプリ(pid 指定)の要素テーブルを読み、最新テーブルの生きた要素を

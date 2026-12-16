@@ -4,6 +4,9 @@ import Foundation
 public enum APIError: Error, Equatable, Sendable {
     /// トークンのファイルがない（サーバーがまだ作っていない）
     case noToken
+    /// `server.json` が、アプリの起動したサーバーを指していない（まだ待ち受けていない、前のサーバーのファイルなど）。
+    /// トークンは送っていない
+    case notOurServer
     /// つながらない、時間切れなど
     case transport(String)
     /// 2xx 以外の応答
@@ -16,6 +19,8 @@ public enum APIError: Error, Equatable, Sendable {
         switch self {
         case .noToken:
             return "APIのトークンがまだありません"
+        case .notOurServer:
+            return "起動したサーバーを確かめられません"
         case let .transport(detail):
             return "サーバーにつながりません（\(detail)）"
         case let .http(status, code, message, problems):
@@ -43,13 +48,25 @@ public enum EventStreamItem: Equatable, Sendable {
 
 /// ローカルAPI（docs/API.md）のクライアント。
 ///
-/// トークンは呼び出しのたびにファイルから読む（サーバーが起動時に作り、作り直すこともあるため）。
+/// トークンは、アプリが起動したサーバーにだけ送る。呼び出しのたびに `server.json` を読み、そのプロセスIDが
+/// 子プロセスのものでポートも同じときだけ、トークンをファイルから読んで付ける（サーバーが作り直すこともあるため、
+/// 毎回読む）。ほかのプログラムがポートを使っていても、トークンは渡らない。
 public struct APIClient: Sendable {
     public let port: Int
+    /// アプリが起動したサーバー（子プロセス）のプロセスID
+    public let serverPID: Int32
     public let paths: AppPaths
 
-    public init(port: Int, paths: AppPaths = AppPaths()) {
+    /// 指示を送るときの時間の上限（秒）。サーバーは最初の指示でエージェントを起動し、その上限は30秒なので、少し長くする
+    public static let startTaskTimeout: TimeInterval = 35
+    /// 動いているかを確かめるときの上限（秒）
+    public static let healthTimeout: TimeInterval = 1
+    /// ほかの呼び出しの上限（秒）
+    public static let defaultTimeout: TimeInterval = 10
+
+    public init(port: Int, serverPID: Int32, paths: AppPaths = AppPaths()) {
         self.port = port
+        self.serverPID = serverPID
         self.paths = paths
     }
 
@@ -68,26 +85,26 @@ public struct APIClient: Sendable {
     // MARK: - 呼び出し
 
     public func health() async throws -> HealthResponse {
-        try await send("GET", "/v1/health", body: nil, as: HealthResponse.self)
+        try await send("GET", "/v1/health", body: nil, timeout: Self.healthTimeout, as: HealthResponse.self)
     }
 
     public func status() async throws -> StatusResponse {
-        try await send("GET", "/v1/status", body: nil, as: StatusResponse.self)
+        try await send("GET", "/v1/status", body: nil, timeout: Self.defaultTimeout, as: StatusResponse.self)
     }
 
-    /// 指示を送る。`ifBusy` は `reject`、`steer`、`replace`
-    public func startTask(text: String, ifBusy: String) async throws -> StartTaskResponse {
+    /// 指示を送る。`requestID` は Return の1回ごとに作り、送り直すときは同じ値を渡す
+    public func startTask(text: String, requestID: String) async throws -> StartTaskResponse {
         let body: Data
         do {
-            body = try JSONEncoder().encode(StartTaskRequest(text: text, ifBusy: ifBusy))
+            body = try JSONEncoder().encode(StartTaskRequest(text: text, requestID: requestID))
         } catch {
             throw APIError.decoding(String(describing: error))
         }
-        return try await send("POST", "/v1/tasks", body: body, as: StartTaskResponse.self)
+        return try await send("POST", "/v1/tasks", body: body, timeout: Self.startTaskTimeout, as: StartTaskResponse.self)
     }
 
     public func stop() async throws -> StopResponse {
-        try await send("POST", "/v1/stop", body: Data("{}".utf8), as: StopResponse.self)
+        try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self)
     }
 
     /// `/v1/events` を読み続ける。切れたら1秒おいてつなぎ直す。受け取る側のタスクを止めると読み取りも止まる
@@ -107,6 +124,10 @@ public struct APIClient: Sendable {
     // MARK: - 内部
 
     func makeRequest(_ method: String, _ path: String, body: Data?, timeout: TimeInterval) throws -> URLRequest {
+        // 子プロセスがこのポートで待ち受けていると確かめてから、トークンを読む
+        guard let info = ServerInfo.load(paths), info.isServer(pid: serverPID, port: port) else {
+            throw APIError.notOurServer
+        }
         guard let token = paths.readToken() else { throw APIError.noToken }
         guard let url = URL(string: baseURL + path) else { throw APIError.transport("URLを作れません") }
         var request = URLRequest(url: url)
@@ -120,8 +141,9 @@ public struct APIClient: Sendable {
         return request
     }
 
-    private func send<T: Decodable>(_ method: String, _ path: String, body: Data?, as type: T.Type) async throws -> T {
-        let request = try makeRequest(method, path, body: body, timeout: 10)
+    private func send<T: Decodable>(_ method: String, _ path: String, body: Data?, timeout: TimeInterval,
+                                    as type: T.Type) async throws -> T {
+        let request = try makeRequest(method, path, body: body, timeout: timeout)
         let result: (Data, URLResponse)
         do {
             result = try await Self.session.data(for: request)

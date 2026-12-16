@@ -158,6 +158,13 @@ pub struct BrainDeps {
     /// show コマンドなどの前では検査しない）。`Err` のときは、押されている入力を離し、
     /// その理由でコマンドを飛ばして、ターンを終わらせる。
     pub can_act: Option<CanActFn>,
+    /// コマンドを確定する直前ごとに読む。キー入力が届くウィンドウの持ち主が、入力しては
+    /// いけないプロセスなら、そのアプリ(gate がキーを拒否する)。
+    pub keyboard: Option<ReceiverFn>,
+    /// 区切りフラグ。立つと、まだ始めていないコマンドを始めず、実行中のコマンドと
+    /// `done` の確認を終えてから、実行を `Stopped`(要約 `superseded`)で終える。
+    /// 次の指示が来たときにサーバーが立てる。既定は立たないフラグ。
+    pub wrap_up: InterruptFlag,
 }
 
 impl BrainDeps {
@@ -186,6 +193,8 @@ impl BrainDeps {
             frontmost_app: None,
             receiver: None,
             can_act: None,
+            keyboard: None,
+            wrap_up: InterruptFlag::new(),
         }
     }
 }

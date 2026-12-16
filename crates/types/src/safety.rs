@@ -109,6 +109,10 @@ pub struct Situation<'a> {
     /// 入力が届くアプリ。Drive では最前面のアプリ、Background では
     /// 対象アプリ。不明なら `None`（対象のない dry-run も同じ）。
     pub receiver: Option<&'a AppRef>,
+    /// キー入力が届くウィンドウの持ち主が、エージェントが入力してはいけないプロセス
+    /// (メニューバーのパネルなど)のとき、そのアプリ。前面のアプリを切り替えずに
+    /// キーウィンドウになるパネルがあるため、`receiver` とは別に見る。ほかのときは `None`。
+    pub keyboard: Option<&'a AppRef>,
 }
 
 impl<'a> Situation<'a> {
@@ -117,6 +121,7 @@ impl<'a> Situation<'a> {
         Self {
             held,
             receiver: None,
+            keyboard: None,
         }
     }
 }

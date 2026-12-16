@@ -150,15 +150,16 @@ fn options(a: &ServeArgs, keys: Option<KeyLookup>) -> Result<RuntimeOptions, Str
         microphone: false,
         notice: Some(Arc::new(|line: &str| errln!("vsa: {line}"))),
         invalidator: None,
+        models: None,
     })
 }
 
 /// 何がOSに届くかを言う、起動時の1行。
 pub fn live_line(live: bool, mode: Mode) -> &'static str {
     match (live, mode) {
-        (_, Mode::Guide) => "ガイドモード: 指し示すだけで、操作はしません",
-        (true, _) => "ライブ: 指示はマウスとキーボードを実際に動かします",
-        (false, _) => "ドライラン: 入力は送りません(--live で実際に操作します)",
+        (_, Mode::Guide) => "ガイドモード: 指し示すだけで、操作はしない",
+        (true, _) => "ライブ: 指示はマウスとキーボードを実際に動かす",
+        (false, _) => "ドライラン: 入力は送らない(--live で実際に操作する)",
     }
 }
 
@@ -236,9 +237,7 @@ pub async fn run(a: ServeArgs) -> u8 {
         }
     };
     let Some(dir) = state::state_dir(a.state_dir.as_deref()) else {
-        errln!(
-            "vsa: 状態のフォルダーがわかりません(HOME がありません)。--state-dir で指定してください"
-        );
+        errln!("vsa: 状態のフォルダーがわからない(HOME がない)。--state-dir で指定する");
         return EXIT_ERROR;
     };
     let mut cfg = ServerConfig::new(dir, runtime);
@@ -253,11 +252,11 @@ pub async fn run(a: ServeArgs) -> u8 {
         }
     };
     errln!(
-        "vsa serve: http://127.0.0.1:{} で待ち受けています",
+        "vsa serve: http://127.0.0.1:{} で待ち受けている",
         server.port()
     );
     errln!(
-        "トークン: {} にあります(値は表示しません)",
+        "トークン: {} にある(値は表示しない)",
         server.token_path().display()
     );
     errln!("{}", live_line(a.live, a.mode));
@@ -286,10 +285,10 @@ pub async fn run(a: ServeArgs) -> u8 {
             return EXIT_DONE;
         }
         s = signals => {
-            errln!("vsa serve: {s} を受け取りました。止めて終了します");
+            errln!("vsa serve: {s} を受け取った。止めて終了する");
         }
         () = parent_gone => {
-            errln!("vsa serve: 標準入力が閉じました。止めて終了します");
+            errln!("vsa serve: 標準入力が閉じた。止めて終了する");
         }
     }
     stop.trigger();

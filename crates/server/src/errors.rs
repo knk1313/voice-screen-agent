@@ -55,16 +55,16 @@ impl ErrorCode {
     /// 人に見せる既定のメッセージ。
     pub fn message(self) -> &'static str {
         match self {
-            Self::Unauthorized => "トークンがないか、違います",
-            Self::Forbidden => "この呼び出しは受け付けません",
-            Self::NotFound => "見つかりません",
-            Self::Timeout => "時間内に読み終えられませんでした",
-            Self::Busy => "ほかの指示を実行中です",
-            Self::TooLarge => "本文が大きすぎます",
-            Self::UnsupportedMediaType => "Content-Type は application/json にしてください",
-            Self::Invalid => "本文の形が違います",
-            Self::TooMany => "接続が多すぎます",
-            Self::NotReady => "指示を受けられる状態ではありません",
+            Self::Unauthorized => "トークンがないか、違う",
+            Self::Forbidden => "この呼び出しは受け付けない",
+            Self::NotFound => "見つからない",
+            Self::Timeout => "時間内に読み終えられなかった",
+            Self::Busy => "ほかの指示を実行中",
+            Self::TooLarge => "本文が大きすぎる",
+            Self::UnsupportedMediaType => "Content-Type が application/json ではない",
+            Self::Invalid => "本文の形が違う",
+            Self::TooMany => "接続が多すぎる",
+            Self::NotReady => "指示を受けられる状態ではない",
         }
     }
 }
@@ -152,7 +152,7 @@ mod tests {
             assert_eq!(code.code(), name);
             assert!(!code.message().is_ascii(), "{name}");
         }
-        assert_eq!(ErrorCode::Busy.message(), "ほかの指示を実行中です");
+        assert_eq!(ErrorCode::Busy.message(), "ほかの指示を実行中");
     }
 
     #[test]
@@ -160,11 +160,11 @@ mod tests {
         let e = ApiError::new(ErrorCode::Busy);
         assert_eq!(
             e.body(),
-            json!({ "error": { "code": "busy", "message": "ほかの指示を実行中です" } })
+            json!({ "error": { "code": "busy", "message": "ほかの指示を実行中" } })
         );
         let p = Problem {
             code: "missing_key",
-            message: "APIキーが設定されていません".into(),
+            message: "APIキーが設定されていない".into(),
             fix: None,
         };
         let body = ApiError::not_ready(vec![p]).body();

@@ -25,4 +25,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sy
 
 [dev-dependencies]
 image.workspace = true
+vsa-models.workspace = true
+async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

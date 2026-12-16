@@ -1,14 +1,17 @@
 //! 指示の記録と、`POST /v1/tasks` の本文。
 //!
-//! IDはこのサーバーが動いている間 `t_1`、`t_2`、…と数える。記録には、動いている指示と、直近
-//! [`KEEP_FINISHED`] 件の結果を残す。「実行中の指示」は多くても1つ(置き換えられた指示は、まだ
-//! 終わりかけのことがある)。ここはただのデータで、待つことと動かすことは HTTP の層と
-//! [`crate::agent`] が受け持つ。
+//! IDはこのサーバーが動いている間 `t_1`、`t_2`、…と数える。記録には、まだ終わっていない指示
+//! (実行中の `cur` と、順番待ちの `queued` は多くても1件ずつ。置き換えられて終わりかけの指示も
+//! ある)と、直近 [`KEEP_FINISHED`] 件の結果を残す。重複の判定(`request_id` と同じ文)と、
+//! 次の指示に渡す前の指示([`Registry::earlier`])もここで決める。ここはただのデータで、
+//! 待つことと動かすことは HTTP の層と [`crate::agent`] が受け持つ。
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use serde_json::{Value, json};
-use vsa_runtime::{RunResult, RunStatus};
+use tokio::time::Instant;
+use vsa_runtime::{Earlier, EarlierEnd, RunResult, RunStatus};
 use vsa_types::text::escape_hidden;
 
 use crate::errors::ApiError;
@@ -16,25 +19,31 @@ use crate::guards::check_text;
 
 /// `GET /v1/tasks/{id}` のために覚えておく、終わった指示の数。
 pub const KEEP_FINISHED: usize = 20;
+/// 覚えておく `request_id` の数。
+pub const KEEP_REQUEST_IDS: usize = 20;
+/// 同じ文を、キーの二度押しとみなす間隔。
+pub const DOUBLE_PRESS: Duration = Duration::from_millis(1500);
+/// `request_id` の長さの上限。
+pub const MAX_REQUEST_ID: usize = 64;
 
 /// 実行中に新しい指示が来たときの扱い。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IfBusy {
-    /// `409 busy`。
+    /// 前の指示を区切りで終わらせ(2.0秒で止める)、終わってから始める。`steer` もこれになる。
     #[default]
-    Reject,
-    /// 実行中の指示に、追加の指示として文を渡す。
-    Steer,
-    /// 実行中の指示を止めてから、この指示を始める。
+    Follow,
+    /// 前の指示を待たずに止め、終わってから始める。
     Replace,
+    /// `409 busy`。
+    Reject,
 }
 
 impl IfBusy {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "reject" => Some(Self::Reject),
-            "steer" => Some(Self::Steer),
+            "follow" | "steer" => Some(Self::Follow),
             "replace" => Some(Self::Replace),
+            "reject" => Some(Self::Reject),
             _ => None,
         }
     }
@@ -46,34 +55,42 @@ pub struct TaskRequest {
     pub text: String,
     pub wait: bool,
     pub if_busy: IfBusy,
+    pub request_id: Option<String>,
 }
 
-/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy` を持つ JSON の
-/// オブジェクト。ほかの項目は無視する。
+const IF_BUSY_VALUES: &str = "if_busy が follow、replace、reject、steer のどれでもない";
+
+/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy`、`request_id` を
+/// 持つ JSON のオブジェクト。ほかの項目は無視する。
 pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|_| ApiError::invalid("本文がJSONとして読めません"))?;
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::invalid("本文がJSONとして読めない"))?;
     let obj = v
         .as_object()
-        .ok_or_else(|| ApiError::invalid("本文はJSONのオブジェクトにしてください"))?;
+        .ok_or_else(|| ApiError::invalid("本文がJSONのオブジェクトではない"))?;
     let text = match obj.get("text") {
         Some(Value::String(s)) => check_text(s)?,
-        Some(_) => return Err(ApiError::invalid("text は文字列にしてください")),
-        None => return Err(ApiError::invalid("text がありません")),
+        Some(_) => return Err(ApiError::invalid("text が文字列ではない")),
+        None => return Err(ApiError::invalid("text がない")),
     };
     let wait = match obj.get("wait") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(ApiError::invalid("wait は true か false にしてください")),
+        Some(_) => return Err(ApiError::invalid("wait が true でも false でもない")),
     };
     let if_busy = match obj.get("if_busy") {
         None | Some(Value::Null) => IfBusy::default(),
-        Some(Value::String(s)) => IfBusy::parse(s).ok_or_else(|| {
-            ApiError::invalid("if_busy は reject、steer、replace のどれかにしてください")
-        })?,
+        Some(Value::String(s)) => {
+            IfBusy::parse(s).ok_or_else(|| ApiError::invalid(IF_BUSY_VALUES))?
+        }
+        Some(_) => return Err(ApiError::invalid(IF_BUSY_VALUES)),
+    };
+    let request_id = match obj.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if valid_request_id(s) => Some(s.clone()),
         Some(_) => {
             return Err(ApiError::invalid(
-                "if_busy は reject、steer、replace のどれかにしてください",
+                "request_id は英数字と - と _ で64文字までにする",
             ));
         }
     };
@@ -81,10 +98,65 @@ pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
         text,
         wait,
         if_busy,
+        request_id,
     })
 }
 
-/// 指示の終わり方。そのまま見せられる形(モデルから来た文字は置き換え済み)。
+fn valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_REQUEST_ID
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 比べる形の文。前後の空白を除き、続く空白を1つにする。
+pub fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 指示にせず、`POST /v1/stop` と同じ処理をする文。
+const STOP_WORDS: [&str; 9] = [
+    "止めて",
+    "とめて",
+    "やめて",
+    "ストップ",
+    "停止",
+    "中止",
+    "キャンセル",
+    "stop",
+    "cancel",
+];
+
+/// 文が停止の言葉か。末尾の句点、ピリオド、感嘆符(全角と半角)を除き、英字を小文字にして比べる。
+pub fn is_stop_word(text: &str) -> bool {
+    let t = normalize(text);
+    let t = t
+        .trim_end_matches(['。', '.', '．', '!', '！', ' '])
+        .to_ascii_lowercase();
+    STOP_WORDS.contains(&t.as_str())
+}
+
+/// 止めた理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    /// 利用者(`POST /v1/stop`、停止の言葉、サーバーの終了)。
+    User,
+    /// 次の指示(`replace`、`follow` の猶予切れ、順番待ちの置き換え)。
+    Next,
+}
+
+impl StopCause {
+    /// ランタイムに渡す停止の理由。
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::User => "stopped",
+            Self::Next => "superseded",
+        }
+    }
+}
+
+/// 指示の終わり方。見せる項目は置き換え済み(モデルから来た文字を `escape_hidden` に通した)。
+/// 次の指示に渡す項目は生のまま持つ(プロンプトで引用符に収める)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub status: &'static str,
@@ -92,6 +164,12 @@ pub struct Outcome {
     pub error: Option<String>,
     pub turns: u32,
     pub commands: u32,
+    /// モデルが書いた要約(生)。
+    pub raw_summary: String,
+    /// 止められる前に書いた `done` の要約(生)。
+    pub claimed_done: Option<String>,
+    /// 最後に確定した行(生)。
+    pub recent: Vec<String>,
 }
 
 impl Outcome {
@@ -102,10 +180,13 @@ impl Outcome {
             error: r.error.as_deref().map(escape_hidden),
             turns: r.turns,
             commands: r.commands,
+            raw_summary: r.summary.clone(),
+            claimed_done: r.claimed_done.clone(),
+            recent: r.recent.clone(),
         }
     }
 
-    /// 動かなかった指示(待っている間に止められたか、先にサーバーが終わった)。
+    /// 動かなかった指示(始まる前に止められたか、起動に失敗した)。
     pub fn not_run(status: RunStatus, error: &str) -> Self {
         Self {
             status: status.name(),
@@ -113,43 +194,98 @@ impl Outcome {
             error: Some(error.to_owned()),
             turns: 0,
             commands: 0,
+            raw_summary: String::new(),
+            claimed_done: None,
+            recent: Vec::new(),
+        }
+    }
+}
+
+/// 指示の段階。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// 前の指示が終わるのを待っている。
+    Queued,
+    /// 動いている(ランタイムの起動中も含む)。
+    Running,
+    Finished,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Finished => "finished",
         }
     }
 }
 
 /// 1つの指示。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Record {
     pub id: String,
     pub text: String,
+    /// 比べる形の文([`normalize`])。
+    pub norm: String,
+    pub request_id: Option<String>,
+    /// 受けた時刻(表示用)。
     pub started_at: String,
-    /// 結果と終わった時刻。動いている間は `None`。
+    pub phase: Phase,
+    /// この指示が引き継ぐ指示。
+    pub replaces: Option<String>,
+    /// この指示を引き継いだ(置き換えた)指示。
+    pub replaced_by: Option<String>,
+    pub stop_cause: Option<StopCause>,
+    /// ランタイムで実際に動いた。動いた指示だけが `last` になり、前の指示として結末を渡す。
+    pub ran: bool,
+    /// モデルを呼ばない即時コマンド(前の指示として渡さない)。
+    pub instant: bool,
+    /// 結果と終わった時刻。終わるまでは `None`。
     pub finished: Option<(Outcome, String)>,
+    pub finished_at: Option<Instant>,
 }
 
 impl Record {
     /// `GET /v1/tasks/{id}`、`wait: true`、`result` のイベントの形。
     pub fn json(&self) -> Value {
-        match &self.finished {
-            Some((o, _)) => json!({
-                "id": self.id,
-                "state": "finished",
-                "status": o.status,
-                "summary": o.summary,
-                "error": o.error,
-                "turns": o.turns,
-                "commands": o.commands,
-            }),
-            None => json!({
-                "id": self.id,
-                "state": "running",
-                "status": null,
-                "summary": null,
-                "error": null,
-                "turns": null,
-                "commands": null,
-            }),
-        }
+        let (status, summary, error, turns, commands) = match &self.finished {
+            Some((o, _)) => (
+                json!(o.status),
+                json!(o.summary),
+                json!(o.error),
+                json!(o.turns),
+                json!(o.commands),
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+        };
+        json!({
+            "id": self.id,
+            "state": self.phase.name(),
+            "status": status,
+            "summary": summary,
+            "error": error,
+            "turns": turns,
+            "commands": commands,
+            "replaces": self.replaces,
+            "replaced_by": self.replaced_by,
+        })
+    }
+
+    /// `POST /v1/tasks` の `202` の本文。
+    pub fn accepted_json(&self, disposition: &str) -> Value {
+        json!({
+            "id": self.id,
+            "state": self.phase.name(),
+            "disposition": disposition,
+            "replaces": self.replaces,
+        })
     }
 
     /// `GET /v1/status` の `last`。
@@ -175,54 +311,164 @@ impl Record {
             "detail": detail,
         })
     }
+
+    /// `GET /v1/status` の `next`。
+    pub fn next_json(&self) -> Value {
+        json!({ "id": self.id, "text": escape_hidden(&self.text) })
+    }
+
+    /// 次の指示のプランナーに渡す形。終わっていない指示と即時コマンドは `None`。
+    pub fn earlier(&self, now: Instant) -> Option<Earlier> {
+        let (o, _) = self.finished.as_ref()?;
+        if self.instant {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.finished_at?);
+        let status = RunStatus::from_name(o.status).unwrap_or(RunStatus::Error);
+        let end = if !self.ran {
+            EarlierEnd::NotStarted
+        } else {
+            match status {
+                RunStatus::Done => EarlierEnd::Done,
+                RunStatus::Unverified => EarlierEnd::Unverified,
+                RunStatus::Asked => EarlierEnd::Asked,
+                RunStatus::Stopped if self.stop_cause == Some(StopCause::Next) => {
+                    EarlierEnd::CutOff
+                }
+                RunStatus::Stopped => EarlierEnd::StoppedByUser,
+                other => EarlierEnd::Failed(other),
+            }
+        };
+        let summary = match end {
+            EarlierEnd::Done | EarlierEnd::Unverified | EarlierEnd::Asked => {
+                Some(o.raw_summary.clone())
+            }
+            EarlierEnd::CutOff | EarlierEnd::StoppedByUser => o.claimed_done.clone(),
+            EarlierEnd::Failed(_) | EarlierEnd::NotStarted => None,
+        };
+        Some(Earlier {
+            text: self.text.clone(),
+            age,
+            end,
+            summary,
+            commands: o.commands,
+            ran: o.recent.clone(),
+        })
+    }
 }
 
-/// 動いている指示と、直近の結果。
+/// 覚えている `request_id` が指すもの。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Remembered {
+    /// この指示を作った(または重複として当たった)。
+    Task(String),
+    /// 停止の言葉だった。そのときの応答。
+    Stop(Value),
+}
+
+/// 指示の記録。
 #[derive(Debug, Default)]
 pub struct Registry {
     next: u64,
     records: VecDeque<Record>,
-    running: Option<String>,
+    /// 実行中(ランタイムの起動中と、区切りで終わりかけのときも含む)の指示。
+    cur: Option<String>,
+    /// 順番待ちの指示(多くても1件)。
+    queued: Option<String>,
     last: Option<String>,
+    ids: VecDeque<(String, Remembered)>,
+    /// 最後に受けた指示の、比べる形の文、時刻、ID。
+    last_received: Option<(String, Instant, String)>,
 }
 
 impl Registry {
-    /// いま始まる指示を記録する。それが実行中の指示になる。
-    pub fn begin(&mut self, text: &str, now: &str) -> String {
+    /// 指示を記録する。`cur` と `queued` は呼び出し側が決める。
+    pub fn add(
+        &mut self,
+        text: &str,
+        request_id: Option<&str>,
+        phase: Phase,
+        replaces: Option<String>,
+        now: Instant,
+        at: &str,
+    ) -> String {
         self.next += 1;
         let id = format!("t_{}", self.next);
+        let norm = normalize(text);
         self.records.push_back(Record {
             id: id.clone(),
             text: text.to_owned(),
-            started_at: now.to_owned(),
+            norm: norm.clone(),
+            request_id: request_id.map(str::to_owned),
+            started_at: at.to_owned(),
+            phase,
+            replaces,
+            replaced_by: None,
+            stop_cause: None,
+            ran: false,
+            instant: false,
             finished: None,
+            finished_at: None,
         });
-        self.running = Some(id.clone());
+        self.last_received = Some((norm, now, id.clone()));
+        if let Some(rid) = request_id {
+            self.remember(rid, Remembered::Task(id.clone()));
+        }
         self.prune();
         id
     }
 
     /// 実行中の指示のID。
-    pub fn running_id(&self) -> Option<&str> {
-        self.running.as_deref()
+    pub fn cur(&self) -> Option<&str> {
+        self.cur.as_deref()
+    }
+
+    pub fn set_cur(&mut self, id: Option<String>) {
+        self.cur = id;
+    }
+
+    /// 順番待ちの指示のID。
+    pub fn queued(&self) -> Option<&str> {
+        self.queued.as_deref()
+    }
+
+    pub fn set_queued(&mut self, id: Option<String>) {
+        self.queued = id;
+    }
+
+    pub fn take_queued(&mut self) -> Option<String> {
+        self.queued.take()
     }
 
     pub fn running(&self) -> Option<&Record> {
-        self.running.as_deref().and_then(|id| self.get(id))
+        self.cur.as_deref().and_then(|id| self.get(id))
     }
 
-    /// `id` の終わり方を記録する。知らないIDや終わったIDは無視する。
-    pub fn finish(&mut self, id: &str, outcome: Outcome, now: &str) -> Option<&Record> {
-        let pos = self
+    /// `id` の終わり方を記録する。知らないIDや終わったIDは無視する。実行中の指示なら、
+    /// 順番待ちの指示が次の実行中の指示になる。
+    pub fn finish(
+        &mut self,
+        id: &str,
+        outcome: Outcome,
+        at: &str,
+        now: Instant,
+    ) -> Option<&Record> {
+        let r = self
             .records
-            .iter()
-            .position(|r| r.id == id && r.finished.is_none())?;
-        if self.running.as_deref() == Some(id) {
-            self.running = None;
+            .iter_mut()
+            .find(|r| r.id == id && r.finished.is_none())?;
+        r.finished = Some((outcome, at.to_owned()));
+        r.finished_at = Some(now);
+        r.phase = Phase::Finished;
+        let ran = r.ran;
+        if self.cur.as_deref() == Some(id) {
+            self.cur = self.queued.take();
         }
-        self.last = Some(id.to_owned());
-        if let Some(r) = self.records.get_mut(pos) {
-            r.finished = Some((outcome, now.to_owned()));
+        if self.queued.as_deref() == Some(id) {
+            self.queued = None;
+        }
+        if ran {
+            self.last = Some(id.to_owned());
         }
         self.prune();
         self.get(id)
@@ -232,12 +478,73 @@ impl Registry {
         self.records.iter().find(|r| r.id == id)
     }
 
-    /// 最後に終わった指示。
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Record> {
+        self.records.iter_mut().find(|r| r.id == id)
+    }
+
+    /// 最後に終わった、実際に動いた指示。
     pub fn last(&self) -> Option<&Record> {
         self.last.as_deref().and_then(|id| self.get(id))
     }
 
-    /// まだ終わっていない指示のID(実行中の指示と、終わりかけの置き換えられた指示)。
+    /// `request_id` を覚える(新しい [`KEEP_REQUEST_IDS`] 件まで)。
+    pub fn remember(&mut self, request_id: &str, what: Remembered) {
+        self.ids.retain(|(r, _)| r != request_id);
+        self.ids.push_back((request_id.to_owned(), what));
+        while self.ids.len() > KEEP_REQUEST_IDS {
+            self.ids.pop_front();
+        }
+    }
+
+    pub fn recall(&self, request_id: &str) -> Option<&Remembered> {
+        self.ids
+            .iter()
+            .find(|(r, _)| r == request_id)
+            .map(|(_, w)| w)
+    }
+
+    /// 起動できなかった指示を、送り直せば始められるようにする(重複とみなさない)。
+    pub fn forget_request(&mut self, id: &str) {
+        self.ids
+            .retain(|(_, w)| !matches!(w, Remembered::Task(t) if t == id));
+        if self.last_received.as_ref().is_some_and(|(_, _, t)| t == id) {
+            self.last_received = None;
+        }
+    }
+
+    /// 文で見た重複。実行中か順番待ちの指示と同じ文、または最後に受けた指示と同じ文で
+    /// [`DOUBLE_PRESS`] 以内。
+    pub fn duplicate_of(&self, norm: &str, now: Instant) -> Option<String> {
+        for id in [self.cur.as_deref(), self.queued.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if self.get(id).is_some_and(|r| r.norm == norm) {
+                return Some(id.to_owned());
+            }
+        }
+        match &self.last_received {
+            Some((n, at, id))
+                if n == norm && now.saturating_duration_since(*at) <= DOUBLE_PRESS =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// 次の指示に渡す前の指示。終わった順(古い順)。数と時間の上限はブレインが当てる。
+    pub fn earlier(&self, now: Instant) -> Vec<Earlier> {
+        let mut done: Vec<(&Record, Instant)> = self
+            .records
+            .iter()
+            .filter_map(|r| r.finished_at.map(|t| (r, t)))
+            .collect();
+        done.sort_by_key(|(_, t)| *t);
+        done.iter().filter_map(|(r, _)| r.earlier(now)).collect()
+    }
+
+    /// まだ終わっていない指示のID。
     pub fn in_flight(&self) -> Vec<String> {
         self.records
             .iter()
@@ -274,10 +581,22 @@ mod tests {
         Outcome {
             status: "done",
             summary: format!("ok {n}"),
+            raw_summary: format!("ok {n}"),
             error: None,
             turns: n,
             commands: n,
+            claimed_done: None,
+            recent: Vec::new(),
         }
+    }
+
+    fn begin(r: &mut Registry, text: &str, now: Instant) -> String {
+        let id = r.add(text, None, Phase::Running, None, now, "t");
+        r.set_cur(Some(id.clone()));
+        if let Some(rec) = r.get_mut(&id) {
+            rec.ran = true;
+        }
+        id
     }
 
     #[test]
@@ -288,19 +607,29 @@ mod tests {
             TaskRequest {
                 text: "hi".into(),
                 wait: false,
-                if_busy: IfBusy::Reject
+                if_busy: IfBusy::Follow,
+                request_id: None,
             }
         );
-        let r = parse_task_request(br#"{"text":"x","wait":true,"if_busy":"steer","extra":1}"#)
-            .expect("ok");
+        let r = parse_task_request(
+            br#"{"text":"x","wait":true,"if_busy":"replace","request_id":"A-1_b","extra":1}"#,
+        )
+        .expect("ok");
         assert!(r.wait);
-        assert_eq!(r.if_busy, IfBusy::Steer);
-        assert_eq!(
-            parse_task_request(br#"{"text":"x","if_busy":"replace"}"#)
-                .expect("ok")
-                .if_busy,
-            IfBusy::Replace
-        );
+        assert_eq!(r.if_busy, IfBusy::Replace);
+        assert_eq!(r.request_id.as_deref(), Some("A-1_b"));
+        for (v, want) in [
+            ("steer", IfBusy::Follow),
+            ("follow", IfBusy::Follow),
+            ("reject", IfBusy::Reject),
+        ] {
+            let body = format!(r#"{{"text":"x","if_busy":"{v}"}}"#);
+            assert_eq!(
+                parse_task_request(body.as_bytes()).expect("ok").if_busy,
+                want
+            );
+        }
+        let long_id = format!(r#"{{"text":"x","request_id":"{}"}}"#, "a".repeat(65));
         for bad in [
             &b""[..],
             b"not json",
@@ -312,6 +641,10 @@ mod tests {
             br#"{"text":"x","wait":"yes"}"#,
             br#"{"text":"x","if_busy":"queue"}"#,
             br#"{"text":"x","if_busy":1}"#,
+            br#"{"text":"x","request_id":""}"#,
+            br#"{"text":"x","request_id":"a b"}"#,
+            br#"{"text":"x","request_id":7}"#,
+            long_id.as_bytes(),
         ] {
             let e = parse_task_request(bad).expect_err("invalid");
             assert_eq!(e.status().as_u16(), 422, "{}", String::from_utf8_lossy(bad));
@@ -327,47 +660,148 @@ mod tests {
     }
 
     #[test]
+    fn stop_words_ignore_trailing_marks_and_case() {
+        for w in [
+            "止めて",
+            "止めて。",
+            "とめて！",
+            "やめて!",
+            "ストップ",
+            "停止",
+            "中止。",
+            "キャンセル",
+            "stop",
+            "Stop.",
+            " STOP! ",
+            "cancel",
+            "Cancel．",
+        ] {
+            assert!(is_stop_word(w), "{w}");
+        }
+        for w in [
+            "止めてから保存して",
+            "stop the music",
+            "保存",
+            "",
+            "stopper",
+        ] {
+            assert!(!is_stop_word(w), "{w}");
+        }
+        assert_eq!(normalize("  a \n b\t c "), "a b c");
+    }
+
+    #[test]
     fn ids_count_up_and_the_running_task_is_tracked() {
+        let now = Instant::now();
         let mut r = Registry::default();
-        let a = r.begin("one", "t0");
+        let a = begin(&mut r, "one", now);
         assert_eq!(a, "t_1");
-        assert_eq!(r.running_id(), Some("t_1"));
+        assert_eq!(r.cur(), Some("t_1"));
         assert_eq!(
             r.get("t_1").map(Record::json).expect("known")["state"],
             "running"
         );
-        let rec = r.finish("t_1", done(1), "t1").expect("finished");
+        let rec = r.finish("t_1", done(1), "t1", now).expect("finished");
         assert_eq!(rec.json()["status"], "done");
-        assert_eq!(r.running_id(), None);
+        assert_eq!(rec.json()["replaced_by"], Value::Null);
+        assert_eq!(r.cur(), None);
         assert_eq!(
             r.last().and_then(Record::last_json).expect("last")["finished_at"],
             "t1"
         );
-        assert_eq!(r.begin("two", "t2"), "t_2");
+        assert_eq!(begin(&mut r, "two", now), "t_2");
         assert!(r.get("t_9").is_none());
-        // 2回目の終了は無視する。
-        assert!(r.finish("t_1", done(9), "t9").is_none());
+        assert!(r.finish("t_1", done(9), "t9", now).is_none(), "ignored");
     }
 
     #[test]
-    fn a_replaced_task_finishing_late_does_not_clear_the_new_one() {
+    fn the_queued_task_becomes_current_and_unrun_tasks_never_become_last() {
+        let now = Instant::now();
         let mut r = Registry::default();
-        let old = r.begin("old", "t0");
-        let new = r.begin("new", "t1");
-        assert_eq!(r.in_flight(), vec![old.clone(), new.clone()]);
-        r.finish(&old, Outcome::not_run(RunStatus::Stopped, "replaced"), "t2");
-        assert_eq!(r.running_id(), Some(new.as_str()));
-        assert_eq!(r.in_flight(), vec![new]);
+        let a = begin(&mut r, "a", now);
+        let b = r.add("b", None, Phase::Queued, Some(a.clone()), now, "t");
+        r.set_queued(Some(b.clone()));
+        assert_eq!(r.in_flight(), vec![a.clone(), b.clone()]);
+        r.finish(&a, done(1), "t", now);
+        assert_eq!(r.cur(), Some(b.as_str()));
+        assert_eq!(r.queued(), None);
+        // 始まらなかった指示は `last` にならない(指摘15)。
+        r.finish(
+            &b,
+            Outcome::not_run(RunStatus::Stopped, "始まる前に止めました"),
+            "t",
+            now,
+        );
+        assert_eq!(r.last().map(|x| x.id.as_str()), Some(a.as_str()));
+    }
+
+    #[test]
+    fn duplicates_by_request_id_by_running_text_and_by_a_double_press() {
+        let t0 = Instant::now();
+        let mut r = Registry::default();
+        let a = r.add("明日 14時", Some("k1"), Phase::Running, None, t0, "t");
+        r.set_cur(Some(a.clone()));
+        assert_eq!(r.recall("k1"), Some(&Remembered::Task(a.clone())));
+        assert_eq!(
+            r.duplicate_of("明日 14時", t0 + Duration::from_secs(60)),
+            Some(a.clone())
+        );
+        r.finish(&a, done(1), "t", t0);
+        assert_eq!(
+            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1500)),
+            Some(a.clone())
+        );
+        assert_eq!(
+            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1501)),
+            None
+        );
+        r.forget_request(&a);
+        assert_eq!(r.recall("k1"), None);
+        for i in 0..25 {
+            r.remember(&format!("x{i}"), Remembered::Task("t".into()));
+        }
+        assert!(r.recall("x4").is_none());
+        assert!(r.recall("x5").is_some());
+    }
+
+    #[test]
+    fn earlier_requests_map_each_ending() {
+        let t0 = Instant::now();
+        let mut r = Registry::default();
+        let a = begin(&mut r, "A", t0);
+        let mut cut = done(4);
+        cut.status = "stopped";
+        cut.claimed_done = Some("予定を登録しました".into());
+        cut.recent = vec!["click 1 1 left (ok)".into()];
+        if let Some(rec) = r.get_mut(&a) {
+            rec.stop_cause = Some(StopCause::Next);
+        }
+        r.finish(&a, cut, "t", t0);
+        let b = r.add("B", None, Phase::Queued, None, t0, "t");
+        r.finish(&b, Outcome::not_run(RunStatus::Stopped, "x"), "t", t0);
+        let c = begin(&mut r, "scroll down", t0);
+        if let Some(rec) = r.get_mut(&c) {
+            rec.instant = true;
+        }
+        r.finish(&c, done(1), "t", t0);
+        let list = r.earlier(t0 + Duration::from_secs(14));
+        assert_eq!(list.len(), 2, "instant commands are left out");
+        assert_eq!(list[0].end, EarlierEnd::CutOff);
+        assert_eq!(list[0].summary.as_deref(), Some("予定を登録しました"));
+        assert_eq!(list[0].age, Duration::from_secs(14));
+        assert_eq!(list[0].ran, ["click 1 1 left (ok)"]);
+        assert_eq!(list[1].end, EarlierEnd::NotStarted);
     }
 
     #[test]
     fn only_the_last_20_results_are_kept() {
+        let now = Instant::now();
         let mut r = Registry::default();
         for i in 0..25 {
-            let id = r.begin("x", "t");
-            r.finish(&id, done(i), "t");
+            let id = begin(&mut r, "x", now);
+            r.finish(&id, done(i), "t", now);
         }
-        let id = r.begin("running", "t");
+        let id = begin(&mut r, "running", now);
         assert_eq!(r.len(), KEEP_FINISHED + 1);
         assert!(r.get("t_5").is_none());
         assert!(r.get("t_6").is_some());
@@ -381,13 +815,12 @@ mod tests {
         let o = Outcome::from_result(&res);
         assert_eq!(o.status, "error");
         assert_eq!(o.summary, "hi\\u{202e}");
+        assert_eq!(o.raw_summary, "hi\u{202e}");
         assert_eq!(o.error.as_deref(), Some("bad\\u{1b}[2J"));
-        let rec = Record {
-            id: "t_1".into(),
-            text: "a\u{7}".into(),
-            started_at: "s".into(),
-            finished: None,
-        };
+        let mut r = Registry::default();
+        let id = r.add("a\u{7}", None, Phase::Running, None, Instant::now(), "s");
+        let rec = r.get(&id).expect("known");
         assert_eq!(rec.running_json("d")["text"], "a\\u{7}");
+        assert_eq!(rec.next_json()["text"], "a\\u{7}");
     }
 }

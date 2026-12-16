@@ -975,6 +975,8 @@ pub(crate) struct Harness {
     pub receiver: Option<AppRef>,
     /// `can_act` のフック（`None` はフックなし）。
     pub can_act: Option<crate::CanActFn>,
+    /// 区切りフラグ(次の指示が来たときにサーバーが立てる)。
+    pub wrap_up: InterruptFlag,
     pub cfg: BrainConfig,
 }
 
@@ -1035,6 +1037,7 @@ impl Harness {
             cursor: None,
             receiver: None,
             can_act: None,
+            wrap_up: InterruptFlag::new(),
             cfg: BrainConfig {
                 mode,
                 live,
@@ -1090,6 +1093,7 @@ impl Harness {
             deps.receiver = Some(Arc::new(move || Some(app.clone())));
         }
         deps.can_act = self.can_act.clone();
+        deps.wrap_up = self.wrap_up.clone();
         Brain::new(deps, self.cfg.clone())
     }
 

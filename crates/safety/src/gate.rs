@@ -13,7 +13,9 @@ use vsa_types::{
 };
 
 use crate::keys::{confirm_combo, held_check};
-use crate::rules::{Receiver, needs_risk_check, receiver_check, rule_check, sends_image};
+use crate::rules::{
+    Receiver, keyboard_check, needs_risk_check, receiver_check, rule_check, sends_image,
+};
 use crate::shell::{shell_assessment, shell_text};
 
 /// 理由に含める decider のエラーの最大文字数。
@@ -417,6 +419,9 @@ impl SafetyGate for RuleGate {
             None => Receiver::NotChecked,
         };
         if let Some(rule) = receiver_check(&cmd.command, receiver, &self.cfg.own_terminal) {
+            a = escalate(a, rule);
+        }
+        if let Some(rule) = keyboard_check(&cmd.command, now.keyboard, &self.cfg.own_terminal) {
             a = escalate(a, rule);
         }
         if let Some(mut rule) = held_check(&cmd.command, now.held) {

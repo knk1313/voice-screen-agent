@@ -64,6 +64,8 @@ pub mod kinds {
     pub const RELEASED: &str = "released";
     /// ユーザーが操作を取り戻した。ループは、ユーザーが終えるのを待つ。
     pub const INTERRUPT: &str = "interrupt";
+    /// 次の指示が来たので、区切りで実行を終えた。`turn`。
+    pub const WRAP_UP: &str = "wrap_up";
     /// 実行が、ユーザーへの質問で終わった。`turn`、`said`。
     pub const ASKED: &str = "asked";
     /// `step_done` が、まだ完了していないと答えた。`turn`、`p`。

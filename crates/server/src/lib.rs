@@ -10,6 +10,8 @@
 //! [`events`](SSE)。[`http`] はそれらを hyper につなぐだけ。
 
 pub mod agent;
+#[cfg(test)]
+mod busy_tests;
 pub mod errors;
 pub mod events;
 pub mod guards;
@@ -70,6 +72,8 @@ pub struct ServerConfig {
     pub request_timeout: Duration,
     /// 終了時に、実行中の指示が終わるのを待つ時間(3秒)。
     pub stop_wait: Duration,
+    /// 次の指示が来て前の指示に区切りフラグを立ててから、今の停止に切り替えるまでの時間(2.0秒)。
+    pub wrap_up_grace: Duration,
 }
 
 impl ServerConfig {
@@ -86,6 +90,7 @@ impl ServerConfig {
             header_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             stop_wait: Duration::from_secs(3),
+            wrap_up_grace: agent::WRAP_UP_GRACE,
         }
     }
 }
@@ -93,9 +98,9 @@ impl ServerConfig {
 /// サーバーが始まらなかった理由。文は人に見せる日本語。
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    #[error("ポート {port} では、すでに vsa serve が動いています(プロセスID {pid})")]
+    #[error("ポート {port} では、すでに vsa serve が動いている(プロセスID {pid})")]
     AlreadyRunning { port: u16, pid: u32 },
-    #[error("ポート {0} はほかのプログラムが使っています。--port で別のポートを選んでください")]
+    #[error("ポート {0} はほかのプログラムが使っている。--port で別のポートを選ぶ")]
     PortInUse(u16),
     #[error("{what}: {source}")]
     Io { what: String, source: io::Error },
@@ -136,7 +141,7 @@ impl Server {
     pub async fn bind(cfg: ServerConfig) -> Result<Self, ServerError> {
         let dir = cfg.state_dir.clone();
         state::ensure_dir(&dir).map_err(io_err(format!(
-            "状態のフォルダー {} を作れません",
+            "状態のフォルダー {} を作れない",
             dir.display()
         )))?;
         let other = running_server(&dir).await;
@@ -151,7 +156,7 @@ impl Server {
         } else {
             token::load_or_create(&dir)
         }
-        .map_err(io_err("トークンを用意できません"))?;
+        .map_err(io_err("トークンを用意できない"))?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.port));
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
@@ -159,27 +164,26 @@ impl Server {
                 return Err(ServerError::PortInUse(cfg.port));
             }
             Err(e) => {
-                return Err(io_err(format!("ポート {} で待ち受けられません", cfg.port))(
+                return Err(io_err(format!("ポート {} で待ち受けられない", cfg.port))(
                     e,
                 ));
             }
         };
         let port = listener
             .local_addr()
-            .map_err(io_err("待ち受けのアドレスを読めません"))?
+            .map_err(io_err("待ち受けのアドレスを読めない"))?
             .port();
         let info = ServerInfo {
             port,
             pid: std::process::id(),
             started_at: state::now_rfc3339(),
         };
-        let file = ServerFile::write(&dir, &info).map_err(io_err("server.json を書けません"))?;
+        let file = ServerFile::write(&dir, &info).map_err(io_err("server.json を書けない"))?;
         let hub = Arc::new(EventHub::new(cfg.max_subscribers));
-        let agent = Arc::new(Agent::new(
-            cfg.runtime.clone(),
-            cfg.protect_pids.clone(),
-            hub,
-        ));
+        let agent = Arc::new(
+            Agent::new(cfg.runtime.clone(), cfg.protect_pids.clone(), hub)
+                .with_grace(cfg.wrap_up_grace),
+        );
         let (tx, _) = watch::channel(false);
         Ok(Self {
             cfg,
@@ -291,25 +295,50 @@ pub(crate) async fn until_down(rx: &mut watch::Receiver<bool>) {
 /// `dir` の `server.json` が指すサーバーが、サーバーとして答えるならその情報。
 async fn running_server(dir: &Path) -> Option<ServerInfo> {
     let info = state::read_server_file(dir)?;
-    let token = std::fs::read_to_string(dir.join(token::TOKEN_FILE)).ok()?;
-    let token = Token::parse(&token)?;
-    probe_health(info.port, &token).await.then_some(info)
+    probe_health(info.port).await.then_some(info)
+}
+
+/// 起動時の確認のリクエスト。トークンは付けない(強制終了のあと、そのポートを別の
+/// プログラムが使っていることがある。指摘4)。
+fn health_request(port: u16) -> String {
+    format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+}
+
+/// 確認の応答が vsa のサーバーのものか。トークンのない呼び出しには `401` と
+/// `"code":"unauthorized"` を返す。
+fn is_vsa_answer(text: &str) -> bool {
+    text.starts_with("HTTP/1.1 401") && text.contains("\"code\":\"unauthorized\"")
 }
 
 /// `port` で vsa のサーバーが `GET /v1/health` に答えれば true。
-async fn probe_health(port: u16, token: &Token) -> bool {
+async fn probe_health(port: u16) -> bool {
     let attempt = async {
         let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
-        let req = token.health_request(port);
-        s.write_all(req.as_bytes()).await.ok()?;
+        s.write_all(health_request(port).as_bytes()).await.ok()?;
         let mut buf = Vec::new();
         let _ = s.take(4096).read_to_end(&mut buf).await;
-        let text = String::from_utf8_lossy(&buf);
-        Some(text.starts_with("HTTP/1.1 200") && text.contains("\"ok\":true"))
+        Some(is_vsa_answer(&String::from_utf8_lossy(&buf)))
     };
     tokio::time::timeout(Duration::from_secs(1), attempt)
         .await
         .ok()
         .flatten()
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_probe_sends_no_token_and_knows_a_vsa_401() {
+        let req = health_request(47821);
+        assert!(!req.to_ascii_lowercase().contains("authorization"), "{req}");
+        assert!(req.starts_with("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n"));
+        let vsa = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\r\n\
+                   {\"error\":{\"code\":\"unauthorized\",\"message\":\"x\"}}";
+        assert!(is_vsa_answer(vsa));
+        assert!(!is_vsa_answer("HTTP/1.1 401 Unauthorized\r\n\r\nno"));
+        assert!(!is_vsa_answer("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"));
+    }
 }

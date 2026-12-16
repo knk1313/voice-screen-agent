@@ -12,6 +12,11 @@ struct AgentStateTests {
         actions.reduce(state) { AgentReducer.reduce($0, $1) }
     }
 
+    /// すぐ始めたときの `POST /v1/tasks` の返事
+    private func started(_ id: String) -> AgentAction {
+        .taskAccepted(StartTaskResponse(id: id, state: "running", disposition: .started))
+    }
+
     @Test func 起動直後はサーバーを待つ() {
         let s = AgentState()
         #expect(s.phase == .serverDown)
@@ -40,7 +45,7 @@ struct AgentStateTests {
         #expect(s.isBusy)
         #expect(s.statusLine == "始めています：TextEditに hello と入力して")
 
-        s = AgentReducer.reduce(s, .taskAccepted(id: "t_1"))
+        s = AgentReducer.reduce(s, started("t_1"))
         #expect(s.phase == .running)
         #expect(s.taskID == "t_1")
 
@@ -60,9 +65,9 @@ struct AgentStateTests {
     @Test func 返事より先に結果が届いても結果を残す() {
         var s = run([.taskRequested("x")])
         s = AgentReducer.reduce(s, .event(.result(TaskResult(id: "t_2", status: "stopped"))))
-        s = AgentReducer.reduce(s, .taskAccepted(id: "t_2"))
+        s = AgentReducer.reduce(s, started("t_2"))
         #expect(s.phase == .finished)
-        #expect(s.statusLine == "止めました")
+        #expect(s.statusLine == "停止しました")
     }
 
     @Test func 始められなかったら理由を出す() {
@@ -79,7 +84,7 @@ struct AgentStateTests {
     }
 
     @Test func 結果を取り逃したら直前の結果を出す() throws {
-        let running = run([.taskRequested("x"), .taskAccepted(id: "t_3")])
+        let running = run([.taskRequested("x"), started("t_3")])
         let s = AgentReducer.reduce(running, .statusLoaded(try status(
             #"{ "state": "idle", "ready": true, "last": { "id": "t_3", "status": "timeout" } }"#
         )))
@@ -104,7 +109,7 @@ struct AgentStateTests {
     }
 
     @Test func 停止を押したら止めていると出す() {
-        let s = run([.taskRequested("x"), .taskAccepted(id: "t_1"), .stopRequested])
+        let s = run([.taskRequested("x"), started("t_1"), .stopRequested])
         #expect(s.statusLine == "止めています")
         let idle = run([.stopRequested])
         #expect(idle.statusLine == AgentState().statusLine)
@@ -137,7 +142,7 @@ struct AgentStateTests {
     }
 
     @Test func 知らないイベントは状態を変えない() {
-        let before = run([.taskRequested("x"), .taskAccepted(id: "t_1")])
+        let before = run([.taskRequested("x"), started("t_1")])
         let after = AgentReducer.reduce(before, .event(.unknown(name: "x")))
         #expect(after == before)
     }

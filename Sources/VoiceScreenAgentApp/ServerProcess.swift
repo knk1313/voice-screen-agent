@@ -12,15 +12,33 @@ final class ServerProcess {
     /// こちらから止めたのではないのに、サーバーが終わった（終了コード、最後の行）
     var onUnexpectedExit: ((Int32, String?) -> Void)?
 
+    /// 止めるときに待つ秒数。サーバーは指示の終了を3秒、接続の終了を3秒まで待ってから `server.json` を消す。
+    /// それより長く待ち、途中で SIGKILL しない
+    static let shutdownGrace: TimeInterval = 8
+    /// 終わったあと、出力の残りを読み終えるのを待つ秒数
+    private static let drainWait: TimeInterval = 0.5
+
     private var process: Process?
     private var stdinPipe: Pipe?
     private var outputPipe: Pipe?
     private var splitter = LineSplitter(maxLineBytes: 4096)
     private var stopping = false
+    /// 起動ごとの番号。古いプロセスの出力と終了の知らせを見分ける
+    private var run = 0
+    /// 出力のパイプが閉じた（最後の行まで読んだ）
+    private var outputClosed = false
+    /// 終わったが、まだ出力を読み終えていないときの終了コード
+    private var exitStatus: Int32?
     /// サーバーが最後に出した、空でない行（起動に失敗したときの理由に使う）
     private(set) var lastLine: String?
 
     var isRunning: Bool { process?.isRunning ?? false }
+
+    /// 動いているサーバーのプロセスID。動いていなければ nil
+    var pid: Int32? {
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
+    }
 
     // MARK: - 実行ファイル
 
@@ -52,25 +70,29 @@ final class ServerProcess {
         process.standardOutput = outputPipe
         process.standardError = outputPipe
 
+        run += 1
+        let current = run
         outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty {
                 // 書く側がすべて閉じた（サーバーが終わった）
                 handle.readabilityHandler = nil
-                return
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.receive(data)
+                    if data.isEmpty {
+                        self?.outputDidClose(run: current)
+                    } else {
+                        self?.receive(data, run: current)
+                    }
                 }
             }
         }
         process.terminationHandler = { [weak self] finished in
-            let pid = finished.processIdentifier
             let status = finished.terminationStatus
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.didExit(pid: pid, status: status)
+                    self?.didExit(run: current, status: status)
                 }
             }
         }
@@ -78,6 +100,8 @@ final class ServerProcess {
         lastLine = nil
         splitter = LineSplitter(maxLineBytes: 4096)
         stopping = false
+        outputClosed = false
+        exitStatus = nil
         try process.run()
         self.process = process
         self.stdinPipe = stdinPipe
@@ -91,32 +115,46 @@ final class ServerProcess {
         }
     }
 
-    /// サーバーを止め、終わるまで最大2秒待つ。終わらなければ強制的に終わらせる
+    /// サーバーを止める。SIGTERM を送って標準入力を閉じ、`shutdownGrace` 秒まで待つ。終わらなければ SIGKILL する
     func stop() async {
+        guard let process else { return }
+        let myRun = run
+        stopping = true
+        if process.isRunning {
+            process.terminate()
+        }
+        closeStdin()
+        let deadline = Date().addingTimeInterval(Self.shutdownGrace)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if process.isRunning {
+            onLine?("［アプリ］サーバーが終わらないため、強制的に終わらせます")
+            kill(process.processIdentifier, SIGKILL)
+        }
+        // 待つ間に次のサーバーを起動していたら、そちらは消さない
+        if run == myRun {
+            clear()
+        }
+    }
+
+    /// アプリの終了時に呼ぶ。`stop()` と同じ順で止めるが、アプリはこのあとすぐ終わるため、ここで待ち切る。
+    ///
+    /// 待つ間も終了の知らせを受け取れるよう、メインのランループを回す
+    func stopBeforeQuit() {
         guard let process else { return }
         stopping = true
         if process.isRunning {
             process.terminate()
         }
         closeStdin()
-        for _ in 0..<40 {
-            if !process.isRunning { break }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+        let deadline = Date().addingTimeInterval(Self.shutdownGrace)
+        while process.isRunning && Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
         if process.isRunning {
             kill(process.processIdentifier, SIGKILL)
         }
-        clear()
-    }
-
-    /// アプリの終了時に呼ぶ。待たずに止める（標準入力が閉じれば、サーバーは自分でも終わる）
-    func terminateNow() {
-        guard let process else { return }
-        stopping = true
-        if process.isRunning {
-            process.terminate()
-        }
-        closeStdin()
         clear()
     }
 
@@ -131,9 +169,12 @@ final class ServerProcess {
         process = nil
         stdinPipe = nil
         outputPipe = nil
+        exitStatus = nil
     }
 
-    private func receive(_ data: Data) {
+    private func receive(_ data: Data, run dataRun: Int) {
+        // 前のサーバーの出力が、次のサーバーの行に混ざらないようにする
+        guard dataRun == run else { return }
         for line in splitter.push(data) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
@@ -142,11 +183,35 @@ final class ServerProcess {
         }
     }
 
-    private func didExit(pid: Int32, status: Int32) {
+    private func outputDidClose(run closedRun: Int) {
+        guard closedRun == run else { return }
+        outputClosed = true
+        if exitStatus != nil {
+            finishExit(run: closedRun)
+        }
+    }
+
+    private func didExit(run exitedRun: Int, status: Int32) {
         // 古いプロセスの終了の知らせは無視する
-        guard let process, process.processIdentifier == pid else { return }
-        let expected = stopping
+        guard exitedRun == run, process != nil else { return }
+        exitStatus = status
         closeStdin()
+        if outputClosed {
+            finishExit(run: exitedRun)
+            return
+        }
+        // 終了の知らせと最後の行の順は決まっていない。最後の行（ポートが使われている、など）を読み終えてから知らせる。
+        // 出力のパイプが閉じないときに備えて、少し待ったら知らせる
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.drainWait) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishExit(run: exitedRun)
+            }
+        }
+    }
+
+    private func finishExit(run exitedRun: Int) {
+        guard exitedRun == run, process != nil, let status = exitStatus else { return }
+        let expected = stopping
         clear()
         if !expected {
             onUnexpectedExit?(status, lastLine)

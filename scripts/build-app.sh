@@ -39,7 +39,8 @@ if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP"
 else
   # アドホック署名の既定の要件はバイナリのハッシュで、ビルドし直すたびに変わり、許可が外れる。
-  # 要件を識別子にしておき、ビルドし直しても同じアプリとして扱われるようにする
+  # 要件を識別子にしておき、ビルドし直しても同じアプリとして扱われるようにする。
+  # ただし同じ識別子を名乗る別のバイナリも許可とキーチェーンの項目を使えるため、普段使いでは SIGN_IDENTITY を渡す
   codesign --force --options runtime --sign - --identifier "$HELPER_ID" \
     --requirements "=designated => identifier \"$HELPER_ID\"" "$APP/Contents/MacOS/vsa"
   codesign --force --options runtime --sign - \

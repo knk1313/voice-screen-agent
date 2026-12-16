@@ -188,6 +188,7 @@ pub fn options(
         microphone: *source == InputSource::Microphone,
         notice: Some(notice),
         invalidator: Some(slot),
+        models: None,
     })
 }
 

@@ -10,6 +10,8 @@ public enum AgentPhase: String, Equatable, Sendable {
     case idle
     /// 指示を送った。サーバーの返事を待っている
     case starting
+    /// 前の指示が区切りで終わるのを待っている（サーバーの `queued`）
+    case queued
     /// 実行中
     case running
     /// 直前の指示が終わった
@@ -20,16 +22,16 @@ public enum AgentPhase: String, Equatable, Sendable {
 public struct AgentState: Equatable, Sendable {
     public var phase: AgentPhase = .serverDown
     /// パネルの1行の表示
-    public var statusLine: String = "サーバーを起動しています"
-    /// 実行中か直前の指示のID
+    public var statusLine: String = AgentReducer.Text.serverStarting
+    /// 追っている指示のID（実行中、順番待ち、直前に終わったもの）。送って返事を待つ間は nil
     public var taskID: String?
     /// 指示を受けられない理由
     public var problems: [Problem] = []
 
     public init() {}
 
-    /// 実行中か、始めようとしているか（停止ボタンを出す）
-    public var isBusy: Bool { phase == .starting || phase == .running }
+    /// 実行中か、始めようとしているか、順番を待っているか（停止ボタンを出し、入力欄を閉じる）
+    public var isBusy: Bool { phase == .starting || phase == .queued || phase == .running }
 }
 
 /// 状態を変えるできごと
@@ -37,9 +39,13 @@ public enum AgentAction: Equatable, Sendable {
     case serverStarting
     case serverFailed(String)
     case statusLoaded(StatusResponse)
+    /// Return を押した。まだ送っていない
     case taskRequested(String)
-    case taskAccepted(id: String)
+    /// `POST /v1/tasks` の返事が来た
+    case taskAccepted(StartTaskResponse)
     case taskFailed(String)
+    /// 送る前に停止を押したので、送らなかった
+    case taskCancelled
     case stopRequested
     case event(ServerEvent)
 }
@@ -49,86 +55,301 @@ public enum AgentReducer {
     /// 1行の表示の文字数の上限
     public static let maxLineLength = 80
 
+    /// 決まった表示の文
+    public enum Text {
+        public static let serverStarting = "サーバーを起動しています"
+        public static let idle = "待機中"
+        public static let queued = "前の指示の区切りを待っています"
+        public static let started = "始めました"
+        public static let duplicate = "同じ指示なので送り直しません"
+        public static let stopped = "停止しました"
+        public static let nothingToStop = "実行中の指示はありません"
+        public static let stopping = "止めています"
+        public static let dropped = "新しい指示に置き換えました"
+        public static let handedOver = "次の指示に引き継ぎます"
+        public static let cancelled = "送る前に止めました"
+        public static let running = "実行中"
+    }
+
     public static func reduce(_ state: AgentState, _ action: AgentAction) -> AgentState {
         var s = state
         switch action {
         case .serverStarting:
             s.phase = .serverDown
-            s.statusLine = "サーバーを起動しています"
+            s.statusLine = Text.serverStarting
+            s.taskID = nil
             s.problems = []
 
         case let .serverFailed(message):
             s.phase = .serverDown
             s.statusLine = cap(message)
+            s.taskID = nil
             s.problems = []
 
         case let .statusLoaded(status):
-            s.problems = status.problems
-            if status.isRunning {
-                if s.phase != .running || s.taskID != status.task?.id {
-                    let text = status.task?.detail ?? status.task?.text ?? ""
-                    s.statusLine = cap(text.isEmpty ? "実行中" : "実行中：\(text)")
-                }
-                s.phase = .running
-                s.taskID = status.task?.id
-            } else if !status.ready {
-                s.phase = .notReady
-                s.statusLine = cap(status.problems.first?.message ?? "指示を受けられません")
-            } else {
-                switch s.phase {
-                case .starting, .finished:
-                    // 送ったばかりの指示と、終わった結果の表示は残す
-                    break
-                case .running:
-                    // 結果のイベントを取り逃した。直前の結果があれば出す
-                    if let last = status.last {
-                        s.phase = .finished
-                        s.taskID = last.id
-                        s.statusLine = line(for: last)
-                    } else {
-                        s.phase = .idle
-                        s.statusLine = "待機中"
-                    }
-                case .serverDown, .notReady, .idle:
-                    s.phase = .idle
-                    s.statusLine = "待機中"
-                }
-            }
+            s = applyStatus(s, status)
 
         case let .taskRequested(text):
+            // 前の指示のIDは捨てる。返事が来るまで、前の指示の動きと結果では表示を変えない
             s.phase = .starting
+            s.taskID = nil
             s.statusLine = cap("始めています：\(text)")
 
-        case let .taskAccepted(id):
-            // 返事より先に結果のイベントが届いていたら、そちらを残す
-            if s.phase == .finished && s.taskID == id {
-                break
-            }
-            s.phase = .running
-            s.taskID = id
+        case let .taskAccepted(response):
+            s = applyAccepted(s, response)
 
         case let .taskFailed(message):
             s.phase = s.problems.isEmpty ? .idle : .notReady
             s.statusLine = cap("始められませんでした：\(message)")
 
+        case .taskCancelled:
+            s.phase = s.problems.isEmpty ? .idle : .notReady
+            s.statusLine = Text.cancelled
+
         case .stopRequested:
             if s.isBusy {
-                s.statusLine = "止めています"
+                s.statusLine = Text.stopping
             }
 
         case let .event(event):
-            if case let .result(result) = event {
-                s.phase = .finished
-                s.taskID = result.id
-                s.statusLine = line(for: result)
-            } else if let text = line(for: event) {
-                s.phase = .running
-                if let id = event.taskID {
-                    s.taskID = id
+            s = applyEvent(s, event)
+        }
+        return s
+    }
+
+    // MARK: - 状態の読み直し
+
+    private static func applyStatus(_ state: AgentState, _ status: StatusResponse) -> AgentState {
+        var s = state
+        s.problems = status.problems
+        // 送った指示の返事を待つ間は、表示を変えない（前の指示が実行中と出てしまうため）
+        if s.phase == .starting {
+            return s
+        }
+        if status.isRunning {
+            if let next = status.next, let mine = s.taskID, next.id == mine {
+                // 追っている指示が、前の指示の区切りを待っている
+                if s.phase != .queued {
+                    s.statusLine = Text.queued
                 }
-                s.statusLine = text
+                s.phase = .queued
+                return s
+            }
+            let runningID = status.task?.id
+            if s.phase != .running || s.taskID != runningID {
+                let text = status.task?.detail ?? status.task?.text ?? ""
+                s.statusLine = cap(text.isEmpty ? Text.running : "実行中：\(text)")
+            }
+            s.phase = .running
+            s.taskID = runningID
+        } else if !status.ready {
+            s.phase = .notReady
+            s.statusLine = cap(status.problems.first?.message ?? "指示を受けられません")
+        } else {
+            switch s.phase {
+            case .starting, .finished:
+                // 終わった結果の表示は残す
+                break
+            case .running, .queued:
+                // 結果のイベントを取り逃した。直前の結果があれば出す
+                if let last = status.last {
+                    s.phase = .finished
+                    s.taskID = last.id
+                    s.statusLine = line(for: last)
+                } else {
+                    s.phase = .idle
+                    s.taskID = nil
+                    s.statusLine = Text.idle
+                }
+            case .serverDown, .notReady, .idle:
+                s.phase = .idle
+                s.statusLine = Text.idle
             }
         }
+        return s
+    }
+
+    // MARK: - 指示の返事
+
+    private static func applyAccepted(_ state: AgentState, _ response: StartTaskResponse) -> AgentState {
+        var s = state
+        switch response.disposition {
+        case .started:
+            guard let id = response.id else { return neutral(s, response) }
+            // 返事より先に、始まりや結果のイベントが届いていたら、そちらを残す
+            if s.taskID == id && (s.phase == .running || s.phase == .finished) {
+                return s
+            }
+            s.phase = .running
+            s.taskID = id
+
+        case .queued:
+            guard let id = response.id else { return neutral(s, response) }
+            if s.taskID == id && (s.phase == .running || s.phase == .finished) {
+                return s
+            }
+            s.phase = .queued
+            s.taskID = id
+            s.statusLine = Text.queued
+
+        case .duplicate:
+            s.statusLine = Text.duplicate
+            if let id = response.id {
+                s.taskID = id
+                switch response.state ?? "" {
+                case "queued": s.phase = .queued
+                case "finished": s.phase = .finished
+                default: s.phase = .running
+                }
+            } else {
+                s.phase = s.problems.isEmpty ? .idle : .notReady
+            }
+
+        case .stopped:
+            let stoppedSomething = response.stopped ?? (response.id != nil)
+            if stoppedSomething {
+                s.phase = .finished
+                s.taskID = response.id
+                s.statusLine = Text.stopped
+            } else {
+                s.phase = s.problems.isEmpty ? .idle : .notReady
+                s.taskID = nil
+                s.statusLine = Text.nothingToStop
+            }
+
+        case .unknown:
+            return neutral(s, response)
+        }
+        return s
+    }
+
+    /// 知らない返事。IDがあれば、`state` から近い区分を選ぶ（停止ボタンが残る側に倒す）。なければ待機中にする
+    private static func neutral(_ state: AgentState, _ response: StartTaskResponse) -> AgentState {
+        var s = state
+        guard let id = response.id else {
+            s.phase = s.problems.isEmpty ? .idle : .notReady
+            s.taskID = nil
+            s.statusLine = Text.idle
+            return s
+        }
+        s.taskID = id
+        switch response.state ?? "" {
+        case "queued":
+            s.phase = .queued
+            s.statusLine = Text.queued
+        case "finished":
+            s.phase = .finished
+        default:
+            s.phase = .running
+        }
+        return s
+    }
+
+    // MARK: - イベント
+
+    private static func applyEvent(_ state: AgentState, _ event: ServerEvent) -> AgentState {
+        switch event {
+        case let .task(id, phase, replaces):
+            return applyTaskEvent(state, id: id, phase: phase, replaces: replaces)
+        case let .result(result):
+            return applyResult(state, result)
+        default:
+            break
+        }
+        var s = state
+        guard let text = line(for: event) else { return s }
+        let id = event.taskID
+        switch s.phase {
+        case .starting:
+            // 返事を待つ間に届くのは、たいてい前の指示の動き
+            return s
+        case .queued:
+            // 前の指示の区切りを待つ間は、待っていると出し続ける
+            guard let id, id == s.taskID else { return s }
+        case .running:
+            if let id, let mine = s.taskID, id != mine { return s }
+        case .finished:
+            // 終わった指示の、遅れて届いた動き
+            if let id, id == s.taskID { return s }
+        case .serverDown, .notReady, .idle:
+            break
+        }
+        s.phase = .running
+        if let id {
+            s.taskID = id
+        }
+        s.statusLine = text
+        return s
+    }
+
+    private static func applyTaskEvent(_ state: AgentState, id: String?, phase: TaskPhase,
+                                       replaces: String?) -> AgentState {
+        var s = state
+        guard let id else { return s }
+        let mine = s.taskID
+        // 追っている指示が置き換えられる（ほかのアプリが指示を送った）
+        let replacesMine = replaces != nil && replaces == mine
+        let waitingForReply = s.phase == .starting && mine == nil
+        switch phase {
+        case .queued:
+            guard id == mine || replacesMine || waitingForReply else { return s }
+            if id == mine && (s.phase == .running || s.phase == .finished) { return s }
+            s.phase = .queued
+            s.taskID = id
+            s.statusLine = Text.queued
+
+        case .started:
+            // 順番を待っている指示とは別の指示が始まった。置き換えか結果を待つ
+            if s.phase == .queued && id != mine { return s }
+            if s.phase == .running && id == mine { return s }
+            let keepLine = s.phase == .starting
+            s.phase = .running
+            s.taskID = id
+            if !keepLine {
+                s.statusLine = Text.started
+            }
+
+        case .duplicate:
+            if id == mine || waitingForReply {
+                s.statusLine = Text.duplicate
+            }
+
+        case .dropped:
+            guard id == mine else { return s }
+            if let newer = replaces {
+                s.phase = .queued
+                s.taskID = newer
+                s.statusLine = Text.dropped
+            } else {
+                s.phase = s.problems.isEmpty ? .idle : .notReady
+                s.taskID = nil
+                s.statusLine = Text.dropped
+            }
+
+        case .unknown:
+            return s
+        }
+        return s
+    }
+
+    private static func applyResult(_ state: AgentState, _ result: TaskResult) -> AgentState {
+        var s = state
+        if let next = result.replacedBy {
+            // 置き換えられた指示の結果。追っていた指示なら、次の指示を追う
+            if result.id == s.taskID && s.phase != .starting {
+                s.phase = .queued
+                s.taskID = next
+                s.statusLine = Text.handedOver
+            }
+            return s
+        }
+        // 実行中や順番待ちの間に届いた、ほかの指示の結果は無視する
+        if s.isBusy, let mine = s.taskID, result.id != mine {
+            return s
+        }
+        s.phase = .finished
+        s.taskID = result.id
+        s.statusLine = line(for: result)
         return s
     }
 
@@ -141,9 +362,9 @@ public enum AgentReducer {
             case "thinking": base = "考えています"
             case "working": base = "操作しています"
             case "paused": base = "一時停止中"
-            case "done": base = "終わりを確かめています"
-            case "error": base = "エラー"
-            default: base = state
+            // done と error は終わったあとに届く。結末は result の行に任せる
+            case "done", "error": return nil
+            default: base = Text.running
             }
             if let detail, !detail.isEmpty {
                 return cap("\(base)：\(detail)")
@@ -169,7 +390,7 @@ public enum AgentReducer {
             return cap("\(wait)実行：\(line)（停止できます）")
         case let .result(result):
             return line(for: result)
-        case .unknown:
+        case .task, .unknown:
             return nil
         }
     }
@@ -190,7 +411,7 @@ public enum AgentReducer {
         case "timeout":
             text = "制限時間で止まりました"
         case "stopped":
-            text = "止めました"
+            text = Text.stopped
         case "error":
             let detail = result.error ?? summary
             text = detail.map { "エラー：\($0)" } ?? "エラーで終わりました"

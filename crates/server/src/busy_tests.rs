@@ -1,0 +1,559 @@
+//! 実行中と終了直後に届いた指示(docs/review/round5-busy-brain.md の2節の表)を、エージェントの
+//! 単位で試す。ランタイムは本物(ドライラン、再生する1枚の画面)で、プランナーと判定役だけ
+//! テストの代役([`vsa_runtime::TestModels`])にする。判定役は答えるまでの時間を決められる。
+//! ブレインの中で確かめる 6、7、10 は `vsa-brain` の `handover_tests`、14 は `prompt` のテスト、
+//! 16 は Swift の `AgentReducer` のテストにある。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hyper::StatusCode;
+use serde_json::{Value, json};
+use vsa_models::{FakeDecider, FakeProvider};
+use vsa_runtime::{RuntimeOptions, TestModels};
+use vsa_types::{ChatRequest, ModelError, Provider, TextStream};
+
+use crate::agent::Agent;
+use crate::events::{EventHub, Subscription};
+use crate::tasks::{IfBusy, TaskRequest};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+struct Rig {
+    agent: Arc<Agent>,
+    planner: FakeProvider,
+    decider: FakeDecider,
+    events: Subscription,
+    dir: PathBuf,
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vsa-busy-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn frame(dir: &Path) -> PathBuf {
+    let a = dir.join("a.png");
+    image::RgbaImage::from_pixel(640, 400, image::Rgba([240, 240, 240, 255]))
+        .save(&a)
+        .expect("a.png");
+    a
+}
+
+fn rig_with(name: &str, planner: Arc<dyn Provider>, fake: FakeProvider, check: Duration) -> Rig {
+    let dir = temp_dir(name);
+    let decider = FakeDecider::new()
+        .with_probability("step_done", 0.9)
+        .with_delay(check);
+    let options = RuntimeOptions {
+        provider: "fake:test".into(),
+        frames: vec![frame(&dir)],
+        log_dir: Some(dir.join("runs")),
+        max_turns: 4,
+        models: Some(TestModels {
+            planner,
+            decider: Arc::new(decider.clone()),
+        }),
+        ..RuntimeOptions::default()
+    };
+    let hub = Arc::new(EventHub::new(8));
+    let events = hub.subscribe().expect("room");
+    let agent = Arc::new(Agent::new(options, Vec::new(), hub));
+    Rig {
+        agent,
+        planner: fake,
+        decider,
+        events,
+        dir,
+    }
+}
+
+/// `replies` を順に返すプランナーと、`step_done` に `check` かけて 0.9 で答える判定役。
+fn rig(name: &str, replies: &[&str], check: Duration) -> Rig {
+    let planner = FakeProvider::new("test").with_replies(replies.iter().copied());
+    rig_with(name, Arc::new(planner.clone()), planner, check)
+}
+
+fn req(text: &str) -> TaskRequest {
+    TaskRequest {
+        text: text.to_owned(),
+        wait: false,
+        if_busy: IfBusy::Follow,
+        request_id: None,
+    }
+}
+
+impl Rig {
+    async fn send(&self, r: TaskRequest) -> (StatusCode, Value) {
+        tokio::time::timeout(WAIT, self.agent.submit(r))
+            .await
+            .expect("answered")
+            .unwrap_or_else(|e| panic!("{:?}", e.body()))
+    }
+
+    async fn finished(&self, id: &str) -> Value {
+        tokio::time::timeout(WAIT, self.agent.wait_for(id))
+            .await
+            .expect("finished")
+    }
+
+    /// 判定役が `n` 回呼ばれるまで待つ(実行が `done` の確認に入った)。
+    async fn checking(&self, n: usize) {
+        until(|| self.decider.calls().len() >= n).await;
+    }
+
+    /// プランナーの `i` 回目の呼び出しのコンテキスト。
+    fn context(&self, i: usize) -> String {
+        self.planner
+            .requests()
+            .get(i)
+            .map(|r| r.user.clone())
+            .unwrap_or_default()
+    }
+
+    /// いままでに流れたイベント `(名前, データ)`。
+    async fn drain(&mut self) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(100), self.events.next()).await
+        {
+            out.push((ev.name.to_owned(), ev.data.clone()));
+        }
+        out
+    }
+
+    async fn close(self) {
+        self.agent.shutdown(Duration::from_secs(3)).await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn until(cond: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition reached");
+}
+
+fn tasks_events(events: &[(String, Value)]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|(n, _)| n == "task")
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// `result` と `task` のイベントの並び(`result:t_1`、`task:started:t_2` の形)。
+fn order(events: &[(String, Value)]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|(n, v)| match n.as_str() {
+            "result" => Some(format!("result:{}", v["id"].as_str().unwrap_or(""))),
+            "task" => Some(format!(
+                "task:{}:{}",
+                v["phase"].as_str().unwrap_or(""),
+                v["task"].as_str().unwrap_or("")
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+const A: &str = "明日14時に打ち合わせを入れて";
+const A_DONE: &str = "done \"予定を登録しました\"\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_01_a_new_request_while_done_is_verified_waits_and_sees_completed() {
+    let mut r = rig("01", &[A_DONE, "done \"B\"\n"], Duration::from_millis(500));
+    let (code, a) = r.send(req(A)).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(
+        a,
+        json!({ "id": "t_1", "state": "running", "disposition": "started", "replaces": null })
+    );
+    r.checking(1).await;
+    let (code, b) = r.send(req("あと会議室も予約して")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(
+        b,
+        json!({ "id": "t_2", "state": "queued", "disposition": "queued", "replaces": "t_1" })
+    );
+    let st = r.agent.status();
+    assert_eq!(
+        st["next"],
+        json!({ "id": "t_2", "text": "あと会議室も予約して" })
+    );
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "done", "{a}");
+    assert_eq!(a["replaced_by"], "t_2");
+    let b = r.finished("t_2").await;
+    assert_eq!(b["status"], "done", "{b}");
+    assert_eq!(b["replaces"], "t_1");
+    let context = r.context(1);
+    assert!(
+        context.contains(&format!("\"{A}\" -> completed: \"予定を登録しました\"")),
+        "{context}"
+    );
+    let events = r.drain().await;
+    assert_eq!(
+        order(&events),
+        [
+            "task:started:t_1",
+            "task:queued:t_2",
+            "result:t_1",
+            "task:started:t_2",
+            "result:t_2"
+        ]
+    );
+    assert_eq!(
+        tasks_events(&events)[1],
+        json!({ "task": "t_2", "phase": "queued", "replaces": "t_1" })
+    );
+    assert_eq!(r.agent.status()["next"], Value::Null);
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_02_a_slow_check_is_cut_after_2_s_and_the_claim_is_handed_over() {
+    let r = rig("02", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let sent = Instant::now();
+    let (_, b) = r.send(req("15時に変えて")).await;
+    assert_eq!(b["disposition"], "queued");
+    let a = r.finished("t_1").await;
+    let took = sent.elapsed();
+    assert_eq!(a["status"], "stopped", "{a}");
+    assert_eq!(a["replaced_by"], "t_2");
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_millis(4000),
+        "{took:?}"
+    );
+    r.finished("t_2").await;
+    let context = r.context(1);
+    assert!(
+        context.contains(
+            "-> cut off by the current task after 1 command; it had already reported done \
+             \"予定を登録しました\" (not verified)"
+        ),
+        "{context}"
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_03_the_same_text_while_verifying_is_a_duplicate() {
+    let mut r = rig("03", &[A_DONE], Duration::from_millis(500));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let (code, dup) = r.send(req(&format!("  {A} "))).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(
+        dup,
+        json!({ "id": "t_1", "state": "running", "disposition": "duplicate", "replaces": null })
+    );
+    assert_eq!(r.finished("t_1").await["status"], "done");
+    assert!(r.agent.task("t_2").is_none(), "no new task");
+    assert_eq!(r.planner.call_count(), 1);
+    let events = r.drain().await;
+    assert!(
+        tasks_events(&events).contains(&json!({ "task": "t_1", "phase": "duplicate" })),
+        "{events:?}"
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_04_a_double_press_runs_once_even_for_instant_commands() {
+    let r = rig("04", &[A_DONE], Duration::ZERO);
+    let (_, first) = r.send(req("scroll down")).await;
+    assert_eq!(first["id"], "t_1");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (code, second) = r.send(req("scroll down")).await;
+    assert_eq!(second["id"], "t_1", "{second}");
+    assert_eq!(second["disposition"], "duplicate");
+    assert!(code == StatusCode::OK || code == StatusCode::ACCEPTED);
+    let done = r.finished("t_1").await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(r.agent.task("t_2").is_none());
+    // モデルを呼ぶ指示でも同じ。
+    r.send(req(A)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, again) = r.send(req(A)).await;
+    assert_eq!(
+        (again["id"].clone(), again["disposition"].clone()),
+        (json!("t_2"), json!("duplicate"))
+    );
+    r.finished("t_2").await;
+    assert_eq!(r.planner.call_count(), 1);
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_05_a_resent_request_id_after_the_task_ended_returns_its_result() {
+    let r = rig("05", &[A_DONE], Duration::ZERO);
+    let mut first = req(A);
+    first.request_id = Some("press-1".into());
+    r.send(first.clone()).await;
+    let a = r.finished("t_1").await;
+    // 二度押しの時間(1.5秒)を過ぎても、同じ `request_id` は同じ指示を指す。
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let (code, again) = r.send(first).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(again["id"], "t_1");
+    assert_eq!(again["disposition"], "duplicate");
+    assert_eq!(again["status"], a["status"]);
+    assert_eq!(again["summary"], "予定を登録しました");
+    assert_eq!(r.planner.call_count(), 1, "ran once");
+    // 別の `request_id` の同じ文は、時間をあけていれば新しい指示。
+    let mut other = req(A);
+    other.request_id = Some("press-2".into());
+    let (_, new) = r.send(other).await;
+    assert_eq!(new["id"], "t_2");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_08_a_third_request_while_closing_drops_the_queued_one() {
+    let mut r = rig(
+        "08",
+        &[A_DONE, "done \"never\"\n", "done \"C\"\n"],
+        Duration::from_secs(5),
+    );
+    r.send(req(A)).await;
+    r.checking(1).await;
+    r.send(req("B を頼む")).await;
+    let mut c = req("C を頼む");
+    c.if_busy = IfBusy::Replace;
+    let (_, cq) = r.send(c).await;
+    assert_eq!(
+        cq,
+        json!({ "id": "t_3", "state": "queued", "disposition": "queued", "replaces": "t_1" })
+    );
+    let b = r.agent.task("t_2").expect("known");
+    assert_eq!(b["status"], "stopped");
+    assert_eq!(b["replaced_by"], "t_3");
+    assert_eq!(b["error"], "始まる前に次の指示が来た");
+    let a = r.finished("t_1").await;
+    assert_eq!(a["replaced_by"], "t_3");
+    assert_eq!(r.finished("t_3").await["status"], "done");
+    assert_eq!(r.planner.call_count(), 2, "B was never planned");
+    let context = r.context(1);
+    assert!(
+        context.contains(&format!("\"{A}\" -> cut off by the current task")),
+        "{context}"
+    );
+    assert!(
+        context.contains("\"B を頼む\" -> never started"),
+        "{context}"
+    );
+    let events = r.drain().await;
+    assert!(
+        tasks_events(&events)
+            .contains(&json!({ "task": "t_2", "phase": "dropped", "replaces": "t_3" })),
+        "{events:?}"
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
+    let r = rig(
+        "09",
+        &[A_DONE, "done \"15時に変更しました\"\n"],
+        Duration::ZERO,
+    );
+    r.send(req(A)).await;
+    r.finished("t_1").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_, b) = r.send(req("14時じゃなくて15時")).await;
+    assert_eq!(b["disposition"], "started");
+    assert_eq!(b["replaces"], Value::Null);
+    r.finished("t_2").await;
+    let context = r.context(1);
+    assert!(
+        context.contains(&format!(
+            "s ago: \"{A}\" -> completed: \"予定を登録しました\""
+        )),
+        "{context}"
+    );
+    let checks = r.decider.calls();
+    let last = checks.last().expect("checked");
+    assert!(
+        last.text.starts_with(&format!(
+            "Task: 14時じゃなくて15時 (follow-up to the earlier request: \"{A}\")"
+        )),
+        "{}",
+        last.text
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_11_a_stop_word_stops_and_makes_no_task() {
+    let r = rig("11", &[A_DONE], Duration::from_secs(5));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let (code, v) = r.send(req("止めて。")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "id": "t_1", "stopped": true, "disposition": "stopped" })
+    );
+    assert_eq!(r.finished("t_1").await["status"], "stopped");
+    assert!(r.agent.task("t_2").is_none());
+    // 何も動いていなければ、止めるものはない。
+    let (_, v) = r.send(req("Stop!")).await;
+    assert_eq!(
+        v,
+        json!({ "id": null, "stopped": false, "disposition": "stopped" })
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_12_a_stop_while_closing_ends_both_and_b_is_never_planned() {
+    let r = rig("12", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    r.send(req("B を頼む")).await;
+    assert!(r.agent.stop());
+    let a = r.finished("t_1").await;
+    let b = r.finished("t_2").await;
+    assert_eq!(a["status"], "stopped");
+    assert_eq!(
+        (b["status"].clone(), b["error"].clone()),
+        (json!("stopped"), json!("始まる前に止めた"))
+    );
+    assert_eq!(r.planner.call_count(), 1);
+    let st = r.agent.status();
+    assert_eq!(st["state"], "idle");
+    assert_eq!(st["next"], Value::Null);
+    assert_eq!(st["last"]["id"], "t_1", "a task that never ran is not last");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_13_a_stop_while_the_runtime_starts_is_not_lost() {
+    let r = rig("13", &[A_DONE], Duration::ZERO);
+    *crate::agent::tests_start_delay(&r.agent) = Duration::from_millis(600);
+    let agent = Arc::clone(&r.agent);
+    let sending = tokio::spawn(async move { agent.submit(req(A)).await });
+    until(|| r.agent.status()["task"]["id"] == "t_1").await;
+    assert!(r.agent.stop(), "stopped: true while starting");
+    let (code, v) = sending.await.expect("join").expect("accepted");
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(v["id"], "t_1");
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "stopped");
+    assert_eq!(a["error"], "始まる前に止めた");
+    assert_eq!(r.planner.call_count(), 0, "never ran");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_15_steer_is_answered_like_follow() {
+    let r = rig("15", &[A_DONE, "done \"B\"\n"], Duration::from_millis(500));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let steer =
+        crate::tasks::parse_task_request(r#"{"text":"あと会議室も","if_busy":"steer"}"#.as_bytes())
+            .expect("parsed");
+    let (code, v) = r.send(steer).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(
+        v,
+        json!({ "id": "t_2", "state": "queued", "disposition": "queued", "replaces": "t_1" })
+    );
+    assert_eq!(r.finished("t_1").await["status"], "done");
+    assert_eq!(r.finished("t_2").await["status"], "done");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reject_still_answers_409_and_wait_returns_the_result_with_its_disposition() {
+    let r = rig(
+        "reject",
+        &[A_DONE, "done \"B\"\n"],
+        Duration::from_millis(400),
+    );
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let mut no = req("B");
+    no.if_busy = IfBusy::Reject;
+    let e = r.agent.submit(no).await.expect_err("busy");
+    assert_eq!(e.status(), StatusCode::CONFLICT);
+    let mut waiting = req("B");
+    waiting.wait = true;
+    let (code, v) = r.send(waiting).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["id"], "t_2");
+    assert_eq!(v["state"], "finished");
+    assert_eq!(v["disposition"], "queued");
+    assert_eq!(v["replaces"], "t_1");
+    r.close().await;
+}
+
+// ---------------------------------------------------------- 指摘ごとのテスト
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_06_a_dropped_request_does_not_lose_the_started_runtime() {
+    let r = rig("f06", &[A_DONE], Duration::ZERO);
+    *crate::agent::tests_start_delay(&r.agent) = Duration::from_millis(400);
+    let agent = Arc::clone(&r.agent);
+    // リクエストが時間切れや切断で落ちても、起動と指示は続く。
+    let sending = tokio::spawn(async move { agent.submit(req(A)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sending.abort();
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "done", "{a}");
+    assert!(r.agent.problems().is_empty(), "the runtime was kept");
+    r.close().await;
+}
+
+/// 返信を求められるとパニックするプランナー。
+struct Panicking;
+
+#[async_trait]
+impl Provider for Panicking {
+    fn name(&self) -> &str {
+        "panicking"
+    }
+
+    async fn stream(&self, _request: ChatRequest) -> Result<TextStream, ModelError> {
+        panic!("planner bug");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finding_10_a_panicking_run_ends_as_an_error_and_the_agent_goes_on() {
+    let r = rig_with(
+        "f10",
+        Arc::new(Panicking),
+        FakeProvider::new("unused"),
+        Duration::ZERO,
+    );
+    r.send(req(A)).await;
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "error", "{a}");
+    assert!(
+        a["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("stopped unexpectedly")),
+        "{a}"
+    );
+    let st = r.agent.status();
+    assert_eq!(st["state"], "idle");
+    let mut next = req("次の指示");
+    next.if_busy = IfBusy::Reject;
+    let (code, v) = r.send(next).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "not stuck busy: {v}");
+    r.close().await;
+}

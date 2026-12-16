@@ -29,6 +29,15 @@ final class AgentController: ObservableObject {
     private var eventsTask: Task<Void, Never>?
     private var statusTimer: Timer?
 
+    /// Return を押してから、サーバーの返事が来るまでの指示
+    private struct Submission {
+        /// 送り直しても変えない `request_id`
+        let requestID: String
+        /// 送る前か送っている間に、停止を押した
+        var stopRequested = false
+    }
+    private var submission: Submission?
+
     init() {
         let loaded = AppSettings.load(from: UserDefaults.standard)
         settings = loaded
@@ -47,7 +56,15 @@ final class AgentController: ObservableObject {
         }
     }
 
-    var client: APIClient { APIClient(port: serverPort, paths: paths) }
+    /// アプリが起動したサーバーのクライアント。サーバーが動いていなければ nil。
+    /// トークンは、`server.json` が子プロセスを指すと確かめてから送る（APIClient を参照）
+    var client: APIClient? {
+        guard let pid = server.pid else { return nil }
+        return APIClient(port: serverPort, serverPID: pid, paths: paths)
+    }
+
+    /// サーバーのプロセスID。パネルは、このプロセスが送った入力を受けない
+    var serverPID: Int32? { server.pid }
 
     /// いまのモデルが使うキーの環境変数の名前。キーのいらないモデルなら nil
     var requiredKeyName: String? { ProviderKey.envName(for: settings.model) }
@@ -65,11 +82,12 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// アプリの終了時に呼ぶ。サーバーが後始末（押したままの入力を離す、server.json を消す）を終えるまで待つ
     func shutdown() {
         statusTimer?.invalidate()
         statusTimer = nil
         stopEvents()
-        server.terminateNow()
+        server.stopBeforeQuit()
     }
 
     /// サーバーを起動し直す。`rotateToken` が true なら、APIのトークンを作り直させる
@@ -89,7 +107,7 @@ final class AgentController: ObservableObject {
 
         guard let executable = ServerProcess.findExecutable() else {
             runningArguments = nil
-            dispatch(.serverFailed("サーバー（vsa）が見つかりません。scripts/build-app.sh でアプリを作り直す"))
+            dispatch(.serverFailed("サーバー（vsa）が見つかりません。scripts/build-app.sh でアプリを作り直してください"))
             return
         }
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -107,11 +125,12 @@ final class AgentController: ObservableObject {
         runningArguments = ServerArguments.build(settings: settings, protectPID: pid)
         runningKeys = keys
 
-        // /v1/health が答えるまで、最大5秒待つ
+        // /v1/health が答えるまで、最大5秒待つ。server.json が子プロセスを指すまでは、トークンを送らない
         var healthy = false
-        for _ in 0..<25 {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
             guard current == generation else { return }
-            if !server.isRunning { break }
+            guard let client else { break }
             if let health = try? await client.health(), health.ok {
                 healthy = true
                 break
@@ -130,30 +149,102 @@ final class AgentController: ObservableObject {
 
     // MARK: - 指示
 
-    /// 指示を送る。実行中の指示があれば止めてから始める（if_busy: replace）
-    func submit(_ text: String) {
+    /// 指示を送る。実行中の指示があれば、サーバーが前の指示を区切りで終わらせてから始める（if_busy は送らない）。
+    ///
+    /// Return の1回ごとに `request_id` を作る。`delayNanoseconds` だけ待ってから送る（前面のアプリを戻すため）。
+    /// 送る直前に `isSafeToSend` が false なら送らない（パネルがキーウィンドウのまま、など）
+    func submit(_ text: String, delayNanoseconds: UInt64 = 0,
+                isSafeToSend: @escaping @MainActor () -> Bool = { true }) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let requestID = StartTaskRequest.makeRequestID()
+        submission = Submission(requestID: requestID)
         dispatch(.taskRequested(trimmed))
-        let client = self.client
         Task {
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            await self.send(trimmed, requestID: requestID, isSafeToSend: isSafeToSend)
+        }
+    }
+
+    private func send(_ text: String, requestID: String, isSafeToSend: @MainActor () -> Bool) async {
+        // 待つ間に次の指示を送った
+        guard submission?.requestID == requestID else { return }
+        if submission?.stopRequested == true {
+            submission = nil
+            dispatch(.taskCancelled)
+            return
+        }
+        guard isSafeToSend() else {
+            submission = nil
+            dispatch(.taskFailed("パネルが閉じきらなかったため送りませんでした"))
+            return
+        }
+        var retried = false
+        while true {
+            guard let client else {
+                finishSubmission(requestID, failure: "サーバーが動いていません")
+                return
+            }
             do {
-                let response = try await client.startTask(text: trimmed, ifBusy: "replace")
-                self.dispatch(.taskAccepted(id: response.id))
-            } catch let error as APIError {
-                if case let .http(_, _, _, problems) = error, !problems.isEmpty {
-                    await self.refreshStatus()
+                let response = try await client.startTask(text: text, requestID: requestID)
+                guard submission?.requestID == requestID else { return }
+                let stopAgain = submission?.stopRequested == true
+                submission = nil
+                dispatch(.taskAccepted(response))
+                switch response.disposition {
+                case .started, .queued:
+                    // 返事を待つ間に停止を押した。サーバーが停止を先に受けていたときのため、もう一度止める
+                    if stopAgain {
+                        sendStop()
+                    }
+                case .duplicate, .stopped:
+                    break
+                case .unknown:
+                    if stopAgain {
+                        sendStop()
+                    }
+                    await refreshStatus()
                 }
-                self.dispatch(.taskFailed(error.message))
+                return
+            } catch let error as APIError {
+                // 通信の失敗では、同じ request_id で1回だけ送り直す（サーバーが受けていれば同じ指示として扱う）
+                if case .transport = error, !retried, submission?.requestID == requestID,
+                   submission?.stopRequested != true {
+                    retried = true
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                if case let .http(_, _, _, problems) = error, !problems.isEmpty {
+                    await refreshStatus()
+                }
+                finishSubmission(requestID, failure: error.message)
+                return
             } catch {
-                self.dispatch(.taskFailed(error.localizedDescription))
+                finishSubmission(requestID, failure: error.localizedDescription)
+                return
             }
         }
     }
 
+    private func finishSubmission(_ requestID: String, failure message: String) {
+        guard submission?.requestID == requestID else { return }
+        submission = nil
+        dispatch(.taskFailed(message))
+    }
+
     func stopTask() {
         dispatch(.stopRequested)
-        let client = self.client
+        // 送る前なら送らない。送っている間なら、返事が来たらもう一度止める
+        if submission != nil {
+            submission?.stopRequested = true
+        }
+        sendStop()
+    }
+
+    private func sendStop() {
+        guard let client else { return }
         Task {
             do {
                 _ = try await client.stop()
@@ -175,6 +266,7 @@ final class AgentController: ObservableObject {
     }
 
     private func refreshStatus() async {
+        guard let client else { return }
         do {
             let status = try await client.status()
             dispatch(.statusLoaded(status))
@@ -185,6 +277,7 @@ final class AgentController: ObservableObject {
 
     private func startEvents() {
         eventsTask?.cancel()
+        guard let client else { return }
         let stream = client.events()
         eventsTask = Task { [weak self] in
             for await item in stream {

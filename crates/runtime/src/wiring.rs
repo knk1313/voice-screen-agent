@@ -337,6 +337,31 @@ pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<Receiver
     }
 }
 
+/// キー入力が届くウィンドウの持ち主を見るフック(gate 用): live の drive の実行だけ。
+/// キーボードの焦点を持つアプリが `protected` のどれかなら、そのアプリを返す
+/// ([`keyboard_owner`])。background モードでは、キーは対象のプロセスに直接送るので要らない。
+pub fn keyboard(plan: &SessionPlan, protected: Vec<i32>) -> Option<ReceiverFn> {
+    match plan.sink {
+        SinkKind::Hid if !protected.is_empty() => Some(Arc::new(move || {
+            keyboard_owner(vsa_macos_ax::focused_app_pid(), &protected)
+        })),
+        _ => None,
+    }
+}
+
+/// キーボードの焦点を持つアプリ(`focused`)が、入力してはいけないプロセスならその
+/// アプリ。メニューバーのパネルは前面のアプリを切り替えずにキーウィンドウになるので、
+/// 前面のアプリだけを見ると、エージェントのキーがパネルの入力欄に入る。焦点が分からない
+/// ときは `None` で、前面のアプリの判定([`receiver`])に任せる。
+pub fn keyboard_owner(focused: Option<i32>, protected: &[i32]) -> Option<AppRef> {
+    let pid = focused.filter(|p| protected.contains(p))?;
+    Some(AppRef {
+        pid,
+        name: format!("process {pid}"),
+        bundle_id: None,
+    })
+}
+
 /// grabber と、ScreenCaptureKit の場合はコンテンツフィルターを作り直させるハンドル
 /// (overlay は、自分のウィンドウが変わったときにこれを呼ぶ)。
 pub struct Grabber {
@@ -770,6 +795,7 @@ mod tests {
         let now = Situation {
             held: &held,
             receiver: Some(&app),
+            keyboard: None,
         };
         let v = g.assess(&click(), None, "").await;
         assert!(v.risk.is_none());
@@ -779,6 +805,7 @@ mod tests {
         let now = Situation {
             held: &held,
             receiver: Some(&host),
+            keyboard: None,
         };
         let v = g.assess(&click(), None, "").await;
         assert_eq!(g.finalize(&click(), v, &now).await.verdict, Verdict::Deny);
@@ -801,6 +828,7 @@ mod tests {
         let now = Situation {
             held: &held,
             receiver: Some(&terminal),
+            keyboard: None,
         };
         let v = g.assess(&click(), None, "").await;
         let v = g.finalize(&click(), v, &now).await;
@@ -810,6 +838,7 @@ mod tests {
         let unknown = Situation {
             held: &held,
             receiver: None,
+            keyboard: None,
         };
         let v = g.assess(&click(), None, "").await;
         let v = g.finalize(&click(), v, &unknown).await;
@@ -819,6 +848,64 @@ mod tests {
             "{}",
             v.reason
         );
+    }
+
+    #[tokio::test]
+    async fn keys_are_refused_while_a_protected_panel_holds_the_keyboard() {
+        use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
+        // メニューバーのパネル(pid 300)が、前面のアプリ(TextEdit)を切り替えずに
+        // キーウィンドウになっている。
+        let protected = vec![300, 301];
+        assert_eq!(
+            keyboard_owner(Some(300), &protected).map(|a| a.pid),
+            Some(300)
+        );
+        assert!(keyboard_owner(Some(400), &protected).is_none());
+        assert!(keyboard_owner(None, &protected).is_none());
+        let plan = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
+        assert!(keyboard(&plan, protected.clone()).is_some());
+        assert!(keyboard(&plan, Vec::new()).is_none());
+        let dry = plan_session(Mode::Drive, false, PlanOptions::default()).expect("plan");
+        assert!(
+            keyboard(&dry, protected.clone()).is_none(),
+            "nothing reaches a window"
+        );
+        let screen = Arc::new(vsa_models::FakeDecider::new()) as Arc<dyn Decider>;
+        let g = gate(&plan, screen, None, protected.clone(), true);
+        let front = AppRef {
+            pid: 400,
+            name: "TextEdit".into(),
+            bundle_id: Some("com.apple.TextEdit".into()),
+        };
+        let held = HeldState::default();
+        let panel = keyboard_owner(Some(300), &protected);
+        let now = Situation {
+            held: &held,
+            receiver: Some(&front),
+            keyboard: panel.as_ref(),
+        };
+        let typed = vsa_types::ParsedCommand::canonical(
+            vsa_types::Command::Type {
+                text: "hello".into(),
+            },
+            0,
+        );
+        let v = g.assess(&typed, None, "").await;
+        let v = g.finalize(&typed, v, &now).await;
+        assert_eq!(v.verdict, Verdict::Deny, "{}", v.reason);
+        assert!(v.reason.contains("process 300"), "{}", v.reason);
+        // クリックはキーウィンドウではなくポインタの下に届くので、このルールでは断らない。
+        let v = g.assess(&click(), None, "").await;
+        let v = g.finalize(&click(), v, &now).await;
+        assert_ne!(v.verdict, Verdict::Deny, "{}", v.reason);
+        // パネルがキーを持っていなければ、文字は前面のアプリに入ってよい。
+        let free = Situation {
+            keyboard: None,
+            ..now
+        };
+        let v = g.assess(&typed, None, "").await;
+        let v = g.finalize(&typed, v, &free).await;
+        assert_ne!(v.verdict, Verdict::Deny, "{}", v.reason);
     }
 
     #[test]

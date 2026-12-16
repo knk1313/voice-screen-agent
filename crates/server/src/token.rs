@@ -50,16 +50,6 @@ impl Token {
         crate::guards::constant_time_eq(self.0.as_bytes(), candidate.as_bytes())
     }
 
-    /// `port` のサーバーが vsa のサーバーかを尋ねるリクエストの原文(起動時の確認)。
-    /// ループバックのアドレスにだけ送る。
-    pub(crate) fn health_request(&self, port: u16) -> String {
-        format!(
-            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
-             Connection: close\r\n\r\n",
-            self.0
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn reveal_for_tests(&self) -> &str {
         &self.0

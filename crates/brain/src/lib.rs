@@ -40,6 +40,7 @@ pub use config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FrontmostAppFn, Rec
 pub use dispatch::status_text;
 pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};
+pub use prompt::{Earlier, EarlierEnd};
 pub use result::{RunResult, RunStatus};
 pub use tasks::{Task, TaskStatus, TaskStore};
 pub use timing::{ActionTiming, timing_table};

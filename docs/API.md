@@ -58,7 +58,8 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 {
   "state": "idle",
   "task": null,
-  "last": { "id": "t_3", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "finished_at": "2026-12-16T12:03:10+09:00" },
+  "next": null,
+  "last": { "id": "t_3", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "finished_at": "2026-12-16T03:03:10Z" },
   "model": "anthropic:claude-haiku-5-5",
   "mode": "drive",
   "live": true,
@@ -70,52 +71,81 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 
 - `state`: `idle`(待機中)か `running`(実行中)
 - `task`: 実行中の指示。`{ "id", "text", "started_at", "detail" }`。`detail` は直近の動きを1行で表す
-- `last`: 最後に終わった指示。まだなければ `null`
-- `ready`: 指示を受けられるなら `true`。受けられないときは `problems` に理由が入る。`code` は `missing_key`(例: `"APIキーが設定されていません(ANTHROPIC_API_KEY)"`)、`permission`(例: `"画面収録の許可がありません"`。`fix` に直し方)、`unsupported`(この環境ではできない)、`start_failed`(起動に失敗した。次の指示でもう一度起動を試す)
+- `next`: 順番待ちの指示。`{ "id", "text" }` か `null`
+- `last`: 最後に終わった、実際に動いた指示。まだなければ `null`
+- `ready`: 指示を受けられるなら `true`。受けられないときは `problems` に理由が入る。`code` は `missing_key`(例: `"APIキーが設定されていない(ANTHROPIC_API_KEY)"`)、`permission`(例: `"画面収録の許可がない"`。`fix` に直し方)、`unsupported`(この環境ではできない)、`start_failed`(起動に失敗した。次の指示でもう一度起動を試す)
 
 エージェントは最初の指示で起動し、以後は使い回す。起動するまでの `problems` は、キーの有無とmacOSの許可の問い合わせ(何も表示しない)から作る。起動したあとは `ready: true` になる。
 
 ### `POST /v1/tasks`
 
-指示を送って実行を始める。
+指示を送る。
 
 ```json
-{ "text": "Googleカレンダーに明日15時から1時間、打ち合わせを入れて", "wait": false, "if_busy": "reject" }
+{ "text": "Googleカレンダーに明日15時から1時間、打ち合わせを入れて", "request_id": "6F1C2A…" }
 ```
 
 | 項目 | 既定 | 内容 |
 | --- | --- | --- |
 | `text` | 必須 | 指示の文。空白だけの文は `422` |
-| `wait` | `false` | `true` にすると、終わるまで応答を返さない(結果が返る) |
-| `if_busy` | `"reject"` | 実行中だったときの扱い。`"reject"` は `409` を返す。`"steer"` は実行中の指示に追加の指示として渡す(渡せなければ `409`)。`"replace"` はいまの指示を止めてから新しい指示を始める |
+| `wait` | `false` | `true` にすると、その指示が終わるまで応答を返さない(結果が返る) |
+| `if_busy` | `"follow"` | 実行中だったときの扱い(下の表) |
+| `request_id` | なし | 英数字と `-` と `_` で64文字まで。同じ値の再送を1回として扱う |
 
-始められたときは `202`(`wait` が `true` なら終わってから `200`)。`steer` で渡したときは、実行中の指示のIDを返す(`wait: true` ならその指示が終わるまで待つ)。渡した文は、プランナーの次のターンに「ユーザーの発言」として届く。
+| `if_busy` | 実行中に届いたとき |
+| --- | --- |
+| `follow` | 前の指示に区切りで終わるよう伝える。前の指示は、実行中のコマンドと完了の確認を終えて止まる。2.0秒で終わらなければ今の停止に切り替える。新しい指示は前が終わってから始まる |
+| `replace` | 前の指示を待たずに止める。そのあとは `follow` と同じ |
+| `reject` | `409`(何も変えない) |
+| `steer` | `follow` として扱う(廃止の予定) |
 
-```json
-{ "id": "t_4", "state": "running" }
-```
+新しい指示のプランナーには、直前の指示の文と終わり方(完了、確認中に止められた、など)と最後のコマンドが渡る。プランナーは画面を見てから動き、済んだ作成や送信を繰り返さない。訂正や追加(「やっぱり」「あと」)は、前の指示を変えたものとして行う。順番待ちは1件だけで、待っている間に次の指示が来ると、待っていた指示は始まらずに終わる。
 
-`wait: true` のとき、または `GET /v1/tasks/{id}` の応答:
+状態や `if_busy` より先に、次を調べる。
 
-```json
-{ "id": "t_4", "state": "finished", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9 }
-```
+- **重複**: `request_id` が覚えている20件のどれかと同じ、文が実行中か順番待ちの指示と同じ、文が最後に受けた指示と同じで1.5秒以内。新しい指示を作らず、当たった指示を返す(文は前後と続く空白をそろえて比べる)
+- **停止の言葉**: `止めて`、`とめて`、`やめて`、`ストップ`、`停止`、`中止`、`キャンセル`、`stop`、`cancel`(末尾の句点、ピリオド、感嘆符と英字の大小は問わない)。指示にせず `POST /v1/stop` と同じことをする
 
-実行中は `"state": "running"` で、`status`、`summary`、`error`、`turns`、`commands` は `null`。`status` は `done`(完了を確認)、`asked`(質問を返して終了)、`unverified`(完了を確認できず)、`max_turns`、`timeout`、`stopped`、`error` のどれか。
+応答の `disposition`:
+
+| `disposition` | 状態コード | 本文 |
+| --- | --- | --- |
+| `started` | `202` | すぐ始めた。`{ "id", "state": "running", "disposition", "replaces": null }` |
+| `queued` | `202` | 前の指示(`replaces`)が終わりしだい始める。`state` は `queued` |
+| `duplicate` | `202`、当たった指示が終わっていれば `200` | 新しい指示は作っていない。`id` は当たった指示。`200` のときは結果の形 |
+| `stopped` | `200` | 停止の言葉だった。`{ "id": 止めた指示か null, "stopped": true/false, "disposition" }` |
+
+`wait: true` は、返す `id` の指示が終わるまで待ち、結果の形に `disposition` を足して `200` で返す。
+
+ランタイムを起動する前に指示を記録し、起動は切り離して進める。起動中の停止も効き、リクエストが時間切れになっても起動と指示は続く。
+
+## クライアントを作る人へ
+
+- 送るのは `text` と `request_id` だけにする。`if_busy` は付けない(既定の `follow` に任せる)
+- `request_id` はキーの1回の押下(音声なら1回の発話)ごとに1つ作る(UUIDなど)。通信に失敗したときだけ、同じ値で送り直す。`4xx` と `503` では送り直さない
+- 応答は `disposition` で読む。`started` と `queued` は受け付けた、`duplicate` は前に送ったものと同じ、`stopped` は停止の言葉だった。`queued` の間は「前の指示を終えています」などと出し、停止ボタンを残す
+- `id` は `null` のことがある(`stopped`)
+- 自分が待っている指示と違う `id` の `result` は、表示を止める理由にしない。`replaced_by` が付いた結果は、次の指示に引き継いだことを表す
 
 ### `GET /v1/tasks/{id}`
 
 指示の状態か結果を返す。直近の20件まで覚えている。知らないIDは `404`。
 
+```json
+{ "id": "t_4", "state": "finished", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "replaces": "t_3", "replaced_by": null }
+```
+
+`state` は `queued`、`running`、`finished`。終わるまで `status`、`summary`、`error`、`turns`、`commands` は `null`。`status` は `done`(完了を確認)、`asked`(質問を返して終了)、`unverified`(完了を確認できず)、`max_turns`、`timeout`、`stopped`、`error` のどれか。始まる前に終わった指示は `stopped`(`error` に理由)。`replaces` は引き継いだ指示、`replaced_by` は引き継いだ次の指示。
+
 ### `POST /v1/stop`
 
-実行中の指示を止める。押したままのキーやボタンは離される。
+実行中の指示を止め、順番待ちの指示を始めずに終える。押したままのキーやボタンは離される。
 
 ```json
 { "stopped": true }
 ```
 
-実行中の指示がなければ `"stopped": false`。
+止めるものがなければ `"stopped": false`。
 
 ### `GET /v1/events`
 
@@ -129,13 +159,16 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | `refused` | `{ "task": "t_4", "line": "...", "reason": "..." }` |
 | `pausing` | `{ "task": "t_4", "line": "press cmd+delete", "seconds": 3 }` 破壊的な操作の前の待ち |
 | `result` | `GET /v1/tasks/{id}` と同じ形 |
+| `task` | `{ "task": "t_5", "phase": "queued", "replaces": "t_4" }`。`phase` は `queued`、`started`(`replaces` は `null` のこともある)、`duplicate`(`{ "task", "phase" }` だけ)、`dropped`(始まる前に次の指示 `replaces` が来た) |
+
+前の指示が終わって次の指示が始まるときは、`result`、`task`(`started`)の順に届く。
 
 `task` は指示のID(指示と指示の間なら `null`)。画面やアプリやモデルから来た文字は、制御文字と見えない文字を `\u{1b}` の形に置き換えてから流す。
 
 ## エラーの形
 
 ```json
-{ "error": { "code": "busy", "message": "ほかの指示を実行中です" } }
+{ "error": { "code": "busy", "message": "ほかの指示を実行中" } }
 ```
 
 | 状態 | `code` | 意味 |
@@ -144,7 +177,7 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | 403 | `forbidden` | `Host` が違う、ブラウザーからの呼び出し、`OPTIONS` |
 | 404 | `not_found` | 知らないパスかID |
 | 408 | `timeout` | 30秒以内にリクエストを読み終えられない |
-| 409 | `busy` | ほかの指示を実行中 |
+| 409 | `busy` | ほかの指示を実行中(`if_busy: "reject"` のとき) |
 | 413 | `too_large` | 本文が大きすぎる |
 | 415 | `unsupported_media_type` | `Content-Type` が `application/json` ではない |
 | 422 | `invalid` | 本文の形が違う、文が空か長すぎる |
@@ -166,62 +199,8 @@ vsa serve [--port 47821] [--live] [--mode drive|background|guide] [--autonomy au
 - `--protect-pid`: 入力を送らず、画面の部品も読まないプロセス。サーバー自身はいつも含む
 - 標準エラーに、アドレス、トークンのファイルの場所(値は出さない)、ライブかドライランか、モデルを1行ずつ出す
 - SIGINT、SIGTERM、SIGHUP では、指示を止め、入力を離し、`server.json` を消して、終了コード0で終わる
-- ポートが使われていれば終了コード1で終わり、ポートの番号を出す。`server.json` の指すサーバーが動いていれば、すでに動いていると出す
+- ポートが使われていれば終了コード1で終わり、ポートの番号を出す。`server.json` の指すサーバーが動いていれば、すでに動いていると出す(確かめるときはトークンを送らず、`401` と `"code":"unauthorized"` が返ればサーバーとみなす)
 
 ## 呼び出しの例
 
-### curl
-
-```sh
-TOKEN="$(cat "$HOME/Library/Application Support/voice-screen-agent/api-token")"
-
-# 指示を送る(すぐ返る)
-curl -sS http://127.0.0.1:47821/v1/tasks \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"text":"TextEditに hello と入力して"}'
-
-# 終わるまで待つ
-curl -sS http://127.0.0.1:47821/v1/tasks \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Safariで筑波の天気を調べて","wait":true}'
-
-# 止める
-curl -sS -X POST http://127.0.0.1:47821/v1/stop -H "Authorization: Bearer $TOKEN"
-
-# 進み具合を見る
-curl -sS -N http://127.0.0.1:47821/v1/events -H "Authorization: Bearer $TOKEN"
-```
-
-### Swift(音声入力アプリから呼ぶ)
-
-```swift
-import Foundation
-
-struct AgentClient {
-    private let dir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/voice-screen-agent")
-
-    /// 文字起こしした指示を送る。エージェントが動いていなければ nil を返す
-    func send(_ text: String) async throws -> String? {
-        struct Info: Decodable { let port: Int }
-        guard
-            let infoData = try? Data(contentsOf: dir.appendingPathComponent("server.json")),
-            let info = try? JSONDecoder().decode(Info.self, from: infoData),
-            let token = try? String(contentsOf: dir.appendingPathComponent("api-token"), encoding: .utf8)
-        else { return nil }
-
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(info.port)/v1/tasks")!)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "if_busy": "steer"])
-
-        let (data, _) = try await URLSession.shared.data(for: request)
-        return String(data: data, encoding: .utf8)
-    }
-}
-```
-
-音声入力アプリ側では、指示を送る直前に、操作したいアプリが前面にあるようにしておく。エージェントは、指示を受けた時点で前面にあるアプリを操作する。
+curl と Swift の例は [API-EXAMPLES.md](API-EXAMPLES.md) にある。

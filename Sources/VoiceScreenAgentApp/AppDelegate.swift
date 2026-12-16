@@ -30,7 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.openSettings() },
             onQuit: { NSApp.terminate(nil) }
         )
-        panel = PanelController(content: view)
+        let panel = PanelController(content: view)
+        // エージェント（サーバー）が送った入力は、パネルで受けない
+        panel.blockedSourcePID = { [weak self] in self?.controller.serverPID }
+        self.panel = panel
 
         controller.onStateChange = { [weak self] state in
             self?.updateIcon(state.phase)
@@ -39,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.launch()
     }
 
+    /// サーバーを止め、後始末を終えるまで待ってから終わる（最大8秒）
     func applicationWillTerminate(_ notification: Notification) {
         controller.shutdown()
     }
@@ -51,22 +55,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // パネルは前面のアプリを切り替えないので、ここで見えるのは操作したいアプリ
             let front = NSWorkspace.shared.frontmostApplication
             targetApp = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
+            // 実行中に開いたときは、入力欄を閉じたまま出す
+            panelModel.followUp = false
             panelModel.openCount += 1
             controller.refreshStatusIfRunning()
         }
         panel.toggle(from: sender)
     }
 
-    /// パネルを閉じ、元のアプリを前面に戻し、少し待ってから指示を送る（エージェントは前面のアプリを操作する）
+    /// パネルを閉じ、元のアプリを前面に戻し、少し待ってから指示を送る（エージェントは前面のアプリを操作する）。
+    ///
+    /// パネルがキーウィンドウでなくなったことを確かめてから送る。エージェントのキー入力がパネルの入力欄に入らないようにする
     private func submitFromPanel(_ text: String) {
         panel?.close()
+        panelModel.followUp = false
         if let app = targetApp, !app.isTerminated {
             _ = app.activate(options: [])
         }
-        Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            self.controller.submit(text)
-        }
+        controller.submit(text, delayNanoseconds: 300_000_000, isSafeToSend: { [weak self] in
+            guard let self else { return false }
+            return !(self.panel?.isKey ?? false)
+        })
     }
 
     private func openSettings() {
@@ -81,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let symbol: String
         let description: String
         switch phase {
-        case .starting, .running:
+        case .starting, .queued, .running:
             symbol = "cursorarrow.motionlines"
             description = "Voice Screen Agent：実行中"
         case .serverDown, .notReady:

@@ -48,9 +48,12 @@ public struct TaskResult: Decodable, Equatable, Sendable {
     public let turns: Int?
     public let commands: Int?
     public let finishedAt: String?
+    /// 次の指示に置き換えられたとき、その指示のID
+    public let replacedBy: String?
 
     public init(id: String, state: String? = "finished", status: String?, summary: String? = nil,
-                error: String? = nil, turns: Int? = nil, commands: Int? = nil, finishedAt: String? = nil) {
+                error: String? = nil, turns: Int? = nil, commands: Int? = nil, finishedAt: String? = nil,
+                replacedBy: String? = nil) {
         self.id = id
         self.state = state
         self.status = status
@@ -59,6 +62,7 @@ public struct TaskResult: Decodable, Equatable, Sendable {
         self.turns = turns
         self.commands = commands
         self.finishedAt = finishedAt
+        self.replacedBy = replacedBy
     }
 
     enum CodingKeys: String, CodingKey {
@@ -70,7 +74,14 @@ public struct TaskResult: Decodable, Equatable, Sendable {
         case turns
         case commands
         case finishedAt = "finished_at"
+        case replacedBy = "replaced_by"
     }
+}
+
+/// 順番を待っている次の指示（`/v1/status` の `next`）
+public struct QueuedTask: Decodable, Equatable, Sendable {
+    public let id: String
+    public let text: String?
 }
 
 /// `GET /v1/status`
@@ -85,11 +96,16 @@ public struct StatusResponse: Decodable, Equatable, Sendable {
     public let autonomy: String?
     public let ready: Bool
     public let problems: [Problem]
+    /// 前の指示が終わるのを待っている次の指示
+    public let next: QueuedTask?
 
-    public var isRunning: Bool { state == "running" }
+    /// 実行中か。知らない `state` でも、実行中の指示があれば実行中とみなす（停止ボタンを残すため）
+    public var isRunning: Bool {
+        state == "running" || (state != "idle" && task != nil)
+    }
 
     enum CodingKeys: String, CodingKey {
-        case state, task, last, model, mode, live, autonomy, ready, problems
+        case state, task, last, model, mode, live, autonomy, ready, problems, next
     }
 
     public init(from decoder: Decoder) throws {
@@ -104,38 +120,107 @@ public struct StatusResponse: Decodable, Equatable, Sendable {
         let problems = try c.decodeIfPresent([Problem].self, forKey: .problems) ?? []
         self.problems = problems
         ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? problems.isEmpty
+        // 新しい項目なので、形が違っても状態全体は読めるようにする
+        next = try? c.decodeIfPresent(QueuedTask.self, forKey: .next)
     }
 }
 
-/// `POST /v1/tasks` の本文
+/// `POST /v1/tasks` の本文。
+///
+/// `if_busy` は送らない（サーバーの既定の `follow` に任せる）。`request_id` は Return の1回ごとに作り、
+/// 通信の失敗で送り直すときは同じ値を使う。サーバーは同じ値を1回の指示として扱う。
 public struct StartTaskRequest: Encodable, Equatable, Sendable {
     public let text: String
-    public let wait: Bool
-    /// `reject`、`steer`、`replace`
-    public let ifBusy: String
+    public let requestID: String
 
-    public init(text: String, wait: Bool = false, ifBusy: String) {
+    public init(text: String, requestID: String) {
         self.text = text
-        self.wait = wait
-        self.ifBusy = ifBusy
+        self.requestID = requestID
+    }
+
+    /// 新しい `request_id`（UUID の小文字。英数字と `-` だけで36文字）
+    public static func makeRequestID() -> String {
+        UUID().uuidString.lowercased()
     }
 
     enum CodingKeys: String, CodingKey {
         case text
-        case wait
-        case ifBusy = "if_busy"
+        case requestID = "request_id"
     }
 }
 
-/// `POST /v1/tasks` の応答（`wait` が false のとき）
+/// `POST /v1/tasks` を受けたサーバーがしたこと
+public enum TaskDisposition: Equatable, Sendable {
+    /// すぐ始めた
+    case started
+    /// 前の指示（`replaces`）が終わりしだい始める
+    case queued
+    /// 同じ指示がすでにある。新しい指示は作っていない
+    case duplicate
+    /// 停止の言葉だった。指示にせず止めた
+    case stopped
+    /// 知らない値か、値がない
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "started": self = .started
+        case "queued": self = .queued
+        case "duplicate": self = .duplicate
+        case "stopped": self = .stopped
+        default: self = .unknown(rawValue)
+        }
+    }
+}
+
+/// `POST /v1/tasks` の応答（`wait` が false のとき）。知らない項目は読み飛ばし、形の違う項目はないものとみなす
 public struct StartTaskResponse: Decodable, Equatable, Sendable {
-    public let id: String
+    /// 指示のID。停止の言葉で止める指示がなかったときは nil
+    public let id: String?
+    /// `running`、`queued`、`finished` など
     public let state: String?
+    public let disposition: TaskDisposition
+    /// `queued` のとき、終わるのを待っている前の指示のID
+    public let replaces: String?
+    /// `stopped` のとき、止めた指示があったか
+    public let stopped: Bool?
+
+    public init(id: String?, state: String? = nil, disposition: TaskDisposition,
+                replaces: String? = nil, stopped: Bool? = nil) {
+        self.id = id
+        self.state = state
+        self.disposition = disposition
+        self.replaces = replaces
+        self.stopped = stopped
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, state, disposition, replaces, stopped
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try? c.decodeIfPresent(String.self, forKey: .id)
+        state = try? c.decodeIfPresent(String.self, forKey: .state)
+        let raw = try? c.decodeIfPresent(String.self, forKey: .disposition)
+        disposition = TaskDisposition(rawValue: raw ?? "")
+        replaces = try? c.decodeIfPresent(String.self, forKey: .replaces)
+        stopped = try? c.decodeIfPresent(Bool.self, forKey: .stopped)
+    }
 }
 
 /// `POST /v1/stop`
 public struct StopResponse: Decodable, Equatable, Sendable {
     public let stopped: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case stopped
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stopped = (try? c.decodeIfPresent(Bool.self, forKey: .stopped)) ?? false
+    }
 }
 
 /// エラーの応答（`{ "error": { "code", "message" } }`）。503 のときは `problems` が付く

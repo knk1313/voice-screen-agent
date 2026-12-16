@@ -409,9 +409,11 @@ async fn a_task_runs_end_to_end_and_waits_for_its_result() {
         .post("/v1/tasks", r#"{"text":"search for Jev","wait":true}"#)
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let v = r.json();
+    let mut v = r.json();
     assert_eq!(v["id"], "t_1");
     assert_eq!(v["state"], "finished");
+    assert_eq!(v["disposition"], "started");
+    assert_eq!(v["replaced_by"], Value::Null);
     assert_eq!(v["status"], "done");
     assert_eq!(
         v["summary"],
@@ -422,6 +424,9 @@ async fn a_task_runs_end_to_end_and_waits_for_its_result() {
     assert!(v["turns"].as_u64().unwrap_or(0) >= 1, "{v}");
     let same = s.get("/v1/tasks/t_1").await;
     assert_eq!(same.status, 200);
+    if let Some(map) = v.as_object_mut() {
+        map.remove("disposition");
+    }
     assert_eq!(same.json(), v);
     let st = s.status().await;
     assert_eq!(st["state"], "idle");
@@ -432,12 +437,12 @@ async fn a_task_runs_end_to_end_and_waits_for_its_result() {
             .as_str()
             .is_some_and(|t| t.ends_with('Z'))
     );
-    // wait なしでは 202 とID。ランタイムは使い回す。
+    // wait なしでは 202 とID。ランタイムは使い回す(1.5秒以内の同じ文は二度押しなので、別の文)。
     let r = s.post("/v1/tasks", r#"{"text":"again"}"#).await;
     assert_eq!(r.status, 202, "{}", r.body);
     assert_eq!(
         r.json(),
-        serde_json::json!({ "id": "t_2", "state": "running" })
+        serde_json::json!({ "id": "t_2", "state": "running", "disposition": "started", "replaces": null })
     );
     assert_eq!(s.finished("t_2").await["status"], "done");
     let r = s.get("/v1/tasks/t_99").await;
@@ -449,48 +454,71 @@ async fn a_task_runs_end_to_end_and_waits_for_its_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn busy_reject_replace_steer_and_stop() {
+async fn busy_follow_reject_replace_duplicates_and_stop_over_http() {
     let s = start("busy", "fake:slow").await;
-    let r = s.post("/v1/tasks", r#"{"text":"first"}"#).await;
+    let r = s
+        .post("/v1/tasks", r#"{"text":"first","request_id":"k-1"}"#)
+        .await;
     assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        serde_json::json!({ "id": "t_1", "state": "running", "disposition": "started", "replaces": null })
+    );
     let st = s.status().await;
     assert_eq!(st["state"], "running");
     assert_eq!(st["task"]["id"], "t_1");
     assert_eq!(st["task"]["text"], "first");
     assert!(st["task"]["started_at"].is_string());
-    // reject(既定)。
-    let r = s.post("/v1/tasks", r#"{"text":"second"}"#).await;
+    assert_eq!(st["next"], Value::Null);
+    // 同じ request_id の再送は、新しい指示にならない。
+    let r = s
+        .post("/v1/tasks", r#"{"text":"first","request_id":"k-1"}"#)
+        .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.json()["disposition"], "duplicate");
+    assert_eq!(r.json()["id"], "t_1");
+    // reject は、まだ使える。
+    let r = s
+        .post("/v1/tasks", r#"{"text":"second","if_busy":"reject"}"#)
+        .await;
     assert_eq!((r.status, r.code()), (409, "busy".to_owned()));
-    assert_eq!(r.json()["error"]["message"], "ほかの指示を実行中です");
-    // replace: 最初の指示が止まり、新しい指示が動く。
+    assert_eq!(r.json()["error"]["message"], "ほかの指示を実行中");
+    // 既定(follow): 前が区切りで終わるのを待つ。fake:slow は終わらないので、猶予のあと止まる。
+    let r = s.post("/v1/tasks", r#"{"text":"second"}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        serde_json::json!({ "id": "t_2", "state": "queued", "disposition": "queued", "replaces": "t_1" })
+    );
+    assert_eq!(
+        s.status().await["next"],
+        serde_json::json!({ "id": "t_2", "text": "second" })
+    );
+    // 順番待ちの間に replace: t_2 は始まらずに終わり、t_1 はすぐ止まる。
     let r = s
         .post("/v1/tasks", r#"{"text":"third","if_busy":"replace"}"#)
         .await;
     assert_eq!(r.status, 202, "{}", r.body);
-    assert_eq!(r.json()["id"], "t_2");
+    assert_eq!(r.json()["id"], "t_3");
+    let second = s.get("/v1/tasks/t_2").await.json();
+    assert_eq!(second["status"], "stopped");
+    assert_eq!(second["replaced_by"], "t_3");
     let first = s.finished("t_1").await;
     assert_eq!(first["status"], "stopped", "{first}");
-    assert_eq!(s.status().await["task"]["id"], "t_2");
-    // steer: 実行中の指示に届く。
-    let steered = tokio::time::timeout(WAIT, async {
+    assert_eq!(first["replaced_by"], "t_3");
+    let running = tokio::time::timeout(WAIT, async {
         loop {
-            let r = s
-                .post("/v1/tasks", r#"{"text":"also this","if_busy":"steer"}"#)
-                .await;
-            if r.status == 202 {
-                return r.json();
+            let st = s.status().await;
+            if st["task"]["id"] == "t_3" && st["next"].is_null() {
+                return st;
             }
-            assert_eq!(r.status, 409, "{}", r.body);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .expect("steered");
-    assert_eq!(
-        steered,
-        serde_json::json!({ "id": "t_2", "state": "running" })
-    );
-    // 待っているリクエストは、ほかから指示を止めると終わる。
+    .expect("t_3 runs");
+    assert_eq!(running["state"], "running");
+    // 待っているリクエストは、停止の言葉で指示が止まると終わる。
     let waiter = {
         let (port, req) = (
             s.port,
@@ -498,22 +526,26 @@ async fn busy_reject_replace_steer_and_stop() {
                 "POST",
                 "/v1/tasks",
                 &[s.host(), s.auth(), "Content-Type: application/json".into()],
-                r#"{"text":"more","if_busy":"steer","wait":true}"#,
+                r#"{"text":"third","wait":true}"#,
             ),
         );
         tokio::spawn(send_raw(port, req))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let r = s.post("/v1/stop", "").await;
+    let r = s.post("/v1/tasks", r#"{"text":"ストップ"}"#).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json(), serde_json::json!({ "stopped": true }));
+    assert_eq!(
+        r.json(),
+        serde_json::json!({ "id": "t_3", "stopped": true, "disposition": "stopped" })
+    );
     let waited = tokio::time::timeout(WAIT, waiter)
         .await
         .expect("wait ends")
         .expect("join");
     assert_eq!(waited.status, 200, "{}", waited.body);
-    assert_eq!(waited.json()["id"], "t_2");
+    assert_eq!(waited.json()["id"], "t_3");
     assert_eq!(waited.json()["status"], "stopped");
+    assert_eq!(waited.json()["disposition"], "duplicate");
     assert_eq!(s.status().await["state"], "idle");
     // 止めるものはもうない。/v1/stop には本文も Content-Type も要らない。
     let r = send_raw(s.port, raw("POST", "/v1/stop", &[s.host(), s.auth()], "")).await;

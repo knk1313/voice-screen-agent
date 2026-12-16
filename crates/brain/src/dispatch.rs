@@ -231,11 +231,20 @@ impl<'a> Dispatcher<'a> {
             return;
         }
         if self.auto_pause(&cmd, &verdict).await.is_err() {
-            self.skip(&cmd, &written);
+            if self.superseded(&cmd.command) {
+                self.not_run_superseded(&cmd, &written, timing);
+            } else {
+                self.skip(&cmd, &written);
+            }
             return;
         }
         if let Err(why) = self.can_act(&cmd.command) {
             self.blocked(&cmd, &written, &why, timing);
+            return;
+        }
+        if self.superseded(&cmd.command) {
+            // 判定や秒読みの間に、次の指示が来た。まだ始めていないので始めない。
+            self.not_run_superseded(&cmd, &written, timing);
             return;
         }
         self.run_and_record(&cmd, &written, &verdict, timing).await;
@@ -352,8 +361,8 @@ impl<'a> Dispatcher<'a> {
                     .unwrap_or_else(|e| Assessment::deny(format!("the safety check failed: {e}"))),
                 None => {
                     let recent = Run::recent(&self.run.view.borrow(), 4);
-                    let ctx =
-                        assess_context(cmd, self.turn.table.as_deref(), &self.run.task, &recent);
+                    let task = self.run.judged_task();
+                    let ctx = assess_context(cmd, self.turn.table.as_deref(), &task, &recent);
                     sh.gate.assess(cmd, Some(Arc::clone(judged)), &ctx).await
                 }
             }
@@ -388,9 +397,11 @@ impl<'a> Dispatcher<'a> {
         // この入力が、いま誰に届くか。gate は、エージェントを動かしている
         // ターミナルへの入力を拒否する。
         let receiver = sh.receiver.as_ref().and_then(|f| f());
+        let keyboard = sh.keyboard.as_ref().and_then(|f| f());
         let now = Situation {
             held: &held,
             receiver: receiver.as_ref(),
+            keyboard: keyboard.as_ref(),
         };
         // プロンプトで過ごした時間は、実行の時間に数えない。操作する実行の
         // `finalize` はすべて尋ねることがある。操作しない実行は、すぐに返る。
@@ -446,6 +457,7 @@ impl<'a> Dispatcher<'a> {
         tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => Err(()),
+            () = sh.wrap_up.wait_set() => Err(()),
             () = tokio::time::sleep(wait) => if sh.halted() { Err(()) } else { Ok(()) },
         }
     }
@@ -611,6 +623,25 @@ impl<'a> Dispatcher<'a> {
                 self.run.feedback(format!("{written} failed: {e}"));
             }
         }
+        self.finish(timing);
+    }
+
+    /// 次の指示が来ていて、`cmd` を始めてはいけない。`done` と `release` は入力を送らず、
+    /// 結末を記録するか押したものを離すだけなので、続けてよい。
+    fn superseded(&self, cmd: &Command) -> bool {
+        self.sh.wrap_up.is_set() && !matches!(cmd, Command::Done { .. } | Command::Release(_))
+    }
+
+    /// 次の指示が来たので始めなかったコマンド。返信の残りも実行しない。
+    fn not_run_superseded(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        self.abort.set();
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        self.run.confirm(format!("{written} (not run: superseded)"));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": "superseded" }),
+        );
+        self.sh.presenter.refused(written, "not run: superseded");
         self.finish(timing);
     }
 

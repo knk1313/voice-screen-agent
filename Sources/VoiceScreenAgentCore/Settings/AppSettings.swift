@@ -21,8 +21,11 @@ public struct AppSettings: Equatable, Sendable {
     public static let autoPauseRange: ClosedRange<Int> = 0...60
     public static let portRange: ClosedRange<Int> = 1024...65535
 
-    /// サーバーが知っているモデルの提供元
-    public static let knownVendors = ["anthropic", "openai", "openrouter", "ollama", "lmstudio", "openai-compatible", "fake"]
+    /// プランナーに使えるモデルの提供元（crates/models の `provider` が作れるもの）。
+    ///
+    /// `fake` はテスト用で、アプリはいつも `--live` を付けるためサーバーが起動を断る。`structured` と `local` は
+    /// 判定役の指定で、プランナーには使えない。`groq` は文字起こしにだけ使える
+    public static let knownVendors = ["anthropic", "openai", "openrouter", "ollama", "lmstudio", "openai-compatible"]
 
     /// `vendor:model` の形のモデルの指定
     public var model: String = AppSettings.defaultModel
@@ -54,12 +57,12 @@ public struct AppSettings: Equatable, Sendable {
     public static func modelProblem(_ spec: String) -> String? {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let colon = trimmed.firstIndex(of: ":") else {
-            return "「提供元:モデル名」の形で書く（例：\(defaultModel)）"
+            return "「提供元:モデル名」の形で書いてください（例：\(defaultModel)）"
         }
         let vendor = trimmed[..<colon].lowercased()
         let name = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         guard knownVendors.contains(vendor) else {
-            return "知らない提供元です：\(vendor)（使えるもの：\(knownVendors.joined(separator: "、"))）"
+            return "この提供元は使えません：\(vendor)（使えるもの：\(knownVendors.joined(separator: "、"))）"
         }
         if name.isEmpty {
             return "モデル名がありません（例：\(vendor):モデル名）"

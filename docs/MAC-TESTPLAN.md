@@ -1,12 +1,11 @@
 # First hour on a Mac
 
-Nothing in this repository has run on a Mac yet. The macOS crates are only
-type-checked for `aarch64-apple-darwin`. This is the ordered plan for the
-first hour on a real machine. It merges the checks from the macOS reviews
-in `docs/review/` (round 1 "Checks to run first on a Mac", round 2 section
-6, round 3), updated for the fixes since. Each step names the finding it
-confirms in brackets. Stop at the first step that fails badly: later steps
-build on it.
+Phase 1 has run on a real Mac (capture, the input tap, clicking and typing in
+TextEdit with Claude Haiku, the `done` check: README.md, 現在の状態). Phase 2
+is only type-checked and unit-tested; the menu bar app has not run. This is the ordered plan for a
+first hour on a real machine. It merges the checks of the macOS reviews
+in `docs/review/` (rounds 1 to 3). Each step names the finding it
+confirms in brackets. Stop at the first step that fails badly.
 
 Set-up:
 
@@ -69,7 +68,7 @@ Set-up:
    /tmp/s.png` works, a live run (`$L --fake-reply 'done "ok"'`) must not
    list it and must start. If `$P grab` fails with a permission error, the
    live run must list Screen Recording. [round 3: M4]
-5. With Input Monitoring revoked, run the dry-run demo of the README
+5. With Input Monitoring revoked, run the dry-run demo of docs/CLI.md
    (`$V run --provider fake:demo --text t --fake-reply 'done "ok"'`).
    Expect "kill switch off in this dry run" and no Input Monitoring prompt.
    [round 2: L8]
