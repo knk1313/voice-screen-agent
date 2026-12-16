@@ -1011,6 +1011,8 @@ pub(crate) struct Harness {
     pub receiver: Option<AppRef>,
     /// 焦点の入力欄のフックが報告するもの（`None` はフックなし）。
     pub focus: Option<vsa_types::FocusedField>,
+    /// 焦点の入力欄のフックが呼ばれた回数。
+    pub focus_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// `can_act` のフック（`None` はフックなし）。
     pub can_act: Option<crate::CanActFn>,
     /// 区切りフラグ(次の指示が来たときにサーバーが立てる)。
@@ -1075,6 +1077,7 @@ impl Harness {
             cursor: None,
             receiver: None,
             focus: None,
+            focus_calls: Arc::default(),
             can_act: None,
             wrap_up: InterruptFlag::new(),
             cfg: BrainConfig {
@@ -1132,7 +1135,11 @@ impl Harness {
             deps.receiver = Some(Arc::new(move || Some(app.clone())));
         }
         if let Some(f) = self.focus.clone() {
-            deps.focus = Some(Arc::new(move || Some(f.clone())));
+            let calls = Arc::clone(&self.focus_calls);
+            deps.focus = Some(Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(f.clone())
+            }));
         }
         deps.can_act = self.can_act.clone();
         deps.wrap_up = self.wrap_up.clone();

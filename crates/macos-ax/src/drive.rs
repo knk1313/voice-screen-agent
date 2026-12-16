@@ -50,6 +50,7 @@ pub(crate) type MakeApp<N> = Arc<dyn Fn(i32) -> Option<N> + Send + Sync>;
 /// 1つのアプリの source と、そのアプリにフルツリーを要求したガード。
 struct Current<N: AxNode> {
     pid: i32,
+    app: N,
     core: Arc<SourceCore<N>>,
     _full_tree: Option<FullTree<N>>,
 }
@@ -74,22 +75,36 @@ impl<N: AxNode> DriveSourceCore<N> {
 
     /// 最前面のアプリの source。アプリが変わったときに作る。
     fn core_for_front(&self) -> Option<Arc<SourceCore<N>>> {
+        self.current_for_front().map(|(_, core)| core)
+    }
+
+    fn current_for_front(&self) -> Option<(N, Arc<SourceCore<N>>)> {
         let pid = (self.front)()?;
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = slot.as_ref()
             && c.pid == pid
         {
-            return Some(Arc::clone(&c.core));
+            return Some((c.app.clone(), Arc::clone(&c.core)));
         }
         let app = (self.make)(pid)?;
         let full_tree = Some(FullTree::request(&app));
-        let core = Arc::new(SourceCore::new(Some(app), self.limits));
+        let core = Arc::new(SourceCore::new(Some(app.clone()), self.limits));
         *slot = Some(Current {
             pid,
+            app: app.clone(),
             core: Arc::clone(&core),
             _full_tree: full_tree,
         });
-        Some(core)
+        Some((app, core))
+    }
+
+    /// ブロッキング。最前面のアプリの、キーボードの焦点を持つ入力欄。そのアプリに
+    /// まだフルツリーを求めていなければ、読む前に求める(Chromium のページの欄は、
+    /// これがないと accessibility に見えない)。最前面のアプリがホスト(または不明)、
+    /// 焦点がない、読めないときは `None`。
+    pub fn focused_field(&self) -> Option<vsa_types::FocusedField> {
+        let (app, _) = self.current_for_front()?;
+        crate::focus::read_focused_field(&app)
     }
 
     /// ブロッキング。このフレームの、最前面のアプリのテーブル。最前面のアプリが

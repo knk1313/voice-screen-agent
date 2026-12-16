@@ -324,3 +324,51 @@ async fn moved_unknown_and_missing_elements_fail_clearly_and_pixels_pass_through
     ex.execute(&pc(click), Some(&frame(1))).await;
     assert_eq!(sink.lines(), ["click 5 5 left"]);
 }
+
+#[test]
+fn the_focused_field_is_read_from_the_front_app_after_asking_for_the_full_tree() {
+    let tree = FakeTree::new();
+    let app = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
+    let bar = tree.add(
+        NodeSpec::new("AXTextField")
+            .description("Address and search bar")
+            .value("typed text"),
+    );
+    tree.set_focused(Some(bar));
+    let t = tree.clone();
+    let source = DriveSourceCore::new(
+        Arc::new(|| Some(10)),
+        Arc::new(move |_| Some(t.node(app))),
+        WalkLimits::default(),
+    );
+    let field = source.focused_field().expect("field");
+    assert_eq!(field.label.as_deref(), Some("Address and search bar"));
+    assert_eq!(
+        tree.sets(),
+        vec![(app, "AXManualAccessibility".to_owned(), "true".to_owned())]
+    );
+    assert!(!tree.value_requested(bar));
+}
+
+#[test]
+fn the_full_tree_is_requested_once_per_app_however_often_the_focus_is_read() {
+    let (w, source) = world();
+    for _ in 0..3 {
+        let _ = source.focused_field();
+    }
+    let _ = source.read(Mapping::for_frame(&frame(1)), 1);
+    let turned_on = w
+        .tree
+        .sets()
+        .into_iter()
+        .filter(|(_, _, v)| v == "true")
+        .count();
+    assert!(turned_on <= 1, "{:?}", w.tree.sets());
+}
+
+#[test]
+fn the_focused_field_is_unknown_when_no_app_may_be_read() {
+    let (w, source) = world();
+    w.front.store(0, Ordering::SeqCst);
+    assert!(source.focused_field().is_none());
+}

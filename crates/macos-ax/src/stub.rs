@@ -87,6 +87,10 @@ impl DriveElementSource {
     pub fn pid(&self) -> Option<i32> {
         None
     }
+
+    pub fn focused_field(&self) -> Option<vsa_types::FocusedField> {
+        None
+    }
 }
 
 #[async_trait]
