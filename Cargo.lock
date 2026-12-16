@@ -835,7 +835,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
- "block2",
  "libc",
  "objc2",
  "objc2-core-foundation",
@@ -1801,26 +1800,6 @@ dependencies = [
  "bytes",
  "thiserror",
  "tokio",
- "vsa-types",
-]
-
-[[package]]
-name = "vsa-app"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "block2",
- "dispatch2",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "security-framework",
- "tokio",
- "vsa-brain",
- "vsa-macos",
- "vsa-models",
- "vsa-runtime",
- "vsa-safety",
  "vsa-types",
 ]
 
