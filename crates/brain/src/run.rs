@@ -236,40 +236,71 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     .await;
 }
 
-/// 画面が [`crate::chain::QUIET`] の間変わらなくなるまで、最大 `max` 待つ。
-/// 待った時間を返す（`max` を超えない）。`since` のあとに変化したフレームが
-/// 来るたびに、静けさの数え直しになる。`await_first` なら、先に最初の変化を
-/// 待つ（アプリの起動のように、反応が遅れて始まるもの）。操作する実行でだけ使う。
+/// 画面が落ち着くまで、最大 `max` 待つ。落ち着きは、最後の変化から
+/// [`crate::chain::QUIET`] 以上たち、かつ変化なしの取得が [`crate::chain::QUIET_GRABS`] 回
+/// 続くこと（取得の確認が得られないフィードでは時間だけ）。変化したフレームが来るたびに
+/// 数え直す。小さな変化は変化に数えないので、時間と取得の両方を見る。
+/// `await_first` が `Some(w)` なら、先に最初の変化を待つ（アプリの起動のように、反応が遅れて
+/// 始まるもの）。`w` 内に来なければ、そこで待ちを終える。`None` なら最初の変化は待たない。
+/// 待った時間（`max` を超えない）と、変化を見たかを返す。操作する実行でだけ使う。
 /// 呼び出し側は、これを stop と interrupt のフラグと競わせる。
 pub(crate) async fn settle_quiet(
     sh: &Shared,
     since: f64,
     max: std::time::Duration,
-    await_first: bool,
-) -> std::time::Duration {
+    await_first: Option<std::time::Duration>,
+) -> crate::chain::Settled {
     let started = tokio::time::Instant::now();
     let deadline = started + max;
     let mut since = since;
-    let mut first = await_first;
+    let mut changed_at = started;
+    let mut saw_change = false;
+    let mut grabs = 0usize;
+    let mut last_grab: Option<f64> = None;
     loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
             break;
         }
-        let slice = if first {
-            left
-        } else {
-            left.min(crate::chain::QUIET)
-        };
-        match sh.feed.wait_change_after(since, slice).await {
-            Some(f) => {
-                since = f.t;
-                first = false;
+        let waiting_first = await_first.filter(|_| !saw_change);
+        if let Some(window) = waiting_first
+            && now.duration_since(started) >= window
+        {
+            break;
+        }
+        if waiting_first.is_none() {
+            let grabbed = match sh.feed.verified_t() {
+                None => true,
+                Some(_) => grabs >= crate::chain::QUIET_GRABS,
+            };
+            if grabbed && now.duration_since(changed_at) >= crate::chain::QUIET {
+                break;
             }
-            None => break,
+        }
+        if let Some(v) = sh.feed.verified_t()
+            && v > since
+            && last_grab.is_none_or(|l| v > l)
+        {
+            grabs += 1;
+            last_grab = Some(v);
+        }
+        let mut slice = left.min(FRESH_POLL);
+        if let Some(window) = waiting_first {
+            slice = slice.min(window.saturating_sub(now.duration_since(started)));
+        }
+        if let Some(f) = sh.feed.wait_change_after(since, slice).await {
+            since = f.t;
+            saw_change = true;
+            changed_at = tokio::time::Instant::now();
+            grabs = 0;
+            last_grab = None;
         }
     }
-    started.elapsed().min(max)
+    crate::chain::Settled {
+        spent: started.elapsed().min(max),
+        saw_change,
+    }
 }
 
 /// 実行の最初のターンの前に、前の実行(別のタスク)がセッション時刻 `t` に送った入力への

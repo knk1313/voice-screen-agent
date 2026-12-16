@@ -65,7 +65,7 @@ circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear   (an `ink ` pre
 - `MacOpener`は、URLを`OpenTarget::Url`にして`/usr/bin/open <url>`を動かす。前面に出さないときは`-g`を付ける。引数は1つで、シェルを通さず、`-`で始めない。ドライランでは確かめるだけにする
 - ブレインは、`done`のときにURLの名前のアプリが前面にあることを期待しない
 - プロンプトは、Webアプリに操作用の直接のURLがあればそれを使うよう勧める。例はGoogleカレンダーの`render?action=TEMPLATE`である。複数の手順のWeb作業では、長い`wait`より次のスクリーンショットを見るよう勧める
-- `wait N`は、画面が300ミリ秒変わらなくなるまで待つ。N以上は待たない。ライブでの実行だけで、ドライランは待たない。`open`のあとは自動で最大2秒、画面が落ち着くのを待つので、モデルは`wait`を書かなくてよい。コマンドの記録には`wait_requested_ms`と`wait_actual_ms`（`wait`）、`settle_ms`（`open`）を残す
+- `wait N`は、画面が落ち着く（600ミリ秒以上変わらず、変化なしの取得が2回続く）まで待つ。N以上は待たない。変化を見ないまま早く返ったら、返答の残りは（`say`、`note`、`done`を除いて）実行しない（[ターンのループ](turn-loop.md)）。ライブでの実行だけで、ドライランは待たない。`open`のあとは自動で最大2秒、画面が落ち着くのを待つので、モデルは`wait`を書かなくてよい。コマンドの記録には`wait_requested_ms`と`wait_actual_ms`（`wait`）、`settle_ms`（`open`）を残す
 
 ## 正規の1行
 

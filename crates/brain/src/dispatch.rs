@@ -32,7 +32,7 @@ use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
 use crate::util::{
-    Abort, AbortOnDrop, corner, halted, point_label, pointer_target, push_capped, release,
+    Abort, AbortOnDrop, corner, halted, point_label, pointer_target, push_capped, release, same_app,
 };
 
 /// executor に渡したコマンド（dry-run なら渡すはずだったコマンド）がどうなったか。
@@ -67,11 +67,23 @@ pub(crate) struct Dispatcher<'a> {
     halt_seen: bool,
     /// このターンで成功した `open` の行（[`chain::open_needs_look`]）。あるあいだは、
     /// [`chain::may_follow_open`] が許すコマンドだけを続ける。
-    after_open: Option<String>,
+    after_open: Option<AfterOpen>,
+    /// 直前の `open` の落ち着きの待ちが決めた、キー入力を続けてよいか。
+    open_keys: Option<Result<(), String>>,
+    /// 変化を見ないまま早く返った `wait` の行。あるあいだは、`say`、`note`、`done` だけを続ける。
+    idle_wait: Option<String>,
+    /// 実行したコマンドのあとで返信の残りを捨てる理由（モデルへのフィードバック）。
+    defer: Option<String>,
     /// 直前の `wait` の（求めた、実際に待った）ミリ秒。ログ用。
     waited: Option<(u32, u64)>,
     /// 直前の `open` のあとの自動の待ちのミリ秒。ログ用。
     settled: Option<u64>,
+}
+
+/// このターンで成功した `open` の行と、そのあとにキー入力を続けてよいか。
+struct AfterOpen {
+    line: String,
+    keys: Result<(), String>,
 }
 
 fn noop() -> ExecOutcome {
@@ -108,6 +120,9 @@ impl<'a> Dispatcher<'a> {
             abort,
             halt_seen: false,
             after_open: None,
+            open_keys: None,
+            idle_wait: None,
+            defer: None,
             waited: None,
             settled: None,
         }
@@ -199,12 +214,20 @@ impl<'a> Dispatcher<'a> {
     /// キューのコマンドを 1 つ実行する。モードが許さなければ拒否する。
     /// 判定を得て（判定、確定、画面の確認）、実行し、結果を記録する。
     pub(crate) async fn dispatch(&mut self, q: Queued) {
+        self.dispatch_one(q).await;
+        if let Some(why) = self.defer.take() {
+            self.abort.set();
+            self.run.feedback(why);
+        }
+    }
+
+    async fn dispatch_one(&mut self, q: Queued) {
         let Queued {
-            cmd,
+            mut cmd,
             mut timing,
             assess,
         } = q;
-        let written = cmd.as_written().to_owned();
+        let mut written = cmd.as_written().to_owned();
         if self.abort.is_set() {
             return;
         }
@@ -213,12 +236,95 @@ impl<'a> Dispatcher<'a> {
             return;
         }
         self.turn.verbs.push(cmd.command.verb());
-        if let Some(opened) = self.after_open.clone()
-            && !chain::may_follow_open(&cmd.command)
+        if let Some(wait) = self.idle_wait.clone()
+            && !chain::may_follow_idle_wait(&cmd.command)
         {
             drop(assess);
-            self.needs_look(&cmd, &written, &opened, timing);
+            let feedback = format!(
+                "{wait} returned and the screen did not change since the last action (a page \
+                 that is still loading can look still); {written} and the rest of that reply \
+                 were not run. Look at the new screenshot again."
+            );
+            self.skip_for_look(
+                &cmd,
+                &written,
+                "not run: the screen did not change during wait",
+                feedback,
+                timing,
+            );
             return;
+        }
+        if let Some(open) = &self.after_open {
+            let opened = open.line.clone();
+            let keys = open.keys.clone();
+            if !chain::may_follow_open(&cmd.command) {
+                drop(assess);
+                let feedback = format!(
+                    "{opened} ran; {written} and the rest of that reply were not run. Look at \
+                     the new screenshot before clicking or using #N."
+                );
+                self.skip_for_look(
+                    &cmd,
+                    &written,
+                    "not run: needs a fresh screenshot after open",
+                    feedback,
+                    timing,
+                );
+                return;
+            }
+            if chain::is_keyboard(&cmd.command) {
+                let held_back = if let Err(why) = keys {
+                    Some(format!(
+                        "{opened} ran; {written} and the rest of that reply were not run: {why}. \
+                         Look at the new screenshot first."
+                    ))
+                } else if chain::is_return_press(&cmd.command) {
+                    Some(format!(
+                        "{opened} ran; {written} and the rest of that reply were not run: Return \
+                         needs a fresh look at the screen. Look at the new screenshot, then press \
+                         return."
+                    ))
+                } else {
+                    None
+                };
+                if let Some(feedback) = held_back {
+                    drop(assess);
+                    self.skip_for_look(
+                        &cmd,
+                        &written,
+                        "not run: keyboard input after open needs a fresh look",
+                        feedback,
+                        timing,
+                    );
+                    return;
+                }
+                if let Command::Type { text } = &cmd.command
+                    && let Some(head) = chain::before_newline(text)
+                {
+                    let note = format!(
+                        "{opened} ran; the Return in {written} and the rest of that reply were \
+                         not run: Return needs a fresh look at the screen. Look at the new \
+                         screenshot, then press return."
+                    );
+                    if head.is_empty() {
+                        drop(assess);
+                        self.skip_for_look(
+                            &cmd,
+                            &written,
+                            "not run: Return after open needs a fresh look",
+                            note,
+                            timing,
+                        );
+                        return;
+                    }
+                    let head = Command::Type {
+                        text: head.to_owned(),
+                    };
+                    cmd = ParsedCommand::canonical(head, cmd.index);
+                    written = cmd.as_written().to_owned();
+                    self.defer = Some(note);
+                }
+            }
         }
         if let Some(refusal) = self.refusal(&cmd.command) {
             drop(assess);
@@ -597,15 +703,33 @@ impl<'a> Dispatcher<'a> {
             && outcome.via != Via::DryRun
         {
             let since = outcome.posted_t.unwrap_or(dispatched);
-            let spent = tokio::select! {
+            let already_front = matches!(&cmd.command, Command::Open { name }
+                if !vsa_types::url::is_web_url(name)
+                    && sh.frontmost_app.as_ref().and_then(|f| f()).is_some_and(|f| same_app(name, &f)));
+            let first = if already_front {
+                chain::FRONT_FIRST_WINDOW
+            } else {
+                chain::OPEN_SETTLE_MAX
+            };
+            let settled = tokio::select! {
                 biased;
                 () = halted(&sh.stop, &sh.interrupt) => {
                     self.on_halt();
                     None
                 }
-                d = settle_quiet(sh, since, chain::OPEN_SETTLE_MAX, true) => Some(d),
+                d = settle_quiet(sh, since, chain::OPEN_SETTLE_MAX, Some(first)) => Some(d),
             };
-            self.settled = spent.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            self.settled = settled.map(|d| u64::try_from(d.spent.as_millis()).unwrap_or(u64::MAX));
+            if let (Some(d), Command::Open { name }) = (settled, &cmd.command) {
+                let front = sh.frontmost_app.as_ref().and_then(|f| f());
+                let receiver = sh.receiver.as_ref().and_then(|f| f());
+                self.open_keys = Some(chain::keys_after_open(
+                    name,
+                    d.saw_change,
+                    front.as_deref(),
+                    receiver.as_ref(),
+                ));
+            }
         }
         self.run.retype.ran(&cmd.command, finished);
         if finished && cmd.command.is_mutating() && outcome.via != Via::DryRun {
@@ -669,7 +793,13 @@ impl<'a> Dispatcher<'a> {
                         sh.cfg.mode == Mode::Drive,
                         sh.cfg.acts(),
                     ) {
-                        self.after_open = Some(written.to_owned());
+                        self.after_open = Some(AfterOpen {
+                            line: written.to_owned(),
+                            keys: self
+                                .open_keys
+                                .take()
+                                .unwrap_or_else(|| Err("the screen was not checked".to_owned())),
+                        });
                     }
                 }
                 Command::Scroll { dx, dy, .. } => self.run.scrolled = Some((dispatched, *dx, *dy)),
@@ -698,22 +828,19 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// `open` のあとの画面を見ないと書けないコマンド。実行せず、返信の残りも実行しない。
-    fn needs_look(
+    /// 画面を見直さないと続けられないコマンド。実行せず、返信の残りも実行しない。
+    fn skip_for_look(
         &mut self,
         cmd: &ParsedCommand,
         written: &str,
-        opened: &str,
+        reason: &str,
+        feedback: String,
         mut timing: ActionTiming,
     ) {
         self.abort.set();
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
-        let reason = "not run: needs a fresh screenshot after open";
         self.run.confirm(format!("{written} ({reason})"));
-        self.run.feedback(format!(
-            "{opened} ran; {written} and the rest of that reply were not run. Look at the new \
-             screenshot before clicking or using #N."
-        ));
+        self.run.feedback(feedback);
         self.sh.log(
             kinds::SKIPPED,
             json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
@@ -1030,9 +1157,12 @@ impl<'a> Dispatcher<'a> {
         let spent = tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => return None,
-            d = settle_quiet(sh, since, max, false) => d,
+            d = settle_quiet(sh, since, max, None) => d,
         };
-        let actual = u64::try_from(spent.as_millis()).unwrap_or(u64::MAX);
+        let actual = u64::try_from(spent.spent.as_millis()).unwrap_or(u64::MAX);
+        if spent.spent < max && !spent.saw_change {
+            self.idle_wait = Some(cmd.as_written().to_owned());
+        }
         self.waited = Some((ms, actual));
         let mut forwarded = cmd.clone();
         forwarded.command = Command::Wait { ms: 0 };
