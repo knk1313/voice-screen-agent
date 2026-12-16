@@ -51,8 +51,40 @@ codesign --verify --verbose "$APP"
 echo "作成：$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
-  osascript -e "quit app id \"$APP_ID\"" 2>/dev/null || true
-  rm -rf "/Applications/Voice Screen Agent.app"
-  cp -R "$APP" "/Applications/Voice Screen Agent.app"
-  echo "配置：/Applications/Voice Screen Agent.app"
+  DEST="/Applications/Voice Screen Agent.app"
+  # 置き場所のバンドルから動いているプロセス（アプリと、アプリが起動した vsa）のPID
+  running() { pgrep -f "^$DEST/Contents/MacOS/" || true; }
+
+  # 動いたまま置き換えると、古い版がメモリ上で動き続ける。先に止めてから置き換え、置いたあとで開き直す。
+  # 「quit app id」は、バンドルを一度置き換えると動いているアプリに届かなくなる（エラー -600）ため、
+  # 届かなければPIDに SIGTERM を送る。
+  WAS_RUNNING=""
+  if [[ -n "$(running)" ]]; then
+    WAS_RUNNING=1
+    osascript -e "quit app id \"$APP_ID\"" >/dev/null 2>&1 || true
+    for _ in {1..20}; do
+      [[ -z "$(running)" ]] && break
+      sleep 0.5
+    done
+    PIDS="$(running)"
+    if [[ -n "$PIDS" ]]; then
+      kill -TERM $PIDS 2>/dev/null || true
+      for _ in {1..20}; do
+        [[ -z "$(running)" ]] && break
+        sleep 0.5
+      done
+    fi
+    if [[ -n "$(running)" ]]; then
+      echo "エラー：動いている $DEST を止められなかったため、置き換えない（PID：$(running | xargs)）" >&2
+      exit 1
+    fi
+  fi
+
+  rm -rf "$DEST"
+  cp -R "$APP" "$DEST"
+  echo "配置：$DEST"
+  if [[ -n "$WAS_RUNNING" ]]; then
+    open "$DEST"
+    echo "再起動：$DEST"
+  fi
 fi
