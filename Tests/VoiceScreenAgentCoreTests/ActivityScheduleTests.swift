@@ -191,89 +191,115 @@ struct ActivityScheduleTests {
         #expect(outside == CGPoint(x: 480, y: 96))
     }
 
-    @Test func 表示は桁数に収め2行目はいつもある() {
+    @Test func 主な文が先に幅を取り添える文は残りの桁に収める() {
         var s = ActivitySchedule()
         let long = String(repeating: "あ", count: 60)
         s.receive(.working(long, detail: long), now: 0)
         let d = s.display(now: 0)
-        #expect(ActivityPhrase.columns(of: d?.text ?? "") <= ActivityPhrase.pillPrimaryColumns)
-        #expect(ActivityPhrase.columns(of: d?.detail ?? "") <= ActivityPhrase.pillSecondaryColumns)
+        let mainColumns = ActivityPhrase.columns(of: d?.text ?? "")
+        #expect(mainColumns <= ActivityPhrase.pillMainColumns)
+        #expect(ActivityPhrase.columns(of: d?.detail ?? "") <= ActivityPhrase.pillSecondaryColumns(afterMain: mainColumns))
         #expect(ActivityPhrase.columns(of: d?.short ?? "") <= ActivityPhrase.labelColumns)
+        // 添える文がなければ空
         var t = ActivitySchedule()
         t.receive(.working("考え中…"), now: 0)
         #expect(t.display(now: 0)?.detail == "")
+        // 主な文が短ければ、添える文は長く出せる
+        var u = ActivitySchedule()
+        u.receive(.working("考え中…", detail: long), now: 0)
+        let shortMain = u.display(now: 0)
+        #expect(ActivityPhrase.columns(of: shortMain?.detail ?? "") > ActivityPhrase.columns(of: d?.detail ?? ""))
     }
 
-    // 代表的な値。実行時は画面が知らせる値を使う（ノッチの幅は決め打ちしない）
-    private let mbp14 = CGRect(x: 0, y: 0, width: 1512, height: 982)
-    private let mbp16 = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-
-    @Test func ノッチの枠() {
-        let notch = OverlayGeometry.notchFrame(screen: mbp14, safeAreaTop: 38, leftWidth: 662, rightWidth: 662)
-        #expect(notch == CGRect(x: 662, y: 944, width: 188, height: 38))
-        let notch16 = OverlayGeometry.notchFrame(screen: mbp16, safeAreaTop: 38, leftWidth: 768, rightWidth: 766)
-        #expect(notch16 == CGRect(x: 768, y: 1079, width: 194, height: 38))
-        #expect(OverlayGeometry.notchFrame(screen: mbp14, safeAreaTop: 0, leftWidth: 662, rightWidth: 662) == nil)
-        #expect(OverlayGeometry.notchFrame(screen: mbp14, safeAreaTop: 38, leftWidth: nil, rightWidth: 662) == nil)
-        #expect(OverlayGeometry.notchFrame(screen: mbp14, safeAreaTop: 38, leftWidth: 800, rightWidth: 800) == nil)
-    }
-
-    /// ノッチのある画面での形の決まり（14インチと16インチの代表的な値で確かめる）
-    private func checkNotched(screen: CGRect, notch: CGRect) {
-        let layout = OverlayGeometry.pillLayout(screen: screen, notch: notch)
-        let w = layout.windowFrame
-        #expect(w.maxY == screen.maxY)
-        guard let neck = layout.neck else {
-            Issue.record("ノッチがあるのに首がない")
-            return
+    @Test func 添える文の桁数は主な文の桁数の残りから決まる() {
+        // 主な文が上限いっぱい（30桁）でも、添える文は少し出せる
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 30) == 17)
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 8) == ActivityPhrase.pillSecondaryMaxColumns)
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 0) == ActivityPhrase.pillSecondaryMaxColumns)
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 20) == 29)
+        // 残りが少なすぎれば出さない
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 41) == 0)
+        #expect(ActivityPhrase.pillSecondaryColumns(afterMain: 1000) == 0)
+        // どの主な文の長さでも、見積もりの幅でピルの文の幅に収まる
+        for main in 0...ActivityPhrase.pillMainColumns {
+            let secondary = ActivityPhrase.pillSecondaryColumns(afterMain: main)
+            var width = CGFloat(main) * ActivityPhrase.pillMainColumnWidth
+            if secondary > 0 {
+                width += ActivityPhrase.pillSecondaryGap + CGFloat(secondary) * ActivityPhrase.pillSecondaryColumnWidth
+            }
+            #expect(width <= ActivityPhrase.pillTextWidth, "main \(main)")
         }
-        // 首はノッチとちょうど同じ位置・幅・高さ（窓の中の座標を画面の座標に戻して比べる）
-        #expect(w.minX + neck.minX == notch.minX)
-        #expect(neck.width == notch.width)
-        #expect(neck.minY == 0)
-        #expect(neck.height == notch.height)
-        // 胴はメニューバー（ノッチの高さ）のすぐ下から始まり、メニューバーの高さの中には広がらない
-        #expect(layout.body.minY == notch.height)
-        #expect(layout.body.width == OverlayGeometry.pillBodyWidth)
-        #expect(layout.body.height == OverlayGeometry.pillBodyHeight)
-        #expect(w.minX + layout.body.midX == notch.midX)
-        // 胴は窓の中に収まり、影の余白も残る
-        #expect(layout.body.minX >= 0)
-        #expect(layout.body.maxX <= w.width)
-        #expect(layout.body.maxY + OverlayGeometry.pillShadowMargin == w.height)
-        // 畳んだ形はノッチと同じ（胴は首の真下で高さ0、幅はノッチと同じ）
-        #expect(layout.collapsedBody.minX == neck.minX)
-        #expect(layout.collapsedBody.width == neck.width)
-        #expect(layout.collapsedBody.minY == notch.height)
-        #expect(layout.collapsedBody.height == 0)
+        // 見積もりは実際の字の幅より多め（13ポイントの全角1文字は2桁で13ポイント、11ポイントでは11ポイント）
+        #expect(ActivityPhrase.pillMainColumnWidth * 2 >= 13)
+        #expect(ActivityPhrase.pillSecondaryColumnWidth * 2 >= 11)
+        #expect(ActivityPhrase.pillTextWidth == 400 - 14 * 2 - 14 - 9)
     }
 
-    @Test func ノッチのある画面では首がノッチと重なり文はその下に出す() {
-        checkNotched(screen: mbp14, notch: CGRect(x: 662, y: 944, width: 188, height: 38))
-        checkNotched(screen: mbp16, notch: CGRect(x: 768, y: 1079, width: 194, height: 38))
-        // ピルより広いノッチ（仮の値）でも、胴はノッチより広くする
-        let wide = OverlayGeometry.pillLayout(screen: mbp16, notch: CGRect(x: 664, y: 1079, width: 400, height: 38))
-        #expect(wide.body.width == 400 + OverlayGeometry.pillBodyOverhang)
+    // MARK: - ピルの置き場所
+
+    // 代表的な値。実行時は画面が知らせる値（枠、見える範囲、上の安全領域）を使う
+    private let mbp14 = CGRect(x: 0, y: 0, width: 1512, height: 982)
+
+    @Test func メニューバーの高さは見える範囲と上の安全領域の大きいほう() {
+        // ノッチのある画面：メニューバーは安全領域と同じ高さ
+        let notchedVisible = CGRect(x: 0, y: 0, width: 1512, height: 982 - 38)
+        #expect(OverlayGeometry.topInset(screen: mbp14, visible: notchedVisible, safeAreaTop: 38) == 38)
+        // ノッチのない画面
+        let external = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
+        let externalVisible = CGRect(x: 1512, y: -200 + 80, width: 2560, height: 1440 - 80 - 25)
+        #expect(OverlayGeometry.topInset(screen: external, visible: externalVisible, safeAreaTop: 0) == 25)
+        // フルスクリーンのスペース（メニューバーが隠れている）：ノッチのない画面では上端
+        #expect(OverlayGeometry.topInset(screen: external, visible: external, safeAreaTop: 0) == 0)
+        // ノッチのある画面では、メニューバーが隠れていてもカメラの部分の下
+        #expect(OverlayGeometry.topInset(screen: mbp14, visible: mbp14, safeAreaTop: 38) == 38)
+        // おかしな値はメニューバーなしとみなす
+        let odd = CGRect(x: 0, y: 0, width: 1512, height: 100)
+        #expect(OverlayGeometry.topInset(screen: mbp14, visible: odd, safeAreaTop: 0) == 0)
+        #expect(OverlayGeometry.topInset(screen: mbp14, visible: CGRect(x: 0, y: 0, width: 1512, height: 1200), safeAreaTop: 0) == 0)
     }
 
-    @Test func ノッチのない画面では上端の中央から伸ばす() {
-        let external = CGRect(x: -1920, y: 100, width: 1920, height: 1080)
-        let layout = OverlayGeometry.pillLayout(screen: external, notch: nil)
-        #expect(layout.neck == nil)
-        #expect(layout.body.minY == 0)
-        #expect(layout.body.size == CGSize(width: OverlayGeometry.pillBodyWidth, height: OverlayGeometry.pillBodyHeight))
-        #expect(layout.collapsedBody.height == 0)
-        #expect(layout.windowFrame.maxY == external.maxY)
-        #expect(layout.windowFrame.minX + layout.body.midX == external.midX)
+    /// ピルが画面の横の中央、`inset` の下に8ポイントあけて、決まった大きさで置かれること
+    private func checkPill(screen: CGRect, inset: CGFloat) {
+        let layout = OverlayGeometry.pillLayout(screen: screen, topInset: inset)
+        let w = layout.windowFrame
+        let pill = layout.pill
+        // ピルのグローバルな上端（窓の中は左上が原点）
+        let pillTop = w.maxY - pill.minY
+        #expect(pillTop == screen.maxY - inset - OverlayGeometry.pillGap)
+        #expect(pill.size == OverlayGeometry.pillSize)
+        #expect(w.minX + pill.midX == screen.midX)
+        // 窓はメニューバー（とカメラの部分）に重ならない
+        #expect(w.maxY == screen.maxY - inset)
+        #expect(pill.minX >= 0)
+        #expect(pill.maxX <= w.width)
+        #expect(pill.maxY + OverlayGeometry.pillShadowMargin == w.height)
+    }
+
+    @Test func ノッチのある画面ではメニューバーの下に浮かせノッチに触れない() {
+        checkPill(screen: mbp14, inset: 38)
+        let layout = OverlayGeometry.pillLayout(screen: mbp14, topInset: 38)
+        // ピルの上端はカメラの部分（上から38ポイント）より下
+        #expect(layout.windowFrame.maxY - layout.pill.minY <= mbp14.maxY - 38)
+        checkPill(screen: CGRect(x: 0, y: 0, width: 1728, height: 1117), inset: 38)
+    }
+
+    @Test func ノッチのない画面とフルスクリーンでも同じ見た目で置く() {
+        let external = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
+        checkPill(screen: external, inset: 25)
+        // メニューバーが隠れたフルスクリーン：上端から8ポイント
+        checkPill(screen: external, inset: 0)
+        let full = OverlayGeometry.pillLayout(screen: external, topInset: 0)
+        #expect(full.windowFrame.maxY - full.pill.minY == external.maxY - 8)
+        // 大きさはノッチの有無で変わらない
+        #expect(full.pill.size == OverlayGeometry.pillLayout(screen: mbp14, topInset: 38).pill.size)
         // 狭い画面では画面の幅に収める
-        let narrow = OverlayGeometry.pillLayout(screen: CGRect(x: 0, y: 0, width: 300, height: 300), notch: nil)
+        let narrow = OverlayGeometry.pillLayout(screen: CGRect(x: 0, y: 0, width: 300, height: 300), topInset: 24)
         #expect(narrow.windowFrame.width == 300)
         #expect(narrow.windowFrame.minX == 0)
-        #expect(narrow.body.minX >= 0)
+        #expect(narrow.pill.width == 300)
     }
 
-    @Test func ピルはポインタのある画面に出しそれぞれの画面の形を使う() {
-        // 内蔵の画面（ノッチあり）と、右に置いた外部の画面（ノッチなし）
+    @Test func ピルはポインタのある画面に出しそれぞれの画面の値を使う() {
         let builtIn = mbp14
         let external = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
         let screens = [builtIn, external]
@@ -283,12 +309,9 @@ struct ActivityScheduleTests {
         #expect(OverlayGeometry.screenIndex(containing: CGPoint(x: 700, y: 982), in: screens) == 0)
         #expect(OverlayGeometry.screenIndex(containing: CGPoint(x: 4072, y: 0), in: screens) == 1)
         #expect(OverlayGeometry.screenIndex(containing: CGPoint(x: -50, y: 0), in: screens) == nil)
-        let onBuiltIn = OverlayGeometry.pillLayout(screen: builtIn, notch: CGRect(x: 662, y: 944, width: 188, height: 38))
-        let onExternal = OverlayGeometry.pillLayout(screen: external, notch: nil)
-        #expect(onBuiltIn.neck != nil)
-        #expect(onExternal.neck == nil)
-        #expect(onExternal.windowFrame.maxY == external.maxY)
+        let onExternal = OverlayGeometry.pillLayout(screen: external, topInset: 25)
         #expect(onExternal.windowFrame.minX >= external.minX)
-        #expect(onBuiltIn.windowFrame.maxX <= builtIn.maxX)
+        #expect(onExternal.windowFrame.maxX <= external.maxX)
+        #expect(onExternal.windowFrame.maxY == external.maxY - 25)
     }
 }

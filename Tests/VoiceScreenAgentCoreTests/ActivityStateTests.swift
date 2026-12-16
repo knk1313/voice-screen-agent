@@ -205,15 +205,15 @@ struct ActivityStateTests {
         #expect(u.activity != nil)
     }
 
-    @Test func 二行目はほかに出すものがなければ利用者の指示にする() throws {
-        var s = reduce(try idle(), [.taskRequested("  TextEditに\nこんにちは と入力して ")])
-        #expect(s.instruction == "TextEditに こんにちは と入力して")
-        #expect(s.activity?.detail == "TextEditに こんにちは と入力して")
+    @Test func 添える文は止め方と一言と結末だけで利用者の指示は出さない() throws {
+        var s = reduce(try idle(), [.taskRequested("TextEditに こんにちは と入力して")])
+        #expect(s.activity?.text == "指示を送信中…")
+        #expect(s.activity?.detail == nil)
         s = reduce(s, [started("t_1"), .event(.acting(task: "t_1", line: #"type "こんにちは""#))])
         #expect(s.activity?.text == "「こんにちは」と入力中…")
         #expect(s.activity?.short == "入力中…")
-        #expect(s.activity?.detail == "TextEditに こんにちは と入力して")
-        // エージェントの一言があれば、指示の代わりに出す
+        #expect(s.activity?.detail == nil)
+        // エージェントの一言は添える
         s = AgentReducer.reduce(s, .event(.say(task: "t_1", text: "入力します")))
         #expect(s.activity?.detail == "入力します")
         s = AgentReducer.reduce(s, .event(.state(task: "t_1", state: "thinking", detail: nil)))
@@ -221,24 +221,19 @@ struct ActivityStateTests {
         // 秒読みの間は止め方
         s = AgentReducer.reduce(s, .event(.pausing(task: "t_1", line: "press return", seconds: 3)))
         #expect(s.activity?.detail == "Escで止められます")
-        // 結末に要約があれば要約、なければ指示
+        // 結末は要約があれば要約、なければ何も添えない
         let done = AgentReducer.reduce(s, .event(.result(TaskResult(id: "t_1", status: "done", summary: "入力しました"))))
         #expect(done.activity?.detail == "入力しました")
         let stopped = AgentReducer.reduce(s, .event(.result(TaskResult(id: "t_1", status: "stopped"))))
-        #expect(stopped.activity?.detail == "TextEditに こんにちは と入力して")
+        #expect(stopped.activity?.detail == nil)
     }
 
-    @Test func ほかのアプリの指示では状態から指示の文を読む() throws {
+    @Test func ほかのアプリの指示でも文は直近の行から作り指示の文は出さない() throws {
         var s = try idle()
         s = AgentReducer.reduce(s, .statusLoaded(try status(
             #"{ "state": "running", "ready": true, "task": { "id": "t_3", "text": "メールを開いて", "detail": "press cmd+t" } }"#
         )))
         #expect(s.activity?.short == "キー入力中…")
-        #expect(s.activity?.detail == "メールを開いて")
-        // 文のわからない別の指示の動きでは、前の指示の文を出さない
-        s = AgentReducer.reduce(s, .event(.result(TaskResult(id: "t_3", status: "done"))))
-        s = AgentReducer.reduce(s, .event(.state(task: "t_4", state: "thinking", detail: nil)))
-        #expect(s.instruction == nil)
         #expect(s.activity?.detail == nil)
     }
 

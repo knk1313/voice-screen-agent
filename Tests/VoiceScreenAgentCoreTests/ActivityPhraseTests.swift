@@ -276,8 +276,8 @@ struct ActivityPhraseTests {
         #expect(ActivityPhrase.fit("abcdefghi", columns: 7) == "abcde…")
         #expect(ActivityPhrase.fit("あいう", columns: 1) == "")
         let long = String(repeating: "長", count: 100)
-        let fitted = ActivityPhrase.fit(long, columns: ActivityPhrase.pillPrimaryColumns)
-        #expect(ActivityPhrase.columns(of: fitted) <= ActivityPhrase.pillPrimaryColumns)
+        let fitted = ActivityPhrase.fit(long, columns: ActivityPhrase.pillMainColumns)
+        #expect(ActivityPhrase.columns(of: fitted) <= ActivityPhrase.pillMainColumns)
         #expect(fitted.hasSuffix("…"))
     }
 

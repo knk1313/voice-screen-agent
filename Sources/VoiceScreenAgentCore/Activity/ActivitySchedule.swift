@@ -104,8 +104,8 @@ public struct ActivitySchedule: Equatable, Sendable {
         return times.min().map { max($0, now) }
     }
 
-    /// `now` に画面に出すもの。秒読みは残りの秒を入れる。どの行も表示の桁数に収める
-    /// （ピルの1行目 `pillPrimaryColumns`、2行目 `pillSecondaryColumns`、ラベル `labelColumns`）
+    /// `now` に画面に出すもの。秒読みは残りの秒を入れる。どの文も表示の桁数に収める
+    /// （ピルの主な文 `pillMainColumns`、添える文は残りの桁、ラベル `labelColumns`）
     public func display(now: TimeInterval) -> ActivityDisplay? {
         guard let shown = current else { return nil }
         var text = shown.text
@@ -117,10 +117,13 @@ public struct ActivitySchedule: Equatable, Sendable {
             text = ActivityPhrase.countdown(shown.text, remaining: remaining)
             short = ActivityPhrase.shortCountdown(remaining: remaining)
         }
+        // 主な文が先に幅を取り、添える文は残りの桁に収める（残りが少なければ出さない）
+        let main = ActivityPhrase.fit(text, columns: ActivityPhrase.pillMainColumns)
+        let secondaryBudget = ActivityPhrase.pillSecondaryColumns(afterMain: ActivityPhrase.columns(of: main))
         return ActivityDisplay(
             kind: shown.kind,
-            text: ActivityPhrase.fit(text, columns: ActivityPhrase.pillPrimaryColumns),
-            detail: ActivityPhrase.fit(shown.detail ?? "", columns: ActivityPhrase.pillSecondaryColumns),
+            text: main,
+            detail: ActivityPhrase.fit(shown.detail ?? "", columns: secondaryBudget),
             short: ActivityPhrase.fit(short, columns: ActivityPhrase.labelColumns)
         )
     }

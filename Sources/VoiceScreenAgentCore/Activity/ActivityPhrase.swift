@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 「作業中」の表示の文を、サーバーのイベントから作る。UIに依存しない純粋な関数にして、テストで確かめる。
@@ -15,12 +16,31 @@ public enum ActivityPhrase {
     public static let maxTypedCharacters = 20
     /// アプリ名・ホスト名・フォルダ名の最大の文字数
     public static let maxNameCharacters = 24
-    /// 2行目（エージェントの一言、要約、理由）の最大の文字数
+    /// 添える文（エージェントの一言、要約、理由）の最大の文字数
     public static let maxDetailCharacters = 40
-    /// ピルの1行目の表示の桁数（全角を2、半角を1と数える）。13ポイントの太字で、ピルの決まった幅に収まる数
-    public static let pillPrimaryColumns = 38
-    /// ピルの2行目の表示の桁数（11ポイント）
-    public static let pillSecondaryColumns = 50
+    /// ピルの文を置ける幅（ポイント）。ピルの決まった幅400から、左右の余白14ずつ、印14、印のあとのすき間9を引いた幅
+    public static let pillTextWidth: CGFloat = 400 - 14 * 2 - 14 - 9
+    /// 主な文（13ポイントの太字）の1桁の幅の見積もり。全角1文字（2桁）は13ポイントだが、英字の太字の平均に合わせて
+    /// 多めに見る
+    public static let pillMainColumnWidth: CGFloat = 7.5
+    /// 添える文（11ポイント）の1桁の幅の見積もり（多めに見る）
+    public static let pillSecondaryColumnWidth: CGFloat = 6.5
+    /// 主な文と添える文のすき間（ポイント）
+    public static let pillSecondaryGap: CGFloat = 8
+    /// 主な文の表示の桁数（全角を2、半角を1と数える）。主な文が先に幅を取り、添える文は残りに入れる
+    public static let pillMainColumns = 30
+    /// 添える文の桁数の上限（残りの幅がもっとあっても、長くしすぎない）
+    public static let pillSecondaryMaxColumns = 40
+    /// 添える文を出すのに要る最小の桁数。これより残りが少なければ添える文は出さない
+    public static let pillSecondaryMinColumns = 6
+
+    /// 主な文の桁数が `mainColumns` のときに、添える文に使える桁数。残りの幅から決め、少なすぎれば0にする
+    public static func pillSecondaryColumns(afterMain mainColumns: Int) -> Int {
+        let used = CGFloat(max(0, mainColumns)) * pillMainColumnWidth + pillSecondaryGap
+        let left = ((pillTextWidth - used) / pillSecondaryColumnWidth).rounded(.down)
+        guard left.isFinite, left >= CGFloat(pillSecondaryMinColumns) else { return 0 }
+        return min(Int(left), pillSecondaryMaxColumns)
+    }
     /// ポインタのラベルの表示の桁数（12ポイント）。短い形はどれもこれに収まる
     public static let labelColumns = 18
 
@@ -44,7 +64,7 @@ public enum ActivityPhrase {
         public static let stopped = "停止しました"
         public static let failed = "うまくいきませんでした"
         public static let finished = "終わりました"
-        /// 秒読みの2行目。アプリはサーバーを `--stop-key esc` で起動する
+        /// 秒読みのあとに添える文。アプリはサーバーを `--stop-key esc` で起動する
         public static let stopHint = "Escで止められます"
         public static let maxTurns = "ターン数の上限に達しました"
         public static let timeout = "制限時間を過ぎました"
@@ -88,7 +108,7 @@ public enum ActivityPhrase {
         case keep
         /// この表示にする
         case show(Activity)
-        /// エージェントの一言（2行目に出す）
+        /// エージェントの一言（添える文に出す）
         case said(String)
     }
 

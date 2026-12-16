@@ -52,74 +52,48 @@ public enum OverlayGeometry {
 
     // MARK: - 画面上部のピル
 
-    /// ノッチの枠。ノッチのない画面（上の安全領域がない、左右の領域がわからない）は nil。
-    /// `leftWidth` と `rightWidth` は `NSScreen.auxiliaryTopLeftArea` と `auxiliaryTopRightArea` の幅
-    public static func notchFrame(screen: CGRect, safeAreaTop: CGFloat, leftWidth: CGFloat?, rightWidth: CGFloat?) -> CGRect? {
-        guard safeAreaTop > 0, let left = leftWidth, let right = rightWidth else { return nil }
-        let width = screen.width - left - right
-        guard width > 0, width < screen.width else { return nil }
-        return CGRect(x: screen.minX + left, y: screen.maxY - safeAreaTop, width: width, height: safeAreaTop)
-    }
-
-    /// ピルを描く、透明で決まった大きさの窓と、その中の形。窓の中の座標は左上が原点（SwiftUI の座標）。
-    ///
-    /// ノッチのある画面では、形は2つの部分からなる。
-    /// - 首：ノッチと同じ位置・同じ幅で、上端からメニューバーの高さ（`safeAreaInsets.top`）まで。カメラの部分に重なり、
-    ///   ノッチがそのまま伸びたように見せる。メニューバーの高さの中では、ノッチより広げない（左右のメニューと
-    ///   メニューバーの項目を隠さない）
-    /// - 胴：メニューバーのすぐ下から始まる、決まった大きさの部分。文と印はすべてここに置く（カメラの下には置かない）
-    ///
-    /// ノッチのない画面では首がなく、胴が画面の上端から始まる
-    public struct PillLayout: Equatable {
-        /// 窓の枠（グローバルな座標。画面の上端に付ける）
-        public var windowFrame: CGRect
-        /// 首の枠（窓の中の座標）。ノッチがなければ nil
-        public var neck: CGRect?
-        /// 広げたときの胴の枠（窓の中の座標）。大きさは文によらず決まっている
-        public var body: CGRect
-        /// 畳んだときの胴の枠（首の真下で高さ0。ノッチがなければ上端の細い幅）
-        public var collapsedBody: CGRect
-
-        public init(windowFrame: CGRect, neck: CGRect?, body: CGRect, collapsedBody: CGRect) {
-            self.windowFrame = windowFrame
-            self.neck = neck
-            self.body = body
-            self.collapsedBody = collapsedBody
-        }
-    }
-
-    /// 広げたピルの胴の幅（2行の文と印が入る決まった幅）
-    public static let pillBodyWidth: CGFloat = 360
-    /// 広げたピルの胴の高さ（いつも2行）
-    public static let pillBodyHeight: CGFloat = 52
-    /// ノッチがピルより広いときに、胴の左右に足す幅
-    public static let pillBodyOverhang: CGFloat = 40
+    /// ピルの大きさ。文によらず決まっている（幅も高さも変わらない）。角の丸みは高さの半分（カプセル）
+    public static let pillSize = CGSize(width: 400, height: 30)
+    /// メニューバーの下端（メニューバーが隠れているときは画面の上端）からピルの上端までのすき間
+    public static let pillGap: CGFloat = 8
     /// 窓の左右と下に残す、影のための余白
     public static let pillShadowMargin: CGFloat = 24
-    /// ノッチのない画面で畳んだときの幅
-    public static let pillCollapsedWidth: CGFloat = 96
 
-    /// ピルの窓と形。ノッチがあればノッチの中心に合わせ、なければ画面の上端の中央に付ける。
-    /// どの値も、その画面が知らせる値（`screen`、`notch`）から決め、ノッチの幅を決め打ちしない
-    public static func pillLayout(screen: CGRect, notch: CGRect?) -> PillLayout {
-        let neckHeight = notch?.height ?? 0
-        let neckWidth = notch?.width ?? 0
-        let bodyWidth = min(max(pillBodyWidth, neckWidth + pillBodyOverhang), screen.width)
-        let width = min(bodyWidth + pillShadowMargin * 2, screen.width)
-        let height = neckHeight + pillBodyHeight + pillShadowMargin
-        let centerX = notch?.midX ?? screen.midX
-        let x = clamp((centerX - width / 2).rounded(), low: screen.minX, high: screen.maxX - width)
-        let frame = CGRect(x: x, y: screen.maxY - height, width: width, height: height)
-        // 窓の中での中心。窓を画面の中に寄せたときもノッチ（または画面）の中心に合わせる
-        let localCenter = centerX - x
-        let body = CGRect(x: localCenter - bodyWidth / 2, y: neckHeight, width: bodyWidth, height: pillBodyHeight)
-        guard let notch else {
-            let collapsed = CGRect(x: localCenter - pillCollapsedWidth / 2, y: 0, width: pillCollapsedWidth, height: 0)
-            return PillLayout(windowFrame: frame, neck: nil, body: body, collapsedBody: collapsed)
+    /// ピルを描く透明な窓と、その中のピルの枠（窓の中の座標。左上が原点、SwiftUI の座標）
+    public struct PillLayout: Equatable {
+        /// 窓の枠（グローバルな座標）。上端はメニューバーの下端（またはカメラの部分の下端）にそろえ、そこより上に出ない
+        public var windowFrame: CGRect
+        /// ピルの枠（窓の中の座標）
+        public var pill: CGRect
+
+        public init(windowFrame: CGRect, pill: CGRect) {
+            self.windowFrame = windowFrame
+            self.pill = pill
         }
-        let neck = CGRect(x: notch.minX - x, y: 0, width: notch.width, height: notch.height)
-        let collapsed = CGRect(x: neck.minX, y: neckHeight, width: neck.width, height: 0)
-        return PillLayout(windowFrame: frame, neck: neck, body: body, collapsedBody: collapsed)
+    }
+
+    /// 画面の上端から、ピルを置いてよい所までの高さ。メニューバーの高さ（画面の枠と見える範囲の上端の差）と、
+    /// カメラの部分を避ける上の安全領域（ノッチのない画面では0）の大きいほう。
+    /// フルスクリーンのスペースでメニューバーが隠れていると前者は0になるが、ノッチのある画面では後者があるので、
+    /// カメラの部分の下に入ることはない
+    public static func topInset(screen: CGRect, visible: CGRect, safeAreaTop: CGFloat) -> CGFloat {
+        let menuBar = screen.maxY - visible.maxY
+        // 見える範囲がおかしい（画面より上にある、極端に低い）ときは、メニューバーはないものとみなす
+        let reliable = menuBar.isFinite && menuBar >= 0 && menuBar <= screen.height / 4 ? menuBar : 0
+        let safe = safeAreaTop.isFinite ? max(0, safeAreaTop) : 0
+        return max(reliable, safe)
+    }
+
+    /// ピルの窓とピル。画面の横の中央、`topInset` の下に `pillGap` あけて置く。ノッチの有無で見た目は変えない
+    public static func pillLayout(screen: CGRect, topInset: CGFloat) -> PillLayout {
+        let pillWidth = min(pillSize.width, screen.width)
+        let width = min(pillWidth + pillShadowMargin * 2, screen.width)
+        let height = pillGap + pillSize.height + pillShadowMargin
+        let x = clamp((screen.midX - width / 2).rounded(), low: screen.minX, high: screen.maxX - width)
+        let top = screen.maxY - max(0, topInset)
+        let frame = CGRect(x: x, y: top - height, width: width, height: height)
+        let pill = CGRect(x: ((width - pillWidth) / 2).rounded(), y: pillGap, width: pillWidth, height: pillSize.height)
+        return PillLayout(windowFrame: frame, pill: pill)
     }
 
     /// ポインタのある画面の番号。どの画面にもなければ nil（呼ぶ側は主画面にする）

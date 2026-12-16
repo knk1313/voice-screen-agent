@@ -31,11 +31,11 @@ public enum ActivityKind: String, Equatable, Sendable {
 /// いまの動き。サーバーのイベントから `AgentReducer` が作り、ピルとポインタのラベルの両方が同じものを出す
 public struct Activity: Equatable, Sendable {
     public var kind: ActivityKind
-    /// ピルの1行目。秒読みでは秒を含まない語幹（「⌘Deleteを入力」）で、表示のときに秒を足す
+    /// ピルの主な文。秒読みでは秒を含まない語幹（「⌘Deleteを入力」）で、表示のときに秒を足す
     public var text: String
     /// ポインタのラベルに出す短い形（「入力中…」「クリック中…」）。引用した文字やキーの名前を含めない
     public var short: String
-    /// ピルの2行目（エージェントの一言、結末の要約、失敗の理由、止め方。なければ利用者の指示）
+    /// ピルの主な文のあとに添える文（秒読みの止め方、エージェントの一言、結末の要約や理由）。なければ nil
     public var detail: String?
     /// 秒読みの長さ（秒）。秒読みのときだけ使う
     public var seconds: Double?
@@ -69,13 +69,13 @@ public struct Activity: Equatable, Sendable {
     }
 }
 
-/// 画面に出す形。ピルの2行と、ポインタのラベルの短い形。どれも表示の桁数に収めてある
+/// 画面に出す形。ピルの主な文と添える文、ポインタのラベルの短い形。どれも表示の桁数に収めてある
 /// （`ActivitySchedule.display(now:)`。秒読みの秒は表示する時刻で決める）
 public struct ActivityDisplay: Equatable, Sendable {
     public var kind: ActivityKind
-    /// ピルの1行目
+    /// ピルの主な文
     public var text: String
-    /// ピルの2行目。いつも出す（空のこともある）ので、ピルの高さは変わらない
+    /// ピルの添える文。なければ空
     public var detail: String
     /// ポインタのラベル
     public var short: String

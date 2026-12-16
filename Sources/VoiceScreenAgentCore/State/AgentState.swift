@@ -33,11 +33,8 @@ public struct AgentState: Equatable, Sendable {
     /// 「作業中」の表示（画面上部のピルとポインタの横のラベル）に出す、いまの動き。出さないときは nil。
     /// 出す速さ（文ごとに少なくとも0.4秒、結果を見せる時間）は `ActivitySchedule` が決める
     public var activity: Activity?
-    /// エージェントの直近の一言（`say`。1行40文字まで）。「作業中」の表示の2行目に出す。指示が変わると消す
+    /// エージェントの直近の一言（`say`。1行40文字まで）。ピルの添える文に出す。指示が変わると消す
     public var said: String?
-    /// いまの指示の文（1行）。ピルの2行目に、ほかに出すものがないときに出す。ほかのアプリが送った指示で、
-    /// 文がわからなければ nil
-    public var instruction: String?
 
     public init() {}
 
@@ -93,11 +90,6 @@ public enum AgentReducer {
         } else if let activity = s.activity, !activity.kind.isResult {
             s.activity = nil
         }
-        // ピルの2行目は、ほかに出すもの（一言、止め方、結末）がなければ利用者の指示にする
-        if var activity = s.activity, activity.detail == nil, let instruction = s.instruction {
-            activity.detail = instruction
-            s.activity = activity
-        }
         return s
     }
 
@@ -112,7 +104,6 @@ public enum AgentReducer {
             s.stopPending = false
             s.activity = nil
             s.said = nil
-            s.instruction = nil
 
         case let .serverFailed(message):
             // 指示の途中でサーバーが終わったら、うまくいかなかったと出す
@@ -135,7 +126,6 @@ public enum AgentReducer {
             s.stopPending = false
             s.statusLine = cap("始めています：\(text)")
             s.said = nil
-            s.instruction = ActivityPhrase.sanitizedLine(text, max: 200)
             s.activity = Activity.working(ActivityPhrase.Text.sending)
 
         case let .taskAccepted(response):
@@ -196,9 +186,6 @@ public enum AgentReducer {
                                                   short: ActivityPhrase.shortPhrase(forCommand: detail))
                 } else {
                     s.activity = Activity.working(ActivityPhrase.Text.working)
-                }
-                if s.taskID != runningID {
-                    s.instruction = status.task?.text.flatMap { ActivityPhrase.sanitizedLine($0, max: 200) }
                 }
             }
             s.phase = .running
@@ -359,9 +346,7 @@ public enum AgentReducer {
         s.phase = .running
         if let id {
             if s.taskID != id {
-                // ほかのアプリが送った指示の動き。その指示の文はわからない
                 s.said = nil
-                s.instruction = nil
             }
             s.taskID = id
         }
@@ -374,7 +359,7 @@ public enum AgentReducer {
         case .keep:
             break
         case var .show(activity):
-            // 動いている間の文には、エージェントの直近の一言を2行目に添える
+            // 動いている間の文には、エージェントの直近の一言を添える
             if activity.detail == nil && (activity.kind == .working || activity.kind == .waiting) {
                 activity.detail = s.said
             }
@@ -414,10 +399,6 @@ public enum AgentReducer {
             s.phase = .running
             if id != mine {
                 s.said = nil
-                // 返事を待っている自分の指示でなければ、ほかのアプリの指示
-                if !keepLine {
-                    s.instruction = nil
-                }
             }
             s.taskID = id
             if !keepLine {
