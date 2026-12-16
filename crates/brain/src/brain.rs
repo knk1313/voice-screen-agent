@@ -1,4 +1,4 @@
-//! The run loop: turns until done, asked, out of turns or time, or stopped.
+//! 実行ループ。完了する、尋ねる、ターンか時間を使い切る、または stop されるまで、ターンを回す。
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use crate::util::{
     until_deadline,
 };
 
-/// What every part of a run reads and nobody mutates.
+/// 実行のどの部分も読むだけで、誰も書き換えないもの。
 pub(crate) struct Shared {
     pub provider: Arc<dyn Provider>,
     pub decider: Option<Arc<dyn Decider>>,
@@ -47,12 +47,12 @@ pub(crate) struct Shared {
     pub receiver: Option<ReceiverFn>,
     pub can_act: Option<CanActFn>,
     pub cfg: BrainConfig,
-    /// The space the planner writes coordinates in.
+    /// プランナーが座標を書く座標系。
     pub space: CoordinateSpace,
-    /// Time at confirmation prompts this run (not counted against it).
+    /// この実行で確認のプロンプトに費やした時間（実行の時間には数えない）。
     pub pauses: Pauses,
-    /// The newest decider error this run, for the result when a `done`
-    /// could not be verified.
+    /// この実行で最新の decider のエラー。`done` を検証できなかったときに、
+    /// 結果に使う。
     pub decision_error: Mutex<Option<String>>,
 }
 
@@ -61,7 +61,7 @@ impl Shared {
         self.log.event(kind, fields);
     }
 
-    /// Where released input is reported.
+    /// 離した入力を報告する先。
     pub(crate) fn release_report(&self) -> ReleaseReport {
         ReleaseReport {
             log: Arc::clone(&self.log),
@@ -70,7 +70,7 @@ impl Shared {
         }
     }
 
-    /// True when a decider is wired and it looks at the screen.
+    /// decider がつながっていて、画面を見るなら true。
     pub(crate) fn decider_sees_screen(&self) -> bool {
         self.decider.as_ref().is_some_and(|d| d.sees_screen())
     }
@@ -89,14 +89,14 @@ impl Shared {
             .clone()
     }
 
-    /// The kill switch fired or the user took over.
+    /// kill switch が作動した、またはユーザーが操作を取り戻した。
     pub(crate) fn halted(&self) -> bool {
         self.stop.is_stopped() || self.interrupt.is_set()
     }
 }
 
-/// `fut`, or `None` when the run is stopped or the user takes over first
-/// (the flags are awaited, not polled).
+/// `fut`。先に実行が stop されるか、ユーザーが操作を取り戻したときは `None`
+/// （フラグはポーリングせず、await で待つ）。
 async fn unless_halted<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     tokio::select! {
         biased;
@@ -105,7 +105,7 @@ async fn unless_halted<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     }
 }
 
-/// `fut`, or `None` when the run is stopped first.
+/// `fut`。先に実行が stop されたときは `None`。
 async fn unless_stopped<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     tokio::select! {
         biased;
@@ -114,9 +114,9 @@ async fn unless_stopped<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     }
 }
 
-/// The planner loop. One brain serves one session: the task store, the
-/// transcript and the last instant scroll live across runs; everything else
-/// is rebuilt per run.
+/// プランナーのループ。1 つの brain が 1 つのセッションを担当する。タスクの保存先、
+/// 書き起こし、最後の即時スクロールは、実行をまたいで残る。それ以外は
+/// 実行ごとに作り直す。
 pub struct Brain {
     sh: Arc<Shared>,
     sink: Box<dyn CommandSink>,
@@ -129,16 +129,16 @@ pub struct Brain {
 
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
 const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
-/// Final transcripts kept for the context (it shows the last 5).
+/// コンテキストのために保持する final の書き起こし（直近 5 件を表示する）。
 const MAX_TRANSCRIPT: usize = 50;
 
-/// What a run without the model executes.
+/// モデルなしの実行が行うこと。
 enum Batch {
-    /// Commands the caller built (already parsed). Only tests build
-    /// batches by hand; no front end needs it yet.
+    /// 呼び出し側が組み立てた（パース済みの）コマンド。バッチを手で
+    /// 作るのはテストだけで、いまのところ、どのフロントエンドも必要としていない。
     #[cfg(test)]
     Commands(Vec<ParsedCommand>),
-    /// An instant command, planned against the run's frame.
+    /// 即時コマンド。実行のフレームに対して計画する。
     Intent(Intent),
 }
 
@@ -197,7 +197,7 @@ impl Brain {
         }
     }
 
-    /// Push final transcripts while `run()` is in progress.
+    /// `run()` の実行中に、final の書き起こしを入れる。
     pub fn inbox(&self) -> Inbox {
         Inbox::new(self.inbox_tx.clone())
     }
@@ -206,7 +206,7 @@ impl Brain {
         &self.sh.cfg
     }
 
-    /// The coordinate space the planner writes.
+    /// プランナーが書く座標系。
     pub fn coordinate_space(&self) -> CoordinateSpace {
         self.sh.space
     }
@@ -215,18 +215,18 @@ impl Brain {
         &self.tasks
     }
 
-    /// Final transcripts heard so far, oldest first (the newest 50).
+    /// これまでに聞いた final の書き起こし。古い順で、新しい 50 件。
     pub fn transcript(&self) -> &[String] {
         &self.transcript
     }
 
-    /// The last scroll that ran in this session ("again" repeats it).
+    /// このセッションで最後に実行したスクロール（"again" がこれを繰り返す）。
     #[cfg(test)]
     pub(crate) fn last_scroll(&self) -> Option<LastScroll> {
         self.last_scroll
     }
 
-    /// True when `text` is an instant command right now (no model call).
+    /// `text` がいま即時コマンドなら true（モデルは呼ばない）。
     pub fn is_instant(&self, text: &str) -> bool {
         instant::match_intent(text, self.last_scroll, self.sh.clock.now()).is_some()
     }
@@ -239,7 +239,7 @@ impl Brain {
         self.sh.presenter.as_ref()
     }
 
-    /// Transcripts pushed to the inbox that no run has read, oldest first.
+    /// inbox に入れたが、どの実行も読んでいない書き起こし。古い順。
     pub(crate) fn take_unread(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(text) = self.inbox_rx.try_recv() {
@@ -248,21 +248,20 @@ impl Brain {
         out
     }
 
-    /// Run a task. Held keys and buttons are released however it ends,
-    /// including when this future is dropped, and the moment a stop or
-    /// interrupt is seen.
+    /// タスクを実行する。どう終わっても（この future が drop されたときも）、
+    /// また stop か割り込みを見た瞬間に、押されているキーとボタンを離す。
     pub async fn run(&mut self, task: &str) -> RunResult {
         self.run_task(task, false).await
     }
 
-    /// Run a task that started from a partial transcript: the first final
-    /// transcript pushed to the [`Inbox`] that differs replaces it.
+    /// 途中までの書き起こしから始めたタスクを実行する。[`Inbox`] に入れた、
+    /// 異なる最初の final の書き起こしが、それを置き換える。
     pub(crate) async fn run_from_partial(&mut self, task: &str) -> RunResult {
         self.run_task(task, true).await
     }
 
-    /// What a typed or spoken request does: an instant command when `text`
-    /// is one ([`Brain::run_instant`]), else a planner task ([`Brain::run`]).
+    /// 入力された、または話された依頼が行うこと。`text` が即時コマンドなら
+    /// それ（[`Brain::run_instant`]）、そうでなければプランナーのタスク（[`Brain::run`]）。
     pub async fn run_request(&mut self, text: &str) -> RunResult {
         if let Some(result) = self.run_instant(text).await {
             return result;
@@ -270,22 +269,21 @@ impl Brain {
         self.run(text).await
     }
 
-    /// Run `text` as an instant command, without the model: `None` when it
-    /// is not one (send it to [`Brain::run`]). The brain waits for the first
-    /// frame, maps the user's pointer into it (the `cursor` dependency),
-    /// plans the command, gates and runs it, and remembers the scroll that
-    /// actually ran for "again" and "a little more".
+    /// `text` を、モデルなしで即時コマンドとして実行する。即時コマンドでなければ
+    /// `None`（[`Brain::run`] に送る）。brain は最初のフレームを待ち、ユーザーの
+    /// ポインタをそこに対応づけ（`cursor` 依存）、コマンドを計画し、gate を通して
+    /// 実行し、実際に実行されたスクロールを、"again" と "a little more" のために覚える。
     pub async fn run_instant(&mut self, text: &str) -> Option<RunResult> {
         let now = self.sh.clock.now();
         let intent = instant::match_intent(text, self.last_scroll, now)?;
         Some(self.run_batch(text, Batch::Intent(intent)).await)
     }
 
-    /// Gate and run `commands` in order against the newest frame, without
-    /// the model and without verification. Each command is checked again
-    /// against that frame (coordinates in it, element ids in its table).
-    /// Any denial, failure or interrupt makes the result `Error`. A list
-    /// longer than the per-turn limit is refused whole.
+    /// `commands` を、モデルも検証もなしに、最新のフレームに対して順に
+    /// gate を通して実行する。各コマンドは、そのフレームに対してもう一度
+    /// 検査する（座標がフレーム内か、要素 id がそのテーブルにあるか）。
+    /// 拒否、失敗、割り込みのどれかがあれば、結果は `Error` になる。
+    /// ターンごとの上限より長い一覧は、丸ごと拒否する。
     #[cfg(test)]
     pub(crate) async fn run_commands(&mut self, commands: Vec<ParsedCommand>) -> RunResult {
         let label = commands
@@ -315,7 +313,7 @@ impl Brain {
         }
         let mut run = Run::new(task, from_partial);
         let mut result = RunResult::new(RunStatus::MaxTurns);
-        // Time at confirmation prompts moves this deadline (see `Pauses`).
+        // 確認のプロンプトに費やした時間が、この締め切りをずらす（`Pauses` を参照）。
         let deadline = deadline_after(secs(sh.cfg.max_seconds));
         log_start(&sh, task, None);
         let first = unless_stopped(
@@ -333,7 +331,7 @@ impl Brain {
         if first.is_none() {
             result.fail(RunStatus::Error, NO_FRAMES);
         }
-        // The last interrupt came from the replan watch, not the user.
+        // 最後の割り込みは、ユーザーではなく、再計画の監視によるもの。
         let mut replanned = false;
         while first.is_some() {
             if sh.stop.is_stopped() {
@@ -349,8 +347,8 @@ impl Brain {
             if sh.interrupt.is_set() {
                 sink.release();
                 if replanned && sh.cfg.mode == Mode::Background {
-                    // A stale plan, not a takeover: in Background mode the
-                    // user keeps working, so there is no pause to wait for.
+                    // 操作の引き継ぎではなく、古くなった計画。Background モードでは
+                    // ユーザーは作業を続けているので、待つべき一時停止がない。
                     sh.log(kinds::INTERRUPT, json!({ "source": "replan" }));
                 } else {
                     wait_for_idle(&sh, sh.pauses.moved(deadline)).await;
@@ -388,7 +386,7 @@ impl Brain {
                         ),
                     );
                     result.verified_p = Some(p);
-                    // That planner turn was abandoned before it acted.
+                    // そのプランナーのターンは、操作する前に放棄された。
                     turn -= 1;
                     break;
                 }
@@ -402,7 +400,7 @@ impl Brain {
             run.turn_mutated = end.mutated;
             replanned = end.replanned;
             if end.stopped && sh.halted() {
-                // Stop ends the run below; an interrupt re-plans above.
+                // stop は下で実行を終わらせ、割り込みは上で再計画する。
                 sink.release();
                 continue;
             }
@@ -415,7 +413,7 @@ impl Brain {
                 }
                 Next::Settle => {}
             }
-            // Let the screen react before the next observation.
+            // 次の観測の前に、画面が反応するのを待つ。
             match unless_halted(
                 &sh,
                 until_deadline(&sh.pauses, deadline, settle(&sh, run.last_dispatch_t)),
@@ -436,8 +434,8 @@ impl Brain {
         finish(&sh, run, result, turn)
     }
 
-    /// Instant commands and explicit command lists: gate and run in order
-    /// on one frame. No model call, no verification.
+    /// 即時コマンドと明示的なコマンド一覧。1 つのフレームに対して、順に
+    /// gate を通して実行する。モデルの呼び出しも検証もない。
     async fn run_batch(&mut self, label: &str, batch: Batch) -> RunResult {
         let sh = Arc::clone(&self.sh);
         let Self {
@@ -497,8 +495,8 @@ impl Brain {
                     mutating: cmd.command.is_mutating(),
                     ..ActionTiming::at(0, index, cmd.as_written(), now)
                 };
-                // Assessed in order by the dispatcher, with the lines
-                // before it as context.
+                // ディスパッチャが順に評価する。その前の行を
+                // コンテキストにする。
                 dispatcher
                     .dispatch(Queued {
                         cmd,
@@ -529,9 +527,9 @@ impl Brain {
     }
 }
 
-/// The frame, its element table and the commands to run on it: an intent
-/// is planned at the user's pointer; every command is checked again against
-/// this frame. `Err` is a message for the user.
+/// フレームと、その要素テーブル、そのフレームで実行するコマンド。intent は
+/// ユーザーのポインタの位置で計画する。すべてのコマンドは、このフレームに対して
+/// もう一度検査する。`Err` はユーザー向けのメッセージ。
 async fn prepare(
     sh: &Shared,
     frame: SharedFrame,
@@ -598,8 +596,8 @@ fn log_start(sh: &Shared, task: &str, instant_lines: Option<Vec<&str>>) {
     sh.log(kinds::RUN_START, fields);
 }
 
-/// A run that was stopped reports `Stopped`, whatever else happened in the
-/// same instant (a verdict, a provider error, a timeout).
+/// stop された実行は、同じ瞬間に何が起きていても（判定、プロバイダのエラー、
+/// タイムアウト）`Stopped` を報告する。
 fn stopped_wins(sh: &Shared, result: &mut RunResult) {
     if sh.stop.is_stopped() {
         result.set(RunStatus::Stopped, stop_reason(sh));
@@ -608,17 +606,17 @@ fn stopped_wins(sh: &Shared, result: &mut RunResult) {
     }
 }
 
-/// "again" repeats the scroll that actually ran.
+/// "again" は、実際に実行されたスクロールを繰り返す。
 fn remember_scroll(last: &mut Option<LastScroll>, run: &Run) {
     if let Some((t, dx, dy)) = run.scrolled {
         *last = Some(LastScroll { t, dx, dy });
     }
 }
 
-/// A live run does not plan on a stale screen: when the newest frame (or
-/// its last verification) is older than `stale_frame_limit`, the reason to
-/// end the run. Age alone decides: a grabber that hangs reports no error.
-/// The capture error, when there is one, only explains it.
+/// live の実行は、古い画面に対して計画しない。最新のフレーム（またはその最後の検証）が
+/// `stale_frame_limit` より古いときは、それが実行を終わらせる理由になる。
+/// 判断は経過時間だけで行う。止まったグラバーはエラーを報告しない。
+/// キャプチャのエラーは、あれば、理由の説明にだけ使う。
 fn stale_screen(sh: &Shared) -> Option<String> {
     if !sh.cfg.live {
         return None;
@@ -655,10 +653,10 @@ fn stop_reason(sh: &Shared) -> String {
     sh.stop.reason().unwrap_or_else(|| "stopped".to_owned())
 }
 
-/// After an interrupt: wait until the user has left input alone for
-/// `idle_before_resume` (bounded by the run's deadline and the stop flag).
-/// Sleeps exactly until the user could have been idle long enough, then
-/// checks again: no fixed polling interval.
+/// 割り込みのあと、ユーザーが `idle_before_resume` のあいだ入力に触れなく
+/// なるまで待つ（実行の締め切りと stop フラグで上限を決める）。
+/// ユーザーが十分長く操作をやめていたはずの時刻までちょうど sleep し、
+/// そこでもう一度確かめる。固定のポーリング間隔は使わない。
 async fn wait_for_idle(sh: &Shared, deadline: Instant) {
     sh.presenter
         .state(AgentState::Paused, "interrupted: waiting for you to finish");
@@ -685,21 +683,21 @@ async fn wait_for_idle(sh: &Shared, deadline: Instant) {
     }
 }
 
-/// What the run loop does after a turn.
+/// ターンのあと、実行ループが行うこと。
 enum Next {
-    /// The run ends with `result` as it is.
+    /// 実行は、`result` のまま終わる。
     Finish,
-    /// Plan again at once (feedback was added).
+    /// すぐにもう一度計画する（フィードバックを追加済み）。
     Continue,
-    /// Stopped or interrupted while verifying: release, then the loop ends
-    /// the run or re-plans.
+    /// 検証中に stop または割り込みがあった。release してから、ループが
+    /// 実行を終わらせるか、再計画する。
     Halted,
-    /// Nothing ended the run: let the screen settle, then plan again.
+    /// 実行を終わらせるものはなかった。画面が落ち着くのを待ってから、もう一度計画する。
     Settle,
 }
 
-/// After a turn: a guide answer, a question for the user or `done` ends the
-/// run (a `done` is verified first when the run can verify it).
+/// ターンのあと。guide の答え、ユーザーへの質問、`done` のいずれかで実行が
+/// 終わる（`done` は、実行が検証できるなら、先に検証する）。
 async fn conclude(
     sh: &Shared,
     run: &mut Run,
@@ -709,8 +707,8 @@ async fn conclude(
     deadline: Instant,
 ) -> Next {
     if sh.cfg.mode == Mode::Guide && end.showed && (end.done_summary.is_some() || !end.inspected) {
-        // Answered: the user acts next. Nothing changed on screen, so there
-        // is nothing to verify.
+        // 答えた。次に動くのはユーザー。画面は何も変わっていないので、
+        // 検証するものもない。
         let start = run.said.len().saturating_sub(2);
         let said = run.said.get(start..).unwrap_or(&[]).join(" ");
         let summary = end
@@ -734,9 +732,8 @@ async fn conclude(
         return Next::Finish;
     }
     if sh.cfg.acts() && sh.decider.is_some() && !sh.decider_sees_screen() {
-        // A decider that cannot see the screen answers `step_done` with a
-        // constant: that is no verdict, and a run that acted must not
-        // report success on it.
+        // 画面を見られない decider は、`step_done` に定数で答える。それは
+        // 判定ではなく、操作を行った実行が、それを根拠に成功を報告してはならない。
         sh.log(
             kinds::DONE_CHECK,
             json!({ "ok": false, "reason": NO_SEEING_DECIDER }),
@@ -764,8 +761,8 @@ async fn conclude(
             result.set(RunStatus::Done, summary);
             return Next::Finish;
         }
-        // The action may have worked: a missing verdict is no reason to
-        // repeat it, and no reason to report success either.
+        // 操作は成功していたかもしれない。判定がないことは、繰り返す理由にも、
+        // 成功を報告する理由にもならない。
         result.set(RunStatus::Unverified, summary);
         result.error = Some(match sh.decision_error() {
             Some(e) => format!("model said done but step_done returned no verdict ({e})"),
@@ -800,14 +797,14 @@ async fn conclude(
     Next::Finish
 }
 
-/// Why a `done` is not verified when the decider cannot see.
+/// decider が画面を見られないとき、`done` を検証しない理由。
 const NO_SEEING_DECIDER: &str = "no model that can see the screen checked it";
 
-/// Settle, then ask `step_done` whether `summary` is what the screen shows.
-/// The turn is over, so a fresh element table may be read (no `#N` of it is
-/// pending).
+/// 画面が落ち着くのを待ち、`step_done` に、`summary` が画面の内容かどうかを尋ねる。
+/// ターンは終わっているので、新しい要素テーブルを読んでよい
+/// （その `#N` が保留中のことはない）。
 async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
-    // The done turn may have acted: judge the frame that shows it.
+    // done のターンが操作していたかもしれない。その結果が写っているフレームを判定する。
     settle(sh, run.last_dispatch_t).await;
     if let Some(why) = app_check(sh, run.opened.as_deref()) {
         sh.log(kinds::DONE_CHECK, json!({ "ok": false, "reason": why }));

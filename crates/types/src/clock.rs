@@ -1,4 +1,4 @@
-//! Monotonic session clock: seconds since the session started.
+//! 単調増加のセッション時計。セッション開始からの秒数。
 
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ impl SessionClock {
         self.t0.elapsed().as_secs_f64()
     }
 
-    /// Session seconds for an `Instant` taken elsewhere.
+    /// 別の場所で取った `Instant` に対するセッション秒。
     pub fn at(&self, instant: Instant) -> f64 {
         instant.saturating_duration_since(self.t0).as_secs_f64()
     }

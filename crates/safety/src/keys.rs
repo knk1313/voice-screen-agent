@@ -1,6 +1,6 @@
-//! Key rules: keys and combos that skip the risk check, combos that always
-//! ask, and the rules that judge a command together with what the agent is
-//! holding (modifiers and the mouse button).
+//! キーのルール: リスク検査を省略するキーと combo、常に確認する combo、そして
+//! コマンドをエージェントが押さえているもの(修飾キーとマウスボタン)と合わせて
+//! 判定するルール。
 
 use vsa_types::{
     Assessment, Command, HeldState, HoldTarget, Key, Modifiers, ReleaseTarget, SAFE_COMBOS,
@@ -8,15 +8,15 @@ use vsa_types::{
 
 use crate::rules::backend;
 
-/// Combos that delete files (Move to Trash, Empty Trash, delete immediately).
-/// A press whose keys, with the held ones, contain all of these asks.
+/// ファイルを削除する combo(ゴミ箱に入れる、ゴミ箱を空にする、すぐに削除する)。
+/// 押さえているキーも含めてキーがこれらをすべて含む press は、確認する。
 const CONFIRM_COMBOS: &[&[&str]] = &[
     &["cmd", "delete"],
     &["cmd", "shift", "delete"],
     &["cmd", "option", "delete"],
 ];
 
-/// Held modifiers that turn keys and typed text into shortcuts.
+/// キーや typed テキストをショートカットに変える、押さえている修飾キー。
 const CHORD: Modifiers = Modifiers::CMD
     .union(Modifiers::CONTROL)
     .union(Modifiers::OPTION);
@@ -27,7 +27,7 @@ fn is_subset(combo: &[&str], keys: &[Key]) -> bool {
         .all(|c| keys.iter().any(|k| k.base_name() == *c))
 }
 
-/// Whether `keys` are exactly one of [`vsa_types::SAFE_COMBOS`].
+/// `keys` が [`vsa_types::SAFE_COMBOS`] のどれかとちょうど一致するかどうか。
 pub(crate) fn is_safe_combo(keys: &[Key]) -> bool {
     let press = Command::Press {
         keys: keys.to_vec(),
@@ -48,7 +48,7 @@ pub(crate) fn confirm_combo(keys: &[Key]) -> Option<Assessment> {
     })
 }
 
-/// The key a typed character produces, plus `shift` for upper-case letters.
+/// typed の文字が生むキー。大文字には `shift` が加わる。
 fn char_keys(c: char) -> Option<Vec<Key>> {
     let name = match c {
         ' ' => "space".to_owned(),
@@ -65,15 +65,15 @@ fn char_keys(c: char) -> Option<Vec<Key>> {
     Some(keys)
 }
 
-/// Rules for a command together with what the agent holds:
+/// コマンドを、エージェントが押さえているものと合わせて判定するルール:
 ///
-/// - `press` and `type` while a chord modifier (cmd, control, option) is
-///   held, or a `press` whose own keys add one to held keys, are the
-///   combined shortcut: anything that is not a known-safe combo asks.
-/// - Pointer presses (`click`, `double`, `drag`, `hold mouse`, `press #N`)
-///   while a chord modifier is held are modified clicks: they ask.
-/// - With a mouse button held, `move` and `scroll` drag and `release`
-///   drops: they ask, since no rule or model saw where the drag ends.
+/// - chord の修飾キー(cmd、control、option)を押さえたままの `press` と `type`、
+///   または自身のキーが押さえているキーに修飾キーを加える `press` は、組み合わさった
+///   ショートカットになる。既知の safe combo でなければ確認する。
+/// - chord の修飾キーを押さえたままのポインタ押下(`click`、`double`、`drag`、
+///   `hold mouse`、`press #N`)は、修飾キー付きクリックなので確認する。
+/// - マウスボタンを押さえている間の `move` と `scroll` はドラッグで、`release` は
+///   ドロップになる。ドラッグの終点をルールもモデルも見ていないので、確認する。
 pub(crate) fn held_check(cmd: &Command, held: &HeldState) -> Option<Assessment> {
     if let Some(a) = button_check(cmd, held) {
         return Some(a);
@@ -93,10 +93,10 @@ pub(crate) fn held_check(cmd: &Command, held: &HeldState) -> Option<Assessment> 
             if let Some(a) = confirm_combo(&all) {
                 return Some(a);
             }
-            // Held and pressed keys together: `hold shift` + `press cmd+z`
-            // is cmd+shift+z, which is not a safe combo.
+            // 押さえているキーと押すキーを合わせて見る。`hold shift` + `press cmd+z` は
+            // cmd+shift+z で、safe combo ではない。
             let chord = flags(&all).intersects(CHORD);
-            // Modifiers alone fire no shortcut.
+            // 修飾キーだけではショートカットは起動しない。
             if !chord || all.iter().all(Key::is_modifier) || is_safe_combo(&all) {
                 return None;
             }
@@ -140,7 +140,7 @@ pub(crate) fn held_check(cmd: &Command, held: &HeldState) -> Option<Assessment> 
     }
 }
 
-/// Commands that continue or end a drag while a mouse button is held.
+/// マウスボタンを押さえている間に、ドラッグを続行または終了するコマンド。
 fn button_check(cmd: &Command, held: &HeldState) -> Option<Assessment> {
     let button = held.button?;
     let reason = match cmd {

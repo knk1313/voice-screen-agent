@@ -1,6 +1,6 @@
-//! Runs that act: the kill switch's `can_act`, stale frames, time at a
-//! prompt, decider errors and blind deciders, outcome wording, the receiver
-//! and released input.
+//! 操作する実行。kill switch の `can_act`、古いフレーム、プロンプトで過ごした時間、
+//! decider のエラーと画面を見られない decider、結果の言い回し、受信先、
+//! 離した入力。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,7 +25,7 @@ async fn no_kill_switch_skips_the_command_releases_and_ends_the_turn() {
     let calls = Arc::new(AtomicU32::new(0));
     let seen = Arc::clone(&calls);
     h.can_act = Some(Arc::new(move || {
-        // The first command that posts may run; then Secure Input turns on.
+        // 最初に投稿するコマンドは実行されてよい。そのあと Secure Input がオンになる。
         if seen.fetch_add(1, Ordering::SeqCst) == 0 {
             Ok(())
         } else {
@@ -34,7 +34,7 @@ async fn no_kill_switch_skips_the_command_releases_and_ends_the_turn() {
     }));
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // `say` is not input: it was never checked.
+    // `say` は入力ではないので、検査されなかった。
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(h.lines(), ["hold cmd"]);
     assert_eq!(h.released_keys(), ["cmd"]);
@@ -232,7 +232,7 @@ async fn early_done_and_the_turn_share_one_frame_and_table() {
     let r = h.brain().run("find").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(r.verified_p, Some(0.9));
-    // One walk per turn; the early `step_done` used the second turn's.
+    // ツリーの走査はターンごとに 1 回。早期の `step_done` は 2 ターン目のものを使った。
     assert_eq!(*lock(&h.element_src.reads), 2);
     let done = &h.decider.calls_for("step_done")[0];
     assert!(done.text.contains("App state"), "{}", done.text);

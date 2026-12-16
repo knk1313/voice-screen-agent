@@ -1,16 +1,16 @@
-//! Limits shared by several crates, so producers and consumers cannot drift.
+//! 複数のクレートで共有する上限。生産側と消費側がずれないようにする。
 
-/// Longest label (`point X Y "label"`, overlay labels, element names in
-/// labels), in characters.
+/// ラベルの最大長（`point X Y "label"`、オーバーレイのラベル、ラベル内の
+/// 要素名）。文字数。
 pub const MAX_LABEL_CHARS: usize = 40;
 
-/// Most elements an element table carries, and most element lines a planner
-/// context shows.
+/// 要素テーブルが持つ要素の最大数と、プランナーのコンテキストに
+/// 載せる要素行の最大数。
 pub const MAX_TABLE_ELEMENTS: usize = 150;
 
-/// Screenshot pixels per scroll line unit. Scroll amounts in commands are
-/// pixels; the OS scrolls in lines.
+/// スクロール 1 行単位あたりのスクリーンショットのピクセル数。コマンドの
+/// スクロール量はピクセルで、OS は行でスクロールする。
 pub const SCROLL_PX_PER_LINE: i32 = 40;
 
-/// Longest text one `type` command may carry, in characters.
+/// `type` コマンド 1 つが運べるテキストの最大長（文字数）。
 pub const MAX_TYPE_CHARS: usize = 2000;

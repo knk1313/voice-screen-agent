@@ -1,18 +1,17 @@
-//! vsa-runtime: one agent session that front ends share (the `vsa` command
-//! line and the menu bar app).
+//! vsa-runtime: フロントエンドが共有する、エージェントのセッション1つ分(`vsa` の
+//! コマンドラインとメニューバーアプリ)。
 //!
-//! [`Runtime::start`] builds what lives as long as the session: the models,
-//! screen capture, the input tap behind the stop key, the input arbiter
-//! and, for a live session, the input backend. [`Runtime::run`] runs one
-//! task (an instant command or a planner task) with a fresh stop flag, a
-//! fresh log file, sink, gate and brain, and can be called again for the
-//! next task. [`Runtime::stop`] stops the running task from any thread.
-//! [`Runtime::shutdown`] releases held input and stops capture and the tap.
+//! [`Runtime::start`] は、セッションと同じ寿命のものを作る。モデル、画面キャプチャ、
+//! 停止キーの背後にある入力 tap、入力の arbiter、そして live のセッションなら入力
+//! バックエンド。[`Runtime::run`] は、新しい停止フラグ、新しいログファイル、sink、
+//! ゲート、brain を用意して、タスク1つ(即時コマンドまたは planner のタスク)を実行
+//! する。次のタスクのために、もう一度呼べる。[`Runtime::stop`] は、実行中のタスクを
+//! どのスレッドからでも止める。[`Runtime::shutdown`] は、押さえている入力を離し、
+//! キャプチャと tap を止める。
 //!
-//! What a front end adds on top: how it shows things (a
-//! [`vsa_types::Presenter`]), how it asks (a [`vsa_types::Confirmer`],
-//! used only with [`Autonomy::Ask`]), and its own start-up rules (the
-//! CLI's typed "yes" and countdown).
+//! フロントエンドが上に加えるもの: 表示のしかた([`vsa_types::Presenter`])、
+//! 確認のしかた([`vsa_types::Confirmer`]。[`Autonomy::Ask`] のときだけ使う)、
+//! そして独自の開始時のルール(CLI で "yes" を入力させる処理とカウントダウン)。
 
 pub mod input;
 pub mod killswitch;
@@ -40,82 +39,82 @@ pub use vsa_brain::{RunResult, RunStatus, VoiceNotice, timing_table};
 pub use vsa_types::{Autonomy, CoordinateSpace, Mode, StopKey};
 pub use wiring::{CaptureKind, InvalidatorSlot, KeyLookup, ModelChoice};
 
-/// A line for people from the runtime (what was chosen, what is on or off).
+/// runtime から人に向けた1行(何を選んだか、何がオンでオフか)。
 pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Why a session could not start. The text is for people.
+/// セッションを開始できなかった理由。テキストは人が読むためのもの。
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    /// A model needs an API key that is not set.
+    /// モデルが API キーを必要としているが、設定されていない。
     #[error("the API key {env} is not set: add it, or choose another model")]
     MissingKey { env: String },
-    /// A macOS permission is missing: what, and where to turn it on.
+    /// macOS の権限が足りない: 何が足りないか、どこでオンにするか。
     #[error("{what} is not allowed yet. {fix}")]
     Permission { what: String, fix: String },
-    /// This system cannot do it (screen capture outside macOS, ...).
+    /// このシステムではできない(macOS 以外での画面キャプチャなど)。
     #[error("{0}")]
     Unsupported(String),
     #[error("{0}")]
     Other(String),
 }
 
-/// Default planner turns per task.
+/// タスクごとの planner のターン数のデフォルト。
 pub const DEFAULT_MAX_TURNS: u32 = 30;
-/// Default seconds per task.
+/// タスクごとの秒数のデフォルト。
 pub const DEFAULT_MAX_SECONDS: f64 = 300.0;
-/// Default pause before a command a fixed rule would ask about, in
-/// `Autonomy::Auto`.
+/// `Autonomy::Auto` で、固定ルールなら確認するコマンドの前に置く、デフォルトの
+/// 一時停止。
 pub const DEFAULT_AUTO_PAUSE: Duration = Duration::from_secs(3);
 
-/// Everything a session is built from.
+/// セッションを作るためのすべての設定。
 #[derive(Clone)]
 pub struct RuntimeOptions {
-    /// Planner spec (`vendor:model`).
+    /// planner の spec(`vendor:model`)。
     pub provider: String,
-    /// Decider spec; `None`: the default for the provider.
+    /// decider の spec。`None` なら provider に合わせたデフォルト。
     pub decider: Option<String>,
-    /// Speech-to-text spec, for [`Runtime::run_voice`] only.
+    /// speech-to-text の spec。[`Runtime::run_voice`] だけが使う。
     pub stt: Option<String>,
     pub mode: Mode,
-    /// Let input reach the OS. Without it a task is a dry run.
+    /// 入力を OS に届ける。指定しないとタスクはドライランになる。
     pub live: bool,
     pub autonomy: Autonomy,
     pub stop_key: StopKey,
-    /// Background mode: the app to act in (name or bundle id).
+    /// background モード: 操作するアプリ(名前または bundle id)。
     pub target_app: Option<String>,
     pub max_turns: u32,
     pub max_seconds: f64,
-    /// `Autonomy::Auto`: the pause before a command a fixed rule would ask
-    /// about (the cmd+delete family, text that presses Return). Zero: none.
+    /// `Autonomy::Auto`: 固定ルールなら確認するコマンド(cmd+delete 系、Return を
+    /// 押すテキスト)の前に置く一時停止。ゼロなら置かない。
     pub auto_pause: Duration,
-    /// Environment variable name -> value; `None`: the process environment.
+    /// 環境変数名 -> 値。`None` ならプロセスの環境。
     pub key_lookup: Option<KeyLookup>,
-    /// Read a vendor's key from another variable: `(vendor, ENV)`.
+    /// ベンダーのキーを別の変数から読む: `(vendor, ENV)`。
     pub key_envs: Vec<(String, String)>,
-    /// Send a vendor's requests elsewhere: `(vendor, URL)`.
+    /// ベンダーのリクエストを別の場所に送る: `(vendor, URL)`。
     pub base_urls: Vec<(String, String)>,
-    /// Folder for the run logs; `None`: [`default_log_dir`].
+    /// 実行ログを置くフォルダ。`None` なら [`default_log_dir`]。
     pub log_dir: Option<PathBuf>,
-    /// Asked about risky commands, only with `Autonomy::Ask` in a session
-    /// that acts. `None` there means such commands are refused.
+    /// リスクのあるコマンドについて確認する。動作するセッションで `Autonomy::Ask` の
+    /// ときだけ使う。そこで `None` なら、そのようなコマンドは拒否される。
     pub confirmer: Option<Arc<dyn Confirmer>>,
-    /// The process (app) that hosts the agent's own UI: input to it is
-    /// refused, its controls are never read.
+    /// エージェント自身の UI をホストするプロセス(アプリ)。そこへの入力は拒否し、
+    /// そのコントロールは読まない。
     pub host_app_pid: Option<i32>,
-    /// How the planner writes coordinates; `None`: the model's convention.
+    /// planner が座標をどう書くか。`None` ならモデルの慣習に従う。
     pub coords: Option<CoordinateSpace>,
-    /// Replay these images instead of capturing the screen (dry runs only).
+    /// 画面をキャプチャする代わりに、これらの画像を再生する(ドライランのみ)。
     pub frames: Vec<PathBuf>,
     pub capture: CaptureKind,
-    /// Replies for a `fake:` planner (tests).
+    /// `fake:` planner への返信(テスト用)。
     pub fake_replies: Vec<String>,
-    /// Let a live session use a scripted (`fake:`) planner.
+    /// live のセッションで、台本どおりに動く(`fake:`)planner を使えるようにする。
     pub allow_fake_live: bool,
-    /// The session will listen on the microphone (asks for it at start).
+    /// セッションがマイクで音声を聞く(開始時に許可を求める)。
     pub microphone: bool,
-    /// Lines for people while starting and running.
+    /// 開始時と実行中に、人に向けて出す行。
     pub notice: Option<Notice>,
-    /// Where the overlay finds the capture's filter invalidator.
+    /// overlay が、キャプチャのフィルター invalidator を見つける場所。
     pub invalidator: Option<InvalidatorSlot>,
 }
 
@@ -151,7 +150,7 @@ impl Default for RuntimeOptions {
     }
 }
 
-/// Stops whichever task is running (clone freely; any thread).
+/// 実行中のどのタスクも止める(自由に clone してよい。どのスレッドからでも使える)。
 #[derive(Clone, Default)]
 pub struct StopHandle(Arc<Mutex<StopFlag>>);
 
@@ -160,19 +159,19 @@ impl StopHandle {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Stop the running task (between tasks: nothing, the next task starts
-    /// with a fresh flag). The first reason wins.
+    /// 実行中のタスクを止める(タスクの合間は何もしない。次のタスクは新しいフラグで
+    /// 始まる)。最初の理由が優先される。
     pub fn stop(&self, reason: &str) {
         self.lock().trigger(reason);
     }
 
-    /// The flag of the running task, or of the next one while idle.
+    /// 実行中のタスクのフラグ。アイドル中は、次のタスクのもの。
     pub fn flag(&self) -> StopFlag {
         self.lock().clone()
     }
 
-    /// The flag for a task that starts now: the current one when nothing
-    /// stopped it, else a fresh one.
+    /// 今から始めるタスクのフラグ。何も止めていなければ現在のもの、止めていれば新しい
+    /// もの。
     fn begin_task(&self) -> StopFlag {
         let mut slot = self.lock();
         if slot.is_stopped() {
@@ -182,14 +181,14 @@ impl StopHandle {
     }
 }
 
-/// The models of a session.
+/// セッションのモデル。
 struct Models {
     provider: Arc<dyn Provider>,
     decider: Arc<dyn Decider>,
     stt: Option<Arc<dyn Stt>>,
 }
 
-/// A started session. See the crate docs.
+/// 開始済みのセッション。crate のドキュメントを参照。
 pub struct Runtime {
     opts: RuntimeOptions,
     plan: wiring::SessionPlan,
@@ -210,7 +209,7 @@ pub struct Runtime {
     target: Mutex<Option<AppInfo>>,
     confirmer: Mutex<Option<Arc<dyn Confirmer>>>,
     last_log: Mutex<Option<PathBuf>>,
-    /// The running task's inbox (further instructions); `None` between tasks.
+    /// 実行中のタスクの inbox(追加の指示)。タスクの合間は `None`。
     inbox: Mutex<Option<Inbox>>,
     log_dir: PathBuf,
     background: Vec<JoinHandle<()>>,
@@ -221,10 +220,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How long releasing at shutdown may wait for the backend.
+/// shutdown での release が、バックエンドを待つ最大の時間。
 const RELEASE_WAIT: Duration = Duration::from_millis(500);
 
-/// The grants a live session needs, all at once.
+/// live のセッションに必要な権限を、まとめて返す。
 pub fn permission_needs(microphone: bool) -> PermissionNeeds {
     PermissionNeeds {
         screen_recording: true,
@@ -234,7 +233,7 @@ pub fn permission_needs(microphone: bool) -> PermissionNeeds {
     }
 }
 
-/// Missing grants as a [`RuntimeError::Permission`].
+/// 足りない権限を [`RuntimeError::Permission`] にする。
 pub fn permission_error(missing: &[MissingPermission]) -> RuntimeError {
     let what = missing
         .iter()
@@ -257,11 +256,10 @@ pub fn permission_error(missing: &[MissingPermission]) -> RuntimeError {
     }
 }
 
-/// The default run-log folder: `~/Library/Logs/vsa` on macOS,
-/// `$XDG_STATE_HOME/vsa` (an absolute path) or `~/.local/state/vsa`
-/// elsewhere, and `./runs` only when there is no home folder. Not the
-/// current folder: it is often a git repository or a synced folder, and the
-/// logs hold typed text.
+/// デフォルトの実行ログのフォルダ: macOS では `~/Library/Logs/vsa`、それ以外では
+/// `$XDG_STATE_HOME/vsa`(絶対パスの場合)または `~/.local/state/vsa`。ホーム
+/// フォルダがないときだけ `./runs`。カレントフォルダは使わない。git リポジトリや
+/// 同期されるフォルダであることが多く、ログには typed テキストが入るためである。
 pub fn default_log_dir(macos: bool, home: Option<&Path>, xdg_state: Option<&Path>) -> PathBuf {
     let home = home.filter(|h| h.is_absolute());
     if macos {
@@ -279,7 +277,7 @@ pub fn default_log_dir(macos: bool, home: Option<&Path>, xdg_state: Option<&Path
     )
 }
 
-/// `given`, else [`default_log_dir`] for this process.
+/// `given` があればそれ、なければこのプロセスの [`default_log_dir`]。
 pub fn log_dir(given: Option<&Path>) -> PathBuf {
     if let Some(dir) = given {
         return dir.to_path_buf();
@@ -290,9 +288,9 @@ pub fn log_dir(given: Option<&Path>) -> PathBuf {
 }
 
 impl Runtime {
-    /// Build the session. Call it from a thread inside a tokio runtime (it
-    /// spawns the kill switch's health watch), not from the main thread on
-    /// macOS (that thread must keep servicing the main queue).
+    /// セッションを作る。tokio ランタイムの中のスレッドから呼ぶこと(kill switch の
+    /// ヘルスウォッチを spawn する)。macOS ではメインスレッドから呼ばない(そのスレッド
+    /// は、メインキューの処理を続けなければならない)。
     pub fn start(
         options: RuntimeOptions,
         presenter: Arc<dyn Presenter>,
@@ -332,7 +330,7 @@ impl Runtime {
         }
         let models = build_models(&options, &plan, &say)?;
         if plan.acts() && cfg!(target_os = "macos") {
-            // ScreenCaptureKit, not the preflight, decides Screen Recording.
+            // Screen Recording を決めるのは、preflight ではなく ScreenCaptureKit である。
             let sck = (options.capture == CaptureKind::Sck)
                 .then(|| wiring::grabber(&options.frames, options.capture).is_ok());
             let missing = wiring::screen_recording_by_capture(
@@ -443,10 +441,10 @@ impl Runtime {
         })
     }
 
-    /// Run one task: an instant command ("scroll down") without the model,
-    /// else a planner task. Each task gets a fresh stop flag (a stop while
-    /// idle does not carry over), its own log file and a fresh brain. One
-    /// task runs at a time; a second call waits for the first.
+    /// タスクを1つ実行する。モデルを使わない即時コマンド("scroll down")か、planner の
+    /// タスク。タスクごとに新しい停止フラグ(アイドル中の stop は持ち越さない)、専用の
+    /// ログファイル、新しい brain を使う。同時に動くタスクは1つで、2回目の呼び出しは
+    /// 最初のものが終わるまで待つ。
     pub async fn run(&self, text: &str) -> RunResult {
         let _one = self.run_lock.lock().await;
         let stop = self.stop.begin_task();
@@ -467,18 +465,17 @@ impl Runtime {
         result
     }
 
-    /// Hand `text` to the running task as a further instruction from the
-    /// user (it reaches the planner at its next turn). False when no task
-    /// is running or its inbox is full.
+    /// `text` を、ユーザーからの追加の指示として、実行中のタスクに渡す(planner には
+    /// 次のターンで届く)。タスクが動いていないか、inbox が満杯なら false。
     pub fn steer(&self, text: &str) -> bool {
         lock(&self.inbox)
             .as_ref()
             .is_some_and(|inbox| inbox.push(text))
     }
 
-    /// Listen to `audio` and run what is addressed to the agent, until the
-    /// audio ends or the session is stopped. `on` sees what was heard and
-    /// each task as it starts and ends. Needs [`RuntimeOptions::stt`].
+    /// `audio` を聞き、エージェント宛てのものを実行する。音声が終わるか、セッションが
+    /// 止められるまで続く。`on` は、聞こえた内容と、各タスクの開始と終了を受け取る。
+    /// [`RuntimeOptions::stt`] が必要。
     pub async fn run_voice(
         &self,
         audio: AudioStream,
@@ -516,14 +513,14 @@ impl Runtime {
         Ok(last)
     }
 
-    /// Stop the running task, if any. Safe from any thread.
+    /// 実行中のタスクがあれば止める。どのスレッドからでも安全。
     pub fn stop(&self) {
         if self.is_running() {
             self.stop.stop("stopped");
         }
     }
 
-    /// A handle that stops the running task (signal handlers, other threads).
+    /// 実行中のタスクを止めるハンドル(シグナルハンドラや別のスレッド用)。
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
     }
@@ -532,16 +529,15 @@ impl Runtime {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Release held input, stop capture and the tap (dropping the runtime
-    /// does the same).
+    /// 押さえている入力を離し、キャプチャと tap を止める(runtime を drop しても同じ)。
     pub fn shutdown(self) {
         self.stop.stop("shut down");
         drop(self);
     }
 
-    /// The pids input must never reach and whose controls are never read:
-    /// the host app (always), and these (the CLI: its terminal and the app
-    /// the start-up "yes" was typed in). Replaces the earlier extra set.
+    /// 入力を決して届けず、コントロールも決して読まない pid: ホストアプリ(常に)と、
+    /// ここで渡すもの(CLI の場合は、その端末と、起動時の "yes" を入力したアプリ)。
+    /// 以前に設定した追加分は置き換える。
     pub fn set_protected_pids(&self, pids: Vec<i32>) {
         let mut all: Vec<i32> = self.opts.host_app_pid.into_iter().collect();
         for p in pids {
@@ -552,28 +548,28 @@ impl Runtime {
         *lock(&self.protected) = all;
     }
 
-    /// Background mode: the app to act in from the next task on.
+    /// background モード: 次のタスクから操作するアプリ。
     pub fn set_target(&self, app: Option<AppInfo>) {
         *lock(&self.target) = app;
     }
 
-    /// The confirmer for `Autonomy::Ask` from the next task on.
+    /// 次のタスクから使う、`Autonomy::Ask` の confirmer。
     pub fn set_confirmer(&self, confirmer: Option<Arc<dyn Confirmer>>) {
         *lock(&self.confirmer) = confirmer;
     }
 
-    /// The arbiter that sees the user's input (a confirmer holds its
-    /// prompt guard while it asks).
+    /// ユーザーの入力を見る arbiter(confirmer は確認している間、そのプロンプトガード
+    /// を保持する)。
     pub fn arbiter(&self) -> Arc<InputArbiter> {
         Arc::clone(&self.arbiter)
     }
 
-    /// The handle the kill switch releases held input through.
+    /// kill switch が、押さえている入力を離すときに使うハンドル。
     pub fn input(&self) -> SharedInput {
         self.input.clone()
     }
 
-    /// The frames the planner can see.
+    /// planner が見られるフレーム。
     pub fn frames(&self) -> Arc<FrameRing> {
         Arc::clone(&self.ring)
     }
@@ -586,17 +582,17 @@ impl Runtime {
         self.capturer.last_failure()
     }
 
-    /// The log file of the newest task.
+    /// 最新のタスクのログファイル。
     pub fn last_log(&self) -> Option<PathBuf> {
         lock(&self.last_log).clone()
     }
 
-    /// The session's mode, liveness and autonomy.
+    /// セッションの mode、liveness、autonomy。
     pub fn mode(&self) -> Mode {
         self.plan.brain.mode
     }
 
-    /// Commands reach the OS (live, and not Guide mode).
+    /// コマンドが OS に届く(live で、Guide モードではない)。
     pub fn acts(&self) -> bool {
         self.plan.acts()
     }
@@ -605,12 +601,12 @@ impl Runtime {
         self.plan.brain.autonomy
     }
 
-    /// True when `text` is an instant command (runs without the model).
+    /// `text` が即時コマンド(モデルなしで実行する)のとき true。
     pub fn is_instant(&self, text: &str) -> bool {
         vsa_grammar_free_is_instant(text)
     }
 
-    /// A brain for one task, with its own stop flag, sink, gate and log.
+    /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。
     fn brain(&self, stop: &StopFlag) -> Result<Brain, String> {
         let plan = &self.plan;
         let protected = lock(&self.protected).clone();
@@ -668,7 +664,7 @@ impl Runtime {
         Ok(Brain::new(deps, plan.brain.clone()))
     }
 
-    /// A line for people, through the session's notice callback.
+    /// セッションの notice コールバックを通して、人に向けた1行を出す。
     pub fn notice(&self, text: &str) {
         (self.notice)(text);
     }
@@ -679,19 +675,19 @@ impl Drop for Runtime {
         for t in &self.background {
             t.abort();
         }
-        // Gives the keyboard input source back too (macOS: the main thread
-        // must still service its queue, see the CLI's threads.rs).
+        // キーボードの入力ソースも元に戻す(macOS: メインスレッドは、まだキューを処理して
+        // いなければならない。CLI の threads.rs を参照)。
         self.input.shutdown(RELEASE_WAIT);
     }
 }
 
-/// Instant commands are recognised from the text alone (the "again" of a
-/// scroll needs the brain's memory; a new task never has it).
+/// 即時コマンドは、テキストだけから認識する(スクロールの "again" は brain の記憶を
+/// 必要とするが、新しいタスクにはそれがない)。
 fn vsa_grammar_free_is_instant(text: &str) -> bool {
     vsa_grammar::instant::match_intent(text, None, 0.0).is_some()
 }
 
-/// Planner, decider and speech to text, with the lines that describe them.
+/// planner、decider、speech-to-text と、それらを説明する行。
 fn build_models(
     o: &RuntimeOptions,
     plan: &wiring::SessionPlan,
@@ -750,9 +746,8 @@ fn build_models(
     })
 }
 
-/// The input tap behind the stop key. A session that acts refuses to start
-/// without it; a dry run starts it only when Input Monitoring is already
-/// granted.
+/// 停止キーの背後にある入力 tap。動作するセッションは、これがなければ開始を拒否
+/// する。ドライランは、Input Monitoring がすでに許可されているときだけ開始する。
 fn start_kill_switch(
     plan: &wiring::SessionPlan,
     arbiter: &Arc<InputArbiter>,

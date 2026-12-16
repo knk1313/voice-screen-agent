@@ -1,8 +1,8 @@
-//! Offline heuristic decider: no network, instant, deliberately conservative.
+//! オフラインのヒューリスティック decider: ネットワーク不要で即答し、意図的に保守的に判定する。
 //!
-//! Used when no decider key is configured, and as the safety gate's fallback
-//! when a remote decider is slow. It is keyword matching, not understanding:
-//! when in doubt about risk it errs high.
+//! decider のキーが設定されていないとき、およびリモートの decider が遅いときの
+//! 安全ゲートのフォールバックとして使う。キーワードの照合であって、理解ではない。
+//! リスクが判断できないときは高めに倒す。
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -15,13 +15,13 @@ use vsa_types::decide::{
 };
 use vsa_types::{ModelError, SharedFrame};
 
-/// ASCII-only classes (`(?-u)`): the crate ships no Unicode tables; the CJK
-/// words are plain literals.
+/// ASCII のみのクラス(`(?-u)`)。この crate は Unicode テーブルを同梱しない。
+/// CJK の語は、そのままのリテラルで持つ。
 fn re(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'static Regex> {
     cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
 }
 
-/// Irreversible, high-risk actions: sending, deleting, paying, credentials.
+/// 取り消せない高リスクの操作: 送信、削除、支払い、認証情報。
 fn risky() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
@@ -30,7 +30,7 @@ fn risky() -> Option<&'static Regex> {
     )
 }
 
-/// Actions with some consequence: saving, installing, closing.
+/// 何らかの影響がある操作: 保存、インストール、クローズ。
 fn mild() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
@@ -39,7 +39,7 @@ fn mild() -> Option<&'static Regex> {
     )
 }
 
-/// Phrasing that sounds like a request to a computer assistant.
+/// コンピュータのアシスタントへの依頼に聞こえる言い回し。
 fn imperative() -> Option<&'static Regex> {
     static CELL: OnceLock<Option<Regex>> = OnceLock::new();
     re(
@@ -52,17 +52,17 @@ fn is_match(re: Option<&Regex>, text: &str) -> bool {
     re.is_some_and(|r| r.is_match(text))
 }
 
-/// The gate's line for a `press` command, whose argument is a key combo.
+/// `press` コマンドに対するゲートの行。引数はキーの組み合わせである。
 const PRESS_LINE: &str = "Proposed action: press ";
 
-/// `text` without the key names of a proposed `press` line: the key called
-/// "delete" (Backspace) or "forwarddelete" is not a request to delete
-/// something. Any other words still count.
+/// 提案された `press` の行から、キー名を除いた `text`。"delete"(Backspace)や
+/// "forwarddelete" というキーは、何かを削除する依頼ではない。それ以外の語は、
+/// そのまま数える。
 fn without_pressed_keys(text: &str) -> String {
     text.lines()
         .map(|l| match l.strip_prefix(PRESS_LINE) {
             Some(rest) => {
-                // The combo is the first word; anything after it stays.
+                // 最初の語が組み合わせで、その後ろにあるものは残す。
                 let after = rest.split_once(char::is_whitespace).map_or("", |(_, a)| a);
                 format!("Proposed action: press {after}")
             }
@@ -72,9 +72,9 @@ fn without_pressed_keys(text: &str) -> String {
         .join("\n")
 }
 
-/// Risk on a `0..=levels-1` scale: the top level for sending, deleting,
-/// paying and credentials, the middle for saving, installing and closing,
-/// otherwise 0. Key names of a proposed `press` are not words.
+/// `0..=levels-1` の尺度でのリスク。送信、削除、支払い、認証情報は最上位、保存、
+/// インストール、クローズは中間、それ以外は 0。提案された `press` のキー名は
+/// 語として数えない。
 pub(crate) fn risk_level(text: &str, levels: u8) -> f64 {
     let text = without_pressed_keys(text);
     let text = text.as_str();
@@ -96,10 +96,10 @@ fn words(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Answers every standard question from the text alone. Ignores images, so
-/// it reports that it cannot see the screen ([`Decider::sees_screen`]):
-/// the gate asks the user about on-screen commands instead of trusting its
-/// score, and the brain does not trust its `step_done`.
+/// すべての標準の質問に、テキストだけで答える。画像は無視するので、画面を
+/// 見られないと報告する([`Decider::sees_screen`])。そのため、ゲートは画面上の
+/// コマンドについて、そのスコアを信用せずユーザーに確認し、brain も `step_done` を
+/// 信用しない。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalDecider;
 
@@ -138,7 +138,7 @@ impl Decider for LocalDecider {
                         _ => 0.5,
                     }),
                     QuestionKind::Choice { options } => {
-                        // Most words in common with the text; the first option wins ties.
+                        // テキストと共通する語が最も多いもの。同数なら最初の選択肢が勝つ。
                         let mut best: Option<(&String, usize)> = None;
                         for option in options {
                             let overlap = words(option).intersection(&text_words).count();
@@ -179,7 +179,7 @@ mod tests {
     use super::*;
     use vsa_types::decide;
 
-    /// A generic pick-one question (no standard question uses `Choice`).
+    /// 汎用の択一の質問(標準の質問に `Choice` を使うものはない)。
     fn choice_question(options: Vec<String>) -> vsa_types::Question {
         vsa_types::Question {
             name: "target".to_owned(),
@@ -228,7 +228,7 @@ mod tests {
         ] {
             assert_eq!(risk_level(line, 5), 0.0, "{line}");
         }
-        // The task's own words still count, and so does other typed text.
+        // タスク自身の言葉も数えるし、ほかの typed テキストも数える。
         assert_eq!(
             risk_level("Proposed action: press delete\nTask: delete the draft", 5),
             4.0

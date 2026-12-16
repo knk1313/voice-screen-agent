@@ -1,22 +1,21 @@
-//! Asking the user at the terminal: the start-up "yes" of a live run and
-//! the y/N confirmation of risky commands ([`TtyConfirmer`]).
+//! 端末でユーザーに確認する: live の実行の開始時の "yes" と、リスクのあるコマンドの
+//! y/N 確認([`TtyConfirmer`])。
 //!
-//! The agent must never answer its own question. So every prompt:
-//! - needs a real terminal on stdin and stdout (checked before a live run
-//!   starts),
-//! - discards pending terminal input right before it is printed and again
-//!   a moment after (`StdinLines::ask`),
-//! - reads through the one shared [`StdinLines`] reader,
-//! - holds the input arbiter's prompt guard and rejects the answer when the
-//!   agent posted a key while it was open (that key may be in the terminal),
-//! - defaults to no on timeout, on end of input and on a stop.
+//! エージェントは、自分の質問に自分で答えてはならない。そのため、どのプロンプトも
+//! 次のようにする。
+//! - stdin と stdout の両方に本物の端末が必要(live の実行を始める前に検査する)。
+//! - 表示する直前と、その少しあとに、端末に溜まっている入力を捨てる
+//!   (`StdinLines::ask`)。
+//! - 共有の [`StdinLines`] リーダー1つを通して読む。
+//! - 入力 arbiter のプロンプトガードを保持し、開いている間にエージェントがキーを
+//!   送っていたら、回答を拒否する(そのキーが端末に入った可能性がある)。
+//! - タイムアウト、入力の終端、stop のときは、no を既定とする。
 //!
-//! In a live drive run the user has to come to the terminal to answer. After
-//! a yes the confirmer brings back the app that was in front before the
-//! prompt (`vsa_macos::activate_app`) while the prompt guard is still open,
-//! so the user's own way back cannot interrupt the approved command. When
-//! that app is unknown, was the terminal, or does not come back, the
-//! command does not run.
+//! live の drive の実行では、ユーザーが端末に来て答えなければならない。yes のあと、
+//! confirmer は、プロンプトの前に最前面にあったアプリを元に戻す
+//! (`vsa_macos::activate_app`)。これはプロンプトガードがまだ開いている間に行うので、
+//! ユーザー自身の戻る操作が、承認されたコマンドを中断することはない。そのアプリが
+//! 不明、端末だった、または戻らなかった場合、コマンドは実行しない。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,32 +28,31 @@ use vsa_types::{Assessment, Confirmer, ParsedCommand};
 use crate::focus::{HostTerminal, return_target};
 use crate::term::{Printer, StdinLines, shown};
 
-/// How long a confirmation waits for an answer.
+/// 確認が回答を待つ時間。
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the start-up question waits.
+/// 開始時の質問が待つ時間。
 pub const START_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long bringing the previous app back may take
-/// (`vsa_macos::activate_app` gives up after about 3 s).
+/// 前のアプリを戻すのにかかってよい時間(`vsa_macos::activate_app` は約3秒で諦める)。
 const ACTIVATE_WAIT: Duration = Duration::from_millis(3500);
-/// How long an app that came back to the front gets before the approved
-/// command runs, so its key window is ready for typed text.
+/// 最前面に戻ったアプリが、承認されたコマンドの実行前に待つ時間。typed テキストを
+/// 受け取れるよう、key window が整うのを待つ。
 const SETTLE_AFTER_RETURN: Duration = Duration::from_millis(150);
 
-/// The start-up answer: only the whole word "yes".
+/// 開始時の回答: 語全体が "yes" のときだけ。
 pub fn is_yes(answer: &str) -> bool {
     answer.trim().eq_ignore_ascii_case("yes")
 }
 
-/// What a confirmation answer means.
+/// 確認の回答が意味するもの。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Approved,
-    /// Not approved, with the reason to show.
+    /// 承認されなかった。表示する理由を付ける。
     Declined(&'static str),
 }
 
-/// The rule for one confirmation: no answer is no, an answer while the
-/// agent typed is no, otherwise `parse_yes`.
+/// 1回の確認のルール: 回答がなければ no、エージェントが入力した間の回答も no、
+/// それ以外は `parse_yes`。
 pub fn decide(answer: Option<&str>, agent_typed: bool) -> Decision {
     match answer {
         None => Decision::Declined("no answer: not run"),
@@ -66,20 +64,19 @@ pub fn decide(answer: Option<&str>, agent_typed: bool) -> Decision {
     }
 }
 
-/// Live drive: what the confirmer needs to bring the app back after a yes.
+/// live の drive: yes のあとにアプリを元に戻すために、confirmer が必要とするもの。
 #[derive(Clone, Debug)]
 pub struct Return {
     pub host: HostTerminal,
 }
 
-/// The terminal confirmer: y/N on the terminal with the safeguards in the
-/// module doc.
+/// 端末の confirmer: モジュールのドキュメントにある防御策つきで、端末の y/N で確認する。
 pub struct TtyConfirmer {
     lines: Arc<StdinLines>,
-    /// Also says which stop flag is the running task's.
+    /// どの停止フラグが実行中のタスクのものかも、これが示す。
     arbiter: Arc<InputArbiter>,
     printer: Printer,
-    /// Live drive: return to the previous app after a yes.
+    /// live の drive: yes のあと、前のアプリに戻る。
     refocus: Option<Return>,
 }
 
@@ -98,8 +95,8 @@ impl TtyConfirmer {
         }
     }
 
-    /// Bring `before` back to the front. False (and a line saying why)
-    /// when it cannot be the target or does not come back in time.
+    /// `before` を最前面に戻す。対象にできない場合や、時間内に戻らない場合は、理由を
+    /// 示す行を出して false を返す。
     async fn return_to(&self, before: Option<AppInfo>, host: &HostTerminal) -> bool {
         let app = match return_target(before, host) {
             Ok(app) => app,
@@ -136,7 +133,7 @@ impl Confirmer for TtyConfirmer {
         if stop.is_stopped() {
             return false;
         }
-        // The app the user works in, before they come here to answer.
+        // ユーザーが作業しているアプリ。ここに来て答える前のもの。
         let before = match &self.refocus {
             Some(_) => vsa_macos::frontmost_app(),
             None => None,
@@ -151,8 +148,8 @@ impl Confirmer for TtyConfirmer {
         match decide(answer.as_deref(), guard.agent_typed()) {
             Decision::Approved => match &self.refocus {
                 None => true,
-                // The guard stays open until the app is back: switching
-                // back is not the user taking over.
+                // アプリが戻るまで、ガードは開いたままにする。元に戻す操作は、ユーザーが引き継ぐ
+                // ことではない。
                 Some(r) => {
                     let back = self.return_to(before, &r.host).await;
                     drop(guard);
@@ -240,7 +237,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn in_drive_mode_a_yes_without_an_app_to_return_to_does_not_run() {
-        // Off macOS the frontmost app is unknown: cannot tell is "no".
+        // macOS 以外では最前面のアプリが分からない。判別できないときは「no」とする。
         if cfg!(target_os = "macos") {
             return;
         }

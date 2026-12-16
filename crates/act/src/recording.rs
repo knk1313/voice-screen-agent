@@ -1,4 +1,4 @@
-//! An input backend that posts nothing and remembers everything.
+//! 何も送出せず、受け取ったものをすべて覚える入力バックエンド。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -7,14 +7,14 @@ use vsa_types::{InputBackend, InputError, OsEvent, PostTarget};
 #[derive(Default)]
 struct State {
     posted: Vec<(OsEvent, PostTarget)>,
-    /// `(posted count at which to fail, message)`; fires once.
+    /// `(失敗させる投稿数, メッセージ)`。一度だけ発火する。
     fail: Option<(usize, String)>,
-    /// How many times [`InputBackend::settle`] was called.
+    /// [`InputBackend::settle`] が呼ばれた回数。
     settles: usize,
 }
 
-/// Records the events it is asked to post. Clones share one log, so a test
-/// can hand a clone to an executor and keep one to look at.
+/// 投稿を頼まれたイベントを記録する。clone は同じログを共有するので、
+/// テストは clone を executor に渡し、手元の clone で中身を確かめられる。
 #[derive(Clone, Default)]
 pub struct RecordingBackend {
     state: Arc<Mutex<State>>,
@@ -25,30 +25,30 @@ impl RecordingBackend {
         Self::default()
     }
 
-    /// Make the post that would be number `n` (0-based, counting recorded
-    /// events) fail once with `InputError::Failed(message)`; later posts
-    /// succeed again, so tests can see what an executor does afterwards.
+    /// `n` 番目（0 始まり、記録済みイベント数で数える）になるはずの投稿を、
+    /// 一度だけ `InputError::Failed(message)` で失敗させる。以降の投稿は再び
+    /// 成功するので、テストは失敗後の executor の振る舞いを確かめられる。
     pub fn fail_at(self, n: usize, message: &str) -> Self {
         self.lock().fail = Some((n, message.to_owned()));
         self
     }
 
-    /// Every event posted so far, in order.
+    /// これまでに投稿したすべてのイベント。投稿順。
     pub fn posted(&self) -> Vec<OsEvent> {
         self.lock().posted.iter().map(|(e, _)| e.clone()).collect()
     }
 
-    /// Every event with the target it was posted to.
+    /// 投稿先のターゲットを付けた、すべてのイベント。
     pub fn posted_with_targets(&self) -> Vec<(OsEvent, PostTarget)> {
         self.lock().posted.clone()
     }
 
-    /// How many times the backend was settled (end of a command).
+    /// バックエンドが settle された回数（コマンドの終わりごとに 1 回）。
     pub fn settles(&self) -> usize {
         self.lock().settles
     }
 
-    /// Forget what was recorded.
+    /// 記録した内容を消す。
     pub fn clear(&self) {
         self.lock().posted.clear();
     }

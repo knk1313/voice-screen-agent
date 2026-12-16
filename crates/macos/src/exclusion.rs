@@ -1,33 +1,33 @@
-//! How the screenshot filter keeps our own windows (the overlay) out of a
-//! picture, decided from what ScreenCaptureKit lists. Platform-free.
+//! スクリーンショットのフィルタが、ScreenCaptureKit が列挙するものから判断して、
+//! 自分たちのウィンドウ(オーバーレイ)をどう画像から除外するか。プラットフォーム非依存。
 //!
-//! The filter excluded the `SCWindow`s that list our
-//! pid as owner. When ScreenCaptureKit lists fewer of our windows than the
-//! window server shows (a window not listed yet right after it appeared,
-//! windows with `sharingType = none` left out of the list, a nil owning
-//! application), the rest stayed in the picture, and the filter was cached
-//! as if it were complete.
+//! 以前のフィルタは、所有者として自分たちの pid が列挙されている `SCWindow` を除外して
+//! いた。ScreenCaptureKit が、ウィンドウサーバーが表示しているよりも少ない数の
+//! 自分たちのウィンドウを列挙すると(現れた直後でまだ列挙されていないウィンドウ、
+//! `sharingType = none` で一覧から外れたウィンドウ、所有アプリケーションが nil の
+//! ウィンドウ)、残りは画像に写ったままになり、しかもそのフィルタは完全なものとして
+//! キャッシュされていた。
 
-/// Failed attempts before a grab is refused (on systems that capture
-/// windows whose sharing type is `none`).
+/// grab を拒否するまでの失敗回数(共有タイプが `none` のウィンドウまでキャプチャする
+/// システムの場合)。
 pub const MAX_UNSURE_BUILDS: u32 = 3;
 
-/// The filter to build.
+/// 作るフィルタ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExclusionForm {
-    /// Exclude our windows one by one: every one of them is listed.
+    /// 自分たちのウィンドウを1つずつ除外する。そのすべてが列挙されている。
     Windows,
-    /// Exclude our whole app (`excludingApplications:`): it is listed,
-    /// some of its windows are not.
+    /// 自分たちのアプリ全体を除外する(`excludingApplications:`)。アプリは列挙されて
+    /// いるが、一部のウィンドウは列挙されていない。
     Application,
-    /// Neither covers every window we show: build the window form, do not
-    /// cache it, and count the attempt.
+    /// どちらも、表示しているすべてのウィンドウをカバーしない。ウィンドウ単位の形で
+    /// 作り、キャッシュせず、その試行を数える。
     Unsure,
 }
 
-/// `own_windows`: our on-screen windows according to the window server;
-/// `listed_mine`: how many of them ScreenCaptureKit lists as ours;
-/// `app_listed`: ScreenCaptureKit lists our process among its apps.
+/// `own_windows`: ウィンドウサーバーによる、自分たちの画面上のウィンドウ。
+/// `listed_mine`: そのうち ScreenCaptureKit が自分たちのものとして列挙している数。
+/// `app_listed`: ScreenCaptureKit が、アプリの一覧に自分たちのプロセスを挙げている。
 pub fn exclusion_form(own_windows: usize, listed_mine: usize, app_listed: bool) -> ExclusionForm {
     if listed_mine >= own_windows {
         ExclusionForm::Windows
@@ -38,16 +38,16 @@ pub fn exclusion_form(own_windows: usize, listed_mine: usize, app_listed: bool) 
     }
 }
 
-/// Counts filters that could not cover our windows, in a row.
+/// 自分たちのウィンドウをカバーできなかったフィルタを、連続で数える。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnsureCount(u32);
 
 impl UnsureCount {
-    /// Record one build. Returns true when the grab should be refused: the
-    /// last [`MAX_UNSURE_BUILDS`] builds were all unsure and the system
-    /// captures windows marked `sharingType = none` (macOS 15.4 and
-    /// later), so our windows would be in the picture. Before 15.4 those
-    /// windows are not captured anyway, and the grab goes ahead.
+    /// 作成を1回記録する。grab を拒否すべきときは true を返す。直近の
+    /// [`MAX_UNSURE_BUILDS`] 回の作成がすべて不確実で、かつシステムが
+    /// `sharingType = none` のウィンドウもキャプチャする(macOS 15.4 以降)ため、
+    /// 自分たちのウィンドウが画像に写ってしまう場合。15.4 より前は、そうしたウィンドウは
+    /// そもそもキャプチャされないので、grab はそのまま進む。
     pub fn record(&mut self, form: ExclusionForm, captures_unshared_windows: bool) -> bool {
         if form == ExclusionForm::Unsure {
             self.0 = self.0.saturating_add(1);
@@ -83,7 +83,7 @@ mod tests {
         assert!(!c.record(ExclusionForm::Unsure, true));
         assert!(c.record(ExclusionForm::Unsure, true));
         assert!(c.record(ExclusionForm::Unsure, true));
-        // A complete filter resets the count.
+        // 完全なフィルタは、カウントをリセットする。
         assert!(!c.record(ExclusionForm::Application, true));
         assert!(!c.record(ExclusionForm::Unsure, true));
         let mut old = UnsureCount::default();

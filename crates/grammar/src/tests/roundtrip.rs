@@ -1,4 +1,4 @@
-//! `Command`'s `Display` must print what `parse_line` reads back unchanged.
+//! `Command` の `Display` が出力したものは、`parse_line` が読み戻しても変わらない。
 
 use vsa_types::{
     Command, HoldTarget, Key, MouseButton, Parsed, Point, Rect, ReleaseTarget, TaskOp,
@@ -173,7 +173,7 @@ fn every_variant_round_trips_through_parse_line() {
 
 #[test]
 fn round_trip_covers_every_command_variant() {
-    // Adding a Command variant without a round-trip case must fail here.
+    // Command の変種を追加して往復のケースを足さないと、ここで失敗する。
     let mut verbs: Vec<&str> = every_variant().iter().map(Command::verb).collect();
     verbs.sort_unstable();
     verbs.dedup();
@@ -270,7 +270,7 @@ fn aliases_normalise_to_the_canonical_line() {
         ("press Enter", "press return"),
         ("press ctrl+alt+esc", "press control+option+escape"),
         ("press t+cmd", "press cmd+t"),
-        ("click(5, 6)", "click 5 6 left"), // source is the unwrapped call
+        ("click(5, 6)", "click 5 6 left"), // source は、包みをはがした呼び出し
         ("ink circle 5 6 7", "circle 5 6 7"),
         ("sleep 50", "wait 50"),
     ];
@@ -281,7 +281,7 @@ fn aliases_normalise_to_the_canonical_line() {
         assert_eq!(c.line, canon);
         assert_ne!(c.source.as_deref(), Some(canon));
         assert!(c.source.is_some());
-        // The canonical line is a fixed point.
+        // 正規の行は不動点になる。
         let Some(Parsed::Command(again)) = parse_line(&c.line, 0, &px()) else {
             panic!()
         };

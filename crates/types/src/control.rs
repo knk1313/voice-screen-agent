@@ -1,9 +1,9 @@
-//! Stop, interrupt and user-activity signals shared across threads.
+//! スレッド間で共有する、stop、interrupt、ユーザー操作のシグナル。
 //!
-//! Setting and reading are plain atomics: the input monitor runs on its own
-//! OS thread and must be able to stop the agent without an async runtime.
-//! Async code can also wait for a flag ([`StopFlag::stopped`],
-//! [`InterruptFlag::wait_set`]) instead of polling it.
+//! 設定も読み取りも、単純なアトミック操作で行う。入力モニターは専用の
+//! OS スレッドで動き、async ランタイムなしでエージェントを止められなければ
+//! ならない。async のコードは、ポーリングする代わりに、フラグを待つことも
+//! できる（[`StopFlag::stopped`]、[`InterruptFlag::wait_set`]）。
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-/// Wait until `is_set` returns true, woken by `notify.notify_waiters()`.
-/// The waiter registers before it checks, so a wake-up between the check
-/// and the wait is never missed.
+/// `is_set` が true を返すまで待つ。`notify.notify_waiters()` で起こされる。
+/// 待つ側は、検査する前に登録しておくので、検査と待機の間に起きた
+/// 起床を取りこぼすことはない。
 async fn wait_until(notify: &Notify, is_set: impl Fn() -> bool) {
     loop {
         let mut notified = pin!(notify.notified());
@@ -26,8 +26,8 @@ async fn wait_until(notify: &Notify, is_set: impl Fn() -> bool) {
     }
 }
 
-/// The kill switch. Once triggered it stays triggered for the session:
-/// nothing runs after it, and held keys are released.
+/// kill switch。一度作動すると、セッションの間は作動したままになる。
+/// そのあとは何も実行せず、押されているキーは離す。
 #[derive(Clone, Debug, Default)]
 pub struct StopFlag {
     inner: Arc<StopInner>,
@@ -45,7 +45,7 @@ impl StopFlag {
         Self::default()
     }
 
-    /// Stop everything. The first reason wins.
+    /// すべてを止める。最初の理由が優先される。
     pub fn trigger(&self, reason: &str) {
         let mut slot = self.inner.reason.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -59,8 +59,8 @@ impl StopFlag {
         self.inner.stopped.load(Ordering::SeqCst)
     }
 
-    /// Resolves once the flag is triggered (at once if it already is).
-    /// Cancel-safe: drop it to stop waiting.
+    /// フラグが作動すると解決する（すでに作動していれば即座に解決する）。
+    /// キャンセルしても安全。待つのをやめるには drop する。
     pub async fn stopped(&self) {
         wait_until(&self.inner.notify, || self.is_stopped()).await;
     }
@@ -74,9 +74,9 @@ impl StopFlag {
     }
 }
 
-/// "The user took over" (or the plan went stale): the current turn stops,
-/// the loop waits for the user to be idle, then re-plans. Unlike
-/// [`StopFlag`] it is cleared and reused.
+/// 「ユーザーが操作を取り戻した」（または計画が古くなった）。現在のターンは
+/// 止まり、ループはユーザーが操作をやめるのを待ってから、計画し直す。
+/// [`StopFlag`] と違い、クリアして再利用する。
 #[derive(Clone, Debug, Default)]
 pub struct InterruptFlag {
     inner: Arc<InterruptInner>,
@@ -106,9 +106,9 @@ impl InterruptFlag {
         self.inner.set.load(Ordering::SeqCst)
     }
 
-    /// Resolves once the flag is set (at once if it already is). A `clear`
-    /// before the waiter runs can hide a short-lived set: waiters only see
-    /// the state when they check. Cancel-safe.
+    /// フラグが立つと解決する（すでに立っていれば即座に解決する）。待つ側が
+    /// 動き出す前に `clear` されると、短時間だけ立ったフラグを見逃すことがある。
+    /// 待つ側が見るのは、検査した時点の状態だけだからである。キャンセルしても安全。
     pub async fn wait_set(&self) {
         wait_until(&self.inner.notify, || self.is_set()).await;
     }
@@ -123,21 +123,21 @@ pub enum InputKind {
     Scroll,
 }
 
-/// One input event seen by the listen-only monitor.
+/// 受信専用のモニターが見た、入力イベント 1 つ。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObservedInput {
     pub kind: InputKind,
-    /// True for a key-down of Escape.
+    /// Escape の key-down なら true。
     pub is_escape: bool,
-    /// True when the event carries the agent's tag (the agent posted it).
+    /// イベントがエージェントのタグを持つ（エージェントが投稿した）なら true。
     pub tagged: bool,
-    /// Monotonic seconds; only differences matter.
+    /// 単調増加の秒数。意味があるのは差だけ。
     pub t: f64,
 }
 
-/// How long the user has left the mouse and keyboard alone.
+/// ユーザーがマウスとキーボードに触れていない時間。
 pub trait Activity: Send + Sync {
-    /// `Duration::MAX` when no user input has been seen.
+    /// ユーザーの入力をまだ見ていないときは `Duration::MAX`。
     fn idle_for(&self) -> Duration;
 }
 

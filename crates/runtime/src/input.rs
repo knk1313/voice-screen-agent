@@ -1,18 +1,17 @@
-//! A process-wide handle on the live input backend, so the kill switch can
-//! release held keys and buttons even when the run is stuck or the process
-//! is about to exit (second Ctrl-C, SIGTERM, SIGHUP, SIGQUIT, Ctrl-Z, a
-//! panic).
+//! 稼働中の入力バックエンドを指す、プロセス全体のハンドル。実行が固まっているときや
+//! プロセスが終了する直前(2回目の Ctrl-C、SIGTERM、SIGHUP、SIGQUIT、Ctrl-Z、panic)
+//! でも、kill switch が押さえているキーとボタンを離せるようにする。
 //!
-//! The executor posts through [`SharedInput::install`]'s handle; every
-//! posted event updates what is held per target ([`HeldState::apply`]).
-//! What is held lives under its own lock, which is only ever taken to copy
-//! or update it, never while posting. So [`SharedInput::release_all`] can
-//! always see it: when the backend is busy (a post may wait on the main
-//! thread) or its holder panicked, the releases go out through a fresh
-//! backend from the fallback factory instead.
+//! executor は、[`SharedInput::install`] が返すハンドルを通して送る。送ったイベント
+//! ごとに、ターゲット別の押さえている状態を更新する([`HeldState::apply`])。
+//! 押さえている状態は専用のロックの下に置く。そのロックは、コピーや更新のときだけ
+//! 取り、送信中には決して取らない。そのため、[`SharedInput::release_all`] は常に
+//! それを見られる。バックエンドが使用中のとき(送信がメインスレッドを待つことが
+//! ある)や、保持していたスレッドが panic したときは、代わりにフォールバック用の
+//! ファクトリが作る新しいバックエンドから release を送る。
 //!
-//! [`SharedInput::shutdown`] also drops the backend, which on macOS must
-//! happen while the main thread still services its queue.
+//! [`SharedInput::shutdown`] はバックエンドも drop する。macOS では、メインスレッドが
+//! まだキューを処理している間に drop しなければならない。
 
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -20,13 +19,13 @@ use std::time::{Duration, Instant};
 use vsa_act::release_all_events;
 use vsa_types::{HeldState, InputBackend, InputError, OsEvent, PostTarget};
 
-/// Makes a fresh backend for releases when the installed one is busy.
+/// インストール済みのバックエンドが使用中のとき、release 用に新しいバックエンドを作る。
 pub type FallbackBackend = Arc<dyn Fn() -> Option<Box<dyn InputBackend>> + Send + Sync>;
 
-/// What each target holds, from the events that were posted.
+/// 送ったイベントから分かる、ターゲットごとに押さえているもの。
 type Held = Vec<(PostTarget, HeldState)>;
 
-/// Clone freely: all clones share one backend.
+/// 自由に clone してよい。すべての clone が1つのバックエンドを共有する。
 #[derive(Clone, Default)]
 pub struct SharedInput {
     backend: Arc<Mutex<Option<Box<dyn InputBackend>>>>,
@@ -38,7 +37,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The releases for everything in `held`, per target.
+/// `held` にあるすべてのものの release を、ターゲットごとに返す。
 fn releases(held: &Held) -> Vec<(OsEvent, PostTarget)> {
     held.iter()
         .flat_map(|(target, state)| {
@@ -49,7 +48,7 @@ fn releases(held: &Held) -> Vec<(OsEvent, PostTarget)> {
         .collect()
 }
 
-/// Post `events`, then settle the backend. The number that went out.
+/// `events` を送り、そのあとバックエンドを落ち着かせる(settle)。送れた数を返す。
 fn post_all(backend: &mut dyn InputBackend, events: &[(OsEvent, PostTarget)]) -> usize {
     let posted = events
         .iter()
@@ -64,14 +63,14 @@ impl SharedInput {
         Self::default()
     }
 
-    /// Use `fallback` to post releases when the installed backend is busy
-    /// (the runtime passes a fresh `CgEventBackend`).
+    /// インストール済みのバックエンドが使用中のとき、release の送信に `fallback` を使う
+    /// (runtime は新しい `CgEventBackend` を渡す)。
     pub fn with_fallback(mut self, fallback: FallbackBackend) -> Self {
         self.fallback = Some(fallback);
         self
     }
 
-    /// Hold `backend` and return the handle the executor posts through.
+    /// `backend` を保持し、executor が送信に使うハンドルを返す。
     pub fn install(&self, backend: Box<dyn InputBackend>) -> Box<dyn InputBackend> {
         let name = backend.name().to_owned();
         *lock(&self.backend) = Some(backend);
@@ -82,8 +81,8 @@ impl SharedInput {
         })
     }
 
-    /// Another handle on the installed backend (a new task's executor).
-    /// Posts fail while nothing is installed.
+    /// インストール済みのバックエンドへの別のハンドル(新しいタスクの executor 用)。
+    /// 何もインストールされていない間、送信は失敗する。
     pub fn handle(&self) -> Box<dyn InputBackend> {
         let name = lock(&self.backend)
             .as_ref()
@@ -95,23 +94,23 @@ impl SharedInput {
         })
     }
 
-    /// True when a backend is installed (a live session).
+    /// バックエンドがインストールされているとき(live のセッション)true。
     pub fn is_installed(&self) -> bool {
         lock(&self.backend).is_some()
     }
 
-    /// What is held now, per target (a copy).
+    /// 現在押さえているものを、ターゲットごとに返す(コピー)。
     pub fn held(&self) -> Vec<(PostTarget, HeldState)> {
         lock(&self.held).clone()
     }
 
-    /// Post the release of everything held, on every target, then settle
-    /// the backend. Waits at most `wait` for the backend (it may be
-    /// posting); when it stays busy, posts through the fallback backend.
-    /// Never blocks longer, so it is safe from a panic hook. Returns the
-    /// number of events posted. With nothing held the backend is still
-    /// settled: a `type` cut short holds no key but may have switched the
-    /// keyboard input source, which settling gives back.
+    /// 押さえているものすべてを、全ターゲットに対して release する。そのあとバック
+    /// エンドを settle する。バックエンドを最大 `wait` だけ待ち(送信中のことがある)、
+    /// それでも使用中ならフォールバックのバックエンドから送る。これ以上は決して
+    /// ブロックしないので、panic フックからでも安全に呼べる。送ったイベントの数を
+    /// 返す。何も押さえていなくてもバックエンドは settle する。途中で打ち切られた
+    /// `type` はキーを押さえていないが、キーボードの入力ソースを切り替えている
+    /// かもしれず、settle がそれを元に戻すためである。
     pub fn release_all(&self, wait: Duration) -> usize {
         let events = releases(&lock(&self.held));
         if events.is_empty() {
@@ -129,7 +128,7 @@ impl SharedInput {
             },
             None => match self.fallback.as_ref().and_then(|make| make()) {
                 Some(mut backend) => post_all(backend.as_mut(), &events),
-                // Nothing could post: keep the record for a later try.
+                // 何も送れなかった: 後の再試行のために、記録は残す。
                 None => return 0,
             },
         };
@@ -137,7 +136,7 @@ impl SharedInput {
         posted
     }
 
-    /// Release everything and drop the backend. Later posts fail.
+    /// すべてを release して、バックエンドを drop する。以後の送信は失敗する。
     pub fn shutdown(&self, wait: Duration) {
         self.release_all(wait);
         let backend = try_lock_for(&self.backend, wait).and_then(|mut b| b.take());
@@ -159,7 +158,7 @@ fn try_lock_for<T>(m: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
     }
 }
 
-/// What the executor holds: posts through the shared backend.
+/// executor が持つもの: 共有バックエンド経由で送る。
 struct Handle {
     backend: Arc<Mutex<Option<Box<dyn InputBackend>>>>,
     held: Arc<Mutex<Held>>,
@@ -262,7 +261,7 @@ mod tests {
                 .any(|(e, t)| matches!(e, OsEvent::MouseUp { .. }) && *t == PostTarget::Process(7))
         );
         assert_eq!(rec.settles(), 1, "the release path settles the backend");
-        // Nothing is held any more.
+        // もう何も押さえていない。
         assert_eq!(shared.release_all(Duration::ZERO), 0);
     }
 
@@ -326,7 +325,7 @@ mod tests {
         }));
         let mut handle = shared.install(Box::new(RecordingBackend::new()));
         handle.post(&down("shift"), PostTarget::Hid).expect("post");
-        // The executor is stuck inside a post: the backend lock is taken.
+        // executor が送信の途中で固まっている: バックエンドのロックが取られている。
         let busy = lock(&shared.backend);
         let t = Instant::now();
         assert_eq!(shared.release_all(Duration::from_millis(30)), 1);

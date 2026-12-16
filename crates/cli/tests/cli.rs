@@ -1,6 +1,6 @@
-//! End-to-end tests of the `vsa` binary. Offline: the planner is the
-//! scripted `fake:demo`, the decider is the offline `local` one, and the
-//! screen is two generated PNG files.
+//! `vsa` バイナリのエンドツーエンドのテスト。オフラインで行う。planner は台本
+//! どおりに動く `fake:demo`、decider はオフラインの `local`、画面は生成した2つの
+//! PNG ファイルである。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 const VSA: &str = env!("CARGO_BIN_EXE_vsa");
 
-/// A fresh, empty temp folder for one test.
+/// 1つのテスト用の、新しい空の一時フォルダ。
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vsa-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -16,8 +16,8 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Two small (solid colour) frames that differ, so the change gate keeps
-/// both. 1280x800 because the demo script clicks at 640,360.
+/// 内容が異なる、小さな(単色の)フレームを2つ。change gate が両方を残すようにする。
+/// demo の台本が 640,360 をクリックするため、1280x800 にする。
 fn frames(dir: &Path) -> (PathBuf, PathBuf) {
     let a = dir.join("a.png");
     let b = dir.join("b.png");
@@ -30,7 +30,7 @@ fn frames(dir: &Path) -> (PathBuf, PathBuf) {
     (a, b)
 }
 
-/// The binary with no model keys in its environment.
+/// 環境にモデルのキーがないバイナリ。
 fn vsa() -> Command {
     let mut c = Command::new(VSA);
     for k in [
@@ -92,7 +92,7 @@ fn dry_run_demo(dir: &Path) -> Output {
 
 fn dry_run_demo_with(dir: &Path, extra: &[&str]) -> Output {
     let (a, b) = frames(dir);
-    // No --decider: a fake planner gets the offline `local` decider.
+    // --decider なし: fake の planner には、オフラインの `local` decider がつく。
     vsa()
         .args(["run", "--text", "search for Jev", "--provider", "fake:demo"])
         .args(extra)
@@ -110,11 +110,10 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     let dir = temp_dir("demo");
     let out = dry_run_demo(&dir);
     let (stdout, stderr) = text(&out);
-    // The demo script ends with `done`. Dry-run cannot verify by looking at
-    // the screen (nothing changes), so the brain asks `step_done` and calls
-    // the run Unverified (exit 2) only when p < 0.5. The offline `local`
-    // decider has no evidence either way and answers 0.5, which meets the
-    // threshold: the run is Done and the exit code 0.
+    // demo の台本は `done` で終わる。ドライランでは、画面を見て検証することができない
+    // (何も変わらない)ので、brain は `step_done` を尋ね、p < 0.5 のときだけ実行を
+    // Unverified(終了コード 2)にする。オフラインの `local` decider は、どちらの証拠も
+    // 持たず 0.5 と答える。これは閾値を満たすので、実行は Done になり、終了コードは 0。
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -123,8 +122,7 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     assert!(stdout.contains("mode drive, dry run"), "{stdout}");
     assert!(stdout.contains("decider local"), "{stdout}");
     assert!(stdout.contains("> click 640 360 left"), "{stdout}");
-    // Autonomy auto (the default): nothing is judged by a model and
-    // nothing would ask.
+    // autonomy は auto(デフォルト): モデルは何も判定せず、何も確認しない。
     assert!(
         stdout.contains("> click 640 360 left  [allow] ok, simulated"),
         "{stdout}"
@@ -189,8 +187,8 @@ fn ask_mode_dry_run_shows_what_would_ask() {
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
     assert!(stdout.contains("autonomy ask"), "{stdout}");
-    // The offline decider cannot see the screen: the click is unjudged and
-    // would ask, in a dry run as in a live one.
+    // オフラインの decider は画面を見られない: クリックは判定されず、live と同じように
+    // ドライランでも確認になる。
     assert!(
         stdout.contains("> click 640 360 left  [confirm]") && stdout.contains("would ask user"),
         "{stdout}"
@@ -279,7 +277,7 @@ fn parse_prints_events_and_rejections() {
     );
 }
 
-/// Run `vsa run` with these extra arguments and the given frames.
+/// 追加の引数と指定のフレームで、`vsa run` を実行する。
 fn run_with(dir: &Path, extra: &[&str]) -> Output {
     let (a, b) = frames(dir);
     vsa()
@@ -294,8 +292,8 @@ fn run_with(dir: &Path, extra: &[&str]) -> Output {
         .expect("run vsa")
 }
 
-/// The run was refused before anything ran: exit 1, a message containing
-/// every needle, no command shown, nothing logged.
+/// 何も実行される前に、実行が拒否された: 終了コード 1、すべての needle を含む
+/// メッセージ、コマンドの表示なし、ログなし。
 fn assert_refused(dir: &Path, out: &Output, needles: &[&str]) {
     let (stdout, stderr) = text(out);
     assert_eq!(
@@ -340,7 +338,7 @@ fn a_live_run_refuses_a_scripted_planner() {
 #[test]
 fn live_without_a_terminal_is_refused() {
     let dir = temp_dir("live-notty");
-    // stdin is /dev/null: not a terminal.
+    // stdin は /dev/null: 端末ではない。
     let (a, _) = frames(&dir);
     let out = vsa()
         .args([
@@ -357,7 +355,7 @@ fn live_without_a_terminal_is_refused() {
         .output()
         .expect("run vsa");
     assert_refused(&dir, &out, &["--live", "interactive terminal"]);
-    // Piped input cannot answer either.
+    // パイプの入力でも、答えられない。
     let mut child = vsa()
         .args([
             "run",
@@ -432,8 +430,8 @@ fn background_dry_run_with_frames_and_a_target_app() {
         ],
     );
     if cfg!(target_os = "macos") {
-        // Depends on TextEdit running and on permissions: only check that
-        // nothing was posted.
+        // TextEdit が起動していることと、権限に依存する。何も送られていないことだけを
+        // 確認する。
         let (stdout, _) = text(&out);
         assert!(!stdout.contains("    posted: "), "{stdout}");
     } else {
@@ -701,7 +699,7 @@ fn run_saves_the_frames_the_planner_could_see() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Wait until `path` exists (or `secs` pass).
+/// `path` が存在するまで(または `secs` 秒が過ぎるまで)待つ。
 fn wait_for_file(path: &Path, secs: u64) -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < until {
@@ -713,7 +711,7 @@ fn wait_for_file(path: &Path, secs: u64) -> bool {
     false
 }
 
-/// Wait for the child to exit; kill it after `secs`.
+/// 子プロセスの終了を待つ。`secs` 秒後に kill する。
 fn exit_within(child: &mut std::process::Child, secs: u64) -> Option<std::process::ExitStatus> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < until {
@@ -760,7 +758,7 @@ fn serve_with_keys_on_stdin_exits_cleanly_when_stdin_closes() {
         serde_json::from_str(&std::fs::read_to_string(&server_json).expect("read")).expect("json");
     assert_eq!(info["pid"], child.id());
     assert!(info["port"].as_u64().is_some_and(|p| p > 0));
-    // The parent app goes away.
+    // 親アプリがいなくなる。
     drop(stdin);
     let status = exit_within(&mut child, 20).expect("exits when stdin closes");
     assert_eq!(status.code(), Some(0));

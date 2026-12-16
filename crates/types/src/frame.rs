@@ -1,8 +1,8 @@
-//! Captured screen frames and the two capture contracts.
+//! キャプチャした画面フレームと、2 つのキャプチャの契約。
 //!
-//! [`ScreenGrabber`] is the platform side (grab one image now). [`FrameFeed`]
-//! is what the planner reads: a short history of kept frames with waiting.
-//! `vsa-capture` sits between them (change gate, JPEG encode, ring buffer).
+//! [`ScreenGrabber`] はプラットフォーム側（いま画像を 1 枚取る）。[`FrameFeed`] は
+//! プランナーが読むもので、保持したフレームの短い履歴を、待機つきで提供する。
+//! `vsa-capture` はこの 2 つの間に入る（変化の gate、JPEG エンコード、リングバッファ）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use bytes::Bytes;
 
 use crate::geometry::Rect;
 
-/// Where a captured area sits in global screen space (points, Y down).
+/// キャプチャした領域が、グローバルな画面座標のどこにあるか（ポイント、Y は下向き）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayGeometry {
     pub display_id: u32,
@@ -20,11 +20,11 @@ pub struct DisplayGeometry {
     pub origin_y: f64,
     pub width_pt: f64,
     pub height_pt: f64,
-    /// Backing pixels per point (Retina = 2).
+    /// 1 ポイントあたりのバッキングピクセル数（Retina は 2）。
     pub scale: f64,
 }
 
-/// One uncompressed grab: tightly packed RGBA8, row-major, no padding.
+/// 圧縮していない 1 回の取得結果。RGBA8 を隙間なく詰め、行優先で、パディングなし。
 #[derive(Clone, Debug)]
 pub struct RawImage {
     pub width: u32,
@@ -32,25 +32,25 @@ pub struct RawImage {
     pub rgba: Vec<u8>,
 }
 
-/// One kept, downscaled, JPEG-encoded frame.
+/// 保持した、縮小済みで JPEG エンコードしたフレーム 1 枚。
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub jpeg: Bytes,
-    /// Screenshot pixel space the model sees.
+    /// モデルが見るスクリーンショットのピクセル空間。
     pub width: u32,
     pub height: u32,
-    /// Session-clock seconds at capture.
+    /// キャプチャ時点のセッション時計の秒数。
     pub t: f64,
-    /// Strictly increasing per feed.
+    /// フィードごとに、厳密に増加する。
     pub seq: u64,
     pub display: Option<DisplayGeometry>,
-    /// True when the frame passed the change gate (false: heartbeat only).
+    /// フレームが変化の gate を通ったとき true（false は heartbeat だけ）。
     pub changed: bool,
-    /// Change score against the previous kept frame (0..255).
+    /// 直前に保持したフレームに対する変化のスコア（0..255）。
     pub diff: f32,
-    /// Bounding box of what changed, when the gate can tell.
+    /// 変化した部分の外接矩形。gate が分かる場合。
     pub changed_rect: Option<Rect>,
-    /// Free-form note, e.g. "inspect 10,20 200x100".
+    /// 自由形式のメモ。例: "inspect 10,20 200x100"。
     pub label: String,
 }
 
@@ -67,7 +67,7 @@ pub enum CaptureError {
 }
 
 impl RawImage {
-    /// An empty image, as a reusable buffer for [`ScreenGrabber::grab_into`].
+    /// 空の画像。[`ScreenGrabber::grab_into`] に渡す、再利用可能なバッファとして使う。
     pub fn empty() -> Self {
         Self {
             width: 0,
@@ -77,37 +77,37 @@ impl RawImage {
     }
 }
 
-/// Platform screen capture: one image per call, already scaled so its long
-/// edge is at most `max_edge` (never upscaled; see
-/// [`crate::geometry::fit_size`]). Called from a dedicated thread, so it may
-/// block.
+/// プラットフォームの画面キャプチャ。1 回の呼び出しで画像を 1 枚返し、
+/// 長辺が `max_edge` 以下になるよう縮小済み（拡大はしない。
+/// [`crate::geometry::fit_size`] を参照）。専用のスレッドから呼ぶので、
+/// ブロックしてよい。
 pub trait ScreenGrabber: Send {
     fn name(&self) -> &str;
     fn display(&self) -> DisplayGeometry;
-    /// Grab into `out`, replacing its size and pixels. The caller keeps one
-    /// buffer for the whole session, so implementations should reuse
-    /// `out.rgba`'s allocation (`clear` then fill) rather than build a new
-    /// `Vec`. On error `out` is unspecified and must not be used.
+    /// `out` に取得し、そのサイズとピクセルを置き換える。呼び出し側は、セッション全体で
+    /// バッファを 1 つだけ持つので、実装は新しい `Vec` を作らず、`out.rgba` の
+    /// 確保済み領域を再利用する（`clear` してから埋める）。エラー時の `out` は
+    /// 未規定で、使ってはならない。
     fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError>;
 }
 
-/// The planner's view of the screen.
+/// プランナーから見た画面。
 #[async_trait]
 pub trait FrameFeed: Send + Sync {
-    /// Newest kept frame.
+    /// 保持している最新のフレーム。
     fn newest(&self) -> Option<SharedFrame>;
-    /// Up to `n` newest kept frames, oldest first.
+    /// 最新の保持フレームを最大 `n` 枚、古い順に返す。
     fn latest(&self, n: usize) -> Vec<SharedFrame>;
-    /// Session time the screen was last seen to still match the newest frame
-    /// (grabs the gate dropped). `None` when unknown.
+    /// 最新のフレームと画面がまだ一致していると最後に確認したセッション時刻
+    /// （gate が捨てた取得分）。不明なら `None`。
     fn verified_t(&self) -> Option<f64>;
-    /// First frame, waiting up to `timeout`.
+    /// 最初のフレーム。`timeout` まで待つ。
     async fn wait_first(&self, timeout: Duration) -> Option<SharedFrame>;
-    /// First kept frame marked `changed` with capture time after `t`.
+    /// `changed` が付き、キャプチャ時刻が `t` より後の、最初に保持したフレーム。
     async fn wait_change_after(&self, t: f64, timeout: Duration) -> Option<SharedFrame>;
-    /// The most recent capture error while capture is failing, `None` once
-    /// grabs succeed again (or when the feed cannot tell). Lets the planner
-    /// refuse to act on a stale screen.
+    /// キャプチャが失敗している間の、直近のキャプチャエラー。取得が再び
+    /// 成功したら `None`（フィードが判別できない場合も `None`）。これにより、
+    /// プランナーは古い画面に基づく操作を拒める。
     fn last_error(&self) -> Option<String> {
         None
     }

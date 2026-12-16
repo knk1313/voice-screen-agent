@@ -1,10 +1,10 @@
-//! Building the parts of a session: models, the frame source, the command
-//! sink, the safety gate and the brain's settings. No agent logic lives
-//! here, only choices between library types.
+//! セッションの部品を組み立てる: モデル、フレームのソース、コマンドの sink、
+//! 安全ゲート、brain の設定。エージェントのロジックはここにはなく、ライブラリの
+//! 型の中から選ぶだけである。
 //!
-//! [`plan_session`] is the one place that turns `(mode, live)` into the
-//! brain's config, the gate's config, the sink and the takeover policy, so
-//! the three liveness flags (brain, gate, executor) cannot disagree.
+//! [`plan_session`] は、`(mode, live)` を brain の設定、ゲートの設定、sink、引き継ぎ
+//! ポリシーに変換する唯一の場所である。そのため、3つの liveness のフラグ(brain、
+//! ゲート、executor)が食い違うことはない。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -30,74 +30,74 @@ use vsa_types::{
 
 use crate::input::SharedInput;
 
-/// How screenshots are taken on macOS.
+/// macOS でのスクリーンショットの撮り方。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureKind {
-    /// ScreenCaptureKit one-shot screenshots.
+    /// ScreenCaptureKit によるワンショットのスクリーンショット。
     #[default]
     Sck,
-    /// `/usr/sbin/screencapture` (slower fallback; cannot hide the overlay).
+    /// `/usr/sbin/screencapture`(遅いフォールバック。overlay は隠せない)。
     Cli,
 }
 
-/// The model specs of a session.
+/// セッションのモデルの spec。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
     pub provider: String,
-    /// `None`: the planner's own model (`default_decider_for`).
+    /// `None`: planner 自身のモデル(`default_decider_for`)。
     pub decider: Option<String>,
-    /// Speech to text, for voice input only.
+    /// speech-to-text。音声入力のときだけ使う。
     pub stt: Option<String>,
 }
 
-/// Resolves an environment variable name to its value (`None`: unset).
+/// 環境変数名を値に解決する(`None`: 未設定)。
 pub type KeyLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// How long each replayed image stays "on screen".
+/// 再生する画像1枚を「画面に表示している」時間の長さ。
 const REPLAY_PERIOD: Duration = Duration::from_secs(1);
-/// Frames kept for the planner.
+/// planner のために保持するフレーム数。
 const RING_SIZE: usize = 8;
-/// The decider spec of the offline keyword heuristic, used when the chosen
-/// decider has no key. (What the gate does with a decider that cannot see
-/// the screen comes from `Decider::sees_screen`, never from this name.)
+/// オフラインのキーワードヒューリスティックの decider の spec。選んだ decider に
+/// キーがないときに使う。(画面を見られない decider をゲートがどう扱うかは
+/// `Decider::sees_screen` で決まり、この名前では決して決まらない。)
 pub const LOCAL_DECIDER: &str = "local";
 
-/// Where commands go.
+/// コマンドの届け先。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinkKind {
-    /// Plan the events and post nothing (dry runs of Drive, and Guide).
+    /// イベントを計画するだけで、何も送らない(Drive のドライランと、Guide)。
     Plan,
-    /// The system event stream: the real pointer and keyboard.
+    /// システムのイベントストリーム: 実際のポインタとキーボード。
     Hid,
-    /// Inside one app through accessibility, events to its pid as the
-    /// fallback (Background, live or dry).
+    /// 1つのアプリの中に、アクセシビリティ経由で届ける。フォールバックとして、その
+    /// pid へのイベントを使う(Background。live でもドライランでも)。
     App,
 }
 
-/// Session settings that follow from `(mode, live)`.
+/// `(mode, live)` から決まるセッションの設定。
 #[derive(Clone, Debug)]
 pub struct SessionPlan {
     pub brain: BrainConfig,
     pub gate: GateConfig,
     pub sink: SinkKind,
     pub takeover: Takeover,
-    /// Drive mode with the front app's element table.
+    /// Drive モードで、前面のアプリの要素テーブルを使う。
     pub drive_elements: bool,
 }
 
 impl SessionPlan {
-    /// Commands reach the OS: needs the kill switch, a terminal and a yes.
+    /// コマンドが OS に届く: kill switch、端末、yes が必要。
     pub fn acts(&self) -> bool {
         self.brain.acts()
     }
 
-    /// Print pointing and ink in the terminal (guide mode's answer).
+    /// ポインティングとインクを端末に出力する(guide モードの答え)。
     pub fn show_targets(&self) -> bool {
         self.brain.mode == Mode::Guide
     }
 }
 
-/// Options that do not depend on the mode.
+/// mode に依存しないオプション。
 #[derive(Clone, Copy, Debug)]
 pub struct PlanOptions {
     pub autonomy: Autonomy,
@@ -105,8 +105,8 @@ pub struct PlanOptions {
     pub max_turns: u32,
     pub max_seconds: f64,
     pub auto_pause: Duration,
-    /// Drive mode reads the front app's element table (not with replayed
-    /// frames: the table would describe another screen).
+    /// Drive モードは、前面のアプリの要素テーブルを読む(再生したフレームのときは
+    /// 読まない。テーブルが別の画面を表してしまうため)。
     pub drive_elements: bool,
 }
 
@@ -124,12 +124,12 @@ impl Default for PlanOptions {
     }
 }
 
-/// How long a turn waits for the front app's table in Drive mode (the walk
-/// itself stops after about 0.8 s).
+/// Drive モードで、1ターンが前面のアプリのテーブルを待つ時間(走査そのものは、
+/// 約 0.8 秒で打ち切る)。
 const DRIVE_ELEMENT_WAIT: Duration = Duration::from_millis(1000);
 
-/// The one function that derives every liveness-dependent setting. Guide
-/// never acts, so `live` with Guide is an error.
+/// liveness に依存するすべての設定を導く、唯一の関数。Guide は動作しないので、
+/// Guide で `live` を指定するとエラーになる。
 pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<SessionPlan, String> {
     if live && mode == Mode::Guide {
         return Err("guide mode never acts: leave out --live.".to_owned());
@@ -169,8 +169,8 @@ pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<Session
     })
 }
 
-/// The model config with every key variable override (`vendor`, `ENV`),
-/// base URL (`vendor`, `URL`) and key lookup applied.
+/// キー変数の上書き(`vendor`, `ENV`)、base URL(`vendor`, `URL`)、キーの lookup を
+/// すべて適用したモデル設定。
 pub fn model_config(
     key_envs: &[(String, String)],
     base_urls: &[(String, String)],
@@ -190,13 +190,13 @@ pub fn model_config(
     cfg
 }
 
-/// True when the variable is set and not blank. Never reads it further.
+/// 変数が設定されていて、空白でないとき true。値はそれ以上読まない。
 pub fn env_is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
-/// Whether a key variable is set, through `lookup` when given, else in the
-/// process environment. Never keeps the value.
+/// キー変数が設定されているかどうか。`lookup` があればそれを通し、なければ
+/// プロセスの環境で調べる。値は保持しない。
 pub fn key_is_set(lookup: Option<&KeyLookup>, name: &str) -> bool {
     match lookup {
         Some(f) => f(name).is_some_and(|v| !v.trim().is_empty()),
@@ -204,8 +204,8 @@ pub fn key_is_set(lookup: Option<&KeyLookup>, name: &str) -> bool {
     }
 }
 
-/// The variable `spec` needs that is not set, if any. `present` says
-/// whether a variable is set (injected so tests need no environment).
+/// `spec` が必要とする変数のうち、設定されていないもの(あれば)。`present` は変数が
+/// 設定されているかを返す(テストが環境を必要としないように、注入する)。
 pub fn missing_key_env(
     spec: &str,
     cfg: &ModelConfig,
@@ -214,9 +214,9 @@ pub fn missing_key_env(
     required_key_env(spec, cfg).filter(|env| !present(env))
 }
 
-/// The decider spec a run uses, and a notice when it had to fall back:
-/// `--decider`, else the planner's own model (`default_decider_for`); when
-/// that needs a key that is not set, the offline `local` decider.
+/// run が使う decider の spec。フォールバックしたときは、その通知も返す:
+/// `--decider`、なければ planner 自身のモデル(`default_decider_for`)。それに
+/// 設定されていないキーが必要なら、オフラインの `local` decider。
 pub fn decider_choice(
     m: &ModelChoice,
     cfg: &ModelConfig,
@@ -237,9 +237,9 @@ pub fn decider_choice(
     }
 }
 
-/// What a live `Autonomy::Ask` session means when the decider cannot see
-/// the screen (`!Decider::sees_screen()`, e.g. the offline `local` one):
-/// commands whose risk depends on the screen are unjudged, so they ask.
+/// decider が画面を見られない(`!Decider::sees_screen()`。たとえばオフラインの
+/// `local`)とき、live の `Autonomy::Ask` セッションがどうなるか: リスクが画面に
+/// 依存するコマンドは判定されないので、確認する。
 pub fn blind_decider_warning(decider: &str) -> String {
     format!(
         "WARNING: live run with a decider that cannot see the screen ({}): risk checks are \
@@ -252,13 +252,14 @@ pub fn blind_decider_warning(decider: &str) -> String {
     )
 }
 
-/// The start-up line of a live run in `Autonomy::Auto`.
+/// `Autonomy::Auto` の live の実行を開始するときの行。
 pub const AUTO_LINE: &str = "autonomy auto: the agent acts without asking. It still never \
      types dangerous shell commands or into the app that runs it, pauses a few seconds before \
      the cmd+delete family and text that presses Return (stop it then), and your own mouse or \
      keyboard input takes over in drive mode.";
 
-/// Test doubles never judge a live run: a fake decider scores everything 0.
+/// テスト用の代役は、live の実行を判定してはならない: fake の decider はすべてを
+/// 0 と採点する。
 pub fn check_live_decider(acts: bool, decider_spec: &str) -> Result<(), String> {
     if acts && is_fake_spec(decider_spec) {
         return Err(format!(
@@ -270,8 +271,8 @@ pub fn check_live_decider(acts: bool, decider_spec: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// The planner. A missing key is an error that names the variable.
-/// `fake_replies` replace the script of a `fake:` planner (tests).
+/// planner。キーがないときは、変数名を示すエラーにする。`fake_replies` は、`fake:`
+/// planner の台本を置き換える(テスト用)。
 pub fn planner(
     spec: &str,
     cfg: &ModelConfig,
@@ -286,22 +287,21 @@ pub fn planner(
     vsa_models::provider(spec, cfg).map_err(|e| format!("planner {spec}: {e}"))
 }
 
-/// The decider for `spec` (already chosen by [`decider_choice`]).
+/// `spec` の decider([`decider_choice`] がすでに選んだもの)。
 pub fn decider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Decider>, String> {
     vsa_models::decider(spec, cfg).map_err(|e| format!("decider {spec}: {e}"))
 }
 
-/// Speech to text (a missing key is checked by the caller).
+/// speech-to-text(キーがないことは、呼び出し側が検査する)。
 pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, String> {
     vsa_models::stt(spec, cfg).map_err(|e| format!("speech-to-text {spec}: {e}"))
 }
 
-/// The rule gate: the chosen decider first, the offline one as fallback,
-/// `confirmer` when the plan can ask, the pids of the terminal that runs
-/// vsa (input that would reach it is refused), and whether the brain reads
-/// the receiver before each command (`receiver_expected`: then a receiver
-/// it cannot tell is refused too). A decider that cannot see the screen is
-/// handled by the gate (`Decider::sees_screen`).
+/// ルールゲート: 選んだ decider が先で、オフラインのものがフォールバック。計画が
+/// 確認できるなら `confirmer`。vsa を動かしている端末の pid(そこに届く入力は拒否
+/// する)。brain がコマンドごとに届き先を読むか(`receiver_expected`: 読む場合は、
+/// 判別できない届き先も拒否する)。画面を見られない decider は、ゲートが扱う
+/// (`Decider::sees_screen`)。
 pub fn gate(
     plan: &SessionPlan,
     decider: Arc<dyn Decider>,
@@ -323,9 +323,9 @@ pub fn gate(
     ))
 }
 
-/// Who receives input right now, for the gate: the frontmost app in a live
-/// drive run, the target app in background mode. `None` in other runs
-/// (nothing reaches an app).
+/// 今、誰が入力を受け取るか(ゲート用): live の drive の実行では最前面のアプリ、
+/// background モードでは対象のアプリ。それ以外の実行では `None`(どのアプリにも
+/// 届かない)。
 pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<ReceiverFn> {
     match (plan.sink, target) {
         (SinkKind::App, Some(t)) => {
@@ -337,19 +337,19 @@ pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<Receiver
     }
 }
 
-/// A grabber and, for ScreenCaptureKit, the handle that makes it rebuild
-/// its content filter (the overlay calls it when its windows change).
+/// grabber と、ScreenCaptureKit の場合はコンテンツフィルターを作り直させるハンドル
+/// (overlay は、自分のウィンドウが変わったときにこれを呼ぶ)。
 pub struct Grabber {
     pub grabber: Box<dyn ScreenGrabber>,
     pub invalidator: Option<FilterInvalidator>,
 }
 
-/// Screen Recording as ScreenCaptureKit sees it: the preflight
-/// (`CGPreflightScreenCaptureAccess`) may disagree with ScreenCaptureKit
-/// for a tool run under a terminal, so when the ScreenCaptureKit grabber
-/// could be made (`sck_grabber_made`), a missing Screen Recording reported
-/// by the preflight is dropped; when it failed, it stays. `None`: the
-/// screencapture fallback, where the preflight decides.
+/// ScreenCaptureKit から見た Screen Recording: preflight
+/// (`CGPreflightScreenCaptureAccess`)は、端末の下で動かすツールでは
+/// ScreenCaptureKit と食い違うことがある。そのため、ScreenCaptureKit の grabber を
+/// 作れたとき(`sck_grabber_made`)は、preflight が報告した Screen Recording の
+/// 不足を無視する。作れなかったときは、そのまま残す。`None`: screencapture の
+/// フォールバックで、その場合は preflight が決める。
 pub fn screen_recording_by_capture(
     mut missing: Vec<vsa_macos::MissingPermission>,
     sck_grabber_made: Option<bool>,
@@ -360,7 +360,7 @@ pub fn screen_recording_by_capture(
     missing
 }
 
-/// Replayed images, or the screen under the pointer on macOS.
+/// 再生する画像、または macOS ではポインタの下の画面。
 pub fn grabber(frames: &[PathBuf], kind: CaptureKind) -> Result<Grabber, String> {
     if !frames.is_empty() {
         let g = ReplayGrabber::new(frames.to_vec(), REPLAY_PERIOD)
@@ -398,7 +398,7 @@ pub fn grabber(frames: &[PathBuf], kind: CaptureKind) -> Result<Grabber, String>
     }
 }
 
-/// Start capturing into a new ring, at the idle rate until a run starts.
+/// 新しい ring へのキャプチャを開始する。run が始まるまでは、アイドル時のレートで。
 pub fn start_capture(
     grabber: Box<dyn ScreenGrabber>,
     clock: SessionClock,
@@ -409,8 +409,8 @@ pub fn start_capture(
     (ring, capturer)
 }
 
-/// Where the overlay finds the grabber's [`FilterInvalidator`] once the
-/// session has built it (the overlay starts first, on the main thread).
+/// セッションが作ったあとで、overlay が grabber の [`FilterInvalidator`] を見つける
+/// 場所(overlay が先にメインスレッドで起動する)。
 #[derive(Clone, Default)]
 pub struct InvalidatorSlot(Arc<Mutex<Option<FilterInvalidator>>>);
 
@@ -421,7 +421,7 @@ impl InvalidatorSlot {
         }
     }
 
-    /// The overlay's "my windows changed" callback.
+    /// overlay の「ウィンドウが変わった」コールバック。
     pub fn callback(&self) -> Box<dyn Fn() + Send> {
         let slot = Arc::clone(&self.0);
         Box::new(move || {
@@ -434,9 +434,9 @@ impl InvalidatorSlot {
     }
 }
 
-/// The app background mode acts in: `--target-app` (a running app), else
-/// the frontmost app that is not the terminal running vsa
-/// (`vsa_macos::default_target_app`).
+/// background モードが操作するアプリ: `--target-app`(起動中のアプリ)、なければ
+/// vsa を動かしている端末ではない、最前面のアプリ
+/// (`vsa_macos::default_target_app`)。
 pub fn target_app(name: Option<&str>, skip: &[i32]) -> Result<AppInfo, String> {
     match name {
         Some(n) => vsa_macos::find_app(n).ok_or_else(|| {
@@ -454,32 +454,32 @@ pub fn target_app(name: Option<&str>, skip: &[i32]) -> Result<AppInfo, String> {
     }
 }
 
-/// The pieces of the command sink.
+/// コマンド sink の構成要素。
 pub struct SinkParts {
     pub sink: Box<dyn CommandSink>,
-    /// The element tables the brain reads: the target app's (Background),
-    /// the front app's (Drive with elements).
+    /// brain が読む要素テーブル: 対象のアプリのもの(Background)、前面のアプリのもの
+    /// (要素つきの Drive)。
     pub elements: Option<Arc<dyn ElementSource>>,
 }
 
-/// The pid of the app in front, or `None` when it must not be read (the
-/// app hosting the agent) or is unknown.
+/// 最前面のアプリの pid。読んではならない場合(エージェントをホストしているアプリ)
+/// や不明な場合は `None`。
 pub type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
 
-/// Everything a sink needs besides the plan.
+/// plan のほかに、sink が必要とするすべて。
 pub struct SinkDeps<'a> {
     pub target: Option<&'a AppInfo>,
     pub clock: SessionClock,
     pub stop: &'a StopFlag,
     pub interrupt: &'a InterruptFlag,
-    /// The live backend, installed once per session: the kill switch can
-    /// release what it holds.
+    /// live のバックエンド。セッションごとに1回だけインストールする。これにより、
+    /// kill switch が押さえているものを離せる。
     pub input: &'a SharedInput,
-    /// Drive mode with elements: the app whose table is read.
+    /// 要素つきの Drive モード: テーブルを読むアプリ。
     pub front: Option<FrontPid>,
 }
 
-/// The command sink the plan asks for. Live sinks post through `input`.
+/// plan が求める command sink。live の sink は `input` を通して送る。
 pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
     let opener: Arc<dyn AppOpener> = Arc::new(MacOpener::new());
     let backend = |live: bool| -> Result<Box<dyn vsa_types::InputBackend>, String> {
@@ -492,7 +492,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
         }
         Ok(d.input.handle())
     };
-    // Drive mode: `#N` on the front app's table, with the real pointer.
+    // Drive モード: 実際のポインタで、前面のアプリのテーブルの `#N` を操作する。
     let drive = |exec: EventExecutor| -> SinkParts {
         match (&d.front, plan.drive_elements) {
             (Some(front), true) => {
@@ -542,8 +542,8 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
                 d.stop.clone(),
                 plan.acts(),
             )
-            // Pixel clicks are judged on the screenshot, which shows the app
-            // in front: they only run while the target app is that app.
+            // ピクセル指定のクリックはスクリーンショットで判定する。そこには最前面のアプリが
+            // 写っているので、対象のアプリが最前面にあるときだけ実行する。
             .with_front_check(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.pid)));
             Ok(SinkParts {
                 sink: Box::new(exec),
@@ -736,7 +736,7 @@ mod tests {
             let local = decider(spec, &cfg).expect("local decider");
             assert!(!local.sees_screen(), "{spec}");
             for live in [true, false] {
-                // A dry run shows what live would do.
+                // ドライランは、live でやることを見せる。
                 let plan = plan_session(Mode::Drive, live, PlanOptions::default()).expect("plan");
                 let g = gate(&plan, Arc::clone(&local), None, Vec::new(), false);
                 let v = g.assess(&click(), None, "").await;
@@ -806,7 +806,7 @@ mod tests {
         let v = g.finalize(&click(), v, &now).await;
         assert_eq!(v.verdict, Verdict::Deny, "{}", v.reason);
         assert!(v.reason.contains("terminal"), "{}", v.reason);
-        // A live run that cannot tell who receives the input refuses it.
+        // 入力の届き先が分からない live の実行は、拒否する。
         let unknown = Situation {
             held: &held,
             receiver: None,
@@ -892,7 +892,7 @@ mod tests {
     fn invalidator_slot_reaches_the_grabber_handle() {
         let slot = InvalidatorSlot::default();
         let cb = slot.callback();
-        cb(); // nothing set yet: harmless
+        cb(); // まだ何も設定されていない: 何も起きない
         slot.set(Some(FilterInvalidator::default()));
         cb();
     }
@@ -919,7 +919,7 @@ mod tests {
         }
         let plan = plan_session(Mode::Background, false, PlanOptions::default()).expect("plan");
         assert!(sink(&plan, deps()).is_err());
-        // Nothing was installed for the kill switch to release.
+        // kill switch が release するものは、何もインストールされていなかった。
         assert_eq!(input.release_all(Duration::ZERO), 0);
     }
 }

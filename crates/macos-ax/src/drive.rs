@@ -1,20 +1,19 @@
-//! Drive mode, platform-free: the element table of whatever app is in
-//! front, read again every turn, and `#N` commands carried out with the
-//! real pointer and keyboard.
+//! プラットフォーム非依存の Drive モード。最前面にあるアプリの要素テーブルを毎ターン
+//! 読み直し、`#N` コマンドを実際のポインタとキーボードで実行する。
 //!
-//! [`DriveSourceCore`] asks a closure for the frontmost app's pid on every
-//! read (the closure answers `None` for the app or terminal that hosts the
-//! agent: its controls are never listed) and keeps one [`SourceCore`] for
-//! the current app; a new app replaces it.
+//! [`DriveSourceCore`] は読み取りのたびに、最前面のアプリの pid をクロージャに尋ねる
+//! (エージェントをホストするアプリやターミナルについては、クロージャが `None` を返す。
+//! そのコントロールは決して列挙しない)。現在のアプリ用に [`SourceCore`] を1つ保持し、
+//! アプリが変わったら置き換える。
 //!
-//! [`DriveExecCore`] is a decorator over the drive event executor: pixel
-//! commands go to it unchanged; `press #N` / `click #N` press a plain
-//! control (a button, checkbox, radio button, tab, menu item, pop-up)
-//! through `AXPress` when nothing is held, and otherwise click the element's
-//! centre with the real pointer through the event executor; `type #N`
-//! clicks the field and then types; `focus #N` sets accessibility focus,
-//! clicking a text field that will not take it. Every element is checked
-//! again before acting (gone, moved, renamed, disabled).
+//! [`DriveExecCore`] は drive 用イベント executor のデコレータである。ピクセル
+//! コマンドは変更せずそこに渡す。`press #N` と `click #N` は、何も押下されていなければ
+//! 普通のコントロール(ボタン、チェックボックス、ラジオボタン、タブ、メニュー項目、
+//! ポップアップ)を `AXPress` で押し、そうでなければイベント executor を通じて
+//! 実際のポインタで要素の中心をクリックする。`type #N` はフィールドをクリックして
+//! から入力する。`focus #N` は accessibility のフォーカスを設定し、それを受け付けない
+//! テキストフィールドはクリックする。どの要素も、操作の前に再確認する(消えた、
+//! 動いた、名前が変わった、無効になった)。
 
 use std::sync::{Arc, Mutex};
 
@@ -30,9 +29,9 @@ use crate::table::{
     FullTree, Snapshot, SourceCore, Staleness, StoredTable, WalkLimits, check_stale, snapshot_of,
 };
 
-/// Roles `press #N` presses through `AXPress` in Drive mode. Links are
-/// clicked with the pointer (a real click keeps the page's own handlers
-/// and modifier behaviour); text fields are clicked to focus them.
+/// Drive モードで `press #N` が `AXPress` で押す role。リンクはポインタでクリックする
+/// (本物のクリックなら、ページ自身のハンドラと修飾キーの挙動が保たれる)。
+/// テキストフィールドは、フォーカスするためにクリックする。
 pub(crate) const DRIVE_PRESS_ROLES: &[&str] = &[
     "AXButton",
     "AXCheckBox",
@@ -45,17 +44,17 @@ pub(crate) const DRIVE_PRESS_ROLES: &[&str] = &[
     "AXTab",
 ];
 
-/// Makes the application element for a pid.
+/// pid からアプリケーション要素を作る。
 pub(crate) type MakeApp<N> = Arc<dyn Fn(i32) -> Option<N> + Send + Sync>;
 
-/// One app's source and the guard that asked it for its full tree.
+/// 1つのアプリの source と、そのアプリにフルツリーを要求したガード。
 struct Current<N: AxNode> {
     pid: i32,
     core: Arc<SourceCore<N>>,
     _full_tree: Option<FullTree<N>>,
 }
 
-/// Reads the table of the app in front (see the module docs).
+/// 最前面のアプリのテーブルを読む(モジュールのドキュメントを参照)。
 pub(crate) struct DriveSourceCore<N: AxNode> {
     front: FrontPid,
     make: MakeApp<N>,
@@ -73,7 +72,7 @@ impl<N: AxNode> DriveSourceCore<N> {
         }
     }
 
-    /// The source of the app in front now, made when the app changed.
+    /// 最前面のアプリの source。アプリが変わったときに作る。
     fn core_for_front(&self) -> Option<Arc<SourceCore<N>>> {
         let pid = (self.front)()?;
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -93,33 +92,33 @@ impl<N: AxNode> DriveSourceCore<N> {
         Some(core)
     }
 
-    /// Blocking: the table of the app in front for this frame. `None`
-    /// when the app in front is the host (or unknown) or has no window.
+    /// ブロッキング。このフレームの、最前面のアプリのテーブル。最前面のアプリが
+    /// ホスト(または不明)の場合や、ウィンドウがない場合は `None`。
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
         self.core_for_front()?.read(mapping, frame_seq)
     }
 
-    /// The newest table with its handles, of the app read last.
+    /// 最後に読んだアプリの、ハンドルつきの最新テーブル。
     pub fn latest(&self) -> Option<Arc<StoredTable<N>>> {
         let slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().and_then(|c| c.core.latest())
     }
 
-    /// The pid of the app read last.
+    /// 最後に読んだアプリの pid。
     pub fn pid(&self) -> Option<i32> {
         let slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().map(|c| c.pid)
     }
 }
 
-/// What the blocking step decided for an element command.
+/// ブロッキングのステップが、要素コマンドについて下した判断。
 #[derive(Debug, PartialEq)]
 enum Step {
-    /// Done through accessibility (or, not live, would be).
+    /// accessibility で実行した(live でない場合は、実行するはずだった)。
     Ax(Via),
-    /// Click the element's centre (global points) with the pointer.
+    /// 要素の中心(グローバルポイント)をポインタでクリックする。
     Click(GlobalPoint),
-    /// Click the field's centre, then type.
+    /// フィールドの中心をクリックしてから入力する。
     ClickThenType(GlobalPoint),
     Failed(ExecError),
 }
@@ -134,8 +133,8 @@ fn stale(why: Staleness) -> ExecError {
     ExecError::StaleTarget(detail.to_owned())
 }
 
-/// Blocking: check the element again and decide (and, live, perform the
-/// accessibility action).
+/// ブロッキング。要素を再確認して判断する(live の場合は accessibility の
+/// アクションも実行する)。
 fn decide<N: AxNode>(
     node: &N,
     then: &Snapshot,
@@ -194,7 +193,7 @@ fn decide<N: AxNode>(
     }
 }
 
-/// The Drive-mode executor (see the module docs).
+/// Drive モードの executor(モジュールのドキュメントを参照)。
 pub(crate) struct DriveExecCore<N: AxNode> {
     source: Arc<DriveSourceCore<N>>,
     fallback: Box<dyn CommandSink>,
@@ -250,8 +249,8 @@ impl<N: AxNode> DriveExecCore<N> {
         let (live, stop, command) = (self.live, self.stop.clone(), cmd.command.clone());
         let step =
             blocking(move || decide(&node, &then, &command, nothing_held, live, &stop)).await;
-        // Frame pixels of the frame the event executor gets (the table's
-        // own mapping when there is none).
+        // イベント executor が受け取るフレームのピクセル(フレームがなければ
+        // テーブル自身の mapping)。
         let mapping = frame.map(Mapping::for_frame).unwrap_or(stored.mapping);
         let to_shot = |g: GlobalPoint| mapping.to_shot(g);
         match step {

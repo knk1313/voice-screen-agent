@@ -1,4 +1,4 @@
-//! Behavioural tests for the parser, streaming and round trips.
+//! パーサー、ストリーミング、往復についての、振る舞いのテスト。
 
 mod parser;
 mod roundtrip;
@@ -23,7 +23,7 @@ pub(crate) fn parsed(line: &str, cfg: &ParserConfig) -> Option<Parsed> {
     parse_line(line, 0, cfg)
 }
 
-/// The command a line parses to; panics (in tests) otherwise.
+/// 行をパースしたコマンド。そうならなければ（テストでは）panic する。
 pub(crate) fn cmd(line: &str) -> Command {
     cmd_with(line, &px())
 }
@@ -35,7 +35,7 @@ pub(crate) fn cmd_with(line: &str, cfg: &ParserConfig) -> Command {
     }
 }
 
-/// The rejection reason for a line; panics (in tests) when it is not one.
+/// 行の却下理由。却下でなければ（テストでは）panic する。
 pub(crate) fn reason(line: &str) -> String {
     reason_with(line, &px())
 }

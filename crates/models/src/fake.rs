@@ -1,7 +1,7 @@
-//! Scripted stand-ins for real models, for tests, demos and `fake:` specs.
+//! 実モデルの代わりに使う、台本どおりに動く代役。テスト、デモ、`fake:` spec で使う。
 //!
-//! Both fakes are cheap to clone and clones share their recorded calls, so a
-//! test can hand a clone to the code under test and keep one to inspect.
+//! どちらの fake も clone が軽く、clone は記録した呼び出しを共有する。そのため、
+//! テストは clone をテスト対象のコードに渡し、自分用に1つ残して中身を検査できる。
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -15,32 +15,32 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What `fake:<name>` replies with when no script is given.
+/// 台本を指定しないとき、`fake:<name>` が返す内容。
 pub(crate) const DEFAULT_SCRIPT: &str =
     "open \"Safari\"\nwait 500\ndone \"opened Safari (scripted)\"\n";
 
-/// The `fake:demo` script: a harmless dry run for a first start.
+/// `fake:demo` の台本。初回起動向けの、害のないドライラン。
 pub(crate) const DEMO_SCRIPT: &str = "say \"This is a dry run. I plan every click and key, and post nothing.\"\n\
 move 640 360\n\
 click 640 360\n\
 type \"hello from the demo\"\n\
 done \"dry run finished, nothing was sent to your apps\"\n";
 
-/// The `fake:slow` script: never done, each reply after [`SLOW_FIRST_TOKEN`],
-/// so a task runs until it is stopped or hits its limits (tests of a busy
-/// agent).
+/// `fake:slow` の台本。終わらず、返信のたびに [`SLOW_FIRST_TOKEN`] だけ待つ。
+/// そのため、タスクは停止されるか上限に達するまで動き続ける(忙しいエージェントの
+/// テスト用)。
 pub(crate) const SLOW_SCRIPT: &str = "wait 100\n";
-/// The pause before each `fake:slow` reply.
+/// `fake:slow` が返信するたびに入れる待ち時間。
 pub(crate) const SLOW_FIRST_TOKEN: Duration = Duration::from_millis(250);
 
-/// One scripted reply of a [`FakeProvider`].
+/// [`FakeProvider`] の返信1回分の台本。
 #[derive(Debug, Clone)]
 pub enum FakeReply {
-    /// Stream this text in small chunks.
+    /// このテキストを小さなチャンクに分けてストリームする。
     Text(String),
-    /// Fail the request before any byte (like an HTTP error).
+    /// 1バイトも送らずにリクエストを失敗させる(HTTP エラーのように)。
     Error(ModelError),
-    /// Stream this text, then fail mid-stream.
+    /// このテキストをストリームしたあと、途中で失敗させる。
     TextThenError(String, ModelError),
 }
 
@@ -56,13 +56,12 @@ impl From<String> for FakeReply {
     }
 }
 
-/// A [`Provider`] that replies from a script.
+/// 台本どおりに返信する [`Provider`]。
 ///
-/// Call number `n` (counting from 0) gets reply `n`; the last reply repeats
-/// once the script runs out. Text is streamed in chunks of `chunk_chars`
-/// characters (never splitting a character), each after `chunk_delay`, and
-/// the first after an extra `first_token_delay` that simulates prefill.
-/// Every request is recorded.
+/// n 番目(0 から数える)の呼び出しには n 番目の返信を返し、台本を使い切ったら
+/// 最後の返信を繰り返す。テキストは `chunk_chars` 文字ずつ(文字は分割しない)、
+/// `chunk_delay` を置いてストリームし、最初のチャンクの前には、prefill を模した
+/// `first_token_delay` を追加で置く。すべてのリクエストを記録する。
 #[derive(Debug, Clone)]
 pub struct FakeProvider {
     name: String,
@@ -74,9 +73,9 @@ pub struct FakeProvider {
 }
 
 impl FakeProvider {
-    /// A fake named `fake:<model>`. The model `demo` plays [`DEMO_SCRIPT`],
-    /// `slow` plays [`SLOW_SCRIPT`] after a pause per reply; anything else
-    /// plays [`DEFAULT_SCRIPT`].
+    /// `fake:<model>` という名前の fake。モデル `demo` は [`DEMO_SCRIPT`] を、`slow` は
+    /// 返信ごとに間を置いて [`SLOW_SCRIPT`] を再生し、それ以外は [`DEFAULT_SCRIPT`]
+    /// を再生する。
     pub fn new(model: &str) -> Self {
         let (script, first_token_delay) = match model {
             "demo" => (DEMO_SCRIPT, Duration::ZERO),
@@ -93,7 +92,7 @@ impl FakeProvider {
         }
     }
 
-    /// Replace the script with these replies, one per call.
+    /// 台本を、呼び出し1回につき1つのこれらの返信に置き換える。
     pub fn with_replies<I, R>(mut self, replies: I) -> Self
     where
         I: IntoIterator<Item = R>,
@@ -106,30 +105,30 @@ impl FakeProvider {
         self
     }
 
-    /// Characters per streamed chunk (at least 1).
+    /// ストリームの1チャンクあたりの文字数(1以上)。
     pub fn with_chunk_chars(mut self, n: usize) -> Self {
         self.chunk_chars = n.max(1);
         self
     }
 
-    /// Pause before each chunk.
+    /// 各チャンクの前の待ち時間。
     pub fn with_chunk_delay(mut self, delay: Duration) -> Self {
         self.chunk_delay = delay;
         self
     }
 
-    /// Extra pause before the first chunk.
+    /// 最初のチャンクの前に追加する待ち時間。
     pub fn with_first_token_delay(mut self, delay: Duration) -> Self {
         self.first_token_delay = delay;
         self
     }
 
-    /// Every request received so far, oldest first.
+    /// これまでに受け取ったすべてのリクエスト。古い順。
     pub fn requests(&self) -> Vec<ChatRequest> {
         lock(&self.requests).clone()
     }
 
-    /// How many requests were received.
+    /// 受け取ったリクエストの数。
     pub fn call_count(&self) -> usize {
         lock(&self.requests).len()
     }
@@ -197,7 +196,7 @@ impl Provider for FakeProvider {
     }
 }
 
-/// One call a [`FakeDecider`] received.
+/// [`FakeDecider`] が受け取った1回分の呼び出し。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedDecision {
     pub questions: Vec<Question>,
@@ -205,11 +204,11 @@ pub struct RecordedDecision {
     pub images: usize,
 }
 
-/// A [`Decider`] with fixed answers by question name.
+/// 質問名ごとに固定の答えを返す [`Decider`]。
 ///
-/// Unset questions get a neutral answer: probability 0.5, the first option,
-/// score 0. An answer whose kind does not fit its question is a
-/// [`ModelError::Protocol`], so a mis-scripted test fails loudly.
+/// 設定していない質問には、中立の答えを返す。確率は 0.5、選択肢は最初のもの、
+/// スコアは 0。質問の種類に合わない答えは [`ModelError::Protocol`] になるので、
+/// 台本の書き間違えたテストは、はっきり失敗する。
 #[derive(Debug, Clone)]
 pub struct FakeDecider {
     answers: Vec<(String, AnswerValue)>,
@@ -240,39 +239,39 @@ impl FakeDecider {
         self
     }
 
-    /// Answer predicate `name` with probability `p`.
+    /// predicate `name` に、確率 `p` で答える。
     pub fn with_probability(self, name: &str, p: f64) -> Self {
         self.set(name, AnswerValue::Probability(p))
     }
 
-    /// Answer choice `name` with `choice`.
+    /// 選択式の質問 `name` に、`choice` で答える。
     pub fn with_choice(self, name: &str, choice: &str) -> Self {
         self.set(name, AnswerValue::Choice(choice.to_owned()))
     }
 
-    /// Answer score `name` with `score`.
+    /// スコアの質問 `name` に、`score` で答える。
     pub fn with_score(self, name: &str, score: f64) -> Self {
         self.set(name, AnswerValue::Score(score))
     }
 
-    /// Wait this long before answering.
+    /// 答える前に、この時間だけ待つ。
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
     }
 
-    /// Fail every call with `error`.
+    /// すべての呼び出しを `error` で失敗させる。
     pub fn failing(mut self, error: ModelError) -> Self {
         self.failure = Some(error);
         self
     }
 
-    /// Every call received so far, oldest first.
+    /// これまでに受け取ったすべての呼び出し。古い順。
     pub fn calls(&self) -> Vec<RecordedDecision> {
         lock(&self.calls).clone()
     }
 
-    /// Names of all questions asked so far, flattened, oldest first.
+    /// これまでに尋ねられたすべての質問の名前を、平らにしたもの。古い順。
     pub fn asked(&self) -> Vec<String> {
         lock(&self.calls)
             .iter()
@@ -345,7 +344,7 @@ mod tests {
     use futures_util::StreamExt;
     use vsa_types::decide;
 
-    /// A generic pick-one question (no standard question uses `Choice`).
+    /// 汎用の択一の質問(標準の質問に `Choice` を使うものはない)。
     fn choice_question(options: Vec<String>) -> vsa_types::Question {
         vsa_types::Question {
             name: "target".to_owned(),

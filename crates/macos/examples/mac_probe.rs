@@ -1,24 +1,24 @@
-//! Probes for the checks in `docs/MAC-TESTPLAN.md` that the `vsa` binary
-//! cannot show yet (the CLI does not print these values). Run on a Mac:
+//! `docs/MAC-TESTPLAN.md` のチェックのうち、`vsa` バイナリではまだ確認できないもの
+//! (CLI がこれらの値を表示しない)向けのプローブ。Mac で実行する:
 //!
-//! - `cargo run -p vsa-macos --example mac_probe -- apps 20`: once a second
-//!   for 20 s, the frontmost app, the default Background target and the
-//!   terminal that runs this process (pid, bundle identifier, name).
-//! - `cargo run -p vsa-macos --example mac_probe -- activate PID`: bring an
-//!   app forward the way a confirmation will, and say whether it came.
-//! - `cargo run -p vsa-macos --example mac_probe -- type "text"`: after 3 s,
-//!   type the text system-wide through the input-source switch and settle
-//!   (give the user's input source back), as a `type` command does.
-//! - `cargo run -p vsa-macos --example mac_probe -- type-to PID "text"`: the
-//!   same, posted to one process (Background mode's fallback).
-//! - `cargo run -p vsa-macos --example mac_probe -- perms`: what a drive run
-//!   with voice would still need.
-//! - `cargo run -p vsa-macos --example mac_probe -- grab FILE.png`: one
-//!   ScreenCaptureKit picture of the display under the pointer, as the
-//!   capturer takes it (1280 px long edge), saved as PNG.
+//! - `cargo run -p vsa-macos --example mac_probe -- apps 20`: 20秒間、1秒ごとに、
+//!   最前面のアプリ、Background のデフォルトの対象、このプロセスを動かしている
+//!   ターミナル(pid、bundle identifier、名前)を表示する。
+//! - `cargo run -p vsa-macos --example mac_probe -- activate PID`: 確認のときと同じ
+//!   方法でアプリを前面に出し、前面に来たかを報告する。
+//! - `cargo run -p vsa-macos --example mac_probe -- type "text"`: 3秒後に、入力ソースの
+//!   切り替えを通してシステム全体にテキストを入力し、`type` コマンドと同じように
+//!   settle する(ユーザーの入力ソースを返す)。
+//! - `cargo run -p vsa-macos --example mac_probe -- type-to PID "text"`: 同じことを、
+//!   1つのプロセスに post して行う(Background モードのフォールバック)。
+//! - `cargo run -p vsa-macos --example mac_probe -- perms`: 音声つきの drive 実行に、
+//!   まだ何が足りないか。
+//! - `cargo run -p vsa-macos --example mac_probe -- grab FILE.png`: ポインタの下にある
+//!   ディスプレイの ScreenCaptureKit の画像を、capturer が取るのと同じ形(長辺 1280 px)で
+//!   1枚取り、PNG として保存する。
 //!
-//! The main thread services the main queue (as the CLI does) while the
-//! probe works on a second thread.
+//! メインスレッドは(CLI と同じように)メインキューをサービスし、プローブは2つ目の
+//! スレッドで動く。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -153,8 +153,8 @@ fn run(args: Vec<String>) {
     }
 }
 
-/// Sets the flag when dropped, so the main loop ends even when the worker
-/// panics.
+/// drop されるときにフラグを立てる。ワーカーが panic しても、メインのループが終わる
+/// ようにするため。
 struct Done(Arc<AtomicBool>);
 
 impl Drop for Done {

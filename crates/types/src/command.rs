@@ -1,9 +1,9 @@
-//! The parsed form of one command line.
+//! 1 行のコマンドをパースした形。
 //!
-//! The grammar crate turns model text into these; everything downstream
-//! (safety, executors, the planner loop) matches on [`Command`] and never
-//! re-parses text. Coordinates are always screenshot pixels by the time a
-//! command exists, whatever space the model wrote them in.
+//! grammar クレートが、モデルのテキストをこの型に変える。それより下流（safety、
+//! executor、プランナーのループ）は [`Command`] で照合し、テキストを
+//! パースし直すことはない。コマンドとして存在する時点で、座標は必ず
+//! スクリーンショットのピクセルになっている。モデルがどの座標系で書いたかは関係ない。
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -13,11 +13,11 @@ use crate::key::{Key, MouseButton, SAFE_COMBOS, SAFE_KEYS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    // --- pointer and keyboard (act on the computer) ---
+    // --- ポインタとキーボード（コンピュータを操作する）---
     Move {
         at: Point,
     },
-    /// `count` is 1..=3.
+    /// `count` は 1..=3。
     Click {
         at: Point,
         button: MouseButton,
@@ -30,7 +30,7 @@ pub enum Command {
         from: Point,
         to: Point,
     },
-    /// `dx`/`dy` are an amount in screenshot pixels; `dy > 0` scrolls down.
+    /// `dx`/`dy` はスクリーンショットのピクセルでの量。`dy > 0` で下へスクロールする。
     Scroll {
         at: Point,
         dx: i32,
@@ -39,7 +39,7 @@ pub enum Command {
     Type {
         text: String,
     },
-    /// Modifiers first, in the order written, then the main keys.
+    /// 先に修飾キーを書いた順に、続けてメインのキー。
     Press {
         keys: Vec<Key>,
     },
@@ -48,12 +48,12 @@ pub enum Command {
     Wait {
         ms: u32,
     },
-    /// Open or bring forward an app, or open a folder, by name.
+    /// 名前を指定して、アプリを開く（または前面に出す）、またはフォルダを開く。
     Open {
         name: String,
     },
 
-    // --- accessibility elements (ids from this turn's ElementTable) ---
+    // --- アクセシビリティの要素（id はこのターンの ElementTable のもの）---
     PressElement {
         id: u32,
     },
@@ -65,8 +65,8 @@ pub enum Command {
         id: u32,
     },
 
-    // --- no OS input ---
-    /// Zoom into a region; the crop is attached to the next turn.
+    // --- OS への入力なし ---
+    /// 領域を拡大する。切り抜きは次のターンに添付する。
     Inspect {
         rect: Rect,
     },
@@ -81,7 +81,7 @@ pub enum Command {
         summary: String,
     },
 
-    // --- guide mode: show on the overlay, never act ---
+    // --- guide モード: オーバーレイに表示するだけで、操作はしない ---
     PointAt {
         at: Point,
         label: Option<String>,
@@ -125,8 +125,8 @@ pub enum TaskOp {
 }
 
 impl Command {
-    /// The verb as the grammar spells it (element and guide variants share
-    /// the verb of the line they come from: `press #3` is "press").
+    /// grammar での動詞の綴り（element と guide の変種は、元になった行の
+    /// 動詞を共有する。`press #3` の動詞は "press"）。
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Move { .. } => "move",
@@ -154,8 +154,8 @@ impl Command {
         }
     }
 
-    /// Commands that can change the outside world. Safety and the
-    /// "wait for the screen to react" logic key off this.
+    /// 外の世界を変えうるコマンド。safety と、「画面が反応するのを待つ」
+    /// ロジックは、これを基準にする。
     pub fn is_mutating(&self) -> bool {
         matches!(
             self,
@@ -173,7 +173,7 @@ impl Command {
         )
     }
 
-    /// Commands that only draw on the overlay.
+    /// オーバーレイに描くだけのコマンド。
     pub fn is_show(&self) -> bool {
         matches!(
             self,
@@ -186,7 +186,7 @@ impl Command {
         )
     }
 
-    /// Commands Guide mode lets through (it explains and shows, never acts).
+    /// Guide モードが通すコマンド（説明して見せるだけで、操作はしない）。
     pub fn allowed_in_guide(&self) -> bool {
         self.is_show()
             || matches!(
@@ -195,7 +195,7 @@ impl Command {
             )
     }
 
-    /// The element id an element command refers to.
+    /// 要素コマンドが指す要素の id。
     pub fn element_id(&self) -> Option<u32> {
         match self {
             Self::PressElement { id }
@@ -206,7 +206,7 @@ impl Command {
         }
     }
 
-    /// Text this command would type, if any.
+    /// このコマンドが入力するテキスト（ある場合）。
     pub fn typed_text(&self) -> Option<&str> {
         match self {
             Self::Type { text } | Self::TypeElement { text, .. } => Some(text),
@@ -214,8 +214,8 @@ impl Command {
         }
     }
 
-    /// A `press` that cannot activate, submit or delete anything: every key
-    /// is in [`SAFE_KEYS`], or the keys are exactly one of [`SAFE_COMBOS`].
+    /// 何も起動も送信も削除もできない `press`。すべてのキーが [`SAFE_KEYS`] に
+    /// 入っているか、キーがちょうど [`SAFE_COMBOS`] のどれかに一致する。
     pub fn is_safe_press(&self) -> bool {
         let Self::Press { keys } = self else {
             return false;
@@ -224,14 +224,13 @@ impl Command {
         all_safe || SAFE_COMBOS.iter().any(|c| self.is_combo(c))
     }
 
-    /// Commands whose risk depends on what is on screen when they run:
-    /// pointer presses (`click`, `double`, `drag`, `hold mouse`), element
-    /// presses, and every `press` that is not a safe press (Return on a
-    /// default button, `cmd+shift+d` in Mail, `delete` on a selection). Only
-    /// a decider that sees a screenshot taken after the previous command of
-    /// the same reply took effect can judge them; the gate sends them the
-    /// image and the brain re-assesses them on a fresh frame once the reply
-    /// has acted.
+    /// 実行する時点で画面に何があるかによって、リスクが決まるコマンド。
+    /// ポインタの press（`click`、`double`、`drag`、`hold mouse`）、要素の
+    /// press、そして安全でない `press` のすべて（既定のボタン上の Return、
+    /// Mail の `cmd+shift+d`、選択範囲に対する `delete`）。同じ返信の中で
+    /// 前のコマンドが作用したあとに撮ったスクリーンショットを見られる
+    /// decider だけが、これらを判定できる。gate はその画像を decider に送り、
+    /// brain は返信の実行が終わったあと、新しいフレームで再評価する。
     pub fn judged_on_screen(&self) -> bool {
         match self {
             Self::Click { .. }
@@ -244,10 +243,10 @@ impl Command {
         }
     }
 
-    /// True when this is a `press` of exactly the keys `names`, in any order,
-    /// compared by [`Key::base_name`] (`rightcmd` counts as `cmd`).
-    /// `press cmd+shift+tab` is the combo `["cmd", "shift", "tab"]`, not
-    /// `["cmd", "tab"]`.
+    /// これが、キー `names` ちょうどの `press` であれば true（順序は問わない）。
+    /// 比較は [`Key::base_name`] で行う（`rightcmd` は `cmd` と数える）。
+    /// `press cmd+shift+tab` は `["cmd", "shift", "tab"]` の組み合わせであり、
+    /// `["cmd", "tab"]` ではない。
     pub fn is_combo(&self, names: &[&str]) -> bool {
         let Self::Press { keys } = self else {
             return false;
@@ -258,8 +257,8 @@ impl Command {
     }
 }
 
-/// Double-quoted text with `\\`, `\"`, `\n`, `\r` and `\t` escaped, so it
-/// stays on one line and reads back through the grammar's parser unchanged.
+/// ダブルクォートで囲んだテキスト。`\\`、`\"`、`\n`、`\r`、`\t` をエスケープするので、
+/// 1 行に収まり、grammar のパーサーで読み戻しても変わらない。
 pub fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -277,8 +276,8 @@ pub fn quote(text: &str) -> String {
     out
 }
 
-/// The canonical one-line form, in screenshot pixels. The grammar parses it
-/// back to an equal command; `ParsedCommand.line` is always this.
+/// スクリーンショットのピクセルによる、正規の 1 行表現。grammar はこれを
+/// パースして、等しいコマンドに戻す。`ParsedCommand.line` は常にこの形になる。
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -341,7 +340,7 @@ impl fmt::Display for Command {
     }
 }
 
-/// ` "label"` when there is a non-empty label.
+/// ラベルが空でなければ ` "label"`。
 fn write_label(f: &mut fmt::Formatter<'_>, label: &Option<String>) -> fmt::Result {
     match label {
         Some(l) if !l.is_empty() => write!(f, " {}", quote(l)),
@@ -349,22 +348,22 @@ fn write_label(f: &mut fmt::Formatter<'_>, label: &Option<String>) -> fmt::Resul
     }
 }
 
-/// A validated command plus how it is shown to people, logs and the model.
+/// 検証済みのコマンドと、それを人・ログ・モデルにどう見せるか。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedCommand {
     pub command: Command,
-    /// Canonical line in screenshot pixels, e.g. `click 640 80 left`.
+    /// スクリーンショットのピクセルによる正規の行。例: `click 640 80 left`。
     pub line: String,
-    /// What the model wrote, when it differs from `line` (other coordinate
-    /// space, aliases, decoration).
+    /// `line` と異なる場合の、モデルが書いた内容（別の座標系、別名、
+    /// 装飾など）。
     pub source: Option<String>,
-    /// Position among the lines of this reply, from 0.
+    /// この返信の行の中での位置。0 始まり。
     pub index: usize,
 }
 
 impl ParsedCommand {
-    /// A command produced by code rather than read from model text: `line`
-    /// is the canonical form and there is no `source`.
+    /// モデルのテキストからではなく、コードが作ったコマンド。`line` は
+    /// 正規の形で、`source` はない。
     pub fn canonical(command: Command, index: usize) -> Self {
         Self {
             line: command.to_string(),
@@ -374,13 +373,13 @@ impl ParsedCommand {
         }
     }
 
-    /// The line as the model wrote it (for feedback the model must recognise).
+    /// モデルが書いたままの行（モデルが見て分かる必要があるフィードバック用）。
     pub fn as_written(&self) -> &str {
         self.source.as_deref().unwrap_or(&self.line)
     }
 }
 
-/// A line that started like a command but is not valid.
+/// コマンドとして始まったが、有効でない行。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rejected {
     pub raw: String,

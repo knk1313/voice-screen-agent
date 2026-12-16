@@ -1,7 +1,7 @@
-//! `vsa capture`: run the capture pipeline for a while and print what the
-//! change gate kept; with `--save DIR`, write each kept frame (the JPEG the
-//! planner would get) into DIR, to check what the model sees (is the
-//! overlay left out, are the colours right).
+//! `vsa capture`: しばらくキャプチャのパイプラインを動かし、change gate が残した
+//! ものを表示する。`--save DIR` を付けると、残した各フレーム(planner が受け取る
+//! JPEG)を DIR に書き出し、モデルに何が見えているか(overlay が除かれているか、
+//! 色が正しいか)を確認できる。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use vsa_types::{FrameFeed, SessionClock, SharedFrame};
 use crate::args::CaptureArgs;
 use crate::term::{errln, outln};
 
-/// How often new kept frames are looked for when saving.
+/// 保存するとき、新しく残ったフレームを探す間隔。
 const SAVE_POLL: Duration = Duration::from_millis(100);
 
 /// `frame-000012.jpg`
@@ -21,14 +21,14 @@ pub fn frame_file_name(seq: u64) -> String {
     format!("frame-{seq:06}.jpg")
 }
 
-/// The frames in `frames` newer than `last_saved`, oldest first.
+/// `frames` のうち `last_saved` より新しいもの。古い順。
 pub fn unsaved(frames: &[SharedFrame], last_saved: u64) -> Vec<&SharedFrame> {
     frames.iter().filter(|f| f.seq > last_saved).collect()
 }
 
-/// Writes kept frames into a folder. Screenshots show whatever was on
-/// screen, so the folder (when created here) and the files are owner-only,
-/// like the run log.
+/// 残したフレームをフォルダに書き出す。スクリーンショットには、画面に出ていた
+/// ものがそのまま写る。そのため、フォルダ(ここで作る場合)とファイルは、実行ログと
+/// 同じく所有者のみにする。
 pub struct Saver {
     dir: PathBuf,
     last: u64,
@@ -54,7 +54,7 @@ impl Saver {
         })
     }
 
-    /// Save every frame in the ring not saved yet.
+    /// ring にあるフレームのうち、まだ保存していないものをすべて保存する。
     pub fn save_new(&mut self, ring: &FrameRing) -> Result<(), String> {
         let frames = ring.latest(usize::MAX);
         for f in unsaved(&frames, self.last) {
@@ -67,18 +67,18 @@ impl Saver {
         Ok(())
     }
 
-    /// The folder frames go to.
+    /// フレームを書き出すフォルダ。
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// How many frames were written so far.
+    /// これまでに書き出したフレームの数。
     pub fn saved(&self) -> usize {
         self.saved
     }
 }
 
-/// A [`Saver`] shared by the run session's watch task and its end.
+/// 実行セッションの監視タスクと、その終了処理が共有する [`Saver`]。
 #[derive(Clone)]
 pub struct FrameSaving {
     saver: Arc<Mutex<Saver>>,
@@ -93,15 +93,15 @@ impl FrameSaving {
         }
     }
 
-    /// Save what is new in the ring now.
+    /// ring の新しいフレームを今すぐ保存する。
     pub fn save_now(&self) -> Result<usize, String> {
         let mut saver = self.saver.lock().unwrap_or_else(|e| e.into_inner());
         saver.save_new(&self.ring)?;
         Ok(saver.saved())
     }
 
-    /// Save new frames every [`SAVE_POLL`] until aborted. Stops at the
-    /// first write error, which it prints once.
+    /// abort されるまで、[`SAVE_POLL`] ごとに新しいフレームを保存する。最初の書き込み
+    /// エラーで止まり、そのエラーは1回だけ表示する。
     pub fn spawn_watch(&self) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
@@ -116,7 +116,7 @@ impl FrameSaving {
     }
 }
 
-/// Write `bytes` to a new file only the owner can read.
+/// 所有者だけが読める新しいファイルに、`bytes` を書く。
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -129,7 +129,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     opts.open(path)?.write_all(bytes)
 }
 
-/// One stats line.
+/// 統計の1行。
 pub fn stats_line(s: &CaptureStats) -> String {
     format!(
         "grabs {:>4}  kept {:>4}  dropped {:>4}  errors {:>3}  last score {:>6.2}  grab {:>5.0} ms  encode {:>4.0} ms",

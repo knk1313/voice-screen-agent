@@ -1,4 +1,4 @@
-//! Display list and pointer position (Quartz Display Services).
+//! ディスプレイの一覧とポインタの位置(Quartz Display Services)。
 
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent,
@@ -9,12 +9,12 @@ use vsa_types::geometry::GlobalPoint;
 
 const MAX_DISPLAYS: usize = 32;
 
-/// Active display ids, as the system reports them.
+/// アクティブなディスプレイの id。システムが報告するとおり。
 fn active_display_ids() -> Vec<CGDirectDisplayID> {
     let mut ids = [0 as CGDirectDisplayID; MAX_DISPLAYS];
     let mut count: u32 = 0;
-    // SAFETY: `ids` holds MAX_DISPLAYS entries and the call writes at most
-    // that many; `count` is a valid out-pointer.
+    // SAFETY: `ids` は MAX_DISPLAYS 個のエントリを持ち、呼び出しはそれ以上を書き込まない。
+    // `count` は有効な出力用ポインタである。
     let err = unsafe { CGGetActiveDisplayList(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
     if err != CGError::Success {
         return Vec::new();
@@ -25,7 +25,7 @@ fn active_display_ids() -> Vec<CGDirectDisplayID> {
         .collect()
 }
 
-/// Geometry of one display in global points, with its backing scale.
+/// 1つのディスプレイのグローバルポイントでのジオメトリと、その backing scale。
 pub(crate) fn geometry(id: CGDirectDisplayID) -> DisplayGeometry {
     let b = CGDisplayBounds(id);
     let mut scale = 1.0;

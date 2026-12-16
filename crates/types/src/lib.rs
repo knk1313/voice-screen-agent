@@ -1,20 +1,20 @@
-//! Shared contracts for the voice-screen-agent workspace.
+//! voice-screen-agent ワークスペースの共有契約。
 //!
-//! Every other crate depends on this one and on nothing "sideways": the value
-//! types and traits here are the only way crates talk to each other. The crate
-//! does no I/O and has no async runtime (only tokio's sync primitives, so
-//! the stop and interrupt flags can be awaited).
+//! ほかのクレートはすべてこのクレートに依存し、「横」には何にも依存しない。
+//! ここにある値の型とトレイトが、クレート同士が話すための唯一の経路になる。
+//! このクレートは I/O をせず、async ランタイムも持たない（tokio の
+//! 同期プリミティブだけを使う。stop と interrupt のフラグを await できるようにするため）。
 //!
-//! Layout:
-//! - [`geometry`], [`frame`]: what the screen looks like and where it sits.
-//! - [`key`], [`command`]: the line-command grammar's parsed form.
-//! - [`event`], [`exec`]: OS input events and the command executor contract.
-//! - [`model`], [`decide`], [`audio`]: planner, decision and speech models.
-//! - [`safety`], [`control`]: verdicts, the stop flag and user-input signals.
-//! - [`element`]: accessibility element tables.
-//! - [`present`], [`log`], [`mode`], [`clock`]: presentation, telemetry, modes, time.
-//! - [`limits`]: sizes several crates must agree on.
-//! - [`text`]: the one sanitiser for untrusted text shown to people.
+//! 構成:
+//! - [`geometry`]、[`frame`]：画面がどう見えるか、どこにあるか。
+//! - [`key`]、[`command`]：行コマンドの文法をパースした形。
+//! - [`event`]、[`exec`]：OS の入力イベントと、コマンド executor の契約。
+//! - [`model`]、[`decide`]、[`audio`]：プランナー、判定、音声のモデル。
+//! - [`safety`]、[`control`]：判定結果、stop フラグ、ユーザー入力のシグナル。
+//! - [`element`]：アクセシビリティの要素テーブル。
+//! - [`present`]、[`log`]、[`mode`]、[`clock`]：表示、テレメトリ、モード、時刻。
+//! - [`limits`]：複数のクレートが一致させるべきサイズ。
+//! - [`text`]：人に見せる信頼できないテキストのための、唯一のサニタイザ。
 
 pub mod audio;
 pub mod clock;

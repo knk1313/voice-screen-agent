@@ -1,9 +1,8 @@
-//! One `vsa run` session on top of `vsa_runtime::Runtime`:
-//! [`Session::build`] turns the flags into runtime options and starts it,
-//! then does what only the command line does (the start-up "yes", the
-//! countdown and the check that this terminal is not in front, the y/N
-//! confirmer, signals); [`Session::run`] runs the task (typed or spoken)
-//! and tears everything down in order.
+//! `vsa_runtime::Runtime` の上で動く、`vsa run` のセッション1つ分:
+//! [`Session::build`] はフラグを runtime のオプションに変換して起動し、そのうえで
+//! コマンドラインだけが行うこと(開始時の "yes"、カウントダウン、この端末が最前面に
+//! ないことの確認、y/N の confirmer、シグナル)を行う。[`Session::run`] はタスク
+//! (文字入力または音声)を実行し、すべてを順序どおりに片付ける。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,23 +23,22 @@ use crate::presenters::{Presenters, SpokenWithMute, TerminalPresenter};
 use crate::run::{self, exit_code, live_warning, mode_line};
 use crate::term::{Printer, StdinLines, shown};
 
-/// Seconds a live run waits after the "yes", so the user can bring the
-/// app to work in to the front (drive, and background without
-/// `--target-app`).
+/// live の実行が "yes" のあとに待つ秒数。ユーザーが、作業するアプリを最前面に
+/// 出せるようにする(drive と、`--target-app` なしの background)。
 const START_DELAY: Duration = Duration::from_secs(3);
 
-/// A built session, ready to run.
+/// 構築済みで、実行できるセッション。
 pub struct Session {
     source: InputSource,
     printer: Printer,
     rt: Runtime,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     mute: MuteGate,
-    /// `--save-frames`: the saver and its folder.
+    /// `--save-frames`: saver と、そのフォルダ。
     frames: Option<(FrameSaving, PathBuf)>,
 }
 
-/// The message for a runtime that could not start.
+/// runtime を起動できなかったときのメッセージ。
 pub fn start_error(e: &RuntimeError, provider: &str) -> String {
     match e {
         RuntimeError::MissingKey { env } => format!(
@@ -56,8 +54,8 @@ pub fn start_error(e: &RuntimeError, provider: &str) -> String {
     }
 }
 
-/// The live-run start: warning, the typed "yes", the countdown, and the
-/// checks that the agent's input will not land in this terminal.
+/// live の実行の開始処理: 警告、入力された "yes"、カウントダウン、そしてエージェントの
+/// 入力がこの端末に入らないことの確認。
 struct Start<'a> {
     args: &'a RunArgs,
     printer: &'a Printer,
@@ -66,7 +64,7 @@ struct Start<'a> {
 }
 
 impl Start<'_> {
-    /// Ask for the "yes"; record the app it was typed in.
+    /// "yes" を求め、それを入力したアプリを記録する。
     async fn yes(
         &self,
         mode: Mode,
@@ -108,7 +106,7 @@ impl Start<'_> {
         }
     }
 
-    /// Live drive: after the countdown the terminal must not be in front.
+    /// live の drive: カウントダウンのあと、端末が最前面にあってはならない。
     async fn drive(&self, host: &mut HostTerminal) -> Result<(), String> {
         self.yes(Mode::Drive, None, host).await?;
         self.countdown().await?;
@@ -121,8 +119,8 @@ impl Start<'_> {
         Ok(())
     }
 
-    /// Live background: the named target, or the app in front after the
-    /// countdown; never this terminal.
+    /// live の background: 指定された対象、なければカウントダウンのあとに最前面にある
+    /// アプリ。この端末は決して対象にしない。
     async fn background(&self, host: &mut HostTerminal) -> Result<AppInfo, String> {
         let skip = host.own_pids(false);
         let named = match self.args.target_app.as_deref() {
@@ -142,7 +140,7 @@ impl Start<'_> {
     }
 }
 
-/// The runtime options a `vsa run` asks for.
+/// `vsa run` が求める runtime のオプション。
 pub fn options(
     a: &RunArgs,
     source: &InputSource,
@@ -194,7 +192,7 @@ pub fn options(
 }
 
 impl Session {
-    /// Build everything a run needs. `Err` is a message for people.
+    /// 実行に必要なものをすべて組み立てる。`Err` は人に向けたメッセージ。
     pub async fn build(
         args: RunArgs,
         source: InputSource,
@@ -228,7 +226,7 @@ impl Session {
             overlay,
         ));
 
-        // The terminal that runs vsa: never typed into, never read.
+        // vsa を動かしている端末: 入力せず、読み取りもしない。
         let mut host = HostTerminal::detect();
         let lines = acts.then(|| Arc::new(StdinLines::spawn()));
         if let Some(lines) = &lines {
@@ -280,7 +278,7 @@ impl Session {
         })
     }
 
-    /// Run the task, report, tear down in order; the exit code.
+    /// タスクを実行し、報告し、順序どおりに片付ける。終了コードを返す。
     pub async fn run(self) -> Result<u8, String> {
         let Self {
             source,
@@ -315,9 +313,8 @@ impl Session {
             printer.line(&format!("stopped: {}", shown(&why)));
         }
 
-        // Shutdown: the background tasks, then the runtime (it releases
-        // held input and gives the input source back, then stops capture
-        // and the tap).
+        // 終了処理: バックグラウンドのタスク、次に runtime(押さえている入力を離し、
+        // 入力ソースを元に戻し、そのあとキャプチャと tap を止める)。
         for t in &tasks {
             t.abort();
         }
@@ -354,7 +351,7 @@ impl Session {
     }
 }
 
-/// The terminal, the overlay and speech, as one presenter.
+/// 端末、overlay、音声を、1つの presenter にまとめる。
 fn presenters(
     args: &RunArgs,
     source: &InputSource,

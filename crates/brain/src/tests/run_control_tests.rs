@@ -1,8 +1,7 @@
-//! How a run is controlled: stop, interrupt and release at every wait,
-//! bounds on what a reply can make the loop do, untrusted text, the
-//! presenter, instant commands and voice routing. Timing runs under paused
-//! tokio time, so "released at once" means
-//! "at the same virtual instant".
+//! 実行の制御。すべての待機での stop、interrupt、release。返信がループに
+//! させられることの上限。信頼できないテキスト、presenter、即時コマンド、
+//! 音声のルーティング。タイミングは、停止した tokio の時間で動くので、
+//! 「すぐに離される」は「同じ仮想の瞬間に」という意味になる。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -243,13 +242,13 @@ async fn stale_screen_ends_a_live_run() {
     assert!(h.lines().is_empty());
     assert_eq!(h.log.of(kinds::STALE_SCREEN).len(), 2);
 
-    // A fresh frame is fine although an error is reported.
+    // エラーが報告されていても、新しいフレームなら問題ない。
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
     *lock(&h.feed.error) = Some("one grab failed".to_owned());
     h.cfg.verify_done = false;
     assert_eq!(h.brain().run("t").await.status, RunStatus::Done);
 
-    // Not live: nothing reaches the OS, so a dry run may plan on it.
+    // live でない。OS には何も届かないので、dry-run はそれで計画してよい。
     let mut h = Harness::dry(vec![Reply::text("done \"x\"\n")]);
     stale_feed(&mut h);
     assert_eq!(h.brain().run("t").await.status, RunStatus::Done);
@@ -268,7 +267,7 @@ async fn stop_during_early_done_reports_stopped() {
     *lock(&h.decider.delay) = ms(2000);
     let mut brain = h.brain();
     let stop = h.stop.clone();
-    // The early step_done answers p=0.9 in the same instant as the stop.
+    // 早期の step_done は、stop と同じ瞬間に p=0.9 と答える。
     let (r, ()) = tokio::join!(brain.run("t"), later(2000, move || stop.trigger("Esc")));
     assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
     assert_eq!(r.verified_p, None);
@@ -318,7 +317,7 @@ async fn background_stale_plan_does_not_wait_for_idle() {
     .decide("needs_replan", &[Some(0.9)])
     .decide("step_done", &[Some(0.9)]);
     let t0 = Instant::now();
-    // The user keeps working the whole time.
+    // ユーザーは、その間ずっと作業を続けている。
     h.activity = Some(Arc::new(FakeActivity {
         busy_until: std::sync::Mutex::new(t0 + ms(100_000)),
     }));
@@ -357,7 +356,7 @@ async fn replan_threshold_and_window_are_config() {
     assert_eq!((r.status, r.turns), (RunStatus::Done, 1), "{r:?}");
     assert_eq!(h.decider.calls_for("needs_replan").len(), 1);
 
-    // A change inside the (longer) own-dispatch window is ours: not asked.
+    // （より長い）自分のディスパッチの時間窓の内側の変化は、こちらが起こしたもの。尋ねない。
     let mut h = Harness::new(
         Mode::Drive,
         vec![Reply::chunks(&[(0, "click 1 1\n"), (3000, "done \"x\"\n")])],
@@ -465,8 +464,8 @@ async fn presenter_gets_turns_commands_and_refusals() {
         .into_iter()
         .filter(|s| matches!(s, Shown::Turn(..) | Shown::Command(..) | Shown::Refused(..)))
         .collect();
-    // `say` is shown through `Presenter::say`, not a second time as a
-    // command.
+    // `say` は `Presenter::say` で表示される。コマンドとして
+    // 2 度目に表示されることはない。
     assert_eq!(shown.len(), 6, "{shown:?}");
     assert_eq!(shown[0], Shown::Turn(1, 1));
     assert_eq!(
@@ -541,7 +540,7 @@ async fn run_instant_plans_at_the_pointer_and_repeats_the_scroll_that_ran() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let r = brain.run_instant("a little more").await.expect("instant");
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // "again" repeats what ran last (the half), not the first amount.
+    // "again" は、最後に実行したもの（その半分）を繰り返す。最初の量ではない。
     let r = brain.run_instant("again").await.expect("instant");
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let r = brain.run_instant("click").await.expect("instant");
@@ -561,7 +560,8 @@ async fn run_instant_plans_at_the_pointer_and_repeats_the_scroll_that_ran() {
     assert_eq!(start[0]["instant"], true);
     assert_eq!(start[0]["task"], "scroll down");
 
-    // A denied scroll did not run: "again" still repeats the last one.
+    // 拒否されたスクロールは実行されなかった。"again" は、その前の
+    // スクロールを繰り返す。
     h.gate.rule("scroll", Assessment::deny("no"));
     let r = brain.run_instant("scroll up").await.expect("instant");
     assert_eq!(r.status, RunStatus::Error);
@@ -579,7 +579,7 @@ async fn run_instant_click_needs_the_pointer() {
             .unwrap_or_default()
             .contains("Point at what to click first")
     );
-    // Without a pointer a scroll lands at the frame centre.
+    // ポインタがなければ、スクロールはフレームの中心で行う。
     let r = brain.run_instant("scroll down").await.expect("instant");
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(h.lines(), ["scroll 400 300 0 360"]);
@@ -631,8 +631,8 @@ async fn run_voice_routes_partial_final_queued_and_instant_requests() {
         })
         .await;
         sleep(ms(100)).await;
-        // A second request while busy: the run never reads it, so it is
-        // queued and runs next.
+        // 実行中の 2 つ目の依頼。実行はそれを読まないので、キューに入り、
+        // 次に実行される。
         send(VoiceEvent::Final {
             text: "open Safari".into(),
         })
@@ -670,7 +670,7 @@ async fn run_voice_routes_partial_final_queued_and_instant_requests() {
         ]
     );
     assert_eq!(finished, [RunStatus::Done; 3]);
-    // One planner task; the other two were instant commands.
+    // プランナーのタスクは 1 つで、あとの 2 つは即時コマンドだった。
     assert_eq!(h.provider.count(), 1);
     assert_eq!(
         h.lines(),
@@ -732,12 +732,12 @@ async fn the_idle_wait_ends_when_the_user_has_been_idle_long_enough() {
     let interrupt = h.interrupt.clone();
     let (r, ()) = tokio::join!(brain.run("t"), later(100, move || interrupt.set()));
     assert_eq!(r.status, RunStatus::Done);
-    // Busy until 0.7 s, then 1.5 s idle: exactly 2.2 s, no polling slack.
+    // 0.7 秒までビジー、そのあと 1.5 秒アイドル。ちょうど 2.2 秒で、ポーリングの余裕はない。
     let calls = h.call(1);
     assert_eq!(calls[1].at - t0, ms(2200));
 }
 
-// ------------------------------------------------- normal end still flushes
+// ------------------------------------------------- 通常の終了でも flush される
 
 #[tokio::test(start_paused = true)]
 async fn a_normal_end_still_runs_the_last_line() {

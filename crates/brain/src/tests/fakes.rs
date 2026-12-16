@@ -1,7 +1,7 @@
-//! In-crate fakes that drive the whole loop: a scripted provider, a frame
-//! feed you push into, a recording sink, a scriptable gate and decider, and
-//! recording presenter and log. Timestamps use `tokio::time::Instant`, so
-//! tests under `start_paused` see exact virtual times.
+//! ループ全体を動かす、クレート内の fake。台本どおりに返すプロバイダ、
+//! プッシュできるフレームフィード、記録するシンク、台本を設定できる gate と
+//! decider、そして記録する presenter とログ。タイムスタンプは `tokio::time::Instant` を
+//! 使うので、`start_paused` の下のテストでは、仮想の時刻が正確に見える。
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
@@ -33,7 +33,7 @@ pub(crate) fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-/// Lines parsed against an 800x600 frame (panics on a bad line: tests only).
+/// 800x600 のフレームに対してパースした行（不正な行では panic する。テスト専用）。
 pub(crate) fn parsed(lines: &[&str]) -> Vec<ParsedCommand> {
     let cfg = vsa_grammar::ParserConfig::pixels(W, H);
     lines
@@ -46,7 +46,7 @@ pub(crate) fn parsed(lines: &[&str]) -> Vec<ParsedCommand> {
         .collect()
 }
 
-// ------------------------------------------------------------------ frames
+// ------------------------------------------------------------------ フレーム
 
 fn encode_jpeg(w: u32, h: u32) -> Bytes {
     let img = image::RgbImage::from_fn(w, h, |x, y| {
@@ -63,8 +63,8 @@ fn encode_jpeg(w: u32, h: u32) -> Bytes {
     Bytes::from(out.into_inner())
 }
 
-/// A JPEG of this size whose pixels differ from [`jpeg`]'s everywhere:
-/// "the screen changed".
+/// このサイズの JPEG で、ピクセルが [`jpeg`] のものとすべての箇所で違う。
+/// 「画面が変わった」。
 pub(crate) fn other_jpeg(w: u32, h: u32) -> Bytes {
     let img = image::RgbImage::from_fn(w, h, |x, y| {
         image::Rgb([255 - (x % 251) as u8, 255 - (y % 241) as u8, 40])
@@ -76,8 +76,8 @@ pub(crate) fn other_jpeg(w: u32, h: u32) -> Bytes {
     Bytes::from(out.into_inner())
 }
 
-/// [`jpeg`]'s picture with only the top-left 96 x 96 pixels changed: a
-/// change in one corner.
+/// [`jpeg`] の画像から、左上の 96 x 96 ピクセルだけを変えたもの。
+/// 隅の 1 か所の変化。
 pub(crate) fn corner_jpeg(w: u32, h: u32) -> Bytes {
     let img = image::RgbImage::from_fn(w, h, |x, y| {
         if x < 96 && y < 96 {
@@ -97,7 +97,7 @@ pub(crate) fn corner_jpeg(w: u32, h: u32) -> Bytes {
     Bytes::from(out.into_inner())
 }
 
-/// A real JPEG of this size (cached per size).
+/// このサイズの本物の JPEG（サイズごとにキャッシュする）。
 pub(crate) fn jpeg(w: u32, h: u32) -> Bytes {
     static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Bytes>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -120,8 +120,8 @@ pub(crate) fn jpeg_frame(w: u32, h: u32, seq: u64) -> Frame {
     }
 }
 
-/// Three elements: `#1 button "Search" @120,40`, `#2 textfield "Query" =
-/// "rust" @400,40`, `#3 button "Delete" (disabled) @700,500`.
+/// 3 つの要素。`#1 button "Search" @120,40`、`#2 textfield "Query" =
+/// "rust" @400,40`、`#3 button "Delete" (disabled) @700,500`。
 pub(crate) fn table(w: u32, h: u32, frame_seq: u64) -> ElementTable {
     let el = |id, role: &str, name: &str, value: Option<&str>, enabled, rect| Element {
         id,
@@ -166,22 +166,22 @@ pub(crate) fn table(w: u32, h: u32, frame_seq: u64) -> ElementTable {
     }
 }
 
-/// A feed you push frames into. Frame times come from the session clock
-/// and strictly increase.
+/// フレームをプッシュできるフィード。フレームの時刻はセッション時計から
+/// 取り、厳密に増加する。
 pub(crate) struct FakeFeed {
     clock: SessionClock,
     width: u32,
     height: u32,
     frames: Mutex<Vec<SharedFrame>>,
     seq: watch::Sender<u64>,
-    /// What `last_error` reports.
+    /// `last_error` が報告するもの。
     pub error: Mutex<Option<String>>,
-    /// Display geometry of frames pushed from now on.
+    /// これからプッシュするフレームの、ディスプレイの幾何情報。
     pub display: Mutex<Option<vsa_types::DisplayGeometry>>,
-    /// `verified_t` reports "now": the capture keeps confirming that the
-    /// newest frame still shows the screen.
+    /// `verified_t` は「いま」を返す。キャプチャは、最新のフレームが
+    /// いまも画面を写していると、確認し続ける。
     pub verify_now: AtomicBool,
-    /// Frames pushed from now on show different pixels.
+    /// これからプッシュするフレームは、異なるピクセルを写す。
     pub changed_pixels: AtomicBool,
 }
 
@@ -282,22 +282,22 @@ impl FrameFeed for FakeFeed {
     }
 }
 
-// ---------------------------------------------------------------- provider
+// ---------------------------------------------------------------- プロバイダ
 
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
-    /// Wait, then yield the text.
+    /// 待ってから、テキストを返す。
     Chunk(Duration, String),
-    /// Wait, then fail the stream.
+    /// 待ってから、ストリームを失敗させる。
     Fail(Duration, ModelError),
 }
 
-/// One scripted reply.
+/// 台本どおりの返信 1 つ。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reply {
     pub steps: Vec<Step>,
     pub start_error: Option<ModelError>,
-    /// How long the request takes before the stream (or error) comes back.
+    /// リクエストが、ストリーム（またはエラー）を返すまでにかかる時間。
     pub start_delay: Duration,
 }
 
@@ -306,7 +306,7 @@ impl Reply {
         Self::chunks(&[(0, s)])
     }
 
-    /// Chunks, each after a delay (ms) from the previous one.
+    /// チャンク。それぞれ、前のチャンクから遅延（ms）を置いて届く。
     pub(crate) fn chunks(chunks: &[(u64, &str)]) -> Self {
         Self {
             steps: chunks
@@ -337,13 +337,13 @@ impl Reply {
     }
 }
 
-/// What one `stream()` call saw and did.
+/// `stream()` の 1 回の呼び出しが見たことと、したこと。
 pub(crate) struct Call {
     pub request: ChatRequest,
     pub at: Instant,
-    /// The stream was dropped (cancelled or finished).
+    /// ストリームが drop された（キャンセルされた、または終わった）。
     pub dropped: Arc<AtomicBool>,
-    /// The stream ran out of steps.
+    /// ストリームが、台本のステップを使い切った。
     pub finished: Arc<AtomicBool>,
     pub chunks: Arc<Mutex<Vec<(Instant, String)>>>,
 }
@@ -362,7 +362,7 @@ impl Drop for DropFlag {
     }
 }
 
-/// Replies in order; the last one repeats.
+/// 返信は順番どおり。最後の返信は繰り返される。
 pub(crate) struct ScriptedProvider {
     replies: Mutex<VecDeque<Reply>>,
     last: Mutex<Option<Reply>>,
@@ -468,10 +468,10 @@ impl Provider for ScriptedProvider {
     }
 }
 
-// -------------------------------------------------------------------- sink
+// -------------------------------------------------------------------- シンク
 
-/// Shared order of presenter and sink events: "target 10.5,20.5",
-/// "exec click 10 20 left".
+/// presenter とシンクのイベントが共有する順序。"target 10.5,20.5"、
+/// "exec click 10 20 left"。
 pub(crate) type Journal = Arc<Mutex<Vec<String>>>;
 
 #[derive(Clone, Debug)]
@@ -486,22 +486,22 @@ pub(crate) struct Executed {
 pub(crate) struct SinkState {
     pub executed: Vec<Executed>,
     pub releases: Vec<Vec<OsEvent>>,
-    /// When each non-empty release happened.
+    /// 空でない release が起きた時刻。
     pub release_at: Vec<Instant>,
     pub held: HeldState,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct SinkCfg {
-    /// Each execute takes this long.
+    /// execute 1 回ごとに、これだけかかる。
     pub delay: Duration,
-    /// Exact line -> how long its execute takes (instead of `delay`).
+    /// 行（完全一致）-> その execute にかかる時間（`delay` の代わり）。
     pub delays: HashMap<String, Duration>,
-    /// Exact line -> error (reported as `ExecError::Failed`).
+    /// 行（完全一致）-> エラー（`ExecError::Failed` として報告する）。
     pub errors: HashMap<String, String>,
-    /// Report `Via::DryRun` (else `HidEvents`).
+    /// `Via::DryRun` を報告する（そうでなければ `HidEvents`）。
     pub dry: bool,
-    /// Push a changed frame after each mutating command (the app reacts).
+    /// 状態を変えるコマンドのたびに、変化したフレームをプッシュする（アプリが反応する）。
     pub react: Option<Arc<FakeFeed>>,
 }
 
@@ -603,27 +603,27 @@ pub(crate) struct Assessed {
     pub line: String,
     pub context: String,
     pub at: Instant,
-    /// The frame the command was judged on.
+    /// コマンドを判定したフレーム。
     pub frame_seq: Option<u64>,
 }
 
-/// Allows everything unless a rule (line prefix) says otherwise.
+/// ルール（行の接頭辞）が別の指定をしない限り、すべてを許可する。
 pub(crate) struct ScriptedGate {
     rules: Mutex<Vec<(String, Assessment)>>,
-    /// Whether `finalize` can ask the user (live modes).
+    /// `finalize` がユーザーに尋ねられるか（live のモード）。
     pub can_ask: AtomicBool,
-    /// The user's answer when asked.
+    /// 尋ねられたときのユーザーの答え。
     pub user_says_yes: AtomicBool,
     pub delay: Mutex<Duration>,
-    /// How long asking the user takes (a `Confirm` the gate can ask).
+    /// ユーザーに尋ねるのにかかる時間（gate が尋ねられる `Confirm`）。
     pub ask_delay: Mutex<Duration>,
-    /// Runs as `finalize` returns (to set a flag in the same instant).
+    /// `finalize` が返るのと同時に実行する（同じ瞬間にフラグを立てるため）。
     pub on_finalize: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub assessed: Mutex<Vec<Assessed>>,
     pub finalized: Mutex<Vec<String>>,
-    /// The verdict each `finalize` call was handed.
+    /// `finalize` の各呼び出しに渡された判定。
     pub finalized_verdicts: Mutex<Vec<Verdict>>,
-    /// The receiver `finalize` was told about, per call.
+    /// 呼び出しごとに、`finalize` に伝えられた受信先。
     pub receivers: Mutex<Vec<Option<AppRef>>>,
 }
 
@@ -723,12 +723,12 @@ pub(crate) struct Decided {
     pub at: Instant,
 }
 
-/// Answers per question name, in order (the last repeats). `None` is a
-/// failure.
+/// 質問の名前ごとの答え。順番どおりで、最後の答えは繰り返される。
+/// `None` は失敗。
 #[derive(Default)]
 pub(crate) struct ScriptedDecider {
     answers: Mutex<HashMap<String, VecDeque<Option<f64>>>>,
-    /// Reported as `!sees_screen()` (an offline heuristic).
+    /// `!sees_screen()` として報告する（オフラインのヒューリスティック）。
     pub blind: AtomicBool,
     pub delay: Mutex<Duration>,
     pub calls: Mutex<Vec<Decided>>,
@@ -797,7 +797,7 @@ impl Decider for ScriptedDecider {
     }
 }
 
-// --------------------------------------------------------- presenter, log
+// --------------------------------------------------------- presenter、ログ
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Shown {
@@ -807,12 +807,12 @@ pub(crate) enum Shown {
     Ink(Ink),
     Clear,
     Turn(u32, u64),
-    /// Line, final verdict, ok.
+    /// 行、最終的な判定、ok。
     Command(String, Verdict, bool),
     Refused(String, String),
-    /// Released input, as event lines.
+    /// 離した入力。イベントの行として。
     Released(Vec<String>),
-    /// Line, reason, seconds of an auto pause.
+    /// auto の一時停止の、行、理由、秒数。
     Pausing(String, String, f64),
 }
 
@@ -907,10 +907,10 @@ impl EventLog for MemLog {
     }
 }
 
-// --------------------------------------------------- elements and activity
+// --------------------------------------------------- 要素とユーザーの動き
 
-/// Reads the three-element [`table`] for any frame; counts the reads (tree
-/// walks) and remembers the newest for `latest`.
+/// どのフレームに対しても、3 要素の [`table`] を読む。読んだ回数（ツリーの
+/// 走査）を数え、`latest` のために最新のものを覚えておく。
 #[derive(Default)]
 pub(crate) struct FakeElements {
     pub reads: Mutex<u32>,
@@ -931,7 +931,7 @@ impl ElementSource for FakeElements {
     }
 }
 
-/// Busy (idle for zero) until a virtual time, then idle since then.
+/// ある仮想時刻まではビジー（アイドル時間が 0）で、それ以降はその時刻からアイドル。
 pub(crate) struct FakeActivity {
     pub busy_until: Mutex<Instant>,
 }
@@ -947,8 +947,8 @@ impl Activity for FakeActivity {
 pub(crate) const W: u32 = 800;
 pub(crate) const H: u32 = 600;
 
-/// Everything a brain needs, with handles kept for assertions. Configure
-/// the fields, then call [`Harness::brain`].
+/// brain が必要とするものすべてと、検証のために残しておくハンドル。
+/// フィールドを設定してから [`Harness::brain`] を呼ぶ。
 pub(crate) struct Harness {
     pub clock: SessionClock,
     pub stop: StopFlag,
@@ -967,26 +967,26 @@ pub(crate) struct Harness {
     pub element_src: Arc<FakeElements>,
     pub activity: Option<Arc<FakeActivity>>,
     pub event_log: Option<Arc<dyn EventLog>>,
-    /// What the frontmost-app hook reports (`None`: no hook).
+    /// 最前面のアプリのフックが報告するもの（`None` はフックなし）。
     pub frontmost: Option<String>,
-    /// What the cursor hook reports (`None`: no hook).
+    /// カーソルのフックが報告するもの（`None` はフックなし）。
     pub cursor: Option<GlobalPoint>,
-    /// What the receiver hook reports (`None`: no hook).
+    /// 受信先のフックが報告するもの（`None` はフックなし）。
     pub receiver: Option<AppRef>,
-    /// The `can_act` hook (`None`: no hook).
+    /// `can_act` のフック（`None` はフックなし）。
     pub can_act: Option<crate::CanActFn>,
     pub cfg: BrainConfig,
 }
 
 impl Harness {
-    /// A live run in `mode` with one initial frame; the sink pushes a
-    /// changed frame after each mutating command when the run acts.
+    /// `mode` で動く live の実行。最初のフレームは 1 枚。実行が操作するときは、
+    /// シンクが、状態を変えるコマンドのたびに変化したフレームをプッシュする。
     pub(crate) fn new(mode: Mode, replies: Vec<Reply>) -> Self {
         Self::with_provider(mode, ScriptedProvider::new(replies))
     }
 
-    /// A drive run that is not live: the sink reports `Via::DryRun` and the
-    /// screen never reacts.
+    /// live でない drive の実行。シンクは `Via::DryRun` を報告し、
+    /// 画面は反応しない。
     pub(crate) fn dry(replies: Vec<Reply>) -> Self {
         Self::with_provider_dry(ScriptedProvider::new(replies))
     }

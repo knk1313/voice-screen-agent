@@ -1,5 +1,5 @@
-//! Posting input with `CGEvent`: to the HID stream (the real pointer and
-//! keyboard) or to one process (the real pointer does not move).
+//! `CGEvent` による入力の post。HID ストリーム(実際のポインタとキーボード)か、
+//! 1つのプロセス(実際のポインタは動かない)に対して行う。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -20,48 +20,48 @@ use crate::classify::{mouse_types, move_type};
 use crate::keycodes::{Stroke, cg_flags, named_key_code, text_flags};
 use crate::windows;
 
-/// `kCGMouseEventWindowUnderMousePointer` and
-/// `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`.
+/// `kCGMouseEventWindowUnderMousePointer` と
+/// `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`。
 const FIELD_WINDOW_UNDER_POINTER: CGEventField = CGEventField(91);
 const FIELD_WINDOW_THAT_CAN_HANDLE: CGEventField = CGEventField(92);
 
-/// Pause after each text event: some apps drop or reorder text events
-/// posted back to back (the reference backend sleeps 4 ms per chunk).
+/// テキストイベントのたびに置く待ち時間。続けて post したテキストイベントを、
+/// 落としたり並べ替えたりするアプリがあるため(リファレンスのバックエンドはチャンクごとに
+/// 4 ms sleep する)。
 const TEXT_PACE: Duration = Duration::from_millis(4);
 
-/// The event source. CF objects may be retained and released from any
-/// thread; the source is only used by the backend that owns it, one call at
-/// a time (`post` takes `&mut self`).
+/// イベントソース。CF オブジェクトはどのスレッドからでも retain と release ができる。
+/// ソースを使うのは、それを所有するバックエンドだけで、一度に1つの呼び出しに限る
+/// (`post` は `&mut self` を取る)。
 struct Source(CFRetained<CGEventSource>);
 
-// SAFETY: see the type's doc comment: exclusive use through `&mut`, and
-// CGEventSource is a CF object whose refcounting is thread-safe.
+// SAFETY: 型のドキュメントコメントを参照。`&mut` による排他的な使用であり、
+// CGEventSource は参照カウントがスレッドセーフな CF オブジェクトである。
 unsafe impl Send for Source {}
 
-/// [`InputBackend`] over Quartz events. Everything it posts carries
-/// [`AGENT_TAG`] in `kCGEventSourceUserData`.
+/// Quartz イベントによる [`InputBackend`]。post するものはすべて、
+/// `kCGEventSourceUserData` に [`AGENT_TAG`] を持つ。
 ///
-/// Typed text (`Unicode` events) never carries cmd, control or option, is
-/// paced a few milliseconds per event, and bypasses a composing input
-/// method. System-wide (`PostTarget::Hid`): before the first text event the
-/// current ASCII-capable input source is selected, and the user's source
-/// is selected again before the next non-text event, at
-/// [`CgEventBackend::settle`] (call it when a command ends), when the
-/// backend is dropped, and otherwise automatically 400 ms after the last
-/// text event. To one process (`PostTarget::Process`, Background mode) the
-/// user's keyboard is never switched: text that the active input method
-/// would compose fails with `InputError::Failed` instead. The switches run
-/// on the main thread, so drop the backend while the main thread still
-/// runs [`crate::run_main_queue`].
+/// 入力したテキスト(`Unicode` イベント)は cmd、control、option を決して持たず、
+/// イベントごとに数ミリ秒の間隔を置き、変換中の入力メソッドを迂回する。システム全体
+/// (`PostTarget::Hid`)の場合: 最初のテキストイベントの前に、現在の ASCII 入力可能な
+/// 入力ソースを選び、次のテキスト以外のイベントの前、[`CgEventBackend::settle`] の
+/// 時点(コマンドが終わったら呼ぶ)、バックエンドが drop されるとき、そしてそれ以外は
+/// 最後のテキストイベントの400 ms 後に自動で、ユーザーの入力ソースを選び直す。
+/// 1つのプロセス(`PostTarget::Process`、Background モード)の場合は、ユーザーの
+/// キーボードを決して切り替えない。アクティブな入力メソッドが変換してしまうテキストは、
+/// 代わりに `InputError::Failed` で失敗する。切り替えはメインスレッドで実行されるので、
+/// メインスレッドが [`crate::run_main_queue`] を回している間にバックエンドを drop する
+/// こと。
 pub struct CgEventBackend {
     source: Source,
-    /// Stroke each held key went down with, so it goes up with the same code
-    /// even if the layout changed meanwhile.
+    /// 押下中の各キーが押されたときのキー入力。レイアウトが途中で変わっても、同じ
+    /// コードで離せるようにする。
     down: HashMap<String, Stroke>,
-    /// Last point sent per target, for button events without a position.
+    /// 対象ごとに最後に送った点。位置を持たないボタンイベント用。
     last_point: HashMap<PostTarget, GlobalPoint>,
     buttons: HashSet<MouseButton>,
-    /// The input-source switch around typed text.
+    /// 入力したテキストの前後での、入力ソースの切り替え。
     typing: TypingSource,
 }
 
@@ -75,14 +75,14 @@ impl std::fmt::Debug for CgEventBackend {
 }
 
 impl CgEventBackend {
-    /// Fails with [`InputError::Permission`] without Accessibility; the first
-    /// refusal also asks the system to list this app in System Settings.
+    /// Accessibility がないと [`InputError::Permission`] で失敗する。最初の拒否では、
+    /// システムに、このアプリをシステム設定に一覧表示するよう依頼もする。
     ///
-    /// Typing a character key needs the keyboard-layout table, built on the
-    /// main thread: run [`crate::run_main_queue`] (or the overlay) there.
+    /// 文字キーの入力には、メインスレッドで作ったキーボードレイアウトのテーブルが
+    /// 必要になる。そこで [`crate::run_main_queue`](またはオーバーレイ)を回すこと。
     pub fn new() -> Result<Self, InputError> {
         if !CGPreflightPostEventAccess() {
-            // Registers the app in System Settings and shows the prompt.
+            // アプリをシステム設定に登録し、プロンプトを表示する。
             let _ = CGRequestPostEventAccess();
             return Err(InputError::Permission(
                 "grant Accessibility to this app (System Settings > Privacy & Security > \
@@ -90,12 +90,12 @@ impl CgEventBackend {
                     .to_owned(),
             ));
         }
-        // A private-state source: our flags never merge with the keys the
-        // user is holding, and the user-data tag is set on the source too.
+        // プライベート状態のソース。こちらのフラグは、ユーザーが押しているキーと
+        // 決して混ざらず、user-data のタグもソースに設定する。
         let source = CGEventSource::new(CGEventSourceStateID::Private)
             .ok_or_else(|| InputError::Failed("cannot create an event source".to_owned()))?;
         CGEventSource::set_user_data(Some(&source), AGENT_TAG);
-        // Let our events through even right after real user input.
+        // 実際のユーザー入力の直後でも、こちらのイベントを通す。
         CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
         Ok(Self {
             source: Source(source),
@@ -145,8 +145,8 @@ impl CgEventBackend {
             );
         }
         if let PostTarget::Process(pid) = target {
-            // Events posted to a process skip the window server's hit test;
-            // without a window number AppKit cannot route the event.
+            // プロセス宛てに post したイベントは、ウィンドウサーバーのヒットテストを
+            // 通らない。ウィンドウ番号がないと、AppKit はイベントをルーティングできない。
             if let Some(wid) = windows::window_for(&super::on_screen_windows(), pid, p) {
                 CGEvent::set_integer_value_field(
                     Some(&ev),
@@ -209,17 +209,17 @@ impl CgEventBackend {
         if units.is_empty() {
             return Ok(());
         }
-        // A composing input method would turn the text into kana or leave
-        // it uncommitted: type through an ASCII source instead, or, posting
-        // to one process, refuse rather than change the user's keyboard.
+        // 変換中の入力メソッドは、テキストを仮名にしたり、未確定のまま残したりする。
+        // 代わりに ASCII のソースを通して入力する。1つのプロセスに post する場合は、
+        // ユーザーのキーボードを変えるより、拒否する。
         self.typing
             .before_text(target == PostTarget::Hid)
             .map_err(InputError::Failed)?;
         for down in [true, false] {
             let ev = CGEvent::new_keyboard_event(Some(&self.source.0), 0, down)
                 .ok_or_else(|| InputError::Failed("cannot create a text event".to_owned()))?;
-            // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16
-            // units; the call copies them into the event.
+            // SAFETY: `units` は、ちょうど `units.len()` 個の UTF-16 単位を持つ生きた
+            // バッファで、呼び出しはそれをイベントにコピーする。
             unsafe {
                 CGEvent::keyboard_set_unicode_string(Some(&ev), units.len() as _, units.as_ptr());
             }
@@ -230,13 +230,13 @@ impl CgEventBackend {
         Ok(())
     }
 
-    /// End of a command: give the user their input source back if typing
-    /// switched it (after a short wait for text events still on their way).
-    /// Cheap when nothing was switched. The switch
-    /// must not last while the model thinks or a confirmation waits.
+    /// コマンドの終わり。入力によって切り替わっていたら、ユーザーに入力ソースを返す
+    /// (まだ向かっているテキストイベントがあるので、少し待ってから)。何も切り替わって
+    /// いなければ軽い。切り替えは、モデルが考えている間や、確認を待っている間
+    /// 続いてはならない。
     pub fn settle(&mut self) {
-        // A failure is recorded for `take_restore_failure`; the trait's
-        // `settle` has no way to report it.
+        // 失敗は `take_restore_failure` 向けに記録する。trait の `settle` には、
+        // それを報告する手段がない。
         let _ = self.typing.restore();
     }
 
@@ -275,8 +275,8 @@ impl InputBackend for CgEventBackend {
         "cgevent"
     }
 
-    /// Puts the input source back after typed text (the inherent
-    /// [`CgEventBackend::settle`]).
+    /// 入力したテキストの後で、入力ソースを元に戻す(固有メソッドの
+    /// [`CgEventBackend::settle`])。
     fn settle(&mut self) {
         CgEventBackend::settle(self);
     }

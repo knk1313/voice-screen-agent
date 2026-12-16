@@ -1,13 +1,12 @@
-//! A result handed from the main thread to a worker that waits for it with
-//! a timeout, where a late job must not run at all.
+//! メインスレッドからワーカーへ渡す結果。ワーカーはタイムアウトつきで待ち、
+//! 遅れたジョブはまったく実行してはならない。
 //!
-//! Switching the input source runs on the main queue
-//! while a worker waits. When the wait timed out, the job still ran later,
-//! switched the user's keyboard to an ASCII source, and nobody held what
-//! to switch back to. With a [`Handoff`] the job and the waiter's "I gave
-//! up" exclude each other: either the job runs and its result is
-//! delivered, or the waiter gave up first and the job never runs.
-//! Platform-free; the main-queue part is in `imp::on_main_unless_late`.
+//! 入力ソースの切り替えは、ワーカーが待っている間にメインキューで実行される。
+//! 待ちがタイムアウトした後にもジョブが遅れて実行されると、ユーザーのキーボードが
+//! ASCII のソースに切り替わり、何に戻せばよいかを誰も持っていなかった。[`Handoff`] を
+//! 使えば、ジョブと、待つ側の「諦めた」は互いに排他になる。ジョブが実行されて結果が
+//! 届くか、待つ側が先に諦めてジョブは実行されないか、のどちらかである。
+//! プラットフォーム非依存。メインキュー側は `imp::on_main_unless_late` にある。
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,7 +18,7 @@ enum Slot<T> {
     Taken,
 }
 
-/// One hand-off. Share it in an `Arc` between the job and the waiter.
+/// 1回の受け渡し。ジョブと待つ側の間で `Arc` に入れて共有する。
 pub struct Handoff<T> {
     slot: Mutex<Slot<T>>,
     ready: Condvar,
@@ -39,10 +38,9 @@ impl<T> Handoff<T> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The job's side: run `f` unless the waiter already gave up, and
-    /// deliver its result. The lock is held while `f` runs, so a waiter
-    /// whose time runs out meanwhile still receives the result. Returns
-    /// whether `f` ran.
+    /// ジョブの側。待つ側がすでに諦めていなければ `f` を実行し、その結果を渡す。
+    /// `f` の実行中はロックを保持するので、その間に時間切れになる待つ側も、結果は
+    /// 受け取れる。`f` が実行されたかを返す。
     pub fn run(&self, f: impl FnOnce() -> T) -> bool {
         let mut slot = self.lock();
         if !matches!(*slot, Slot::Waiting) {
@@ -53,8 +51,8 @@ impl<T> Handoff<T> {
         true
     }
 
-    /// The waiter's side: the result, or `None` after `timeout`. From then
-    /// on the job will not run.
+    /// 待つ側。結果を返すか、`timeout` の後は `None` を返す。それ以降、ジョブは
+    /// 実行されない。
     pub fn wait(&self, timeout: Duration) -> Option<T> {
         let slot = self.lock();
         let (mut slot, _) = self
@@ -112,7 +110,7 @@ mod tests {
             })
         });
         let _ = started_rx.recv();
-        // The wait is shorter than the job, but the job holds the slot.
+        // 待ち時間はジョブより短いが、ジョブがスロットを保持している。
         assert_eq!(h.wait(Duration::from_millis(1)), Some(9));
         assert!(t.join().unwrap_or(false));
     }

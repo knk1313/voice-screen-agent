@@ -1,4 +1,4 @@
-//! Bounded judgments for the loop: is the task done, is the plan stale.
+//! ループのための、範囲を限った判定。タスクは完了したか、計画は古くなったか。
 
 use std::future::pending;
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use crate::log::kinds;
 use crate::run::View;
 use crate::util::{cut, describe_element, secs};
 
-/// Ask the decider, bounded by `decision_timeout`. `None` when there is no
-/// decider or it failed (logged).
+/// `decision_timeout` を上限に、decider に尋ねる。decider がない、または
+/// 失敗したとき（ログに残す）は `None`。
 pub(crate) async fn decide(
     sh: &Shared,
     questions: &[Question],
@@ -70,7 +70,7 @@ pub(crate) async fn decide(
     }
 }
 
-/// The probability answered for `name`.
+/// `name` に対する答えの確率。
 fn probability(answers: &[Answer], name: &str) -> Option<f64> {
     answers
         .iter()
@@ -78,10 +78,10 @@ fn probability(answers: &[Answer], name: &str) -> Option<f64> {
         .and_then(Answer::probability)
 }
 
-/// Element names and values for a `step_done` question, so a decider can
-/// read a result label instead of squinting at pixels. `table` is the one
-/// the caller already read for this turn (or, after the turn, a fresh one);
-/// it counts only when it fits `frame`.
+/// `step_done` の質問のための、要素の名前と値。decider が、ピクセルに目を凝らす
+/// 代わりに、結果のラベルを読めるようにする。`table` は、呼び出し側が
+/// このターンのためにすでに読んだもの（ターンのあとなら、新しく読んだもの）で、
+/// `frame` に合うときだけ使う。
 pub(crate) fn app_state(frame: &Frame, table: Option<&ElementTable>) -> String {
     let Some(table) = table.filter(|t| t.fits(frame)) else {
         return String::new();
@@ -112,7 +112,7 @@ pub(crate) fn app_state(frame: &Frame, table: Option<&ElementTable>) -> String {
     }
 }
 
-/// `step_done` for `expected` on `frame`, with `table`'s names and values.
+/// `frame` に対する `expected` の `step_done`。`table` の名前と値を付ける。
 pub(crate) async fn step_done(
     sh: &Shared,
     task: &str,
@@ -128,8 +128,8 @@ pub(crate) async fn step_done(
     probability(&answers, dq::STEP_DONE)
 }
 
-/// After `open "X"`: why the screen does not show X in front, or `None`.
-/// Unknown (no report, dry run) is `None`: `step_done` still judges.
+/// `open "X"` のあと、X が最前面に出ていない理由。なければ `None`。
+/// 不明（報告がない、dry-run）のときは `None` で、`step_done` が引き続き判定する。
 pub(crate) fn app_check(sh: &Shared, opened: Option<&str>) -> Option<String> {
     let opened = opened?;
     if !sh.cfg.acts() {
@@ -147,9 +147,9 @@ pub(crate) fn app_check(sh: &Shared, opened: Option<&str>) -> Option<String> {
     }
 }
 
-/// `step_done` about the whole task on the turn's frame and table (the
-/// ones the planner sees), while that planner turn starts. Owns what it
-/// needs so it can race the turn.
+/// ターンのフレームとテーブル（プランナーが見るもの）に基づく、タスク全体についての
+/// `step_done`。そのプランナーのターンが始まるのと並行して動く。
+/// ターンと競えるよう、必要なものは自分で持つ。
 pub(crate) async fn early_done(
     sh: Arc<Shared>,
     task: String,
@@ -170,9 +170,9 @@ pub(crate) async fn early_done(
     .await
 }
 
-/// True when only a small region changed compared with `base` (a caret, a
-/// counter): not a stale plan. Never small when the size changed or the
-/// gate could not tell what changed.
+/// `base` に比べて、小さな領域だけが変わったとき（キャレット、カウンタ）true。
+/// それは古い計画ではない。サイズが変わった場合や、gate が何が変わったか
+/// 分からない場合は、小さいとは見なさない。
 fn small_change(f: &Frame, base: &Frame, min_area: f64) -> bool {
     if (f.width, f.height) != (base.width, base.height) {
         return false;
@@ -183,11 +183,11 @@ fn small_change(f: &Frame, base: &Frame, min_area: f64) -> bool {
     }
 }
 
-/// While a turn streams: an unexpected screen change (not within
-/// `own_dispatch_window` of our own dispatch, at least `replan_min_area` of
-/// the frame) asks `needs_replan`; at or above `replan_threshold` it sets
-/// the interrupt flag and returns. Woken by the feed's changed frames (no
-/// polling); the caller drops it when the turn ends.
+/// ターンがストリームしている間、想定外の画面変化（自分のディスパッチから
+/// `own_dispatch_window` 以内ではなく、フレームの `replan_min_area` 以上）があれば
+/// `needs_replan` に尋ねる。`replan_threshold` 以上なら、interrupt フラグを立てて
+/// 戻る。フィードの変化したフレームで起こされる（ポーリングなし）。
+/// ターンが終わったら、呼び出し側が drop する。
 pub(crate) async fn replan_watch(
     sh: &Shared,
     base: SharedFrame,
@@ -201,11 +201,11 @@ pub(crate) async fn replan_watch(
     let window = sh.cfg.own_dispatch_window.as_secs_f64();
     loop {
         let Some(changed) = sh.feed.wait_change_after(seen_t, wait).await else {
-            // No change within a whole run's time: nothing more to watch.
+            // 実行 1 回分の時間のうちに変化がなければ、これ以上見るものはない。
             return pending().await;
         };
         seen_t = seen_t.max(changed.t);
-        // Judge the newest frame when more arrived meanwhile.
+        // その間にさらにフレームが届いていたら、最新のフレームを判定する。
         let f = sh
             .feed
             .newest()

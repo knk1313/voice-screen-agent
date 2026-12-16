@@ -1,7 +1,7 @@
-//! The kill switch's runtime side: the input tap behind the stop key, the
-//! rule that no input is posted while the tap cannot see the keyboard, and
-//! the health watch that stops the running task when the tap dies.
-//! Signals and the panic hook belong to the front end (the CLI).
+//! kill switch の runtime 側: 停止キーの背後にある入力 tap、tap がキーボードを
+//! 見られない間は入力を送らないというルール、そして tap が死んだときに実行中の
+//! タスクを止めるヘルスウォッチ。シグナルと panic フックは、フロントエンド(CLI)の
+//! 担当である。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use vsa_macos::InputTap;
 
 use crate::{Notice, StopHandle};
 
-/// Start the input tap. A tap that dies later stops the running task.
+/// 入力 tap を開始する。あとで tap が死んだら、実行中のタスクを止める。
 pub fn start_tap(
     on_input: Box<dyn Fn(vsa_types::ObservedInput) + Send>,
     stop: StopHandle,
@@ -23,14 +23,14 @@ pub fn start_tap(
     .map_err(|e| e.to_string())
 }
 
-/// Whether a dry run starts the input tap: only when Input Monitoring is
-/// already granted, so a first dry run does not make macOS ask for it. A
-/// session that acts always starts it (and refuses to act without it).
+/// ドライランが入力 tap を開始するかどうか。Input Monitoring がすでに許可されて
+/// いるときだけ開始する。そうすれば、最初のドライランで macOS が許可を求めること
+/// はない。動作するセッションは、常に開始する(tap がなければ動作を拒否する)。
 pub fn wants_tap(acts: bool, input_monitoring: Option<bool>) -> bool {
     acts || input_monitoring == Some(true)
 }
 
-/// The rule behind `BrainDeps::can_act`: no kill switch, no acting.
+/// `BrainDeps::can_act` の背後にあるルール: kill switch がなければ、動作しない。
 pub fn can_act(secure_input: bool, tap_alive: bool) -> Result<(), String> {
     if !tap_alive {
         Err("the input tap stopped, so there is no kill switch".to_owned())
@@ -45,12 +45,12 @@ pub fn can_act(secure_input: bool, tap_alive: bool) -> Result<(), String> {
     }
 }
 
-/// The check the brain runs before each command that posts input.
+/// 入力を送るコマンドの前に、brain が毎回行う検査。
 pub fn can_act_now(tap: Arc<InputTap>) -> vsa_brain::CanActFn {
     Arc::new(move || can_act(vsa_macos::secure_input_active(), tap.is_alive()))
 }
 
-/// What changed between two looks at the kill switch's health.
+/// kill switch の健全性を2回見たあいだに、何が変わったか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     Same,
@@ -59,7 +59,7 @@ pub enum Health {
     TapDead,
 }
 
-/// Compare one look with the last. A dead tap wins.
+/// 今回の確認を、前回と比べる。tap が死んでいる場合が優先される。
 pub fn health_change(was_secure: bool, secure: bool, tap_alive: bool) -> Health {
     match (tap_alive, was_secure, secure) {
         (false, _, _) => Health::TapDead,
@@ -69,8 +69,8 @@ pub fn health_change(was_secure: bool, secure: bool, tap_alive: bool) -> Health 
     }
 }
 
-/// Once a second, say when Secure Input hides keys from the tap (the agent
-/// does not act meanwhile, see [`can_act`]), and stop when the tap is gone.
+/// 1秒ごとに、Secure Input によってキーが tap から見えなくなっていれば知らせる
+/// (その間、エージェントは動作しない。[`can_act`] を参照)。tap がなくなったら止める。
 pub fn watch_health(tap: Arc<InputTap>, stop: StopHandle, notice: Notice) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut secure = false;

@@ -1,10 +1,10 @@
-//! Pure lookups over the on-screen window list (front to back), as
-//! `CGWindowListCopyWindowInfo` returns it.
+//! 画面上のウィンドウ一覧(前面から背面の順。`CGWindowListCopyWindowInfo` が返す形)に
+//! 対する、純粋な検索。
 
 use vsa_types::frame::DisplayGeometry;
 use vsa_types::geometry::GlobalPoint;
 
-/// One on-screen window, global points.
+/// 画面上のウィンドウ1つ(グローバルポイント)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct WinInfo {
     pub id: u32,
@@ -15,14 +15,14 @@ pub struct WinInfo {
     pub w: f64,
     pub h: f64,
     pub owner: String,
-    /// `kCGWindowAlpha`: 0 for a window that is on screen but invisible.
+    /// `kCGWindowAlpha`。画面上にあるが見えないウィンドウでは 0。
     pub alpha: f64,
 }
 
 impl WinInfo {
-    /// A window a person can see: some opacity and a side of 8 points or
-    /// more. Full-screen transparent helper windows (annotation and
-    /// recording tools, some menu-bar apps) sit at layer 0 with alpha 0.
+    /// 人に見えるウィンドウ。不透明度が多少あり、一辺が8ポイント以上。画面全体を覆う
+    /// 透明なヘルパーウィンドウ(アノテーションや録画のツール、一部のメニューバーアプリ)は、
+    /// layer 0 で alpha 0 になっている。
     pub fn is_visible(&self) -> bool {
         self.alpha > 0.0 && self.w >= 8.0 && self.h >= 8.0
     }
@@ -32,18 +32,18 @@ impl WinInfo {
     }
 }
 
-/// The frontmost normal (layer 0) visible window whose owner is not in
-/// `skip_pids` (our own process, the terminal that runs us). Tiny and
-/// fully transparent windows are skipped.
+/// 最前面の通常(layer 0)の可視ウィンドウで、所有者が `skip_pids`(自分たちのプロセス、
+/// 自分たちを動かしているターミナル)に含まれないもの。小さいウィンドウと、完全に透明な
+/// ウィンドウは飛ばす。
 pub fn frontmost<'a>(windows: &'a [WinInfo], skip_pids: &[i32]) -> Option<&'a WinInfo> {
     windows
         .iter()
         .find(|w| w.layer == 0 && !skip_pids.contains(&w.pid) && w.is_visible())
 }
 
-/// The window of `pid` under `p`, else that app's frontmost normal window.
-/// Events posted to a process skip the window server's hit test, so a
-/// mouse event needs this window number for AppKit to route it.
+/// `p` の下にある `pid` のウィンドウ。なければ、そのアプリの最前面の通常ウィンドウ。
+/// プロセス宛てに post したイベントはウィンドウサーバーのヒットテストを通らないので、
+/// マウスイベントを AppKit にルーティングさせるには、このウィンドウ番号が必要になる。
 pub fn window_for(windows: &[WinInfo], pid: i32, p: GlobalPoint) -> Option<u32> {
     let mut fallback = None;
     for w in windows.iter().filter(|w| w.pid == pid && w.layer == 0) {
@@ -57,14 +57,14 @@ pub fn window_for(windows: &[WinInfo], pid: i32, p: GlobalPoint) -> Option<u32> 
     fallback
 }
 
-/// How many on-screen windows `pid` owns. The screenshot grabber rebuilds
-/// its content filter when our own count changes (an overlay window was
-/// created or closed), so our windows never stay in a picture.
+/// `pid` が所有する画面上のウィンドウの数。スクリーンショットの grabber は、自分たちの
+/// 数が変わったとき(オーバーレイのウィンドウが作られたか閉じた)に content filter を
+/// 作り直す。そのため、自分たちのウィンドウが画像に残り続けることはない。
 pub fn window_count(windows: &[WinInfo], pid: i32) -> usize {
     windows.iter().filter(|w| w.pid == pid).count()
 }
 
-/// The display containing `p`, if any.
+/// `p` を含むディスプレイ。なければ `None`。
 pub fn display_at(displays: &[DisplayGeometry], p: GlobalPoint) -> Option<&DisplayGeometry> {
     displays.iter().find(|d| {
         p.x >= d.origin_x
@@ -95,9 +95,9 @@ mod tests {
     #[test]
     fn frontmost_skips_overlays_and_ourselves() {
         let list = vec![
-            win(1, 10, 25, 0.0, 0.0, 1440.0, 900.0), // our overlay, high layer
-            win(2, 99, 0, 0.0, 0.0, 500.0, 500.0),   // our own normal window
-            win(3, 42, 0, 0.0, 0.0, 4.0, 4.0),       // tiny helper
+            win(1, 10, 25, 0.0, 0.0, 1440.0, 900.0), // 自分たちのオーバーレイ(高い layer)
+            win(2, 99, 0, 0.0, 0.0, 500.0, 500.0),   // 自分たちの通常ウィンドウ
+            win(3, 42, 0, 0.0, 0.0, 4.0, 4.0),       // 小さなヘルパー
             win(4, 42, 0, 10.0, 10.0, 800.0, 600.0),
             win(5, 7, 0, 0.0, 0.0, 800.0, 600.0),
         ];
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn frontmost_can_skip_the_host_terminal() {
         let list = vec![
-            win(1, 300, 0, 0.0, 0.0, 800.0, 600.0), // the terminal running vsa
+            win(1, 300, 0, 0.0, 0.0, 800.0, 600.0), // vsa を動かしているターミナル
             win(2, 42, 0, 10.0, 10.0, 800.0, 600.0),
         ];
         assert_eq!(frontmost(&list, &[99]).map(|w| w.pid), Some(300));

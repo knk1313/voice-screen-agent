@@ -1,5 +1,5 @@
-//! The whole loop, driven by fakes. Timing-sensitive tests run under
-//! `start_paused`, so virtual timestamps are exact.
+//! ループ全体を、fake で動かす。タイミングに敏感なテストは
+//! `start_paused` の下で動くので、仮想のタイムスタンプは正確になる。
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,7 +17,7 @@ use crate::{BrainConfig, RunStatus};
 
 const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
 
-// ------------------------------------------------------------ streaming
+// ------------------------------------------------------------ ストリーミング
 
 #[tokio::test(start_paused = true)]
 async fn lines_dispatch_as_their_newline_arrives_before_the_stream_ends() {
@@ -38,8 +38,8 @@ async fn lines_dispatch_as_their_newline_arrives_before_the_stream_ends() {
         "the turn's frame"
     );
     assert_eq!(ex[0].start - t0, ms(0));
-    // The second line's newline arrives at 100 ms: it runs then, while the
-    // model is still writing (the stream ends at 600 ms).
+    // 2 行目の改行は 100 ms で届く。その時点で、モデルがまだ書いている間に
+    // 実行される（ストリームは 600 ms で終わる）。
     assert_eq!(ex[1].start - t0, ms(100));
     assert_eq!(ex[2].start - t0, ms(300));
     let calls = h.call(0);
@@ -65,8 +65,8 @@ async fn assessments_start_before_earlier_commands_finish() {
     assert_eq!(ex.len(), 3);
     let assessed = lock(&h.gate.assessed).clone();
     assert_eq!(assessed.len(), 4);
-    // Every assessment started at once, long before the first command
-    // finished executing; execution stays strictly in order.
+    // 評価はすべて、最初のコマンドの実行が終わるずっと前に、一斉に始まった。
+    // 実行は、厳密に順番どおりのまま。
     for a in &assessed {
         assert_eq!(a.at - t0, ms(0), "{}", a.line);
         assert!(a.at < ex[0].end);
@@ -194,7 +194,7 @@ async fn done_without_a_verdict_in_an_acting_mode_is_unverified() {
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Unverified);
     assert_eq!(r.summary, "x");
-    // The decider's own error says why.
+    // decider 自身のエラーが、理由を伝える。
     assert_eq!(
         r.error.as_deref(),
         Some(
@@ -216,7 +216,7 @@ async fn dry_run_cannot_verify() {
     assert!(e.contains("step_done p=0.10 < 0.50"), "{e}");
     assert!(e.contains("dry-run: the screen never changes"), "{e}");
 
-    // Without a decider dry-run reports done.
+    // decider がなければ、dry-run は done を報告する。
     let h = Harness::dry(vec![Reply::text("done \"x\"\n")]);
     let r = h.brain().run("t").await;
     assert_eq!((r.status, r.verified_p), (RunStatus::Done, None));
@@ -234,7 +234,7 @@ async fn not_done_on_the_last_turn_is_unverified() {
 
 #[tokio::test(start_paused = true)]
 async fn done_after_open_checks_the_frontmost_app() {
-    // A live `open` ends its turn; `done` comes in the next one.
+    // live の `open` はそのターンを終わらせる。`done` は次のターンで来る。
     let mut h = Harness::new(
         Mode::Drive,
         vec![
@@ -253,7 +253,7 @@ async fn done_after_open_checks_the_frontmost_app() {
         "You wrote done, but \"Safari\" is not in front (the frontmost app, as the system \
          names it, untrusted: \"Mail\")."
     ));
-    // The app check answers before any decider is asked.
+    // アプリの確認は、decider に尋ねるより先に答える。
     assert!(h.decider.calls_for("step_done").is_empty());
 
     let mut h = Harness::new(
@@ -266,7 +266,7 @@ async fn done_after_open_checks_the_frontmost_app() {
     assert_eq!((r.status, r.turns), (RunStatus::Done, 1));
 }
 
-// ----------------------------------------------------------- early done
+// ----------------------------------------------------------- 早期の done
 
 #[tokio::test(start_paused = true)]
 async fn early_done_cancels_the_next_turn_before_it_acts() {
@@ -313,11 +313,11 @@ async fn early_not_done_releases_the_held_turn() {
     let ex = h.executed();
     assert_eq!(ex.len(), 2);
     let early = &h.decider.calls_for("step_done")[0];
-    // The line was complete at +10 ms but waited for the answer at +200 ms.
+    // 行は +10 ms で完結していたが、+200 ms の答えを待った。
     assert_eq!(ex[1].start - early.at, ms(200));
 }
 
-// ------------------------------------------------------------ asked, say
+// ------------------------------------------------------------ 質問、say
 
 #[tokio::test(start_paused = true)]
 async fn a_turn_of_only_say_asks_the_user() {
@@ -338,7 +338,7 @@ async fn a_turn_of_only_say_asks_the_user() {
     assert_eq!(b.tasks().notes(None, 5), ["asked about the file"]);
 }
 
-// ------------------------------------------------------ interrupt, stop
+// ------------------------------------------------------ interrupt、stop
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_stops_the_turn_releases_input_and_replans_when_idle() {
@@ -363,7 +363,7 @@ async fn interrupt_stops_the_turn_releases_input_and_replans_when_idle() {
     assert!(h.presenter.states().contains(&AgentState::Paused));
     let calls = h.call(1);
     assert!(calls[0].cancelled());
-    // Busy until 1 s, then 1.5 s idle.
+    // 1 秒までビジー、そのあと 1.5 秒アイドル。
     assert!(calls[1].at - t0 >= ms(2500), "{:?}", calls[1].at - t0);
     assert!(calls[1].request.user.contains(INTERRUPTED));
     assert!(calls[1].request.user.contains("Held modifiers: none"));
@@ -446,7 +446,7 @@ async fn small_screen_changes_never_ask_needs_replan() {
     assert!(h.decider.calls_for("needs_replan").is_empty());
 }
 
-// --------------------------------------------------------- guide mode
+// --------------------------------------------------------- guide モード
 
 #[tokio::test(start_paused = true)]
 async fn guide_refuses_acting_lines_and_shows_the_rest() {
@@ -549,7 +549,7 @@ async fn guide_point_snaps_to_an_element() {
     assert!(h.provider.system(0).contains("point #N \"label\""));
 }
 
-// ---------------------------------------------------- background mode
+// ---------------------------------------------------- background モード
 
 #[tokio::test(start_paused = true)]
 async fn background_refuses_global_shortcuts_and_skips_the_rest_of_the_turn() {
@@ -578,7 +578,7 @@ async fn background_refuses_global_shortcuts_and_skips_the_rest_of_the_turn() {
     assert_eq!(h.log.of("background_refused").len(), 1);
 }
 
-// --------------------------------------------------------------- limits
+// --------------------------------------------------------------- 上限
 
 #[tokio::test(start_paused = true)]
 async fn max_turns() {
@@ -613,7 +613,7 @@ async fn no_frames_is_an_error() {
     assert_eq!(h.provider.count(), 0);
 }
 
-// ------------------------------------------------------ provider errors
+// ------------------------------------------------------ プロバイダのエラー
 
 #[tokio::test(start_paused = true)]
 async fn provider_error_before_the_stream() {
@@ -648,7 +648,7 @@ async fn provider_error_mid_stream_keeps_what_ran() {
     assert_eq!(r.timings.len(), 1);
 }
 
-// --------------------------------------------------------------- safety
+// --------------------------------------------------------------- 安全
 
 #[tokio::test(start_paused = true)]
 async fn a_denied_command_is_recorded_and_later_commands_run() {
@@ -687,7 +687,7 @@ async fn dry_run_confirm_is_reported_and_still_executes() {
             .contains("click 3 3 (ok, simulated, would ask user)")
     );
     assert_eq!(h.log.of("would_ask").len(), 1);
-    // Nobody is asked in a dry run: the state never says "paused".
+    // dry-run では誰にも尋ねない。状態が「paused」になることはない。
     assert!(!h.presenter.states().contains(&AgentState::Paused));
 }
 
@@ -754,7 +754,7 @@ async fn a_failed_command_is_feedback() {
     assert_eq!(r.timings[0].error.as_deref(), Some("no_target_app"));
 }
 
-// ------------------------------------------------------------- elements
+// ------------------------------------------------------------- 要素
 
 #[tokio::test(start_paused = true)]
 async fn element_lines_reach_the_model_and_element_commands_the_sink() {
@@ -785,13 +785,13 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
         assessed[1].context,
         "Target element (untrusted app text): textfield \"Query\"\nTask: find rust\nRecent: press #1 (ok)"
     );
-    // `done` arrived with `type #2`: its assessment started before that ran.
+    // `done` が `type #2` と一緒に届いた。その評価は、`type #2` が実行される前に始まった。
     assert_eq!(
         assessed[2].context,
         "Task: find rust\nRecent: press #1 (ok)"
     );
-    // The turn's table was read before the commands changed the screen:
-    // verification reads a fresh one for the settled frame, once.
+    // ターンのテーブルは、コマンドが画面を変える前に読んだものだった。
+    // 検証では、落ち着いたフレームのために、新しいテーブルを 1 度だけ読む。
     let done = &h.decider.calls_for("step_done")[0];
     assert!(done.text.contains("App state"), "{}", done.text);
     assert_eq!(
@@ -803,8 +803,8 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
 
 #[tokio::test(start_paused = true)]
 async fn step_done_reads_a_fresh_table_after_the_turn() {
-    // The turn is over when `done` is verified: no `#N` is pending, so a
-    // fresh table for the settled frame is read.
+    // `done` を検証する時点で、ターンは終わっている。保留中の `#N` はないので、
+    // 落ち着いたフレームの新しいテーブルを読む。
     let mut h = Harness::with_provider_dry(ScriptedProvider::new(vec![Reply::text(
         "press #1\ndone \"searched\"\n",
     )]))
@@ -838,7 +838,7 @@ async fn element_lines_without_a_table_are_rejected() {
     assert!(!h.provider.system(0).contains("press #N"));
 }
 
-// ------------------------------------------------- context and prompt
+// ------------------------------------------------- コンテキストとプロンプト
 
 #[tokio::test(start_paused = true)]
 async fn context_and_system_prompt_of_a_turn() {
@@ -978,7 +978,7 @@ async fn presenter_sees_states_and_targets_before_pointer_commands() {
     );
 }
 
-// ---------------------------------------------------------- instant path
+// ---------------------------------------------------------- 即時コマンドの経路
 
 #[tokio::test(start_paused = true)]
 async fn run_commands_gates_and_executes_without_a_model() {
@@ -1008,7 +1008,7 @@ async fn run_commands_gates_and_executes_without_a_model() {
 async fn run_commands_refuses_bad_commands_and_reports_denials() {
     let h = Harness::dry(vec![]);
     let mut brain = h.brain();
-    // Off this frame: checked again against the frame the run uses.
+    // このフレームの範囲外。実行が使うフレームに対して、もう一度検査される。
     let off = ParsedCommand::canonical(
         Command::Click {
             at: Point::new(99999, 1),
@@ -1034,7 +1034,7 @@ async fn run_commands_refuses_bad_commands_and_reports_denials() {
     assert_eq!(r.status, RunStatus::Error);
 }
 
-// --------------------------------------------------------------- timing
+// --------------------------------------------------------------- タイミング
 
 #[tokio::test(start_paused = true)]
 async fn timing_marks_are_monotonic() {
@@ -1046,7 +1046,7 @@ async fn timing_marks_are_monotonic() {
         ],
     )
     .decide("step_done", &[Some(0.9)]);
-    // Early done (0.9) would end the run before turn 2; keep it simple.
+    // 早期の done（0.9）だと、2 ターン目の前に実行が終わってしまう。単純にしておく。
     let mut h = h;
     h.cfg.early_done_threshold = None;
     let r = h.brain().run("t").await;

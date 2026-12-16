@@ -14,9 +14,9 @@ async-trait.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Retain/release-correct wrappers for CFString, CFArray, CFBoolean, CFNumber
-# and CFDictionary. Pure Rust bindings: no C compiler, no SDK headers. The
-# Accessibility functions themselves are declared by hand in `imp.rs`.
+# CFString、CFArray、CFBoolean、CFNumber、CFDictionary 向けの、retain/release が正しい
+# ラッパー。Rust だけのバインディングなので、C コンパイラも SDK のヘッダも要らない。
+# Accessibility の関数自体は `imp.rs` に手で宣言している。
 core-foundation = "0.10"
 
 [dev-dependencies]

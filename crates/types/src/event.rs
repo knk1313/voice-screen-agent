@@ -1,8 +1,8 @@
-//! OS input events: what a command turns into before anything is posted.
+//! OS の入力イベント。投稿より前に、コマンドがこの形に変わる。
 //!
-//! Planning (command -> events) is pure and lives in `vsa-act`, so dry-run
-//! and tests see exactly what a live run would post. Posting is the
-//! platform's job behind [`InputBackend`].
+//! 計画（コマンド -> イベント）は純粋な処理で、`vsa-act` にある。そのため
+//! dry-run とテストは、live の実行が投稿するのとまったく同じものを見る。
+//! 投稿はプラットフォームの仕事で、[`InputBackend`] の向こう側にある。
 
 use std::fmt;
 
@@ -15,11 +15,11 @@ pub enum OsEvent {
         at: GlobalPoint,
         flags: Modifiers,
     },
-    /// `at: None` presses at the current pointer position.
+    /// `at: None` は、現在のポインタ位置で press する。
     MouseDown {
         at: Option<GlobalPoint>,
         button: MouseButton,
-        /// 1 for a single click, 2 for the second press of a double click...
+        /// シングルクリックなら 1、ダブルクリックの 2 回目の press なら 2、など。
         click_state: u8,
         flags: Modifiers,
     },
@@ -42,20 +42,20 @@ pub enum OsEvent {
         key: Key,
         flags: Modifiers,
     },
-    /// Line units; negative `dy` scrolls down (the OS convention).
+    /// 行単位。`dy` が負なら下へスクロールする（OS の慣例）。
     Scroll {
         at: GlobalPoint,
         dx: i32,
         dy: i32,
         flags: Modifiers,
     },
-    /// Insert text as-is, independent of the keyboard layout. At most 20
-    /// UTF-16 units per event.
+    /// キーボードレイアウトによらず、テキストをそのまま挿入する。
+    /// 1 イベントにつき、UTF-16 ユニットは最大 20 個。
     Unicode {
         text: String,
         flags: Modifiers,
     },
-    /// A pause between events. Executors sleep; backends never see it.
+    /// イベントの間の待ち。executor が sleep する。バックエンドには届かない。
     Sleep {
         ms: u32,
     },
@@ -148,10 +148,10 @@ impl fmt::Display for OsEvent {
     }
 }
 
-/// Keys and the mouse button the agent is holding down right now.
+/// エージェントがいま押しているキーとマウスボタン。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeldState {
-    /// In press order.
+    /// 押した順。
     pub keys: Vec<Key>,
     pub button: Option<MouseButton>,
 }
@@ -161,7 +161,7 @@ impl HeldState {
         self.keys.is_empty() && self.button.is_none()
     }
 
-    /// Flags of the held modifier keys.
+    /// 押されている修飾キーのフラグ。
     pub fn flags(&self) -> Modifiers {
         self.keys
             .iter()
@@ -169,10 +169,10 @@ impl HeldState {
             .fold(Modifiers::empty(), |a, m| a | m)
     }
 
-    /// Keep the state in step with one event that was posted (or, in a dry
-    /// run, planned): a key down adds the key once, a key up removes it, a
-    /// button down holds that button, and a button up releases it only when
-    /// it is the button held. Other events change nothing.
+    /// 投稿した（dry-run では計画した）イベントに合わせて、状態を更新する。
+    /// key down ならそのキーを 1 回だけ加え、key up なら取り除く。ボタンの
+    /// down はそのボタンを押下中にし、ボタンの up は、押されているボタンと
+    /// 同じときだけ離す。ほかのイベントは何も変えない。
     pub fn apply(&mut self, event: &OsEvent) {
         match event {
             OsEvent::KeyDown { key, .. } => {
@@ -189,7 +189,7 @@ impl HeldState {
         }
     }
 
-    /// "cmd, shift, mouse:left" or "none".
+    /// "cmd, shift, mouse:left"、または "none"。
     pub fn describe(&self) -> String {
         let mut parts: Vec<String> = self.keys.iter().map(|k| k.name().to_owned()).collect();
         if let Some(b) = self.button {
@@ -203,12 +203,12 @@ impl HeldState {
     }
 }
 
-/// Where posted events go.
+/// 投稿したイベントの届け先。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PostTarget {
-    /// The system event stream: the real pointer and keyboard (Drive mode).
+    /// システムのイベントストリーム。実際のポインタとキーボード（Drive モード）。
     Hid,
-    /// One process only; the real pointer does not move (Background mode).
+    /// 1 つのプロセスだけ。実際のポインタは動かない（Background モード）。
     Process(i32),
 }
 
@@ -222,16 +222,16 @@ pub enum InputError {
     Failed(String),
 }
 
-/// Posts OS events. Implementations must tag what they post so a listen-only
-/// input monitor can tell agent input from the user's (see
-/// [`crate::control::ObservedInput::tagged`]). Never receives `Sleep`.
+/// OS のイベントを投稿する。実装は、投稿するものにタグを付けなければならない。
+/// 受信専用の入力モニターが、エージェントの入力とユーザーの入力を区別する
+/// ためである（[`crate::control::ObservedInput::tagged`] を参照）。`Sleep` は届かない。
 pub trait InputBackend: Send {
     fn name(&self) -> &str;
     fn post(&mut self, event: &OsEvent, target: PostTarget) -> Result<(), InputError>;
 
-    /// Called after each command so a backend can restore state it changed,
-    /// e.g. the keyboard input source. Also called after releases on the
-    /// error and stop paths. Default: nothing to restore.
+    /// コマンドのたびに呼ばれ、バックエンドが変更した状態（たとえば
+    /// キーボードの入力ソース）を元に戻せるようにする。エラー時と stop 時の
+    /// release のあとにも呼ばれる。既定では、元に戻すものはない。
     fn settle(&mut self) {}
 }
 
@@ -278,7 +278,7 @@ mod tests {
             flags,
         };
         h.apply(&down(MouseButton::Left));
-        // Releasing another button does not forget the held one.
+        // 別のボタンを離しても、押されているボタンは忘れない。
         h.apply(&up(MouseButton::Right));
         assert_eq!(h.button, Some(MouseButton::Left));
         h.apply(&OsEvent::Sleep { ms: 5 });

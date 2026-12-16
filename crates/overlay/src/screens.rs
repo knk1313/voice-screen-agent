@@ -1,15 +1,14 @@
-//! Screen geometry: global points (origin at the main display's top-left,
-//! Y down) versus AppKit screen frames (origin at the main display's
-//! bottom-left, Y up), and the coordinates inside one overlay view.
+//! 画面のジオメトリ。グローバルポイント(原点はメインディスプレイの左上で Y が下向き)と、
+//! AppKit の screen frame(原点はメインディスプレイの左下で Y が上向き)の違い、
+//! および1つのオーバーレイビュー内の座標を扱う。
 //!
-//! The overlay views are flipped (origin top-left, Y down), so a view
-//! coordinate is the global point minus the screen's top-left corner in
-//! global points.
+//! オーバーレイのビューは flipped(原点が左上で Y が下向き)なので、ビュー座標は
+//! グローバルポイントから、その画面の左上隅(グローバルポイント)を引いたものになる。
 
 use vsa_types::GlobalPoint;
 
-/// A rectangle as AppKit reports screen frames: origin at the bottom-left of
-/// the main display, Y up, in points.
+/// AppKit が報告する screen frame の形式の矩形。原点はメインディスプレイの左下で、
+/// Y は上向き、単位はポイント。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppKitRect {
     pub x: f64,
@@ -24,17 +23,17 @@ impl AppKitRect {
     }
 }
 
-/// One screen in global points (top-left origin, Y down).
+/// グローバルポイントで表した1つの画面(原点は左上、Y は下向き)。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenGeom {
-    /// Top-left corner in global points.
+    /// グローバルポイントでの左上隅。
     pub origin: GlobalPoint,
     pub width: f64,
     pub height: f64,
 }
 
 impl ScreenGeom {
-    /// True when `p` lies on this screen (right and bottom edges excluded).
+    /// `p` がこの画面の上にあるとき true(右端と下端は含まない)。
     pub fn contains(&self, p: GlobalPoint) -> bool {
         p.x >= self.origin.x
             && p.x < self.origin.x + self.width
@@ -42,7 +41,7 @@ impl ScreenGeom {
             && p.y < self.origin.y + self.height
     }
 
-    /// `p` in this screen's (flipped) view coordinates.
+    /// この画面の(flipped な)ビュー座標で表した `p`。
     pub fn to_local(self, p: GlobalPoint) -> LocalPoint {
         LocalPoint {
             x: p.x - self.origin.x,
@@ -51,7 +50,7 @@ impl ScreenGeom {
     }
 }
 
-/// A point inside one overlay view: origin top-left of that screen, Y down.
+/// 1つのオーバーレイビュー内の点。原点はその画面の左上で、Y は下向き。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalPoint {
     pub x: f64,
@@ -64,9 +63,9 @@ impl LocalPoint {
     }
 }
 
-/// Convert AppKit screen frames to global geometry. The first frame must be
-/// the main display (AppKit's `NSScreen.screens[0]`, the one with the menu
-/// bar): its height defines where global Y = 0 is.
+/// AppKit の screen frame をグローバルなジオメトリに変換する。最初の frame は
+/// メインディスプレイ(AppKit の `NSScreen.screens[0]`、メニューバーがあるもの)で
+/// なければならない。その高さが、グローバル Y = 0 の位置を決める。
 pub fn screens_from_appkit(frames: &[AppKitRect]) -> Vec<ScreenGeom> {
     let Some(main) = frames.first() else {
         return Vec::new();
@@ -82,19 +81,19 @@ pub fn screens_from_appkit(frames: &[AppKitRect]) -> Vec<ScreenGeom> {
         .collect()
 }
 
-/// A global point in AppKit global coordinates, given the main display's
-/// AppKit frame. Only the tests use it, to check the flip both ways.
+/// グローバルポイントを AppKit のグローバル座標に変換する。メインディスプレイの
+/// AppKit frame を渡して求める。テストだけが使い、反転が両方向で正しいかを確かめる。
 #[cfg(test)]
 pub fn global_to_appkit(p: GlobalPoint, main: AppKitRect) -> (f64, f64) {
     (p.x, main.y + main.h - p.y)
 }
 
-/// Index of the screen showing `p`, if any.
+/// `p` を表示している画面のインデックス。なければ `None`。
 pub fn screen_index_for(screens: &[ScreenGeom], p: GlobalPoint) -> Option<usize> {
     screens.iter().position(|s| s.contains(p))
 }
 
-/// Which screen shows `p` and where it is in that screen's view. Only the tests use it.
+/// `p` を表示している画面と、その画面のビュー内での位置。テストだけが使う。
 #[cfg(test)]
 pub fn locate(screens: &[ScreenGeom], p: GlobalPoint) -> Option<(usize, LocalPoint)> {
     let i = screen_index_for(screens, p)?;
@@ -106,8 +105,8 @@ pub fn locate(screens: &[ScreenGeom], p: GlobalPoint) -> Option<(usize, LocalPoi
 mod tests {
     use super::*;
 
-    /// Main 1440x900; a 1920x1080 display to the left, top edges aligned;
-    /// a 1680x1050 display above the main one, left edges aligned.
+    /// メインは 1440x900。左に 1920x1080 のディスプレイがあり、上端がそろっている。
+    /// メインの上に 1680x1050 のディスプレイがあり、左端がそろっている。
     fn layout() -> Vec<ScreenGeom> {
         screens_from_appkit(&[
             AppKitRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -150,12 +149,12 @@ mod tests {
             ((720.0, 450.0), Some((0, (720.0, 450.0)))),
             ((1439.5, 899.5), Some((0, (1439.5, 899.5)))),
             ((1440.0, 10.0), None),
-            // Left display: global x is negative, local x counts from its edge.
+            // 左のディスプレイ。グローバル x は負になり、ローカル x はその端から数える。
             ((-1.0, 0.0), Some((1, (1919.0, 0.0)))),
             ((-1920.0, 1079.0), Some((1, (0.0, 1079.0)))),
             ((-100.0, 1000.0), Some((1, (1820.0, 1000.0)))),
             ((-100.0, 1080.0), None),
-            // Display above: global y is negative.
+            // 上のディスプレイ。グローバル y は負になる。
             ((10.0, -1.0), Some((2, (10.0, 1049.0)))),
             ((1600.0, -1050.0), Some((2, (1600.0, 0.0)))),
             ((1600.0, -1051.0), None),
@@ -183,7 +182,7 @@ mod tests {
             global_to_appkit(GlobalPoint::new(10.0, -1050.0), main),
             (10.0, 1950.0)
         );
-        // The AppKit point lands inside the same screen's AppKit frame.
+        // AppKit の点は、同じ画面の AppKit frame の内側に入る。
         let left = AppKitRect::new(-1920.0, -180.0, 1920.0, 1080.0);
         let (ax, ay) = global_to_appkit(GlobalPoint::new(-100.0, 1000.0), main);
         assert!(ax >= left.x && ax < left.x + left.w && ay >= left.y && ay < left.y + left.h);

@@ -1,4 +1,4 @@
-//! `vendor:model` specs and the factories that turn them into backends.
+//! `vendor:model` の spec と、それをバックエンドに変換するファクトリ。
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::openai_compat::OpenAiCompatProvider;
 use crate::structured::StructuredDecider;
 use crate::stt::{CommandStt, FakeStt, HttpStt};
 
-/// The planner used when nothing else is chosen.
+/// ほかに何も選ばれなかったときに使う planner。
 pub const DEFAULT_PROVIDER: &str = "anthropic:claude-haiku-5-5";
 
 const PROVIDER_VENDORS: &str =
@@ -20,8 +20,8 @@ const PROVIDER_VENDORS: &str =
 const DECIDER_KINDS: &str = "structured:<provider spec>, local, fake";
 const STT_VENDORS: &str = "openai, groq, openai-compatible, command, fake";
 
-/// Split `vendor:rest` at the first colon (model names may contain more, as
-/// in `ollama:llama3.2:3b`). The vendor is trimmed and lowercased.
+/// `vendor:rest` を最初のコロンで分ける(モデル名にはコロンが含まれることがある。
+/// `ollama:llama3.2:3b` など)。vendor は trim して小文字にする。
 pub(crate) fn split_spec(spec: &str) -> (String, &str) {
     match spec.trim().split_once(':') {
         Some((vendor, rest)) => (vendor.trim().to_ascii_lowercase(), rest.trim()),
@@ -39,14 +39,13 @@ fn need_model(spec: &str, vendor: &str, rest: &str) -> Result<(), ModelError> {
     }
 }
 
-/// The environment variable whose value `spec` needs as an API key, or `None`
-/// when it needs none (local servers, `fake:`, `local`, `command:`, and
-/// `openai-compatible:` whose key is optional).
+/// `spec` が API キーとして必要とする値の環境変数。不要なとき(ローカルサーバー、
+/// `fake:`、`local`、`command:`、キーが任意の `openai-compatible:`)は `None`。
 ///
-/// Works for provider, decider and speech-to-text specs and looks through
-/// `structured:<provider spec>`. Honours `cfg`'s key-variable overrides. An
-/// unknown vendor is `None`; the factories report it. Callers use this to
-/// fail early with a clear message, so they never need to know a vendor name.
+/// provider、decider、speech-to-text のどの spec にも使え、`structured:<provider spec>`
+/// の内側も見る。`cfg` によるキー変数の上書きを反映する。未知のベンダーは `None`
+/// になり、ファクトリがそれを報告する。呼び出し側はこれを使って、分かりやすい
+/// メッセージで早めに失敗させる。そのため、ベンダー名を知る必要はない。
 pub fn required_key_env(spec: &str, cfg: &ModelConfig) -> Option<String> {
     let (vendor, rest) = split_spec(spec);
     match vendor.as_str() {
@@ -56,9 +55,9 @@ pub fn required_key_env(spec: &str, cfg: &ModelConfig) -> Option<String> {
     }
 }
 
-/// `(vendor, environment variable)` for every vendor that uses an API key,
-/// in a stable order, with `cfg`'s overrides applied. For the doctor command.
-/// The `openai-compatible` key is optional: it is sent when set.
+/// キーを使うすべてのベンダーの `(vendor, 環境変数)`。順序は安定しており、`cfg` の
+/// 上書きを反映する。doctor コマンド用。`openai-compatible` のキーは任意で、設定
+/// されていれば送る。
 pub fn key_envs(cfg: &ModelConfig) -> Vec<(String, String)> {
     KEYED_VENDORS
         .iter()
@@ -66,9 +65,9 @@ pub fn key_envs(cfg: &ModelConfig) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The decider that goes with a planner spec: `structured:<provider spec>`,
-/// so one `--provider` choice also picks the decider's vendor and key, or
-/// `local` for a `fake:` planner (which has no model to ask).
+/// planner の spec に組み合わせる decider。`structured:<provider spec>` にすることで、
+/// `--provider` の選択1つが decider のベンダーとキーも決める。`fake:` の planner
+/// (問い合わせるモデルがない)には `local` にする。
 pub fn default_decider_for(provider_spec: &str) -> String {
     let spec = provider_spec.trim();
     if split_spec(spec).0 == "fake" {
@@ -78,9 +77,9 @@ pub fn default_decider_for(provider_spec: &str) -> String {
     }
 }
 
-/// Whether `spec` builds a test double (`fake`, `fake:<x>`, or
-/// `structured:fake:<x>`) for a provider, decider or speech-to-text. A live
-/// run refuses these: a fake decider scores everything 0.
+/// `spec` が、provider、decider、speech-to-text のテスト用の代役(`fake`、
+/// `fake:<x>`、`structured:fake:<x>`)を作るかどうか。live の実行はこれを拒否する。
+/// fake の decider はすべてを 0 と採点するためである。
 pub fn is_fake_spec(spec: &str) -> bool {
     let (vendor, rest) = split_spec(spec);
     match vendor.as_str() {
@@ -90,7 +89,7 @@ pub fn is_fake_spec(spec: &str) -> bool {
     }
 }
 
-/// Vendors that send an API key, for providers and speech-to-text.
+/// API キーを送るベンダー。provider と speech-to-text 用。
 const KEYED_VENDORS: [&str; 5] = [
     "anthropic",
     "openai",
@@ -98,14 +97,14 @@ const KEYED_VENDORS: [&str; 5] = [
     "groq",
     "openai-compatible",
 ];
-/// Of those, vendors whose key is optional.
+/// そのうち、キーが任意のベンダー。
 const KEY_OPTIONAL: [&str; 1] = ["openai-compatible"];
 
-/// Build a planner provider from a spec such as `anthropic:claude-haiku-5-5`.
+/// `anthropic:claude-haiku-5-5` のような spec から、planner の provider を作る。
 ///
-/// Unknown vendors and missing models are [`ModelError::Unsupported`]. No key
-/// is read here; a missing key surfaces as [`ModelError::MissingKey`] when
-/// the first request is made.
+/// 未知のベンダーとモデルがない spec は [`ModelError::Unsupported`] になる。ここで
+/// キーは読まない。キーがない場合は、最初のリクエストを送るときに
+/// [`ModelError::MissingKey`] として表に出る。
 pub fn provider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Provider>, ModelError> {
     let (vendor, rest) = split_spec(spec);
     match vendor.as_str() {
@@ -127,7 +126,7 @@ pub fn provider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Provider>, Mode
     }
 }
 
-/// Build a decider from a spec: `structured:<provider spec>`, `local` or `fake`.
+/// spec から decider を作る: `structured:<provider spec>`、`local`、`fake`。
 pub fn decider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Decider>, ModelError> {
     let (kind, rest) = split_spec(spec);
     match kind.as_str() {
@@ -147,8 +146,8 @@ pub fn decider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Decider>, ModelE
     }
 }
 
-/// Build a speech-to-text backend from a spec such as `openai:gpt-4o-mini-transcribe`,
-/// `command:whisper-cli -m model.bin -nt -f` or `fake:open safari`.
+/// `openai:gpt-4o-mini-transcribe`、`command:whisper-cli -m model.bin -nt -f`、
+/// `fake:open safari` のような spec から、speech-to-text のバックエンドを作る。
 pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, ModelError> {
     let (vendor, rest) = split_spec(spec);
     match vendor.as_str() {
@@ -245,7 +244,7 @@ mod tests {
         );
         assert_eq!(default_decider_for("fake:demo"), "local");
         assert_eq!(default_decider_for(" Fake:x "), "local");
-        // The result is always buildable.
+        // 結果は、必ず構築できる。
         let cfg = ModelConfig::default();
         for p in ["ollama:m", "openai:m", "fake:demo"] {
             assert!(decider(&default_decider_for(p), &cfg).is_ok(), "{p}");

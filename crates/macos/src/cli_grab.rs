@@ -1,6 +1,6 @@
-//! Fallback screen grabber over `/usr/sbin/screencapture`. Slower than
-//! ScreenCaptureKit (a process and a PNG round trip per grab) and it cannot
-//! leave our own overlay out, but it needs nothing beyond Screen Recording.
+//! `/usr/sbin/screencapture` によるフォールバックの画面 grabber。ScreenCaptureKit より
+//! 遅く(grab ごとにプロセス起動と PNG の往復が要る)、自分たちのオーバーレイを
+//! 除外することもできないが、Screen Recording 以外には何も必要としない。
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
@@ -18,8 +18,8 @@ use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 const SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
 const GRAB_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `screencapture` arguments for one silent PNG of the display's rectangle
-/// (global points), cursor included.
+/// ディスプレイの矩形(グローバルポイント)を、音なしで PNG 1枚にする `screencapture` の
+/// 引数。カーソルを含む。
 pub fn screencapture_args(display: &DisplayGeometry, out: &Path) -> Vec<OsString> {
     let rect = format!(
         "{},{},{},{}",
@@ -38,7 +38,7 @@ pub fn screencapture_args(display: &DisplayGeometry, out: &Path) -> Vec<OsString
     ]
 }
 
-/// Decode a PNG and scale it so its long edge is at most `max_edge`.
+/// PNG をデコードし、長辺が `max_edge` 以下になるよう縮小する。
 pub fn decode_and_fit(png: &[u8], max_edge: u32) -> Result<RawImage, CaptureError> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| CaptureError::Failed(format!("screencapture output is not a PNG: {e}")))?
@@ -57,20 +57,20 @@ pub fn decode_and_fit(png: &[u8], max_edge: u32) -> Result<RawImage, CaptureErro
     })
 }
 
-/// A directory only this user can enter, with a name nobody can predict,
-/// removed on drop. `screencapture` follows symlinks and writes with the
-/// default mode, so it must never write to a guessable path in a shared
-/// temporary folder: another user could pre-create it to read our
-/// screenshots or hand us a fake one.
+/// このユーザーだけが入れて、誰にも予測できない名前を持つディレクトリ。drop されると
+/// 削除される。`screencapture` はシンボリックリンクをたどり、既定のモードで書き込む。
+/// そのため、共有の一時フォルダにある推測できるパスには、決して書き込ませてはならない。
+/// 別のユーザーがそれを先に作っておくと、スクリーンショットを読んだり、偽物を
+/// 渡したりできてしまう。
 #[derive(Debug)]
 pub struct PrivateDir {
     path: PathBuf,
 }
 
-/// Attempts at finding an unused random name.
+/// 未使用のランダムな名前を探す試行回数。
 const DIR_ATTEMPTS: u32 = 16;
 
-/// 64 unpredictable bits: SipHash under the process's random keys.
+/// 予測できない64ビット。プロセスのランダムなキーによる SipHash。
 fn random_u64(counter: u64) -> u64 {
     let mut h = RandomState::new().build_hasher();
     h.write_u64(counter);
@@ -84,9 +84,9 @@ fn random_u64(counter: u64) -> u64 {
 }
 
 impl PrivateDir {
-    /// Create `vsa-grab-<random>` in `base` with mode 0700. `mkdir` fails
-    /// on any existing entry (a symlink included), so a planted path is
-    /// never reused.
+    /// `base` の下に、モード 0700 で `vsa-grab-<random>` を作る。`mkdir` は既存の
+    /// エントリ(シンボリックリンクを含む)があると失敗するので、仕込まれたパスが
+    /// 再利用されることはない。
     pub fn create_in(base: &Path) -> io::Result<Self> {
         for attempt in 0..DIR_ATTEMPTS {
             let name = format!("vsa-grab-{:016x}", random_u64(u64::from(attempt)));
@@ -120,12 +120,12 @@ impl Drop for PrivateDir {
     }
 }
 
-/// [`ScreenGrabber`] over `/usr/sbin/screencapture`.
+/// `/usr/sbin/screencapture` による [`ScreenGrabber`]。
 ///
-/// It cannot leave any window out: with the overlay on, every frame shows
-/// the marker and pills, and the change gate fires on our own drawing. The
-/// CLI refuses the overlay together with this grabber; use
-/// [`crate::ScreenshotGrabber`] for that.
+/// どのウィンドウも除外できない。オーバーレイがオンだと、すべてのフレームに
+/// マーカーと pill が写り、変化ゲートが自分たちの描画に反応する。CLI は、この
+/// grabber とオーバーレイの併用を拒否する。その場合は [`crate::ScreenshotGrabber`] を
+/// 使う。
 #[derive(Debug)]
 pub struct CliGrabber {
     display: DisplayGeometry,
@@ -134,11 +134,10 @@ pub struct CliGrabber {
 }
 
 impl CliGrabber {
-    /// Fails with [`CaptureError::Permission`] when Screen Recording is not
-    /// granted: `screencapture` would still "succeed" and return only the
-    /// wallpaper and menu bar, and the planner would act on an empty
-    /// desktop. The first refusal asks the system to list this app in
-    /// System Settings.
+    /// Screen Recording が許可されていない場合は [`CaptureError::Permission`] で失敗する。
+    /// `screencapture` は、許可がなくても「成功」して壁紙とメニューバーだけを返し、
+    /// プランナーが空のデスクトップを相手に操作してしまうため。最初の拒否では、
+    /// システムに、このアプリをシステム設定に一覧表示するよう依頼する。
     pub fn new(display: DisplayGeometry) -> Result<Self, CaptureError> {
         if !Path::new(SCREENCAPTURE_BIN).exists() {
             return Err(CaptureError::Failed(format!(

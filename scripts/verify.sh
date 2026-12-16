@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Everything a change must pass before it is merged.
+# 変更をマージする前に、すべて通さなければならない検査。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check

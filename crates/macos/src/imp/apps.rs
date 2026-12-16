@@ -1,8 +1,8 @@
-//! Running apps, the on-screen window list, permission checks and requests.
+//! 実行中のアプリ、画面上のウィンドウ一覧、権限のチェックと要求。
 //!
-//! The public functions here run on whatever thread calls them (tokio
-//! workers, the capture thread); each wraps its body in an autorelease pool
-//! so objects AppKit and Foundation autorelease are freed per call.
+//! ここにある公開関数は、呼び出したスレッド(tokio のワーカー、キャプチャスレッド)で
+//! 実行される。それぞれが本体を autorelease pool で包むので、AppKit と Foundation が
+//! autorelease したオブジェクトは、呼び出しごとに解放される。
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ fn bundle_id(app: &NSRunningApplication) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `AppInfo` for a running app; `fallback_name` when it has no name.
+/// 実行中のアプリの `AppInfo`。名前がないときは `fallback_name` を使う。
 fn info(app: &NSRunningApplication, fallback_name: &str) -> Option<AppInfo> {
     let pid = app.processIdentifier();
     (pid > 0).then(|| AppInfo {
@@ -60,7 +60,7 @@ fn executable_name(app: &NSRunningApplication) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Running apps matching by bundle id, then name, then executable name.
+/// bundle id、次に名前、次に実行ファイル名で一致する、実行中のアプリ。
 fn find_running(name_or_bundle: &str) -> Option<Retained<NSRunningApplication>> {
     let q = name_or_bundle.trim().to_lowercase();
     if q.is_empty() {
@@ -76,9 +76,9 @@ fn find_running(name_or_bundle: &str) -> Option<Retained<NSRunningApplication>> 
     by_bundle.or_else(by_name).or_else(by_exec).cloned()
 }
 
-/// The running-app list is updated by AppKit on the main run loop, so it is
-/// current only while the main thread runs [`super::run_main_queue`] (or
-/// the overlay loop).
+/// 実行中のアプリの一覧は、AppKit がメインの run loop で更新する。そのため、メイン
+/// スレッドが [`super::run_main_queue`](またはオーバーレイのループ)を回している間だけ
+/// 最新になる。
 pub fn find_app(name_or_bundle: &str) -> Option<AppInfo> {
     autoreleasepool(|_| {
         let app = find_running(name_or_bundle)?;
@@ -94,7 +94,7 @@ pub fn running_app_bundle(name_or_bundle: &str) -> Option<PathBuf> {
     })
 }
 
-/// Front-to-back on-screen windows (desktop elements excluded).
+/// 前面から背面の順の、画面上のウィンドウ(デスクトップの要素は除く)。
 pub fn on_screen_windows() -> Vec<WinInfo> {
     autoreleasepool(|_| window_list())
 }
@@ -104,8 +104,8 @@ fn window_list() -> Vec<WinInfo> {
     let Some(list) = CGWindowListCopyWindowInfo(opts, 0) else {
         return Vec::new();
     };
-    // SAFETY: CFArray is toll-free bridged to NSArray; the elements are
-    // checked with `downcast` below before use. `list` outlives `arr`.
+    // SAFETY: CFArray は NSArray と toll-free bridged である。要素は、使う前に下の
+    // `downcast` で確認する。`list` は `arr` より長く生きる。
     let arr: &NSArray<AnyObject> = unsafe { &*(&*list as *const CFArray).cast() };
     arr.iter()
         .filter_map(|o| o.downcast::<NSDictionary>().ok())
@@ -113,9 +113,9 @@ fn window_list() -> Vec<WinInfo> {
         .collect()
 }
 
-/// A CF string constant as a dictionary key.
+/// 辞書のキーとして使う CF 文字列の定数。
 fn key(s: &CFString) -> &AnyObject {
-    // SAFETY: CFString is toll-free bridged to NSString, an object.
+    // SAFETY: CFString は NSString と toll-free bridged で、オブジェクトである。
     unsafe { &*(s as *const CFString).cast::<AnyObject>() }
 }
 
@@ -124,8 +124,8 @@ fn number(d: &NSDictionary, k: &AnyObject) -> Option<Retained<NSNumber>> {
 }
 
 fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
-    // SAFETY (statics): the kCGWindow* keys are constant CFStrings exported
-    // by CoreGraphics and valid for the life of the process.
+    // SAFETY (statics): kCGWindow* のキーは CoreGraphics がエクスポートする定数の
+    // CFString で、プロセスが生きている間ずっと有効である。
     let (k_num, k_pid, k_layer, k_bounds, k_owner) = unsafe {
         (
             key(kCGWindowNumber),
@@ -135,7 +135,7 @@ fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
             key(kCGWindowOwnerName),
         )
     };
-    // SAFETY: as above.
+    // SAFETY: 上と同じ。
     let k_alpha = unsafe { key(kCGWindowAlpha) };
     let id = u32::try_from(number(d, k_num)?.integerValue()).ok()?;
     let pid = i32::try_from(number(d, k_pid)?.integerValue()).ok()?;
@@ -155,7 +155,7 @@ fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
         .and_then(|o| o.downcast::<NSString>().ok())
         .map(|s| s.to_string())
         .unwrap_or_default();
-    // A missing alpha means an ordinary opaque window.
+    // alpha がなければ、普通の不透明なウィンドウを意味する。
     let alpha = number(d, k_alpha).map_or(1.0, |n| n.doubleValue());
     Some(WinInfo {
         id,
@@ -170,17 +170,17 @@ fn parse_window(d: &NSDictionary) -> Option<WinInfo> {
     })
 }
 
-/// The frontmost app: the system's answer (`NSWorkspace`, current while
-/// the main thread runs its loop, which the CLI always does), else the
-/// owner of the frontmost visible window. The window
-/// list alone let a transparent full-screen helper window "be" in front.
+/// 最前面のアプリ。システムの答え(`NSWorkspace`。メインスレッドがループを回している
+/// 間は最新で、CLI は常にそうしている)、なければ最前面の可視ウィンドウの所有者。
+/// ウィンドウ一覧だけだと、全画面の透明なヘルパーウィンドウが最前面に「いる」ことに
+/// なってしまっていた。
 pub fn frontmost_app() -> Option<AppInfo> {
     autoreleasepool(|_| frontmost(&[]))
 }
 
-/// The frontmost app whose pid is not in `skip_pids`: the system's
-/// frontmost app when it is not skipped, else the owner of the frontmost
-/// visible normal window not owned by a skipped pid.
+/// pid が `skip_pids` に含まれない最前面のアプリ。システムの最前面のアプリが飛ばされ
+/// なければそれ、そうでなければ、飛ばされた pid が所有しない最前面の可視の通常
+/// ウィンドウの所有者。
 pub fn frontmost_app_excluding(skip_pids: &[i32]) -> Option<AppInfo> {
     autoreleasepool(|_| frontmost(skip_pids))
 }
@@ -210,14 +210,13 @@ fn frontmost(skip_pids: &[i32]) -> Option<AppInfo> {
     }
 }
 
-/// The parent pid of `pid`, from the kernel's process table.
+/// `pid` の親 pid。カーネルのプロセステーブルから得る。
 fn parent_pid(pid: i32) -> Option<i32> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdshortinfo>();
     let size_c = libc::c_int::try_from(size).ok()?;
-    // SAFETY: `info` is a writable buffer of exactly `size` bytes for the
-    // PROC_PIDT_SHORTBSDINFO flavour; the call writes at most that much and
-    // returns how many bytes it wrote.
+    // SAFETY: `info` は、PROC_PIDT_SHORTBSDINFO 用のちょうど `size` バイトの書き込み
+    // 可能なバッファで、呼び出しはそれ以上を書き込まず、書き込んだバイト数を返す。
     let wrote = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -230,13 +229,13 @@ fn parent_pid(pid: i32) -> Option<i32> {
     if usize::try_from(wrote).ok() != Some(size) {
         return None;
     }
-    // SAFETY: the kernel filled the whole struct (checked above); it is
-    // plain integers and byte arrays, valid for any bit pattern.
+    // SAFETY: カーネルが構造体全体を埋めた(上で確認済み)。中身は単なる整数と
+    // バイト配列で、どのビットパターンでも有効である。
     let info = unsafe { info.assume_init() };
     i32::try_from(info.pbsi_ppid).ok()
 }
 
-/// A regular (Dock) app at `pid`: helpers and agents are not terminals.
+/// `pid` にある通常(Dock にある)アプリ。ヘルパーとエージェントはターミナルではない。
 fn regular_app(pid: i32) -> Option<AppInfo> {
     let app = app_by_pid(pid)?;
     (app.activationPolicy() == NSApplicationActivationPolicy::Regular)
@@ -244,14 +243,14 @@ fn regular_app(pid: i32) -> Option<AppInfo> {
         .flatten()
 }
 
-/// The first running app with this bundle identifier.
+/// この bundle identifier を持つ、最初の実行中のアプリ。
 fn running_by_bundle(id: &str) -> Option<AppInfo> {
     let apps =
         NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(id));
     apps.iter().find_map(|a| info(&a, ""))
 }
 
-/// The terminal app that runs this process (see [`crate::host_terminal`]).
+/// このプロセスを動かしているターミナルアプリ([`crate::host_terminal`] を参照)。
 pub fn host_terminal() -> Option<AppInfo> {
     autoreleasepool(|_| {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
@@ -265,15 +264,15 @@ pub fn host_terminal() -> Option<AppInfo> {
     })
 }
 
-/// How long [`activate_app`] waits for each way of activating to show.
+/// [`activate_app`] が、前面に出す各方法の効果が現れるのを待つ時間。
 const ACTIVATE_WAIT: Duration = Duration::from_millis(400);
-/// How long `open` may take to hand the request to LaunchServices.
+/// `open` が依頼を LaunchServices に渡すのにかけてよい時間。
 const OPEN_WAIT: Duration = Duration::from_secs(2);
 const OPEN_BIN: &str = "/usr/bin/open";
 
-/// Whether `pid` is in front now, by either source (the system's answer
-/// can lag the window server for a moment, and an app without windows
-/// never shows in the window list).
+/// `pid` がいま最前面にあるか。どちらの情報源でもよい(システムの答えは、ウィンドウ
+/// サーバーより少し遅れることがあり、ウィンドウのないアプリは、ウィンドウ一覧には
+/// 決して現れない)。
 fn is_front(pid: i32) -> bool {
     autoreleasepool(|_| {
         let system = NSWorkspace::sharedWorkspace()
@@ -296,8 +295,8 @@ fn wait_front(pid: i32, wait: Duration) -> bool {
     }
 }
 
-/// Ask LaunchServices to bring the app forward with `open`, which the
-/// system honours from a background process.
+/// `open` で、LaunchServices にアプリを前面に出すよう頼む。システムは、これを
+/// バックグラウンドのプロセスからでも受け付ける。
 fn open_app(target: &str) -> bool {
     let Ok(mut child) = Command::new(OPEN_BIN)
         .arg(target)
@@ -322,7 +321,7 @@ fn open_app(target: &str) -> bool {
     }
 }
 
-/// See [`crate::activate_app`].
+/// [`crate::activate_app`] を参照。
 pub fn activate_app(pid: i32) -> bool {
     if pid <= 0 || pid == own_pid() {
         return false;
@@ -345,9 +344,9 @@ pub fn activate_app(pid: i32) -> bool {
     if wait_front(pid, ACTIVATE_WAIT) {
         return true;
     }
-    // Since macOS 14 activation is cooperative: a request from a process
-    // that is not the active app (we run inside the terminal) may be
-    // ignored. LaunchServices activates on `open`.
+    // macOS 14 以降、activate は協調的である。アクティブなアプリでないプロセス(こちらは
+    // ターミナルの中で動いている)からの依頼は、無視されることがある。LaunchServices は
+    // `open` で activate する。
     match bundle.filter(|p| p.ends_with(".app")) {
         Some(path) => open_app(&path) && wait_front(pid, ACTIVATE_WAIT),
         None => false,
@@ -366,16 +365,16 @@ unsafe extern "C" {
 }
 
 fn accessibility_trusted() -> bool {
-    // SAFETY: no arguments; returns a Boolean.
+    // SAFETY: 引数なし。Boolean を返す。
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-/// What the system says about microphone access, without prompting.
+/// プロンプトを出さずに、システムがマイクのアクセスについて答えること。
 pub(crate) fn microphone_status() -> Option<AVAuthorizationStatus> {
-    // SAFETY: AVMediaTypeAudio is a constant NSString exported by AVFoundation.
+    // SAFETY: AVMediaTypeAudio は AVFoundation がエクスポートする定数の NSString である。
     let media = unsafe { AVMediaTypeAudio }?;
-    // SAFETY: AVMediaTypeAudio is one of the two accepted media types, so the
-    // call does not throw.
+    // SAFETY: AVMediaTypeAudio は受け付けられる2つのメディア型の1つなので、呼び出しは
+    // 例外を投げない。
     Some(unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) })
 }
 
@@ -396,8 +395,8 @@ pub fn permissions() -> Permissions {
     })
 }
 
-/// The Screen Recording preflight. A hint only: for a tool run from a
-/// terminal it may disagree with what ScreenCaptureKit allows.
+/// Screen Recording の事前チェック。あくまでヒント。ターミナルから実行するツールでは、
+/// ScreenCaptureKit が許可することと食い違うことがある。
 pub fn screen_recording_allowed() -> bool {
     CGPreflightScreenCaptureAccess()
 }
@@ -416,9 +415,8 @@ pub fn request_accessibility() -> bool {
         let yes = NSNumber::numberWithBool(true);
         let options = NSDictionary::<NSString, NSNumber>::from_slices(&[key], &[&*yes]);
         let ptr: *const NSDictionary<NSString, NSNumber> = &*options;
-        // SAFETY: NSDictionary is toll-free bridged to CFDictionary; the
-        // dictionary lives until the end of this closure and the call does
-        // not keep it.
+        // SAFETY: NSDictionary は CFDictionary と toll-free bridged である。辞書は
+        // このクロージャの終わりまで生きていて、呼び出しはそれを保持しない。
         unsafe { AXIsProcessTrustedWithOptions(ptr.cast()) != 0 }
     })
 }
@@ -429,21 +427,21 @@ pub fn request_microphone(wait: Duration) -> Option<bool> {
         if status != AVAuthorizationStatus::NotDetermined {
             return microphone_answer(Some(status));
         }
-        // SAFETY: as in `microphone_status`.
+        // SAFETY: `microphone_status` と同じ。
         let media = unsafe { AVMediaTypeAudio }?;
         let (tx, rx) = mpsc::sync_channel::<bool>(1);
-        // Called once, on an arbitrary queue, with the user's answer.
+        // 任意のキューで1回だけ呼ばれ、ユーザーの答えを受け取る。
         let handler = RcBlock::new(move |granted: Bool| {
             let _ = tx.try_send(granted.as_bool());
         });
-        // SAFETY: a valid media type and a heap block matching the declared
-        // signature; AVFoundation copies the block.
+        // SAFETY: 有効なメディア型と、宣言されたシグネチャに合うヒープ上のブロック。
+        // AVFoundation はそのブロックをコピーする。
         unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
         rx.recv_timeout(wait).ok()
     })
 }
 
 pub fn secure_input_active() -> bool {
-    // SAFETY: no arguments; returns a Boolean.
+    // SAFETY: 引数なし。Boolean を返す。
     unsafe { IsSecureEventInputEnabled() != 0 }
 }

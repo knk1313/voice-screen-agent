@@ -1,4 +1,4 @@
-//! Anthropic Messages API provider (streamed SSE).
+//! Anthropic Messages API の provider(SSE でストリーミングする)。
 
 use std::time::Duration;
 
@@ -18,9 +18,9 @@ use crate::sse::SseEvent;
 const VENDOR: &str = "anthropic";
 const API_VERSION: &str = "2023-06-01";
 
-/// Talks to `POST {base}/v1/messages` with `stream: true`.
+/// `stream: true` で `POST {base}/v1/messages` を呼ぶ。
 ///
-/// Holds the *name* of the key variable, never its value.
+/// キーの値ではなく、キーを入れた変数の*名前*を保持する。
 #[derive(Debug)]
 pub(crate) struct AnthropicProvider {
     name: String,
@@ -33,7 +33,7 @@ pub(crate) struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// A provider for `model`, using the endpoint and key variable in `cfg`.
+    /// `cfg` のエンドポイントとキー変数を使う、`model` 用の provider。
     pub(crate) fn new(model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let base = cfg
             .base_url(VENDOR)
@@ -53,7 +53,7 @@ impl AnthropicProvider {
         })
     }
 
-    /// The JSON request body: system prompt on top, images before the text.
+    /// JSON のリクエストボディ。system プロンプトを先頭に置き、画像はテキストの前に並べる。
     pub(crate) fn body(&self, req: &ChatRequest) -> Value {
         let mut content: Vec<Value> = req
             .images
@@ -123,12 +123,12 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Interprets Anthropic stream events.
+/// Anthropic のストリームイベントを解釈する。
 struct AnthropicEvents {
-    /// Kept only to scrub error events; never printed.
+    /// エラーイベントをスクラブするためだけに保持する。出力はしない。
     key: String,
-    /// `message_delta` reported a stop reason that cut the reply short
-    /// (see [`finished_cleanly`]).
+    /// `message_delta` が、返信を途中で打ち切る停止理由を報告した
+    /// ([`finished_cleanly`] を参照)。
     truncated: bool,
 }
 

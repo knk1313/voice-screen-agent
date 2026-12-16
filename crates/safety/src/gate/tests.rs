@@ -1,4 +1,4 @@
-//! Tests of the rule-and-risk gate.
+//! ルールとリスク判定によるゲートのテスト。
 
 use super::*;
 use std::sync::Mutex;
@@ -149,7 +149,7 @@ async fn score_below_threshold_allows_and_records_risk() {
 
 #[tokio::test]
 async fn exactly_at_threshold_confirms() {
-    // 0.6 * 4 = 2.4 -> normalised exactly 0.6.
+    // 0.6 * 4 = 2.4 -> 正規化するとちょうど 0.6。
     let d = FakeDecider::new("primary", Behaviour::Score(2.4));
     let a = gate(Some(d), None).assess(&click(), None, "").await;
     assert_eq!(a.verdict, Verdict::Confirm);
@@ -246,7 +246,7 @@ async fn timeout_waits_the_configured_time() {
 async fn error_falls_back() {
     let primary = FakeDecider::new("broken", Behaviour::Fail);
     let fb = FakeDecider::new("local", Behaviour::Score(0.0));
-    // A text command: the fallback's score stands (clicks: below).
+    // テキストのコマンド: フォールバックのスコアが採用される(クリックは下を参照)。
     let a = gate(Some(primary), Some(fb))
         .assess(&typed("hello"), None, "")
         .await;
@@ -312,7 +312,7 @@ async fn commands_without_risk_check_never_call_deciders() {
         assert_eq!(g.assess(&c, None, "").await.verdict, Verdict::Allow);
     }
     assert!(d.calls().is_empty());
-    // No deciders at all: still allowed, since no check is needed.
+    // decider が1つもない: 検査が不要なので、それでも許可される。
     let a = gate(None, None)
         .assess(&parsed(Command::Wait { ms: 5 }, "wait 5"), None, "")
         .await;
@@ -458,7 +458,7 @@ async fn confirmations_off_allows_confirm_but_not_deny() {
         .await;
     assert_eq!(d.verdict, Verdict::Deny);
 
-    // Also when it cannot ask.
+    // 確認できない場合も同じ。
     let g = live_gate(
         GateConfig {
             can_ask: false,
@@ -528,7 +528,7 @@ fn holding(keys: &[&str]) -> HeldState {
     }
 }
 
-/// A gate that cannot ask, so `finalize` shows the verdict it reached.
+/// 確認できないゲート。`finalize` がどの判定に至ったかをそのまま見せる。
 fn quiet_gate() -> RuleGate {
     RuleGate::new(
         GateConfig {
@@ -554,7 +554,7 @@ async fn type_while_cmd_held_confirms() {
         .await;
     assert_eq!(a.verdict, Verdict::Confirm);
     assert_eq!(a.reason, "typing with cmd held sends shortcuts");
-    // Without a chord held the same text passes.
+    // chord を押さえていなければ、同じテキストは通る。
     let a = g
         .finalize(
             &cmd,
@@ -585,7 +585,7 @@ async fn hold_cmd_then_press_delete_or_q_confirms() {
     assert_eq!(a.verdict, Verdict::Confirm);
     assert_eq!(a.reason, "with held keys this is the shortcut cmd+q");
     assert_eq!(a.risk, Some(0.1), "the risk score is kept");
-    // Safe combos built from a held key still pass.
+    // 押さえているキーから作る safe combo は、引き続き通る。
     let a = g
         .finalize(
             &press(&["c"]),
@@ -676,7 +676,7 @@ async fn fallback_alone_cannot_clear_screen_dependent_commands() {
             assert_eq!(a.risk, Some(0.0));
             assert_eq!(a.backend, "local (fallback)");
         }
-        // Text-bearing commands may still use the fallback's score.
+        // テキストを含むコマンドは、引き続きフォールバックのスコアを使える。
         for cmd in [
             typed("hello"),
             press(&["cmd", "c"]),
@@ -761,7 +761,7 @@ async fn shell_text_split_over_type_commands_is_denied() {
     assert_eq!(out.verdict, Verdict::Deny);
     assert_eq!(out.reason, "dangerous shell text (across type commands)");
 
-    // A command that acts in between ends the sequence; waiting does not.
+    // 間に動作するコマンドが入ると列は打ち切られる。待機では打ち切られない。
     let g = quiet_gate();
     g.finalize(
         &typed("su"),
@@ -805,7 +805,7 @@ async fn shell_text_split_over_type_commands_is_denied() {
         .await;
     assert_eq!(out.verdict, Verdict::Allow);
 
-    // A denied part did not run, so it does not join.
+    // Deny された部分は実行されていないので、連結に加えない。
     let g = quiet_gate();
     g.finalize(
         &typed("su"),
@@ -822,8 +822,7 @@ async fn shell_text_split_over_type_commands_is_denied() {
         .await;
     assert_eq!(out.verdict, Verdict::Allow);
 
-    // Ordinary text across commands stays allowed, and a part that was
-    // already asked about is not asked about again.
+    // コマンドをまたぐ普通のテキストは許可のままで、すでに確認した部分は再度確認しない。
     let g = quiet_gate();
     g.finalize(
         &typed("how do I use sudo"),
@@ -878,15 +877,15 @@ async fn confirm_reason_names_the_target_element() {
         crate::confirmation_prompt(&cmd, &a),
         "[confirm] press #12 (risk 1.00 >= 0.6; target: button \"Pay\\u{1b}[2J\\u{202e}now\"). Run it? [y/N] "
     );
-    // Commands that are not element commands get no target.
+    // 要素コマンドでないコマンドには、target は付かない。
     let a = g.assess(&click(), None, ctx).await;
     assert!(!a.reason.contains("target"), "{}", a.reason);
-    // Element commands without a target line keep the plain reason.
+    // target 行のない要素コマンドは、通常の理由のままにする。
     let a = g.assess(&cmd, None, "Task: buy").await;
     assert_eq!(a.reason, "risk 1.00 >= 0.6");
 }
 
-/// A decider that answers like `inner` but does not look at the screen.
+/// `inner` と同じ答えを返すが、画面は見ない decider。
 struct Blind(Arc<FakeDecider>);
 
 #[async_trait]
@@ -926,7 +925,7 @@ use vsa_types::{AppRef, HoldTarget, ReleaseTarget};
 
 #[tokio::test]
 async fn decider_that_cannot_see_makes_clicks_confirm() {
-    // Whatever the spec was spelled like: the gate asks the decider.
+    // spec の綴りが何であっても、ゲートは decider に問い合わせる。
     let blind: Arc<dyn Decider> = Arc::new(Blind(FakeDecider::new("x", Behaviour::Score(0.0))));
     let cfg = GateConfig {
         can_ask: false,
@@ -949,19 +948,19 @@ async fn decider_that_cannot_see_makes_clicks_confirm() {
         assert_eq!(a.verdict, Verdict::Confirm, "{}", c.line);
         assert!(a.unjudged, "{}", c.line);
         assert_eq!(a.reason, "no model that can see the screen judged this");
-        // A dry run shows the same verdict a live run would ask about.
+        // ドライランは、live の実行なら確認する判定と同じ判定を表示する。
         let f = g
             .finalize(&c, a, &Situation::held(&HeldState::default()))
             .await;
         assert_eq!(f.verdict, Verdict::Confirm, "{}", c.line);
     }
-    // Key presses other than safe ones depend on the screen too.
+    // safe 以外のキー押下も、画面に依存する。
     for c in [press(&["cmd", "q"]), press(&["delete"])] {
         let a = g.assess(&c, Some(frame()), "").await;
         assert_eq!(a.verdict, Verdict::Confirm, "{}", c.line);
         assert!(a.unjudged, "{}", c.line);
     }
-    // Text-judged commands may use its score.
+    // テキストで判定するコマンドは、そのスコアを使ってよい。
     for c in [typed("hello")] {
         assert_eq!(
             g.assess(&c, None, "").await.verdict,
@@ -980,20 +979,20 @@ async fn no_confirm_never_turns_unjudged_into_allow() {
     };
     let none = HeldState::default();
     let now = Situation::held(&none);
-    // Nobody can judge: denied.
+    // 誰も判定できない: 拒否する。
     let g = RuleGate::new(cfg.clone(), None, None, None);
     let a = g.assess(&click(), None, "").await;
     assert!(a.unjudged);
     let f = g.finalize(&click(), a, &now).await;
     assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
-    // Primary down, blind fallback: denied.
+    // プライマリが落ちていて、フォールバックは画面を見ない: 拒否する。
     let fb: Arc<dyn Decider> = Arc::new(Blind(FakeDecider::new("l", Behaviour::Score(0.0))));
     let primary: Arc<dyn Decider> = FakeDecider::new("p", Behaviour::Fail);
     let g = RuleGate::new(cfg.clone(), Some(primary), Some(fb), None);
     let a = g.assess(&press(&["return"]), Some(frame()), "").await;
     let f = g.finalize(&press(&["return"]), a, &now).await;
     assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
-    // Judged as risky (or by a rule): confirmations off allows it.
+    // リスクありと判定された(またはルールに該当した)場合: confirmations を切ると許可する。
     let risky: Arc<dyn Decider> = FakeDecider::new("p", Behaviour::Score(4.0));
     let g = RuleGate::new(cfg, Some(risky), None, None);
     let a = g.assess(&click(), Some(frame()), "").await;
@@ -1037,7 +1036,7 @@ async fn drags_and_modified_clicks_with_held_input_confirm() {
         assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
         assert!(f.reason.starts_with(want), "{}", f.reason);
     }
-    // Without a held button these are plain.
+    // ボタンを押さえていなければ、通常のコマンドとして扱う。
     let a = g
         .assess(&cmd(Command::Move { at: pt(1, 1) }), None, "")
         .await;
@@ -1049,7 +1048,7 @@ async fn drags_and_modified_clicks_with_held_input_confirm() {
         )
         .await;
     assert_eq!(f.verdict, Verdict::Allow);
-    // Pointer presses with cmd/option/control held are modified clicks.
+    // cmd/option/control を押さえたポインタ押下は、修飾キー付きクリックである。
     for (keys, c, want) in [
         (&["cmd"][..], click(), "click with cmd held"),
         (
@@ -1077,7 +1076,7 @@ async fn drags_and_modified_clicks_with_held_input_confirm() {
         assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
         assert!(f.reason.starts_with(want), "{}", f.reason);
     }
-    // Shift alone does not make a click a shortcut.
+    // shift だけでは、クリックはショートカットにならない。
     let a = g.assess(&click(), Some(frame()), "").await;
     let f = g
         .finalize(&click(), a, &Situation::held(&holding(&["shift"])))
@@ -1097,7 +1096,7 @@ async fn a_key_press_does_not_split_shell_text() {
         .finalize(&typed("do reboot"), Assessment::allow(), &now)
         .await;
     assert_eq!(out.verdict, Verdict::Deny, "{}", out.reason);
-    // A click may put the caret elsewhere: the sequence ends.
+    // クリックはキャレットを別の場所へ動かしうるので、列は打ち切られる。
     g.finalize(&typed("su"), Assessment::allow(), &now).await;
     g.finalize(&click(), Assessment::allow(), &now).await;
     let out = g
@@ -1164,7 +1163,7 @@ async fn shift_held_with_a_safe_combo_is_the_combined_shortcut() {
                 .starts_with("with held keys this is the shortcut shift+")
         );
     }
-    // shift+tab stays a safe combo.
+    // shift+tab は引き続き safe combo。
     let f = g
         .finalize(
             &press(&["tab"]),
@@ -1217,7 +1216,7 @@ async fn input_into_the_terminal_that_runs_the_agent_is_refused() {
         assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
         assert_eq!(f.reason, "this would go into the terminal that runs vsa");
     }
-    // `open` is not input into the receiver; `say` is not input at all.
+    // `open` は届き先のアプリへの入力ではなく、`say` は入力ですらない。
     for c in [
         cmd(Command::Open {
             name: "Notes".into(),
@@ -1229,8 +1228,8 @@ async fn input_into_the_terminal_that_runs_the_agent_is_refused() {
             .await;
         assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
     }
-    // Another terminal emulator (by bundle id, never by name): typed text
-    // and key presses ask; safe keys do not.
+    // 別の端末エミュレータ(名前ではなく bundle id で判別する): typed テキストと
+    // キー押下は確認し、safe key は確認しない。
     let other = AppRef {
         pid: 7,
         name: "Notes".into(),
@@ -1256,7 +1255,7 @@ async fn input_into_the_terminal_that_runs_the_agent_is_refused() {
             .await;
         assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
     }
-    // A name that looks like a terminal is not one.
+    // 端末のような名前でも、端末ではない。
     let named = AppRef {
         pid: 8,
         name: "Terminal".into(),
@@ -1294,7 +1293,7 @@ fn line(text: &str) -> ParsedCommand {
     }
 }
 
-/// Assess and finalize `lines` one after another with `receiver`.
+/// `receiver` を指定して、`lines` を1行ずつ assess と finalize にかける。
 async fn judge(g: &RuleGate, receiver: Option<&AppRef>, lines: &[&str]) -> Vec<Assessment> {
     let held = HeldState::default();
     let mut out = Vec::new();
@@ -1372,7 +1371,7 @@ async fn presses_that_send_or_delete_are_judged_on_the_screen() {
     }
     let images: Vec<usize> = seeing.calls().iter().map(|(_, n)| *n).collect();
     assert_eq!(images, vec![1; lines.len()]);
-    // A decider that cannot see the screen cannot clear them.
+    // 画面を見られない decider では、これらを許可にはできない。
     let blind: Arc<dyn Decider> = Arc::new(Blind(FakeDecider::new("x", Behaviour::Score(0.0))));
     let g = RuleGate::new(cfg, Some(blind), None, None);
     for (l, a) in lines.iter().zip(judge(&g, None, &lines).await) {
@@ -1414,7 +1413,7 @@ async fn an_unknown_receiver_in_a_live_run_refuses_input() {
             .await;
         assert_eq!(f.verdict, Verdict::Deny, "{}", c.line);
     }
-    // Not input: still allowed.
+    // 入力ではないので、許可のまま。
     for c in [
         cmd(Command::Open {
             name: "Notes".into(),
@@ -1428,7 +1427,7 @@ async fn an_unknown_receiver_in_a_live_run_refuses_input() {
             .await;
         assert_eq!(f.verdict, Verdict::Allow, "{}", c.line);
     }
-    // A run that does not read the receiver (not live) is not affected.
+    // 届き先を読まない実行(live でない)は影響を受けない。
     let g = RuleGate::new(
         GateConfig {
             receiver_expected: false,
@@ -1473,8 +1472,8 @@ async fn every_pid_of_the_own_terminal_is_refused() {
 
 #[tokio::test]
 async fn pointer_presses_into_another_terminal_ask() {
-    // A middle click pastes in many terminals, and a click can reach a
-    // Paste menu item: whatever the decider thinks of the screen.
+    // 多くの端末で中クリックは貼り付けになり、クリックが Paste メニュー項目に届く
+    // こともある。decider が画面をどう判定しても確認する。
     let cfg = GateConfig {
         can_ask: false,
         own_terminal: vec![300],
@@ -1543,7 +1542,7 @@ async fn an_assessment_says_whether_the_user_was_asked() {
         )
         .await;
     assert!(asked.asked);
-    // A rule in `finalize` that raises the verdict asks too.
+    // `finalize` のルールで判定が上がった場合も、確認する。
     let raised = g
         .finalize(
             &click(),
@@ -1567,7 +1566,7 @@ async fn an_assessment_says_whether_the_user_was_asked() {
         .finalize(&click(), Assessment::allow(), &Situation::held(&held))
         .await;
     assert!(!passed.asked);
-    // Nobody to ask: not asked.
+    // 確認する相手がいないので、確認しない。
     let alone = live_gate(GateConfig::default(), None);
     let unasked = alone
         .finalize(
@@ -1626,7 +1625,7 @@ async fn auto_makes_no_risk_calls_and_never_asks() {
         assert_eq!(f.verdict, Verdict::Allow, "{}: {}", cmd.line, f.reason);
         assert!(!f.asked);
     }
-    // A rule that would ask in Ask mode (a line break) runs without a prompt.
+    // Ask モードなら確認するルール(改行)でも、プロンプトなしで実行される。
     let multi = typed("a\nb");
     let a = g.assess(&multi, None, "").await;
     let f = g.finalize(&multi, a, &now).await;
@@ -1647,11 +1646,11 @@ async fn auto_keeps_the_hard_deny_rules() {
         held: &held,
         receiver: Some(&app),
     };
-    // Dangerous shell text.
+    // 危険なシェル文字列。
     let cmd = typed("sudo rm -rf /");
     let a = g.assess(&cmd, None, "").await;
     assert_eq!(g.finalize(&cmd, a, &into_app).await.verdict, Verdict::Deny);
-    // Split over two type commands.
+    // 2つの type コマンドに分割したもの。
     let first = typed("su");
     let a = g.assess(&first, None, "").await;
     assert_eq!(
@@ -1661,7 +1660,7 @@ async fn auto_keeps_the_hard_deny_rules() {
     let rest = typed("do reboot");
     let a = g.assess(&rest, None, "").await;
     assert_eq!(g.finalize(&rest, a, &into_app).await.verdict, Verdict::Deny);
-    // Input to the host terminal (or app) and to an app nobody can name.
+    // ホスト端末(またはホストアプリ)への入力と、誰も名前を特定できないアプリへの入力。
     let own = AppRef {
         pid: 300,
         name: "VoiceScreenAgent".into(),
@@ -1676,7 +1675,7 @@ async fn auto_keeps_the_hard_deny_rules() {
         let a = g.assess(&click(), None, "").await;
         assert_eq!(g.finalize(&click(), a, &now).await.verdict, Verdict::Deny);
     }
-    // Holding a key that is not a modifier.
+    // 修飾キーではないキーを押さえる。
     let hold = parsed(
         Command::Hold(vsa_types::HoldTarget::Key(key("a"))),
         "hold a",
@@ -1715,7 +1714,7 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
         assert!(f.pause, "{}", cmd.line);
         assert!(!f.asked);
     }
-    // Held cmd plus a pressed delete is the same combo.
+    // cmd を押さえて delete を押すのも、同じ combo である。
     let cmd_held = holding(&["cmd"]);
     let with_cmd = Situation {
         held: &cmd_held,
@@ -1725,11 +1724,11 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
     let a = g.assess(&del, None, "").await;
     let f = g.finalize(&del, a, &with_cmd).await;
     assert!(f.pause && f.verdict == Verdict::Allow, "{f:?}");
-    // Ordinary commands carry no pause.
+    // 通常のコマンドには pause が付かない。
     let a = g.assess(&click(), None, "").await;
     assert!(!g.finalize(&click(), a, &now).await.pause);
     assert_eq!(c.asked(), 0);
-    // Ask never sets it.
+    // Ask では pause を立てない。
     let ask = quiet_gate();
     let cmd = press(&["cmd", "delete"]);
     let a = ask.assess(&cmd, None, "").await;

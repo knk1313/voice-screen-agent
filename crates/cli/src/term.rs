@@ -1,15 +1,16 @@
-//! The terminal: one printer for everything the user reads, the shared
-//! sanitiser for text that comes from models, apps, transcripts and
-//! commands, and the one stdin reader that every prompt shares.
+//! 端末: ユーザーが読むものすべてのための1つの printer、モデル・アプリ・文字起こし・
+//! コマンドから来るテキストのための共有のサニタイザー、そしてすべてのプロンプトが
+//! 共有する stdin のリーダー1つ。
 //!
-//! Untrusted text never reaches the terminal raw: control characters (so
-//! every escape sequence) and invisible format characters (bidi overrides,
-//! zero-width) are shown as `\u{..}` by `vsa_types::text::escape_hidden`,
-//! the one sanitiser of the workspace. A model cannot clear the screen, set
-//! the title, write the clipboard or restyle a prompt.
+//! 信頼できないテキストは、そのまま端末に出ない。制御文字(つまりすべてのエスケープ
+//! シーケンス)と、不可視のフォーマット文字(bidi の上書き、ゼロ幅)は、ワークスペース
+//! で唯一のサニタイザー `vsa_types::text::escape_hidden` によって `\u{..}` として
+//! 表示される。モデルは、画面を消去したり、タイトルを設定したり、クリップボードに
+//! 書き込んだり、プロンプトの見た目を変えたりできない。
 //!
-//! Nothing here panics when the terminal is gone (SIGHUP) or stdout is a
-//! closed pipe: every write ignores its error ([`outln!`], [`errln!`]).
+//! 端末がなくなった(SIGHUP)とき、または stdout が閉じたパイプのときでも、ここで
+//! panic するものはない。すべての書き込みは、そのエラーを無視する([`outln!`]、
+//! [`errln!`])。
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use tokio::sync::{Mutex, mpsc};
 use vsa_types::SessionClock;
 use vsa_types::text::escape_hidden;
 
-/// Like `println!`, but a closed stdout is ignored instead of a panic.
+/// `println!` と同じだが、stdout が閉じていても panic せず、無視する。
 macro_rules! outln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -26,7 +27,7 @@ macro_rules! outln {
     }};
 }
 
-/// Like `eprintln!`, but a closed stderr is ignored instead of a panic.
+/// `eprintln!` と同じだが、stderr が閉じていても panic せず、無視する。
 macro_rules! errln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -36,23 +37,23 @@ macro_rules! errln {
 
 pub(crate) use {errln, outln};
 
-/// How long a prompt waits after it is printed before it accepts a line:
-/// whatever reaches the terminal in that time (keys posted just before the
-/// prompt, still on their way) is thrown away. No person answers faster.
+/// プロンプトを表示してから行を受け付け始めるまでの待ち時間: その間に端末に届いた
+/// もの(プロンプトの直前に送ったキーで、まだ届く途中のもの)は捨てる。これより
+/// 速く答えられる人はいない。
 pub const ASK_SETTLE: Duration = Duration::from_millis(300);
-/// Lines queued while no prompt is open; more are dropped.
+/// プロンプトが開いていない間に溜める行の数。それを超えた分は捨てる。
 const QUEUED_LINES: usize = 4;
 
-/// Untrusted text made safe for one terminal line: every control character
-/// (line breaks included) and every invisible format character becomes a
-/// visible `\u{..}` escape.
+/// 信頼できないテキストを、端末の1行として安全にしたもの: すべての制御文字(改行を
+/// 含む)と、すべての不可視のフォーマット文字は、見える `\u{..}` のエスケープに
+/// なる。
 pub fn shown(text: &str) -> String {
     escape_hidden(text)
 }
 
-/// Prints lines prefixed with session seconds. Every line is sanitised
-/// again on the way out, so a value that missed [`shown`] still cannot
-/// carry an escape sequence (only the line breaks between lines are ours).
+/// セッションの秒数を前に付けて行を出力する。すべての行は、出力の直前にもう一度
+/// サニタイズする。そのため、[`shown`] を通し損ねた値でも、エスケープシーケンスを
+/// 持ち込めない(行と行の間の改行だけは、こちらのもの)。
 #[derive(Clone, Copy, Debug)]
 pub struct Printer {
     clock: SessionClock,
@@ -63,18 +64,18 @@ impl Printer {
         Self { clock }
     }
 
-    /// One line (or several, each stamped) on stdout.
+    /// stdout に1行(または複数行。それぞれにスタンプを付ける)。
     pub fn line(&self, text: &str) {
         let t = self.clock.now();
         let mut out = std::io::stdout().lock();
         for l in text.split('\n') {
-            // A closed stdout must not take the agent down.
+            // 閉じた stdout で、エージェントを落としてはならない。
             let _ = writeln!(out, "{}", stamp(t, &shown(l)));
         }
         let _ = out.flush();
     }
 
-    /// Lines without a stamp (tables), sanitised the same way.
+    /// スタンプなしの行(表)。同じようにサニタイズする。
     pub fn block(&self, text: &str) {
         let mut out = std::io::stdout().lock();
         for l in text.split('\n') {
@@ -83,7 +84,7 @@ impl Printer {
         let _ = out.flush();
     }
 
-    /// A question without a line break, flushed so it shows at once.
+    /// 改行なしの質問。すぐに表示されるよう flush する。
     pub fn prompt(&self, text: &str) {
         let mut out = std::io::stdout().lock();
         let _ = write!(out, "{}", stamp(self.clock.now(), &shown(text)));
@@ -96,17 +97,17 @@ pub fn stamp(t: f64, text: &str) -> String {
     format!("[{t:>7.3}] {text}")
 }
 
-/// True when standard input is a terminal (not a pipe or a file).
+/// 標準入力が端末のとき true(パイプやファイルではない)。
 pub fn stdin_is_terminal() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// True when standard output is a terminal.
+/// 標準出力が端末のとき true。
 pub fn stdout_is_terminal() -> bool {
     std::io::stdout().is_terminal()
 }
 
-/// `TCIFLUSH`: flush data received but not read.
+/// `TCIFLUSH`: 受信したが読んでいないデータを捨てる。
 #[cfg(target_os = "linux")]
 const TCIFLUSH: std::ffi::c_int = 0;
 #[cfg(any(
@@ -132,9 +133,9 @@ unsafe extern "C" {
     fn tcflush(fd: std::ffi::c_int, action: std::ffi::c_int) -> std::ffi::c_int;
 }
 
-/// Throw away whatever was typed into the terminal and not read yet, so a
-/// prompt is only ever answered by what is typed after it appears (a stray
-/// `y`, or one the agent typed into this terminal, is gone).
+/// 端末に入力されて、まだ読まれていないものをすべて捨てる。これにより、プロンプトに
+/// 答えられるのは、プロンプトが現れたあとに入力されたものだけになる(紛れ込んだ
+/// `y` や、エージェントがこの端末に入力した `y` は消える)。
 pub fn discard_pending_input() {
     if !stdin_is_terminal() {
         return;
@@ -149,25 +150,23 @@ pub fn discard_pending_input() {
         target_os = "dragonfly"
     ))]
     {
-        // SAFETY: tcflush only reads its two integer arguments; fd 0 is
-        // stdin, checked above to be a terminal, and TCIFLUSH is this
-        // platform's constant. A failure is reported through the return
-        // value, which we ignore (nothing was discarded).
+        // SAFETY: tcflush は2つの整数の引数を読むだけである。fd 0 は stdin で、上で
+        // 端末であることを確認済み。TCIFLUSH はこのプラットフォームの定数である。失敗は
+        // 戻り値で報告されるが、無視する(何も捨てられなかっただけのため)。
         let _ = unsafe { tcflush(0, TCIFLUSH) };
     }
 }
 
-/// The one reader of standard input. A thread reads lines and queues them;
-/// every prompt first drops what was queued before it, then waits for the
-/// next line. A prompt that timed out leaves no read behind that could eat
-/// the answer to the next one.
+/// 標準入力のリーダーは、これ1つだけ。スレッドが行を読んでキューに入れ、プロンプト
+/// は毎回、先にそれ以前のキューを捨ててから、次の行を待つ。タイムアウトしたプロンプト
+/// が、次のプロンプトへの回答を食べてしまう読み取りを残すことはない。
 pub struct StdinLines {
     rx: Mutex<mpsc::Receiver<String>>,
 }
 
 impl StdinLines {
-    /// Start the reader thread. It ends at end of input; the thread is
-    /// detached, so a read that is still waiting never delays exit.
+    /// リーダーのスレッドを起動する。入力の終端で終わる。スレッドは detach されている
+    /// ので、待ち続けている読み取りが、終了を遅らせることはない。
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel(QUEUED_LINES);
         let spawned = std::thread::Builder::new()
@@ -179,8 +178,8 @@ impl StdinLines {
                     let mut line = String::new();
                     match lock.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
-                        // Lines typed while no prompt is open are not kept
-                        // beyond a few: every prompt drops them anyway.
+                        // プロンプトが開いていない間に入力された行は、数行しか保持しない。
+                        // どのプロンプトもどのみち捨てるため。
                         Ok(_) => match tx.try_send(line) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -188,27 +187,26 @@ impl StdinLines {
                     }
                 }
             });
-        // Without the thread every prompt times out, which reads as "no".
+        // スレッドがなければ、どのプロンプトもタイムアウトし、それは「no」として扱われる。
         drop(spawned);
         Self { rx: Mutex::new(rx) }
     }
 
-    /// A reader fed by the returned sender instead of stdin (tests).
+    /// stdin の代わりに、返された sender から行を受け取るリーダー(テスト用)。
     #[cfg(test)]
     pub fn from_channel() -> (mpsc::Sender<String>, Self) {
         let (tx, rx) = mpsc::channel(QUEUED_LINES);
         (tx, Self { rx: Mutex::new(rx) })
     }
 
-    /// Discard pending input, print `prompt`, wait [`ASK_SETTLE`], discard
-    /// again, and return the next line typed within `timeout` (`None`: no
-    /// answer, or input closed).
+    /// 保留中の入力を捨て、`prompt` を表示し、[`ASK_SETTLE`] 待ち、もう一度捨てて、
+    /// `timeout` 以内に入力された次の行を返す(`None`: 回答なし、または入力が閉じた)。
     pub async fn ask(&self, printer: &Printer, prompt: &str, timeout: Duration) -> Option<String> {
         let mut rx = self.rx.lock().await;
         drain(&mut rx);
         printer.prompt(prompt);
-        // Keys posted just before the prompt reach the tty some
-        // milliseconds later: they must not count as the answer.
+        // プロンプトの直前に送ったキーは、数ミリ秒あとに tty に届く。それを回答として
+        // 数えてはならない。
         tokio::time::sleep(ASK_SETTLE).await;
         drain(&mut rx);
         let answer = tokio::time::timeout(timeout, rx.recv())
@@ -216,14 +214,14 @@ impl StdinLines {
             .ok()
             .flatten();
         if answer.is_none() {
-            // End the prompt's line.
+            // プロンプトの行を終える。
             printer.block("");
         }
         answer
     }
 }
 
-/// Throw away unread terminal input and every queued line.
+/// 読まれていない端末の入力と、キューにあるすべての行を捨てる。
 fn drain(rx: &mut mpsc::Receiver<String>) {
     discard_pending_input();
     while rx.try_recv().is_ok() {}
@@ -258,7 +256,7 @@ mod tests {
         let _ = tx.send("y\n".to_owned()).await;
         let late = tx.clone();
         tokio::spawn(async move {
-            // Still on its way when the prompt is printed.
+            // プロンプトを表示した時点で、まだ届く途中にある。
             tokio::time::sleep(Duration::from_millis(100)).await;
             let _ = late.send("y\n".to_owned()).await;
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -285,8 +283,8 @@ mod tests {
 
     #[test]
     fn tty_helpers_do_not_fail_without_a_terminal() {
-        // Under the test runner stdin is usually not a terminal: nothing to
-        // flush, and no error.
+        // テストランナーのもとでは、stdin は通常、端末ではない: flush するものはなく、
+        // エラーにもならない。
         let _ = stdin_is_terminal();
         discard_pending_input();
     }

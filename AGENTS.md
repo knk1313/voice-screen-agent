@@ -9,7 +9,7 @@
 
 ## プロジェクト概要
 
-`README.md`を参照（構成・使い方）。メニューバーのアプリは`docs/APP.md`、ローカルAPIは`docs/API.md`、エージェント本体の設計は`docs/DESIGN.md`にある。
+`README.md`を参照（構成・使い方・ドキュメントの一覧）。メニューバーのアプリは`docs/APP.md`、ローカルAPIは`docs/API.md`、コマンド`vsa`は`docs/CLI.md`、モデルは`docs/MODELS.md`、エージェント本体の設計は`docs/DESIGN.md`にある。
 
 ## コマンド
 

@@ -1,34 +1,29 @@
-//! Accessibility for the target app (macOS), and the Background-mode
-//! executor.
+//! 対象アプリ向けの Accessibility(macOS)と、Background モードの executor。
 //!
-//! - [`AxElementSource`] reads one app's accessibility tree into a numbered
-//!   [`vsa_types::ElementTable`] (actionable roles first, at most 150
-//!   elements, rects in frame pixels). The walk reads attributes in batches
-//!   (one or two cross-process calls per node), starts with the focused
-//!   window, then the main window, then the rest, and stops at about one
-//!   second or when the app stops answering, marking the table `truncated`.
-//!   Password fields are read for role and subrole only, and nothing under
-//!   them is visited. It remembers the live handles of the newest table so
-//!   `press #N` can act on them; `latest()` returns that table without any
-//!   accessibility call.
-//! - [`BackgroundExecutor`] runs commands without moving the user's real
-//!   pointer. It is a decorator over another [`vsa_types::CommandSink`]:
-//!   accessibility first (press, focus, insert text, confirm or cancel),
-//!   everything else goes to the `fallback` sink unchanged. The CLI passes
-//!   `vsa-act`'s event executor posting to `PostTarget::Process(pid)`, so
-//!   the event-posting loop and held-input tracking exist in one place.
-//! - [`DriveElementSource`] and [`DriveExecutor`] (Drive mode): the table
-//!   of whatever app is in front, read every turn (never the app hosting
-//!   the agent), and `#N` with the real pointer: `AXPress` for a plain
-//!   control when nothing is held, a pointer click at the element's centre
-//!   otherwise, `type #N` as a click then typing.
-//! - [`is_trusted`] asks whether this process may use Accessibility.
+//! - [`AxElementSource`] は1つのアプリの accessibility ツリーを、番号つきの
+//!   [`vsa_types::ElementTable`] に読み込む(操作できる role を先に、最大150要素、
+//!   rect はフレームのピクセル単位)。ツリーの走査は属性をまとめて読み(ノードあたり
+//!   プロセス間呼び出しは1〜2回)、フォーカス中のウィンドウ、メインウィンドウ、その他の
+//!   順にたどり、約1秒たつか、アプリが応答しなくなった時点で止めて、テーブルに
+//!   `truncated` の印を付ける。パスワードフィールドは role と subrole だけを読み、その
+//!   配下は訪れない。最新のテーブルの生きたハンドルを覚えているので、`press #N` が
+//!   それに対して操作できる。`latest()` は accessibility を一切呼ばずにそのテーブルを返す。
+//! - [`BackgroundExecutor`] はユーザーの実際のポインタを動かさずにコマンドを実行する。
+//!   別の [`vsa_types::CommandSink`] をラップするデコレータで、まず accessibility で
+//!   処理し(press、フォーカス、テキスト挿入、確定、キャンセル)、それ以外は変更せずに
+//!   `fallback` の sink に渡す。CLI は `PostTarget::Process(pid)` に post する
+//!   `vsa-act` のイベント executor を渡すので、イベント post のループと押下中の入力の
+//!   追跡は1か所にまとまる。
+//! - [`DriveElementSource`] と [`DriveExecutor`](Drive モード)は、最前面にあるアプリ
+//!   (エージェントをホストしているアプリは除く)のテーブルを毎ターン読み、`#N` を実際の
+//!   ポインタで操作する。何も押下されていない普通のコントロールには `AXPress`、それ以外は
+//!   要素の中心をポインタでクリックする。`type #N` はクリックしてから入力する。
+//! - [`is_trusted`] は、このプロセスが Accessibility を使えるかを返す。
 //!
-//! All decisions live in platform-free modules written against a small
-//! node trait and tested on every OS with an in-memory tree; the macOS
-//! module only adapts `AXUIElement`s to it. Elsewhere the public types
-//! exist but do nothing: `table_for` returns `None` and `execute` reports
-//! `unsupported`.
+//! 判断はすべてプラットフォーム非依存のモジュールにあり、小さな node trait に対して
+//! 書かれ、メモリ上のツリーですべての OS でテストされる。macOS のモジュールは
+//! `AXUIElement` をそれに合わせるだけである。それ以外のプラットフォームでは公開型は
+//! あるが何もしない。`table_for` は `None` を返し、`execute` は `unsupported` を報告する。
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod drive;

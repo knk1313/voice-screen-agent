@@ -1,11 +1,11 @@
-//! Size fitting, bilinear downscale and JPEG encoding.
+//! サイズ調整、バイリニア縮小、JPEG エンコード。
 
 use bytes::Bytes;
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
 use vsa_types::{CaptureError, RawImage, fit_size};
 
-/// True when the buffer really holds `width * height` RGBA pixels.
+/// バッファが本当に `width * height` 個の RGBA ピクセルを持つときに true を返す。
 pub(crate) fn is_valid(img: &RawImage) -> bool {
     let need = (img.width as usize)
         .checked_mul(img.height as usize)
@@ -13,8 +13,8 @@ pub(crate) fn is_valid(img: &RawImage) -> bool {
     img.width > 0 && img.height > 0 && need.is_some_and(|n| img.rgba.len() >= n)
 }
 
-/// Scale the image so its long edge is at most `max_edge`. Returns the input
-/// untouched (no copy) when it already fits or is malformed.
+/// 長辺が `max_edge` 以下になるように画像を縮小する。すでに収まっている場合や
+/// 不正な画像の場合は、入力をそのまま(コピーせず)返す。
 pub fn downscale(img: RawImage, max_edge: u32) -> RawImage {
     match resized(&img, max_edge) {
         Some(out) => out,
@@ -22,14 +22,14 @@ pub fn downscale(img: RawImage, max_edge: u32) -> RawImage {
     }
 }
 
-/// The downscaled copy, or `None` when no scaling is needed or possible.
+/// 縮小したコピーを返す。縮小が不要または不可能なときは `None`。
 pub(crate) fn resized(img: &RawImage, max_edge: u32) -> Option<RawImage> {
     let mut out = RawImage::empty();
     resize_into(img, max_edge, &mut out).then_some(out)
 }
 
-/// Downscale `img` into `out`, reusing its allocation. Returns false (and
-/// leaves `out` alone) when no scaling is needed or possible.
+/// `img` を `out` に縮小し、`out` の確保済みメモリを再利用する。縮小が不要または
+/// 不可能なときは `out` に触れず false を返す。
 pub(crate) fn resize_into(img: &RawImage, max_edge: u32, out: &mut RawImage) -> bool {
     if !is_valid(img) {
         return false;
@@ -42,13 +42,13 @@ pub(crate) fn resize_into(img: &RawImage, max_edge: u32, out: &mut RawImage) -> 
     true
 }
 
-/// One axis of the bilinear map: for each output index the two source
-/// indices and the 8-bit weight of the second.
+/// バイリニア写像の1軸分。出力の各インデックスについて、参照元の2つのインデックスと、
+/// 2つ目に掛ける8ビットの重みを持つ。
 fn axis_taps(src: usize, dst: usize) -> Vec<(usize, usize, u32)> {
     let last = src.saturating_sub(1);
     (0..dst)
         .map(|i| {
-            // Pixel-centre mapping in 16.16 fixed point.
+            // ピクセル中心の対応づけを16.16固定小数点で行う。
             let pos = (((2 * i + 1) * src) << 16) / (2 * dst);
             let pos = pos.saturating_sub(1 << 15);
             let i0 = (pos >> 16).min(last);
@@ -88,13 +88,13 @@ fn bilinear(img: &RawImage, nw: u32, nh: u32, dst: &mut RawImage) {
     dst.height = nh;
 }
 
-/// Encode as baseline JPEG. Alpha is dropped. `quality` is clamped to 1..=100.
+/// ベースライン JPEG にエンコードする。アルファは捨てる。`quality` は 1..=100 に丸める。
 pub fn encode_jpeg(img: &RawImage, quality: u8) -> Result<Bytes, CaptureError> {
     encode_jpeg_with(img, quality, &mut Vec::new())
 }
 
-/// [`encode_jpeg`] with a caller-owned RGB scratch buffer, so a long-running
-/// loop converts RGBA to RGB without allocating each time.
+/// [`encode_jpeg`] に、呼び出し側が持つ RGB 作業バッファを渡す版。長時間動くループが
+/// 毎回確保せずに RGBA から RGB へ変換できる。
 pub(crate) fn encode_jpeg_with(
     img: &RawImage,
     quality: u8,

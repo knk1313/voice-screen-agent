@@ -1,22 +1,22 @@
-//! Input modes.
+//! 入力モード。
 //!
-//! The mode says *how* the agent works on the computer. Whether anything
-//! really reaches the OS is a separate `live` switch carried next to the mode
-//! (brain config, executors, the gate's `can_ask`): a run that is not live
-//! previews exactly what the same mode would do live.
+//! モードは、エージェントがコンピュータを*どう*操作するかを決める。実際に
+//! OS に届くかどうかは、モードの隣で持ち回す別の `live` スイッチが決める
+//! （brain の設定、executor、gate の `can_ask`）。live でない実行は、
+//! 同じモードで live にしたときの動作を、そのままプレビューする。
 
 use std::fmt;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
-    /// The real mouse and keyboard. The default.
+    /// 実際のマウスとキーボード。既定のモード。
     #[default]
     Drive,
-    /// Act inside one target app through accessibility, else events to that
-    /// process only. The real pointer never moves.
+    /// アクセシビリティを使って 1 つの対象アプリの中で操作する。使えなければ、
+    /// そのプロセスだけにイベントを送る。実際のポインタは動かない。
     Background,
-    /// Explain, point and draw. Never acts, live or not.
+    /// 説明し、指し示し、描く。live かどうかにかかわらず、操作はしない。
     Guide,
 }
 
@@ -51,14 +51,14 @@ impl FromStr for Mode {
     }
 }
 
-/// How much the agent decides on its own once a live run has started.
+/// live の実行が始まったあと、エージェントがどこまで自分で決めるか。
 ///
-/// `Auto` (the product default): no confirmation prompts and no per-command
-/// risk calls; only the hard deny rules (dangerous shell text, input to the
-/// app or terminal that hosts the agent, an unknown receiver) and the kill
-/// switch stand between a command and the OS. `Ask`: every safety check of
-/// the gate, with a prompt for risky commands. Library configs
-/// (`BrainConfig`, `GateConfig`) default to `Ask`; front ends choose.
+/// `Auto`（製品の既定）: 確認のプロンプトも、コマンドごとのリスク判定もない。
+/// コマンドと OS の間にあるのは、強制的に拒否するルール（危険なシェルの
+/// テキスト、エージェントを動かすアプリやターミナルへの入力、不明な
+/// 受信先）と kill switch だけ。`Ask`: gate の安全検査をすべて行い、
+/// リスクのあるコマンドにはプロンプトを出す。ライブラリ側の設定
+/// （`BrainConfig`、`GateConfig`）の既定は `Ask`。フロントエンドが選ぶ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Autonomy {
     #[default]
@@ -93,12 +93,12 @@ impl FromStr for Autonomy {
     }
 }
 
-/// What stops a running task from the keyboard (the input tap).
+/// 実行中のタスクを、キーボードから止める方法（入力のタップ）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StopKey {
-    /// One Escape key-down stops (the menu bar app).
+    /// Escape を 1 回押す（key-down）と止まる（メニューバーアプリ）。
     Esc,
-    /// Escape twice within one second stops (the CLI default).
+    /// 1 秒以内に Escape を 2 回押すと止まる（CLI の既定）。
     #[default]
     EscTwice,
 }

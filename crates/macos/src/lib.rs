@@ -1,37 +1,35 @@
-//! vsa-macos: the macOS platform layer (see docs/DESIGN.md section 4.8).
+//! vsa-macos: macOS のプラットフォーム層(docs/DESIGN.md の4.8節を参照)。
 //!
-//! Displays and the cursor, screen grabbing (ScreenCaptureKit one-shot
-//! screenshots, with `/usr/sbin/screencapture` as a fallback), posting
-//! input with `CGEvent` (system-wide or to one process), a listen-only input
-//! tap, the microphone, opening apps, speech through `/usr/bin/say`, and
-//! permission checks.
+//! ディスプレイとカーソル、画面の grab(ScreenCaptureKit のワンショットスクリーンショット。
+//! フォールバックは `/usr/sbin/screencapture`)、`CGEvent` による入力の post(システム全体、
+//! または1つのプロセス宛て)、listen-only の入力 tap、マイク、アプリを開くこと、
+//! `/usr/bin/say` による音声合成、権限チェックを扱う。
 //!
-//! The crate builds everywhere. On other systems the constructors return an
-//! error and the queries return nothing; the platform-free parts (key codes,
-//! event classification, pixel conversion, `open` resolution, audio
-//! resampling and restart rules, host-terminal detection, the overlay
-//! exclusion rule, the input-source switch rules) live in private modules
-//! and are tested on every OS.
+//! このクレートはどの OS でもビルドできる。他の OS ではコンストラクタがエラーを返し、
+//! クエリは何も返さない。プラットフォーム非依存の部分(キーコード、イベントの分類、
+//! ピクセル変換、`open` の解決、音声のリサンプリングと再起動のルール、ホストターミナルの
+//! 検出、オーバーレイの除外ルール、入力ソースの切り替えルール)は非公開モジュールに
+//! あり、すべての OS でテストされる。
 //!
-//! Apps are identified by pid and bundle identifier ([`AppInfo::same_app`]),
-//! never by display name, which is translated.
+//! アプリは pid と bundle identifier で識別する([`AppInfo::same_app`])。表示名は
+//! 翻訳されるので、決して識別には使わない。
 //!
-//! Requirements and threading:
+//! 要件とスレッドの扱い:
 //!
-//! - macOS 14 or later. ScreenCaptureKit is linked normally, so the binary
-//!   does not start before macOS 12.3, and [`ScreenshotGrabber`] needs
-//!   `SCScreenshotManager` (14). Weak-linking would be the binary's job
-//!   (`-Wl,-weak_framework,ScreenCaptureKit`).
-//! - The main thread must run [`run_main_queue`] (or the overlay's loop)
-//!   while the agent works on other threads: the keyboard-layout and
-//!   input-source calls run there.
-//! - Privacy prompts go to the "responsible" app: the terminal when run from
-//!   one. Started another way (launchd, some editors), a bare binary has no
-//!   `NSMicrophoneUsageDescription` and macOS kills it at the first
-//!   microphone use; the binary must then embed an Info.plist.
+//! - macOS 14 以降。ScreenCaptureKit は通常どおりリンクするので、バイナリは
+//!   macOS 12.3 より前では起動せず、[`ScreenshotGrabber`] には `SCScreenshotManager`
+//!   (14)が必要になる。weak リンクはバイナリ側の仕事になる
+//!   (`-Wl,-weak_framework,ScreenCaptureKit`)。
+//! - エージェントが他のスレッドで動いている間、メインスレッドは [`run_main_queue`]
+//!   (またはオーバーレイのループ)を実行していなければならない。キーボードレイアウトと
+//!   入力ソースの呼び出しは、そこで実行されるため。
+//! - プライバシーのプロンプトは「責任を持つ」アプリに出る。ターミナルから実行した
+//!   場合はターミナル。別の方法(launchd や一部のエディタ)で起動した場合、素の
+//!   バイナリには `NSMicrophoneUsageDescription` がなく、macOS は最初にマイクを使った
+//!   時点でそのバイナリを kill する。その場合、バイナリに Info.plist を埋め込む必要がある。
 
-// Platform-free helpers: private, tested in place. Most are only used by
-// the macOS implementation, so they look unused elsewhere.
+// プラットフォーム非依存のヘルパー。非公開で、その場でテストする。ほとんどは
+// macOS の実装からしか使わないので、それ以外では未使用に見える。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod classify;
 mod cli_grab;
@@ -82,24 +80,23 @@ pub use permits::{MissingPermission, PermissionKind, PermissionNeeds, missing_pe
 pub use platform::{CgEventBackend, InputTap, MicSource, ScreenshotGrabber};
 pub use speech::SpeechPresenter;
 
-/// Written into `kCGEventSourceUserData` on everything we post, so the
-/// listen-only tap can tell agent input from the user's.
+/// 投稿するすべてのものの `kCGEventSourceUserData` に書き込む。listen-only の tap が、
+/// エージェントの入力とユーザーの入力を区別できるようにするため。
 pub const AGENT_TAG: i64 = 0x05C7_D1FE;
 
-/// A running application.
+/// 実行中のアプリケーション。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppInfo {
     pub pid: i32,
-    /// Display name (`localizedName`): translated, so for messages only.
+    /// 表示名(`localizedName`)。翻訳されるので、メッセージ用にだけ使う。
     pub name: String,
-    /// `com.apple.Terminal`; `None` for a process without a bundle.
+    /// `com.apple.Terminal` など。bundle を持たないプロセスでは `None`。
     pub bundle_id: Option<String>,
 }
 
 impl AppInfo {
-    /// The same app: the same process, or the same bundle identifier
-    /// (case-insensitive). Never compares display names, which are
-    /// translated.
+    /// 同じアプリか。同じプロセス、または同じ bundle identifier(大文字小文字は
+    /// 区別しない)。表示名は翻訳されるので、決して比べない。
     pub fn same_app(&self, other: &AppInfo) -> bool {
         self.pid == other.pid
             || terminal::same_bundle(self.bundle_id.as_deref(), other.bundle_id.as_deref())
@@ -116,11 +113,11 @@ impl From<AppInfo> for vsa_types::AppRef {
     }
 }
 
-/// A handle that makes a [`ScreenshotGrabber`] rebuild its content filter
-/// before its next grab. Cheap to clone and usable from any thread after the
-/// grabber has moved to the capture thread. The grabber already rebuilds
-/// when our own on-screen window count changes; call this after creating or
-/// re-arranging our own windows in a way the count does not show.
+/// [`ScreenshotGrabber`] に、次の grab の前に content filter を作り直させるハンドル。
+/// clone が軽く、grabber がキャプチャスレッドに移った後も、どのスレッドからでも使える。
+/// grabber は、自分たちの画面上のウィンドウ数が変わったときには、すでに作り直している。
+/// ウィンドウを作成したり並べ替えたりして、その数に現れない変化があったときに、これを
+/// 呼ぶ。
 #[derive(Clone, Debug, Default)]
 pub struct FilterInvalidator(Arc<AtomicBool>);
 
@@ -129,21 +126,21 @@ impl FilterInvalidator {
         self.0.store(true, Ordering::Release);
     }
 
-    /// True once after each [`FilterInvalidator::invalidate`].
+    /// [`FilterInvalidator::invalidate`] のたびに、1回だけ true になる。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn take(&self) -> bool {
         self.0.swap(false, Ordering::AcqRel)
     }
 }
 
-/// What a [`ScreenshotGrabber`] leaves out of its pictures.
+/// [`ScreenshotGrabber`] が画像から除外するもの。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrabOptions {
-    /// Leave out every window of this process (the overlay). Default true.
+    /// このプロセスのすべてのウィンドウ(オーバーレイ)を除外する。既定は true。
     pub exclude_own_process: bool,
-    /// Also leave out these apps (bundle identifiers).
+    /// これらのアプリ(bundle identifier)も除外する。
     pub exclude_bundle_ids: Vec<String>,
-    /// Draw the pointer into the picture. Default true.
+    /// ポインタを画像に描く。既定は true。
     pub shows_cursor: bool,
 }
 
@@ -157,8 +154,8 @@ impl Default for GrabOptions {
     }
 }
 
-/// Privacy permissions this process holds. `None` means the system cannot
-/// say without prompting (or the check is not available).
+/// このプロセスが持つプライバシー権限。`None` は、プロンプトを出さずには
+/// システムが答えられない(またはチェックが使えない)ことを表す。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
     pub screen_recording: bool,
@@ -167,121 +164,114 @@ pub struct Permissions {
     pub microphone: Option<bool>,
 }
 
-/// Active displays in global points, main display first.
+/// アクティブなディスプレイ(グローバルポイント)。メインディスプレイが先頭。
 pub fn displays() -> Vec<DisplayGeometry> {
     platform::displays()
 }
 
-/// The display the pointer is on.
+/// ポインタがあるディスプレイ。
 pub fn display_under_cursor() -> Option<DisplayGeometry> {
     let p = cursor_position()?;
     let all = displays();
     windows::display_at(&all, p).cloned()
 }
 
-/// The pointer position in global points.
+/// ポインタの位置(グローバルポイント)。
 pub fn cursor_position() -> Option<GlobalPoint> {
     platform::cursor_position()
 }
 
-/// The frontmost app: the system's answer (`NSWorkspace`), else the owner
-/// of the frontmost visible normal window (fully transparent windows do
-/// not count). Never this process. This is the truth about who receives
-/// input, so it can be the terminal that runs vsa: that is what the
-/// terminal-in-front checks need. For a default target use
-/// [`default_target_app`].
+/// 最前面のアプリ。システムの答え(`NSWorkspace`)、なければ最前面の可視の通常
+/// ウィンドウの所有者(完全に透明なウィンドウは数えない)。このプロセスは決して
+/// 返さない。これは入力を誰が受け取るかについての事実なので、vsa を動かしている
+/// ターミナルであることもある。ターミナルが最前面かどうかのチェックには、それが必要
+/// である。既定の対象には [`default_target_app`] を使う。
 pub fn frontmost_app() -> Option<AppInfo> {
     platform::frontmost_app()
 }
 
-/// [`frontmost_app`], skipping the apps with these pids: the system's
-/// frontmost app if it is not skipped, else the owner of the frontmost
-/// visible normal window that is not skipped.
+/// [`frontmost_app`]。ただし、これらの pid のアプリは飛ばす。飛ばされなければ
+/// システムの最前面のアプリ、そうでなければ、飛ばされない最前面の可視の通常ウィンドウの
+/// 所有者。
 pub fn frontmost_app_excluding(skip_pids: &[i32]) -> Option<AppInfo> {
     platform::frontmost_app_excluding(skip_pids)
 }
 
-/// The app Background mode should target when none was named: the
-/// frontmost app that is not the terminal running vsa ([`host_terminal`]),
-/// so typing `vsa run --mode background ...` in a terminal never makes the
-/// terminal the target. `None` when
-/// no other app has a visible window. When the host terminal is unknown
-/// (an unknown terminal, tmux, ssh) this is [`frontmost_app`], which may
-/// then be the terminal: the caller should refuse a host-terminal target
-/// or require `--target-app`.
+/// 対象が指定されなかったときに、Background モードが対象にすべきアプリ。vsa を
+/// 動かしているターミナル([`host_terminal`])ではない、最前面のアプリ。そのため、
+/// ターミナルで `vsa run --mode background ...` と入力しても、そのターミナルが対象に
+/// なることはない。他に可視のウィンドウを持つアプリがなければ `None`。ホストターミナルが
+/// 不明な場合(不明なターミナル、tmux、ssh)は [`frontmost_app`] と同じで、それが
+/// ターミナルであることもある。その場合、呼び出し側はホストターミナルが対象になること
+/// を拒否するか、`--target-app` を要求すべきである。
 pub fn default_target_app() -> Option<AppInfo> {
     let skip: Vec<i32> = host_terminal().map(|t| t.pid).into_iter().collect();
     frontmost_app_excluding(&skip)
 }
 
-/// The terminal app that runs this process, by bundle identifier: the
-/// first regular app among our parent processes (the "responsible" app),
-/// else the running app named by `__CFBundleIdentifier` (LaunchServices
-/// sets it for every app it starts; shells inherit it), else the running
-/// app for `TERM_PROGRAM` (`Apple_Terminal` -> `com.apple.Terminal`, ...).
-/// Over ssh (`SSH_CONNECTION` set) only the parent chain counts. `None`
-/// when none of these finds a running app (tmux started elsewhere, an
-/// unknown terminal): callers must treat that as "cannot tell", never as
-/// "not the terminal".
+/// このプロセスを動かしているターミナルアプリ(bundle identifier で表す)。親プロセスの
+/// うち最初の通常アプリ(「責任を持つ」アプリ)。なければ `__CFBundleIdentifier` が指す
+/// 実行中のアプリ(LaunchServices が起動するすべてのアプリに設定し、シェルが継承する)。
+/// それもなければ `TERM_PROGRAM` に対応する実行中のアプリ(`Apple_Terminal` ->
+/// `com.apple.Terminal` など)。ssh 越し(`SSH_CONNECTION` が設定されている)では、
+/// 親プロセスのチェーンだけを見る。どれも実行中のアプリを見つけられなかった場合
+/// (別の場所で起動された tmux、不明なターミナル)は `None`。呼び出し側はこれを
+/// 「判別できない」として扱い、決して「ターミナルではない」としてはならない。
 pub fn host_terminal() -> Option<AppInfo> {
     platform::host_terminal()
 }
 
-/// Bring the app with this pid to the front, for example the app the user
-/// was in before a confirmation prompt took them to the terminal. Asks the
-/// app to activate; since macOS 14 a request from a process that is not
-/// the active app may be ignored, so after 400 ms without effect it asks
-/// LaunchServices through `/usr/bin/open`. Returns true once the app is in
-/// front (blocks up to about 3 s: call it from `spawn_blocking`). False for
-/// a pid that is gone, has no app, or did not come forward.
+/// この pid のアプリを最前面に出す。たとえば、確認プロンプトでターミナルに移る前に
+/// ユーザーがいたアプリ。アプリに activate を依頼する。macOS 14 以降は、アクティブな
+/// アプリでないプロセスからの依頼は無視されることがあるので、400 ms たっても効果が
+/// なければ、`/usr/bin/open` を通じて LaunchServices に頼む。アプリが最前面に来たら
+/// true を返す(最大約3秒ブロックするので、`spawn_blocking` から呼ぶこと)。
+/// pid が存在しない、アプリがない、または前面に来なかった場合は false。
 pub fn activate_app(pid: i32) -> bool {
     platform::activate_app(pid)
 }
 
-/// A running app by bundle identifier, then localized name, then executable
-/// name (all case-insensitive).
+/// bundle identifier、次にローカライズされた名前、次に実行ファイル名の順で探した、
+/// 実行中のアプリ(すべて大文字小文字は区別しない)。
 pub fn find_app(name_or_bundle: &str) -> Option<AppInfo> {
     platform::find_app(name_or_bundle)
 }
 
-/// The bundle path of a running app found like [`find_app`].
+/// [`find_app`] と同じ方法で見つけた、実行中のアプリの bundle パス。
 pub(crate) fn running_app_bundle(name_or_bundle: &str) -> Option<PathBuf> {
     platform::running_app_bundle(name_or_bundle)
 }
 
-/// The current permission state. Queries only: nothing is prompted.
+/// 現在の権限の状態。問い合わせだけで、プロンプトは出さない。
 pub fn permissions() -> Permissions {
     platform::permissions()
 }
 
-/// Ask for Screen Recording: true when already granted. Otherwise the
-/// system lists this app (or the terminal it runs in) in System Settings and
-/// may show its prompt once; the grant takes effect after a restart.
-/// Returns at once.
+/// Screen Recording を要求する。すでに許可されていれば true。そうでなければ、システムは
+/// このアプリ(またはそれが動いているターミナル)をシステム設定に一覧表示し、
+/// プロンプトを1回出すことがある。許可は再起動後に有効になる。すぐに戻る。
 pub fn request_screen_recording() -> bool {
     platform::request_screen_recording()
 }
 
-/// Ask for Accessibility (posting input, reading other apps' UI): true when
-/// already trusted. Otherwise the system shows its prompt and lists the app
-/// in System Settings. Returns at once.
+/// Accessibility を要求する(入力の post と、他のアプリの UI の読み取り)。すでに信頼
+/// されていれば true。そうでなければ、システムがプロンプトを出し、アプリをシステム設定に
+/// 一覧表示する。すぐに戻る。
 pub fn request_accessibility() -> bool {
     platform::request_accessibility()
 }
 
-/// Ask for Input Monitoring (the listen-only tap behind the kill switch):
-/// true when already granted. Returns at once.
+/// Input Monitoring を要求する(キルスイッチの裏にある listen-only の tap)。
+/// すでに許可されていれば true。すぐに戻る。
 pub fn request_input_monitoring() -> bool {
     platform::request_input_monitoring()
 }
 
-/// Ask for every grant in `needs` that is missing (Screen Recording,
-/// Accessibility, Input Monitoring: each shows its prompt or lists the app
-/// in System Settings) and return all that are still missing, so a first
-/// live run can name them together instead of failing at each in turn
-///. A refused microphone is listed, an undecided one
-/// is not (the voice input asks for it and waits for the answer). Returns
-/// at once.
+/// `needs` のうち不足している許可をすべて要求し(Screen Recording、Accessibility、
+/// Input Monitoring。それぞれプロンプトを出すか、アプリをシステム設定に一覧表示する)、
+/// まだ不足しているものをすべて返す。これにより、最初の live 実行で、1つずつ失敗せずに
+/// まとめて名指しできる。拒否されたマイクは含めるが、未決定のものは含めない
+/// (音声入力がそれを要求して、答えを待つため)。すぐに戻る。
 pub fn request_missing(needs: &PermissionNeeds) -> Vec<MissingPermission> {
     let have = permissions();
     let missing = missing_permissions(&have, needs);
@@ -296,40 +286,40 @@ pub fn request_missing(needs: &PermissionNeeds) -> Vec<MissingPermission> {
     missing
 }
 
-/// Ask for the microphone. `Some(true)`/`Some(false)` when the answer is
-/// known (already decided, or the user answered the prompt within `wait`);
-/// `None` when the prompt is still open after `wait` (pass
-/// `Duration::ZERO` to only show it) or the check is unavailable.
+/// マイクを要求する。答えが分かっている(すでに決定済み、またはユーザーが `wait` の
+/// 間にプロンプトに答えた)場合は `Some(true)` / `Some(false)`。`wait` の後もプロンプトが
+/// 開いたままの場合(`Duration::ZERO` を渡すと、表示するだけになる)、またはチェックが
+/// 使えない場合は `None`。
 pub fn request_microphone(wait: Duration) -> Option<bool> {
     platform::request_microphone(wait)
 }
 
-/// True while Secure Event Input is on (a password field or a terminal's
-/// Secure Keyboard Entry has focus). Event taps then receive no key events,
-/// so Esc twice cannot stop the agent: acting modes should pause or warn.
+/// Secure Event Input がオンの間は true(パスワードフィールドやターミナルの Secure
+/// Keyboard Entry がフォーカスを持っている)。この間、event tap はキーイベントを受け取れ
+/// ず、Esc を2回押してもエージェントを止められないので、操作するモードは一時停止するか
+/// 警告するべきである。
 pub fn secure_input_active() -> bool {
     platform::secure_input_active()
 }
 
-/// Service the main thread until `until()` returns true: run the main run
-/// loop (which drains the main dispatch queue) in short slices, checking
-/// `until` between them. Call it on the main thread whenever the overlay's
-/// loop is not running there, with the async work on a worker thread.
+/// `until()` が true を返すまでメインスレッドを動かし続ける。メインの run loop
+/// (メインの dispatch queue を drain する)を短い時間ずつ回し、その合間に `until` を
+/// 確認する。オーバーレイのループがメインスレッドで動いていないときは、非同期の処理を
+/// ワーカースレッドに置いて、常にこれをメインスレッドで呼ぶ。
 ///
-/// The keyboard-layout table is built here on the main thread and rebuilt
-/// when the user switches layouts, and the running-app list stays current.
-/// Without it, typing a character key fails with a clear error instead of
-/// using a stale layout. Called off the main thread it only waits for
-/// `until`.
+/// キーボードレイアウトのテーブルはここでメインスレッド上に作られ、ユーザーが
+/// レイアウトを切り替えたときに作り直される。実行中のアプリの一覧も最新に保たれる。
+/// これがないと、文字キーの入力は、古いレイアウトを使うのではなく、分かりやすい
+/// エラーで失敗する。メインスレッド以外から呼ぶと、`until` を待つだけである。
 pub fn run_main_queue(until: impl Fn() -> bool) {
     platform::run_main_queue(until);
 }
 
-/// Build the character table for the active keyboard layout now and start
-/// watching for layout switches. Call it once from the main thread at
-/// startup (the layout APIs must run there; see [`CgEventBackend`]); the
-/// rebuilds after a switch need the main thread to keep running its loop
-/// ([`run_main_queue`] or the overlay). Does nothing off the main thread.
+/// 現在のキーボードレイアウトの文字テーブルを今すぐ作り、レイアウトの切り替えの監視を
+/// 始める。起動時にメインスレッドから1回呼ぶ(レイアウト API はそこで実行しなければ
+/// ならない。[`CgEventBackend`] を参照)。切り替え後の作り直しには、メインスレッドが
+/// ループを回し続けている必要がある([`run_main_queue`] またはオーバーレイ)。メイン
+/// スレッド以外では何もしない。
 pub fn warm_keyboard_layout() {
     platform::warm_keyboard_layout();
 }

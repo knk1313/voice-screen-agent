@@ -1,7 +1,6 @@
-//! `vsa run`: the exit codes and terminal lines of a run, the typed and
-//! spoken ways to run a task, and the entry point that builds a
-//! [`Session`] and runs it. Runs on the worker thread (see `threads.rs`);
-//! the main thread services macOS meanwhile.
+//! `vsa run`: 実行の終了コードと端末の行、タスクを実行する文字入力と音声の2つの
+//! 方法、そして [`Session`] を作って実行する入口。ワーカースレッドで動く(`threads.rs`
+//! を参照)。その間、メインスレッドは macOS のためにキューを処理する。
 
 use vsa_overlay::OverlayHandle;
 use vsa_runtime::{InvalidatorSlot, RunResult, RunStatus, Runtime, VoiceNotice, timing_table};
@@ -12,14 +11,15 @@ use crate::args::{InputSource, RunArgs};
 use crate::session::Session;
 use crate::term::{Printer, errln, shown};
 
-/// Exit codes.
+/// 終了コード。
 pub const EXIT_DONE: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_UNFINISHED: u8 = 2;
 pub const EXIT_STOPPED: u8 = 3;
 
-/// 3 whenever the kill switch fired, whatever the run reported; else 0 done,
-/// 2 asked or unverified, 1 error, max turns, timeout or no run at all.
+/// kill switch が発動したときは、実行が何を報告していても 3。それ以外は、完了が 0、
+/// 確認または未検証が 2、エラー、最大ターン数、タイムアウト、または実行自体が
+/// なかったときが 1。
 pub fn exit_code(status: Option<RunStatus>, stopped: bool) -> u8 {
     if stopped {
         return EXIT_STOPPED;
@@ -32,7 +32,7 @@ pub fn exit_code(status: Option<RunStatus>, stopped: bool) -> u8 {
     }
 }
 
-/// How the stop key reads in a sentence.
+/// 停止キーを、文章の中でどう表すか。
 pub fn stop_words(key: StopKey) -> &'static str {
     match key {
         StopKey::EscTwice => "Esc twice",
@@ -40,7 +40,7 @@ pub fn stop_words(key: StopKey) -> &'static str {
     }
 }
 
-/// What to say before a live run starts; the user must answer "yes".
+/// live の実行を始める前に伝える内容。ユーザーは "yes" と答えなければならない。
 pub fn live_warning(
     mode: Mode,
     app: Option<&str>,
@@ -77,7 +77,7 @@ pub fn live_warning(
     }
 }
 
-/// The header's description of what reaches the OS.
+/// ヘッダに出す、何が OS に届くかの説明。
 pub fn mode_line(mode: Mode, live: bool, autonomy: Autonomy) -> String {
     if live && mode != Mode::Guide {
         format!("mode {mode}, LIVE (input reaches your apps), autonomy {autonomy}")
@@ -124,7 +124,7 @@ fn voice_line(ev: &VoiceEvent) -> String {
     }
 }
 
-/// `vsa run`. `overlay` is set when the main thread runs the overlay.
+/// `vsa run`。メインスレッドが overlay を動かすときは、`overlay` が設定される。
 pub async fn run(
     args: RunArgs,
     source: InputSource,
@@ -147,7 +147,7 @@ pub async fn run(
     }
 }
 
-/// One typed task.
+/// 文字入力のタスク1つ。
 pub async fn text_once(rt: &Runtime, printer: &Printer, text: &str) -> RunStatus {
     printer.line(&format!("task: {}", shown(text)));
     if rt.is_instant(text) {
@@ -158,9 +158,9 @@ pub async fn text_once(rt: &Runtime, printer: &Printer, text: &str) -> RunStatus
     result.status
 }
 
-/// What to print when the audio stream ended: the microphone ends only on
-/// a stop, so an end without one means it failed (the input device went
-/// away, or restarting after a device change kept failing).
+/// 音声ストリームが終わったときに何を出力するか: マイクが終わるのは stop のときだけ
+/// なので、stop なしの終了は、失敗を意味する(入力デバイスがなくなった、または
+/// デバイスの変更後の再起動が失敗し続けた)。
 pub fn audio_end_line(microphone: bool, stopped: bool) -> Option<&'static str> {
     (microphone && !stopped).then_some(
         "the microphone stopped: the input device went away or could not be restarted after \
@@ -168,8 +168,7 @@ pub fn audio_end_line(microphone: bool, stopped: bool) -> Option<&'static str> {
     )
 }
 
-/// A voice session: route what is heard to the runtime until the audio
-/// ends.
+/// 音声のセッション: 音声が終わるまで、聞こえたものを runtime に渡す。
 pub async fn voice(
     rt: &Runtime,
     printer: &Printer,

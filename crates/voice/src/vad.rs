@@ -1,11 +1,11 @@
-//! Energy-based voice activity detection with an adaptive noise floor.
+//! ノイズフロアに適応する、エネルギーベースの音声区間検出。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::utterance::Utterance;
 
-/// Mean-square level of `pcm` in dB relative to full scale; -120 for silence.
+/// `pcm` の平均二乗レベルを、フルスケールを基準にした dB で表す。無音は -120。
 pub(crate) fn rms_dbfs(pcm: &[i16]) -> f64 {
     if pcm.is_empty() {
         return -120.0;
@@ -18,23 +18,23 @@ pub(crate) fn rms_dbfs(pcm: &[i16]) -> f64 {
     (20.0 * (mean.sqrt() / 32768.0).log10()).max(-120.0)
 }
 
-/// Tunables of [`EnergyVad`]. The defaults are the reference values.
+/// [`EnergyVad`] の調整項目。デフォルトは基準値である。
 #[derive(Clone, Debug)]
 pub struct VadConfig {
     pub rate: u32,
-    /// A chunk is voiced when it is this far above the noise floor...
+    /// ノイズフロアよりこれだけ大きいチャンクを有声とみなす...
     pub margin_db: f64,
-    /// ...and above this absolute level.
+    /// ...かつ、この絶対レベルより大きいこと。
     pub min_db: f64,
-    /// Voiced audio needed to open an utterance.
+    /// 発話を開くために必要な有声の音声の長さ。
     pub start_ms: u32,
-    /// Silence needed to close one.
+    /// 発話を閉じるために必要な無音の長さ。
     pub hangover_ms: u32,
     pub max_utterance_s: f64,
-    /// Audio kept from before the opening, so the first word is not clipped.
-    /// It always covers at least the voiced run that opened the utterance.
+    /// 開始前から残しておく音声。最初の語が切れないようにする。発話を開いた有声の
+    /// 区間は、必ず含まれる。
     pub preroll_ms: u32,
-    /// Where the noise floor starts, in dBFS.
+    /// ノイズフロアの初期値(dBFS)。
     pub initial_noise_db: f64,
 }
 
@@ -55,17 +55,17 @@ impl VadConfig {
 
 #[derive(Clone, Debug)]
 pub enum VadEvent {
-    /// An utterance opened. `t` is seconds since the stream started.
+    /// 発話が開いた。`t` はストリームの開始からの秒数。
     Start { t: f64 },
-    /// One more chunk of the open utterance; `pcm` is everything so far,
-    /// including the pre-roll.
+    /// 開いている発話のチャンクがもう1つ届いた。`pcm` は pre-roll を含む、ここまでの
+    /// すべて。
     Speech { pcm: Utterance, t: f64 },
-    /// The utterance closed (silence, length cap or [`EnergyVad::flush`]).
+    /// 発話が閉じた(無音、長さの上限、または [`EnergyVad::flush`])。
     End { pcm: Utterance, t: f64 },
 }
 
-/// Cuts a PCM stream into utterances. Time is counted in samples, so chunk
-/// sizes need not line up with milliseconds.
+/// PCM ストリームを発話に区切る。時間はサンプル数で数えるので、チャンクの大きさが
+/// ミリ秒にそろっていなくてもよい。
 #[derive(Debug)]
 pub struct EnergyVad {
     cfg: VadConfig,
@@ -114,7 +114,7 @@ impl EnergyVad {
         self.cfg.rate
     }
 
-    /// Current noise floor estimate in dBFS.
+    /// 現在のノイズフロアの推定値(dBFS)。
     pub fn noise_db(&self) -> f64 {
         self.noise_db
     }
@@ -145,8 +145,8 @@ impl EnergyVad {
 
         if !self.active {
             self.pre.extend(pcm.iter().copied());
-            // Keep the whole voiced run that is about to open the utterance,
-            // even when the configured pre-roll is shorter than it.
+            // 設定された pre-roll がそれより短くても、発話を開こうとしている有声の区間
+            // 全体を残す。
             let keep = self
                 .preroll_samples
                 .max(self.start_samples as usize + pcm.len());
@@ -192,7 +192,7 @@ impl EnergyVad {
         out
     }
 
-    /// Close an open utterance at end of stream.
+    /// ストリームの終端で、開いている発話を閉じる。
     pub fn flush(&mut self) -> Vec<VadEvent> {
         if self.active && self.cur_len > 0 {
             let ev = VadEvent::End {
@@ -206,9 +206,8 @@ impl EnergyVad {
         Vec::new()
     }
 
-    /// Throw away the open utterance and the pre-roll without emitting
-    /// anything. Used when the microphone is muted: what was heard so far is
-    /// not wanted. The noise floor is kept.
+    /// 開いている発話と pre-roll を、何も出さずに捨てる。マイクがミュートされたとき
+    /// に使う。ここまでに聞こえたものは不要になるためである。ノイズフロアは保持する。
     pub fn discard(&mut self) {
         self.reset_utterance();
     }
@@ -242,7 +241,7 @@ mod tests {
         (RATE * n / 1000) as usize
     }
 
-    /// Feed `pcm` in chunks of `chunk` samples.
+    /// `pcm` を `chunk` サンプルずつのチャンクにして渡す。
     fn feed_all(vad: &mut EnergyVad, pcm: &[i16], chunk: usize) -> Vec<VadEvent> {
         pcm.chunks(chunk).flat_map(|c| vad.feed(c)).collect()
     }
@@ -286,7 +285,7 @@ mod tests {
     #[test]
     fn quiet_noise_below_absolute_floor_is_not_speech() {
         let mut vad = EnergyVad::new(RATE);
-        // About -50 dBFS: above the initial floor + margin (-48) but below -45.
+        // 約 -50 dBFS: 初期のフロア + margin(-48)より上だが、-45 より下。
         let noise = tone(ms(1000), 32768.0 * 10f64.powf(-50.0 / 20.0) * 1.414);
         assert!(feed_all(&mut vad, &noise, ms(20)).is_empty());
     }
@@ -338,7 +337,7 @@ mod tests {
     #[test]
     fn preroll_is_included_in_the_utterance() {
         let mut vad = EnergyVad::new(RATE);
-        // 1 s silence, then voice. Pre-roll = 200 ms; the voiced run is 100 ms.
+        // 1秒の無音のあとに声。pre-roll = 200 ms、有声の区間は 100 ms。
         feed_all(&mut vad, &vec![0; ms(1000)], ms(20));
         let voice = tone(ms(100), 8000.0);
         let ev = feed_all(&mut vad, &voice, ms(20));
@@ -346,7 +345,7 @@ mod tests {
         let more = vad.feed(&tone(ms(20), 8000.0));
         match &more[0] {
             VadEvent::Speech { pcm, .. } => {
-                // pre-roll (200 ms, of which 100 ms is the voice) + 20 ms new chunk
+                // pre-roll(200 ms。うち 100 ms は声)+ 新しいチャンク 20 ms
                 assert_eq!(pcm.len(), ms(200) + ms(20));
                 let head = pcm.to_vec();
                 assert!(head[..ms(100)].iter().all(|&s| s == 0), "silent pre-roll");
@@ -386,8 +385,8 @@ mod tests {
         assert!(!vad.is_active());
         match &last[1] {
             VadEvent::End { pcm, t } => {
-                // The voiced run that opened it is inside the buffer, so it
-                // holds all 400 ms of tone plus the 500 ms of silence.
+                // 発話を開いた有声の区間がバッファの中にあるので、トーン 400 ms 分と無音 500 ms
+                // 分がすべて入っている。
                 assert_eq!(pcm.len(), ms(400) + ms(500));
                 assert!((t - 0.9).abs() < 1e-9, "{t}");
             }
@@ -420,8 +419,7 @@ mod tests {
             .collect();
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0], ms(20_000));
-        // The remainder opens a new utterance after another 90 ms (ceil to
-        // whole chunks: 100 ms).
+        // 残りは、さらに 90 ms 後に新しい発話を開く(チャンク単位に切り上げて 100 ms)。
         assert!(vad.is_active());
     }
 
@@ -439,7 +437,7 @@ mod tests {
     }
 
     fn tone_db(samples: usize, dbfs: f64) -> Vec<i16> {
-        // A sine's RMS is amp / sqrt(2).
+        // 正弦波の RMS は amp / sqrt(2)。
         tone(
             samples,
             32768.0 * 10f64.powf(dbfs / 20.0) * std::f64::consts::SQRT_2,
@@ -456,9 +454,9 @@ mod tests {
             "-42 dB is speech at first"
         );
 
-        // Steady -50 dB hiss is below the absolute floor, so it is silence
-        // and the floor climbs toward it; the same -42 dB tone is then only
-        // 8 dB above the floor and no longer counts as speech.
+        // 一定の -50 dB のヒスノイズは絶対レベルの下限より低いので無音になり、フロアは
+        // それに向かって上がる。そのため、同じ -42 dB のトーンはフロアより 8 dB 高い
+        // だけになり、もう発話とは数えない。
         let mut vad = EnergyVad::new(RATE);
         let hiss = tone_db(ms(20), -50.0);
         for _ in 0..200 {
@@ -483,7 +481,7 @@ mod tests {
 
     #[test]
     fn odd_chunk_sizes_count_samples_not_chunks() {
-        // 7 ms chunks: 112 samples each. 90 ms needs 1440 samples.
+        // 7 ms のチャンク: 1つあたり 112 サンプル。90 ms には 1440 サンプルが必要。
         let chunk = 112usize;
         let mut vad = EnergyVad::new(RATE);
         let loud = tone(chunk, 8000.0);
@@ -494,7 +492,7 @@ mod tests {
                 break;
             }
         }
-        // ceil(1440 / 112) = 13 chunks
+        // ceil(1440 / 112) = 13 チャンク
         assert_eq!(started_at, Some(13));
     }
 
@@ -517,7 +515,7 @@ mod tests {
         let b = lens(113);
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
-        // Chunk boundaries move the edges by at most a chunk or two.
+        // チャンクの境界で、端の位置は多くても1〜2チャンク分ずれる。
         assert!(a[0].abs_diff(b[0]) < 400, "{a:?} {b:?}");
     }
 
@@ -531,7 +529,7 @@ mod tests {
             (VadEvent::Speech { pcm: pa, .. }, VadEvent::Speech { pcm: pb, .. }) => {
                 assert!(pa.shares_buffer_with(pb));
                 assert_eq!(pb.len(), pa.len() + ms(20));
-                // The earlier view is unchanged by later appends.
+                // 先に取ったビューは、あとの追記で変化しない。
                 assert_eq!(pa.to_vec().len(), pa.len());
             }
             other => panic!("{other:?}"),

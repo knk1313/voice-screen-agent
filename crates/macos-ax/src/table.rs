@@ -1,10 +1,9 @@
-//! Reading an app's accessibility tree into a numbered element table, and
-//! re-checking a listed element before acting on it.
+//! アプリの accessibility ツリーを番号つきの要素テーブルに読み込み、列挙した要素を
+//! 操作する前に再確認する。
 //!
-//! Privacy: a password field (`AXSecureTextField`) and everything under it
-//! is never read beyond its role and subrole, and never listed. Elements
-//! whose centre is not on the frame are dropped, so nothing the screenshot
-//! does not show reaches a model through the table.
+//! プライバシー: パスワードフィールド(`AXSecureTextField`)とその配下は、role と
+//! subrole 以外は決して読まず、列挙もしない。中心がフレーム上にない要素は捨てる。
+//! そのため、スクリーンショットに写らないものがテーブル経由でモデルに届くことはない。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,28 +17,29 @@ use crate::node::{
 };
 use crate::text::clean_opt;
 
-/// Most elements a table carries (what the prompt may hold).
+/// テーブルが持つ要素の最大数(プロンプトに入れられる量)。
 pub(crate) use vsa_types::limits::MAX_TABLE_ELEMENTS as MAX_ELEMENTS;
 
-/// Frames may differ by this many points from rounding alone.
+/// 丸めだけで、フレームがこのポイント数までずれることがある。
 pub(crate) const FRAME_TOLERANCE: f64 = 1.0;
 
-/// Bounds on one tree walk, so a huge or hung app cannot stall a turn.
+/// 1回のツリー走査の上限。巨大なアプリやハングしたアプリが、1ターンを止めないように
+/// する。
 ///
-/// Time: the walk never starts a cross-process call after `max_time`, and
-/// one node costs at most two calls (role and subrole, then the rest in one
-/// batch), each bounded by the process-wide AX messaging timeout. Hitting
-/// any bound marks the table `truncated` and keeps what was found.
+/// 時間: 走査は `max_time` を過ぎたらプロセス間呼び出しを始めない。ノード1つにかかるのは
+/// 最大2回の呼び出し(role と subrole、続けて残りを1回のバッチで)で、それぞれ
+/// プロセス全体の AX メッセージのタイムアウトで上限が決まる。どの上限に達しても、
+/// テーブルに `truncated` の印を付け、見つかったものは残す。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalkLimits {
     pub max_depth: usize,
     pub max_nodes: usize,
     pub max_time: Duration,
-    /// Candidates collected before the walk stops (the table keeps the best
-    /// [`MAX_ELEMENTS`] of them).
+    /// 走査が止まるまでに集める候補の数(テーブルは、そのうち最良の
+    /// [`MAX_ELEMENTS`] 個を残す)。
     pub max_candidates: usize,
-    /// Reads answered "cannot complete" before the app counts as not
-    /// answering and the walk stops.
+    /// アプリが応答していないとみなして走査を止めるまでに、"cannot complete" が
+    /// 返ってよい読み取りの回数。
     pub max_not_answering: usize,
 }
 
@@ -48,9 +48,9 @@ impl Default for WalkLimits {
         Self {
             max_depth: 48,
             max_nodes: 4000,
-            // Batched reads make a node cost one or two calls; about a
-            // second covers a few thousand nodes in a responsive app. The
-            // read runs on a blocking worker thread.
+            // バッチ読み取りにより、ノード1つにかかる呼び出しは1〜2回になる。応答する
+            // アプリなら、約1秒で数千ノードをカバーできる。読み取りはブロッキングの
+            // ワーカースレッドで走る。
             max_time: Duration::from_millis(1000),
             max_candidates: MAX_ELEMENTS * 3,
             max_not_answering: 3,
@@ -59,8 +59,8 @@ impl Default for WalkLimits {
 }
 
 impl WalkLimits {
-    /// Drive mode reads the front app every turn, before the planner call:
-    /// a shorter budget.
+    /// Drive モードは、プランナーを呼ぶ前に毎ターン最前面のアプリを読む。
+    /// そのため予算を短くしてある。
     pub fn drive() -> Self {
         Self {
             max_time: Duration::from_millis(800),
@@ -69,19 +69,18 @@ impl WalkLimits {
     }
 }
 
-/// What identifies an element when it is listed, and again right before
-/// acting on it. The value is not part of it, so typing into a field does
-/// not make the field stale.
+/// 要素を列挙するときと、操作する直前に再度、その要素を識別するもの。値は含まない。
+/// そのため、フィールドに入力しても、そのフィールドが古い扱いにならない。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Snapshot {
     pub role: String,
-    /// Title, description, placeholder and identifier, joined.
+    /// title、description、placeholder、identifier を連結したもの。
     pub name_key: String,
     pub frame: GlobalRect,
     pub enabled: bool,
 }
 
-/// Why a listed element no longer matches; any of these is `stale_target`.
+/// 列挙した要素がもう一致しない理由。どれも `stale_target` になる。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Staleness {
     Gone,
@@ -90,8 +89,8 @@ pub(crate) enum Staleness {
     FrameChanged,
 }
 
-/// `Ok` when `now` is still the element the table listed. Enabled state is
-/// not compared here (a disabled element is reported separately).
+/// `now` が、テーブルが列挙した要素と同じものであれば `Ok`。有効かどうかの状態は
+/// ここでは比べない(無効な要素は別に報告する)。
 pub(crate) fn check_stale(then: &Snapshot, now: Option<&Snapshot>) -> Result<(), Staleness> {
     let Some(now) = now else {
         return Err(Staleness::Gone);
@@ -113,8 +112,8 @@ pub(crate) fn check_stale(then: &Snapshot, now: Option<&Snapshot>) -> Result<(),
     Ok(())
 }
 
-/// The raw names of a node, in a fixed order. Only ever read from a node
-/// whose role and subrole showed it is not a password field.
+/// ノードの生の名前を、決まった順で。role と subrole を読んでパスワードフィールド
+/// でないと分かったノードからしか読まない。
 struct Names {
     title: Option<String>,
     description: Option<String>,
@@ -122,8 +121,8 @@ struct Names {
     identifier: Option<String>,
 }
 
-/// What a listed node is read for, in one batch after its role: frame,
-/// names, value, enabled. Children are appended when the walk descends.
+/// 列挙するノードについて、role の後に1回のバッチで読むもの。frame、名前、値、
+/// enabled。走査が降りるときは、子も追加する。
 const LISTED: [&str; 8] = [
     attr::POSITION,
     attr::SIZE,
@@ -135,11 +134,10 @@ const LISTED: [&str; 8] = [
     attr::ENABLED,
 ];
 
-/// What a multi-line text area is read for: like [`LISTED`], with its
-/// character count in place of its value. A document
-/// or a terminal's scrollback is an `AXTextArea`, and copying its whole
-/// text across processes to keep 200 characters is wasteful; the value is
-/// read in a second call only when it is short.
+/// 複数行のテキストエリアについて読むもの。[`LISTED`] と同じだが、値の代わりに
+/// 文字数を読む。ドキュメントやターミナルのスクロールバックは `AXTextArea` で、
+/// 200文字を残すためにその全文をプロセス間でコピーするのは無駄である。値は、短い
+/// ときだけ2回目の呼び出しで読む。
 const LISTED_TEXT_AREA: [&str; 8] = [
     attr::POSITION,
     attr::SIZE,
@@ -151,18 +149,17 @@ const LISTED_TEXT_AREA: [&str; 8] = [
     attr::ENABLED,
 ];
 
-/// The longest text-area value that is read at all, in characters.
+/// 値を読む対象にするテキストエリアの値の最大長(文字数)。
 pub(crate) const MAX_TEXT_AREA_READ: i64 = 2_000;
 
-/// The role whose value is read only when short.
+/// 値を短いときだけ読む role。
 const TEXT_AREA: &str = "AXTextArea";
 
-/// What a node that is only passed through is read for: its frame (to skip
-/// subtrees off the display). Children are appended when the walk descends.
+/// 通過するだけのノードについて読むもの。frame(ディスプレイの外にあるサブツリーを
+/// 飛ばすため)。走査が降りるときは、子も追加する。
 const PASS: [&str; 2] = [attr::POSITION, attr::SIZE];
 
-/// What identifies a listed element again before acting on it: like
-/// [`LISTED`] without the value.
+/// 操作の前に、列挙した要素をもう一度識別するもの。[`LISTED`] から値を除いたもの。
 const RECHECK: [&str; 7] = [
     attr::POSITION,
     attr::SIZE,
@@ -174,7 +171,7 @@ const RECHECK: [&str; 7] = [
 ];
 
 impl Names {
-    /// Four values in the order title, description, placeholder, identifier.
+    /// title、description、placeholder、identifier の順の4つの値。
     fn take<N>(next: &mut impl FnMut() -> AttrValue<N>) -> Self {
         Self {
             title: next().text(),
@@ -197,7 +194,7 @@ impl Names {
         .join("\u{1F}")
     }
 
-    /// Best human name: title, label, placeholder, identifier.
+    /// 人が読める最良の名前。title、label、placeholder、identifier の順。
     fn best(&self) -> Option<String> {
         [
             &self.title,
@@ -210,9 +207,9 @@ impl Names {
     }
 }
 
-/// Re-read what identifies `n` now, in two calls: role and subrole, then
-/// the rest. `None` when it is gone, has no frame, or has become a password
-/// field (which is never read further).
+/// `n` を今識別するものを2回の呼び出し(role と subrole、続けて残り)で読み直す。
+/// 要素が消えた、frame がない、またはパスワードフィールドになった(それ以上は読まない)
+/// 場合は `None`。
 pub(crate) fn snapshot_of<N: AxNode>(n: &N) -> Option<Snapshot> {
     let (role, subrole) = n.role_and_subrole().ok()?;
     if role.is_empty() || is_secure(&role, &subrole) {
@@ -233,9 +230,8 @@ pub(crate) fn snapshot_of<N: AxNode>(n: &N) -> Option<Snapshot> {
     })
 }
 
-/// A global rect -> frame pixels. `None` when it is degenerate or its centre
-/// is not on the frame. The result is clipped to the frame and at least
-/// 1x1.
+/// グローバルな rect からフレームのピクセルへ。縮退している場合や、中心がフレーム上に
+/// ない場合は `None`。結果はフレームに収まるよう切り詰め、最低 1x1 にする。
 pub(crate) fn to_frame_rect(g: GlobalRect, m: &Mapping) -> Option<Rect> {
     if !g.is_finite() || g.w <= 1.0 || g.h <= 1.0 {
         return None;
@@ -253,12 +249,12 @@ pub(crate) fn to_frame_rect(g: GlobalRect, m: &Mapping) -> Option<Rect> {
     let y0 = ((g.y - m.origin_y) * sy).floor().clamp(0.0, h - 1.0);
     let x1 = ((g.x + g.w - m.origin_x) * sx).ceil().clamp(1.0, w);
     let y1 = ((g.y + g.h - m.origin_y) * sy).ceil().clamp(1.0, h);
-    // All four are finite and within 0..=u32::MAX, so the casts are exact.
+    // 4つとも有限で 0..=u32::MAX の範囲にあるので、キャストは正確である。
     let (x0, y0, x1, y1) = (x0 as i32, y0 as i32, x1 as i32, y1 as i32);
     Some(Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
 }
 
-/// One element found by the walk, before ordering and numbering.
+/// 走査で見つかった1つの要素。並べ替えと番号付けの前のもの。
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate<N> {
     pub node: N,
@@ -268,39 +264,39 @@ pub(crate) struct Candidate<N> {
     pub rect: Rect,
     pub actionable: bool,
     pub snapshot: Snapshot,
-    /// Index of the window it was found in, in [`app_windows`] order: 0 is
-    /// the focused (front) window.
+    /// 見つかったウィンドウの添字([`app_windows`] の順)。0 はフォーカス中(最前面)の
+    /// ウィンドウ。
     pub window: usize,
-    /// Inside a web area (browser page content, an Electron view).
+    /// web area の内側(ブラウザのページの内容、Electron のビュー)。
     pub in_web: bool,
 }
 
-/// What a walk found.
+/// 走査で見つかったもの。
 pub(crate) struct WalkResult<N> {
     pub candidates: Vec<Candidate<N>>,
-    /// The walk stopped at a bound before seeing the whole tree.
+    /// ツリー全体を見終える前に、上限に達して走査が止まった。
     pub cut_short: bool,
-    /// The app's focused element is a web area or inside one: page content
-    /// goes before the browser's own toolbar in the table.
+    /// アプリのフォーカス中の要素が web area、またはその内側にある。ページの内容は
+    /// テーブルでブラウザ自身のツールバーより前に置く。
     pub web_focused: bool,
 }
 
-/// The role of browser page content (Chrome, Safari, Electron).
+/// ブラウザのページの内容(Chrome、Safari、Electron)の role。
 pub(crate) const WEB_AREA: &str = "AXWebArea";
 
-/// Longest name an unnamed web control takes from the text inside it.
+/// 名前のない web コントロールが、その内側のテキストから取る名前の最大長。
 const MAX_OWNED_NAME: usize = 200;
 
-/// Every window of the app we can reach, in the order the walk spends its
-/// budget on them: the focused window, the main window, then `AXWindows`.
-/// `AXWindows` can come back empty (windows on another Space), so, as the
-/// reference client does, the focused element's window and the app's
-/// `AXWindow` children are added too. Each window is listed once.
+/// 到達できるアプリのすべてのウィンドウ。走査が予算を使う順に並べる。フォーカス中の
+/// ウィンドウ、メインウィンドウ、`AXWindows` の順。`AXWindows` は空で返ることがある
+/// (別の Space にあるウィンドウ)ため、リファレンスクライアントと同様に、
+/// フォーカス中の要素のウィンドウと、アプリの `AXWindow` の子も加える。各ウィンドウは
+/// 1回だけ列挙する。
 pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
     app_roots(app).0
 }
 
-/// [`app_windows`], and the app's focused element (read in the same call).
+/// [`app_windows`] と、アプリのフォーカス中の要素(同じ呼び出しで読む)。
 pub(crate) fn app_roots<N: AxNode>(app: &N) -> (Vec<N>, Option<N>) {
     let Ok(values) = app.read_attrs(&[
         attr::FOCUSED_WINDOW,
@@ -351,17 +347,17 @@ pub(crate) fn app_roots<N: AxNode>(app: &N) -> (Vec<N>, Option<N>) {
     (out, focused)
 }
 
-/// What the second call returned for a node that is not a password field.
+/// パスワードフィールドでないノードについて、2回目の呼び出しが返したもの。
 struct NodeRead<N> {
     frame: Option<GlobalRect>,
-    /// Present for listed roles only.
+    /// 列挙する role の場合だけある。
     listed: Option<(Names, Option<String>, bool)>,
     children: Vec<N>,
 }
 
-/// The second call for a node whose role and subrole showed it is not a
-/// password field: frame, plus names, value and enabled for listed roles,
-/// plus children when the walk descends. `Ok(None)` when nothing is needed.
+/// role と subrole からパスワードフィールドでないと分かったノードへの、2回目の呼び出し。
+/// frame に加え、列挙する role では名前、値、enabled、走査が降りる場合は子も読む。
+/// 何も要らないときは `Ok(None)`。
 fn read_rest<N: AxNode>(
     n: &N,
     role: &str,
@@ -413,9 +409,8 @@ fn read_rest<N: AxNode>(
     }))
 }
 
-/// A text area's value, read in its own call only when `count` (its
-/// `AXNumberOfCharacters`) says it is short, or when the area does not
-/// report a count.
+/// テキストエリアの値。`count`(`AXNumberOfCharacters`)が短いと示す場合、または
+/// エリアが文字数を報告しない場合にだけ、専用の呼び出しで読む。
 fn short_text_area_value<N: AxNode>(n: &N, count: &AttrValue<N>) -> Option<String> {
     match count {
         AttrValue::Int(c) if *c > MAX_TEXT_AREA_READ => None,
@@ -429,7 +424,7 @@ fn short_text_area_value<N: AxNode>(n: &N, count: &AttrValue<N>) -> Option<Strin
     }
 }
 
-/// Turn a read node into a candidate when it should be listed.
+/// 読んだノードを、列挙すべきときは候補にする。
 fn candidate<N: AxNode>(
     n: &N,
     role: &str,
@@ -440,8 +435,8 @@ fn candidate<N: AxNode>(
 ) -> Option<Candidate<N>> {
     let actionable = is_actionable(role);
     let frame = frame?;
-    // Page content scrolled out of the browser's viewport still reports a
-    // frame, often over the toolbar: only what the page shows is listed.
+    // ブラウザの viewport からスクロールで外れたページの内容も frame を報告し、
+    // しばしばツールバーに重なる。そのため、ページが表示しているものだけを列挙する。
     if let Some(clip) = at.clip {
         let (cx, cy) = frame.center();
         if !clip.contains(cx, cy) {
@@ -473,8 +468,8 @@ fn candidate<N: AxNode>(
     })
 }
 
-/// Where a node sits: its window, the viewport of the web area it is in,
-/// and the nearest unnamed web control above it (whose name it may give).
+/// ノードの位置。そのウィンドウ、属する web area の viewport、そしてその上にある最も
+/// 近い名前のない web コントロール(その名前を与えうる)。
 #[derive(Clone, Copy, Debug)]
 struct Place {
     window: usize,
@@ -482,13 +477,12 @@ struct Place {
     owner: Option<usize>,
 }
 
-/// Depth-first walk over the app's windows (in [`app_windows`] order),
-/// bounded by depth, node count, time (`deadline`), candidate count and
-/// an app that stops answering. A subtree whose frame lies wholly off the
-/// frame's display is skipped.
+/// アプリのウィンドウを([`app_windows`] の順に)深さ優先で走査する。深さ、ノード数、
+/// 時間(`deadline`)、候補数、アプリが応答しなくなることで上限が決まる。frame が
+/// 丸ごとそのフレームのディスプレイの外にあるサブツリーは飛ばす。
 ///
-/// Privacy: the first call on every node asks for role and subrole only;
-/// a password field gets no second call, and nothing under it is visited.
+/// プライバシー: どのノードも、最初の呼び出しでは role と subrole だけを要求する。
+/// パスワードフィールドには2回目の呼び出しをせず、その配下も訪れない。
 #[cfg(test)]
 pub(crate) fn walk<N: AxNode>(
     roots: Vec<N>,
@@ -499,16 +493,15 @@ pub(crate) fn walk<N: AxNode>(
     walk_focused(roots, None, m, limits, deadline)
 }
 
-/// [`walk`], knowing the app's focused element (to tell whether a web area
-/// has focus).
+/// [`walk`]。アプリのフォーカス中の要素を把握している(web area がフォーカスを
+/// 持つかを判断するため)。
 ///
-/// Browser pages: inside an `AXWebArea` only nodes that overlap the web
-/// area's own frame (its viewport) are visited, an element is listed only
-/// when its centre is inside it, and an unnamed control (a link whose text
-/// is a child) takes its name from the static text inside it, which is
-/// then not listed on its own. `max_candidates` bounds the actionable
-/// elements; text for context has a bound of the same size of its own, so
-/// a page full of text cannot crowd out its links and buttons.
+/// ブラウザのページ: `AXWebArea` の内側では、web area 自身の frame(その viewport)に
+/// 重なるノードだけを訪れ、要素は中心がその内側にあるときだけ列挙する。名前のない
+/// コントロール(テキストが子にあるリンク)は、内側の静的テキストから名前を取り、
+/// そのテキスト自体は単独では列挙しない。`max_candidates` は操作できる要素の数を
+/// 抑える。文脈用のテキストにも同じ大きさの専用の上限があるので、テキストだらけの
+/// ページがリンクやボタンを押し出すことはない。
 pub(crate) fn walk_focused<N: AxNode>(
     roots: Vec<N>,
     focused: Option<&N>,
@@ -537,7 +530,7 @@ pub(crate) fn walk_focused<N: AxNode>(
     let mut seen = 0usize;
     let mut not_answering = 0usize;
     let mut cut_short = false;
-    // Counts a failed read; true when the app has stopped answering.
+    // 読み取りの失敗を数える。アプリが応答しなくなったら true。
     let mut hung = |e: ReadError| {
         if e == ReadError::NotAnswering {
             not_answering += 1;
@@ -564,7 +557,7 @@ pub(crate) fn walk_focused<N: AxNode>(
             }
         };
         if is_secure(&role, &subrole) {
-            // Never read further, never listed, and nothing under it either.
+            // これ以上は読まず、列挙もせず、その配下も同様にする。
             continue;
         }
         let web_area = role == WEB_AREA;
@@ -574,7 +567,7 @@ pub(crate) fn walk_focused<N: AxNode>(
         }
         let context = CONTEXT_ROLES.contains(&role.as_str());
         let listed = is_actionable(&role) || context;
-        // Text fields rarely hold more actionable children.
+        // テキストフィールドが、操作できる子を持つことはまれである。
         let text = is_text_role(&role);
         let descend = !text && depth < limits.max_depth;
         if !text && depth >= limits.max_depth {
@@ -584,8 +577,7 @@ pub(crate) fn walk_focused<N: AxNode>(
             cut_short = true;
             break;
         }
-        // A web area's frame is read even though it is not listed: it is
-        // the viewport its content is clipped to.
+        // web area の frame は、列挙しなくても読む。内容を切り抜く viewport だから。
         let read = match read_rest(&n, &role, listed, descend || web_area) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
@@ -601,14 +593,14 @@ pub(crate) fn walk_focused<N: AxNode>(
             .frame
             .is_some_and(|f| f.is_proper() && !f.intersects(&display))
         {
-            // Wholly off this display: nothing under it can be listed.
+            // ディスプレイの外に丸ごと出ている。その配下は何も列挙できない。
             continue;
         }
         if let (Some(clip), Some(f)) = (at.clip, read.frame)
             && f.is_proper()
             && !f.intersects(&clip)
         {
-            // Page content scrolled out of the viewport.
+            // viewport からスクロールで外れたページの内容。
             continue;
         }
         let mut child_at = at;
@@ -621,7 +613,7 @@ pub(crate) fn walk_focused<N: AxNode>(
         {
             let owned_text = context && at.clip.is_some() && at.owner.is_some();
             if owned_text {
-                // The text of an unnamed web control is its name.
+                // 名前のない web コントロールのテキストが、その名前になる。
                 let text = c.value.clone().or_else(|| c.name.clone());
                 if let (Some(text), Some(owner)) =
                     (text, at.owner.and_then(|i| candidates.get_mut(i)))
@@ -659,13 +651,13 @@ pub(crate) fn walk_focused<N: AxNode>(
     }
 }
 
-/// Order (actionable and enabled first, then actionable but disabled, then
-/// context text; each group in reading order) and cap at `limit`. Returns
-/// the kept candidates and whether any were cut.
+/// 並べ替える(操作できて有効なもの、次に操作できるが無効なもの、次に文脈用の
+/// テキスト。各グループは読み順)。そして `limit` で切る。残した候補と、切り捨てが
+/// あったかを返す。
 ///
-/// Within a group: the front window before other windows; with
-/// `web_first` (a web area has focus) page content before the browser's
-/// own toolbar; named elements before unnamed ones; then reading order.
+/// グループの中では、最前面のウィンドウが他のウィンドウより先、`web_first`
+/// (web area がフォーカスを持つ)ならページの内容がブラウザ自身のツールバーより先、
+/// 名前のある要素が名前のない要素より先、その後は読み順。
 pub(crate) fn order_and_cap<N>(
     mut items: Vec<Candidate<N>>,
     limit: usize,
@@ -678,7 +670,7 @@ pub(crate) fn order_and_cap<N>(
             _ => 2,
         }
     }
-    // A stable sort keeps the walk order for equal keys.
+    // stable sort なので、キーが等しいものは走査の順を保つ。
     items.sort_by_key(|c| {
         (
             group(c),
@@ -694,11 +686,11 @@ pub(crate) fn order_and_cap<N>(
     (items, cut)
 }
 
-/// A table as handed out, plus what the executor needs to act on `#N`.
+/// 渡されるテーブルと、executor が `#N` を操作するのに必要なもの。
 pub(crate) struct StoredTable<N> {
     pub table: Arc<ElementTable>,
     pub mapping: Mapping,
-    /// Index `id - 1` holds element `id`.
+    /// 添字 `id - 1` が要素 `id` を持つ。
     pub entries: Vec<(N, Snapshot)>,
 }
 
@@ -709,7 +701,7 @@ impl<N: Clone> StoredTable<N> {
     }
 }
 
-/// Build the numbered table for one frame from walk results.
+/// 走査の結果から、1つのフレームの番号つきテーブルを作る。
 pub(crate) fn build_table<N>(
     result: WalkResult<N>,
     table_id: u64,
@@ -746,27 +738,27 @@ pub(crate) fn build_table<N>(
     }
 }
 
-/// Asks the app to build its full accessibility tree.
+/// アプリに、フルの accessibility ツリーを構築するよう求める。
 ///
-/// Electron apps expose almost nothing until a screen reader is detected;
-/// setting `AXManualAccessibility` to true on the application element is
-/// their documented opt-in, and recent Chromium builds honour it too. Other
-/// apps answer "attribute unsupported", which is ignored. This only makes
-/// the tree readable: it presses, focuses and types nothing, so it is done
-/// in dry runs as well. `AXEnhancedUserInterface` (the attribute VoiceOver
-/// sets) is deliberately not set: it is known to change app behaviour
-/// (window animations, slower Chrome, window managers misbehaving).
+/// Electron アプリは、スクリーンリーダーが検出されるまで、ほとんど何も公開しない。
+/// アプリケーション要素の `AXManualAccessibility` を true にするのが、文書化された
+/// オプトインの方法で、最近の Chromium のビルドもこれに従う。それ以外のアプリは
+/// 「属性が未対応」と答えるが、これは無視する。これはツリーを読めるようにするだけで、
+/// press も focus も入力もしないので、dry run でも行う。`AXEnhancedUserInterface`
+/// (VoiceOver が設定する属性)は、あえて設定しない。アプリの挙動を変えることが
+/// 知られているため(ウィンドウのアニメーション、Chrome の低速化、ウィンドウ
+/// マネージャの誤動作)。
 ///
-/// Electron apps keep the full tree (more memory and
-/// CPU) for as long as the attribute stays set, so [`FullTree`] sets it
-/// back to false when dropped, unless it was already on before we came.
+/// Electron アプリは、この属性が設定されている間ずっと、フルツリー(より多くのメモリと
+/// CPU)を保持し続ける。そのため [`FullTree`] は、drop されるときにこれを false に戻す。
+/// ただし、こちらが来る前からオンだった場合は戻さない。
 pub(crate) struct FullTree<N: AxNode> {
-    /// The app we turned the attribute on for.
+    /// 属性をオンにしたアプリ。
     turned_on: Option<N>,
 }
 
 impl<N: AxNode> FullTree<N> {
-    /// Ask `app` for its full tree (see above).
+    /// `app` にフルツリーを求める(上を参照)。
     pub fn request(app: &N) -> Self {
         let already_on = app
             .read_attrs(&[attr::MANUAL_ACCESSIBILITY])
@@ -783,7 +775,7 @@ impl<N: AxNode> FullTree<N> {
         }
     }
 
-    /// True when this guard turned the attribute on (and will turn it off).
+    /// このガードが属性をオンにした(そして、オフに戻す)場合は true。
     #[cfg(test)]
     pub fn turned_on(&self) -> bool {
         self.turned_on.is_some()
@@ -798,7 +790,7 @@ impl<N: AxNode> Drop for FullTree<N> {
     }
 }
 
-/// Reads tables for one app and remembers the newest, with live handles.
+/// 1つのアプリのテーブルを読み、最新のものを、生きたハンドルとともに覚えておく。
 pub(crate) struct SourceCore<N> {
     app: Option<N>,
     limits: WalkLimits,
@@ -820,14 +812,12 @@ impl<N: AxNode> SourceCore<N> {
         self.app.as_ref()
     }
 
-    /// Blocking: walk the tree and store the result as the newest table,
-    /// the one `#N` resolves against. `None` when there is no app or no
-    /// window to read.
+    /// ブロッキング。ツリーを走査し、結果を最新のテーブルとして保存する。`#N` は
+    /// このテーブルに対して解決される。アプリやウィンドウがなく、読めないときは `None`。
     ///
-    /// A second read for the frame the newest table was read for (same
-    /// `frame_seq` and mapping) returns that table without walking again
-    /// and without replacing it, so ids already shown to the planner keep
-    /// pointing at the same elements.
+    /// 最新のテーブルを読んだフレームと同じフレーム(同じ `frame_seq` と mapping)への
+    /// 2回目の読み取りは、再走査も置き換えもせずにそのテーブルを返す。そのため、
+    /// プランナーにすでに見せた id は、同じ要素を指し続ける。
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
         let app = self.app.as_ref()?;
         if let Some(stored) = self.latest()
@@ -850,9 +840,9 @@ impl<N: AxNode> SourceCore<N> {
         Some(table)
     }
 
-    /// The newest table with its live handles. Cheap: one uncontended lock
-    /// and an `Arc` clone; never walks the tree and never replaces the
-    /// table (the walk itself runs without holding the lock).
+    /// 生きたハンドルを持つ最新のテーブル。軽い。競合のないロック1回と `Arc` の
+    /// clone だけで、ツリーを走査することも、テーブルを置き換えることもない
+    /// (走査自体はロックを保持せずに行う)。
     pub fn latest(&self) -> Option<Arc<StoredTable<N>>> {
         self.latest
             .lock()
@@ -867,7 +857,7 @@ mod tests {
     use crate::fake::{FakeTree, NodeSpec};
 
     fn mapping() -> Mapping {
-        // 1000x500 screenshot of a 2000x1000 pt display at the origin.
+        // 原点にある 2000x1000 pt のディスプレイの 1000x500 のスクリーンショット。
         Mapping {
             shot_w: 1000,
             shot_h: 500,
@@ -889,12 +879,12 @@ mod tests {
             to_frame_rect(GlobalRect::new(100.0, 200.0, 50.0, 20.0), &m),
             Some(Rect::new(50, 100, 25, 10))
         );
-        // Partly off the left edge, centre on frame: clipped.
+        // 左端から一部がはみ出しているが、中心はフレーム上にある。切り詰める。
         assert_eq!(
             to_frame_rect(GlobalRect::new(-40.0, 0.0, 100.0, 10.0), &m),
             Some(Rect::new(0, 0, 30, 5))
         );
-        // Centre off the frame: dropped.
+        // 中心がフレームの外にある。捨てる。
         assert_eq!(
             to_frame_rect(GlobalRect::new(-100.0, 0.0, 100.0, 10.0), &m),
             None
@@ -903,7 +893,7 @@ mod tests {
             to_frame_rect(GlobalRect::new(1990.0, 990.0, 40.0, 40.0), &m),
             None
         );
-        // Degenerate.
+        // 縮退している。
         assert_eq!(
             to_frame_rect(GlobalRect::new(10.0, 10.0, 1.0, 30.0), &m),
             None
@@ -926,7 +916,7 @@ mod tests {
         };
         let r = to_frame_rect(GlobalRect::new(-1440.0, 0.0, 144.0, 90.0), &m);
         assert_eq!(r, Some(Rect::new(0, 0, 128, 80)));
-        // On the main display: not this frame.
+        // メインディスプレイ上にある。このフレームのものではない。
         assert_eq!(
             to_frame_rect(GlobalRect::new(10.0, 10.0, 50.0, 50.0), &m),
             None
@@ -1078,9 +1068,8 @@ mod tests {
         assert_eq!(t.table.elements.last().map(|e| e.id), Some(150));
     }
 
-    /// A window with a button, a labelled text, an unlabelled text, a
-    /// password field holding a child, an off-screen button and a nested
-    /// group.
+    /// ボタン、ラベルつきのテキスト、ラベルなしのテキスト、子を持つパスワード
+    /// フィールド、画面外のボタン、ネストしたグループを持つウィンドウ。
     fn sample() -> (FakeTree, crate::fake::FakeNode) {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
@@ -1161,8 +1150,8 @@ mod tests {
         assert_eq!(table.frame_seq, 42);
         assert!(!table.truncated);
 
-        // The password field: only role and subrole were asked; its value,
-        // title and frame never; its child not at all.
+        // パスワードフィールドは、role と subrole だけを要求した。その値、title、
+        // frame は一切読まず、子はまったく読まない。
         let pw = tree.find_by_subrole("AXSecureTextField");
         let asked = tree.requests_for(pw);
         assert!(!asked.is_empty());
@@ -1173,10 +1162,10 @@ mod tests {
         let child = tree.find_by_title("Reveal");
         assert!(tree.requests_for(child).is_empty());
         assert!(!tree.value_requested(pw));
-        // With batched reads: exactly one call, for role and subrole.
+        // バッチ読み取りなら、role と subrole の1回の呼び出しだけ。
         assert_eq!(tree.calls_for(pw), vec![vec!["AXRole", "AXSubrole"]]);
 
-        // The newest table is stored with live handles for the executor.
+        // 最新のテーブルは、executor 向けに、生きたハンドルとともに保存される。
         let stored = core.latest();
         assert_eq!(
             stored.as_ref().map(|s| s.table.table_id),
@@ -1348,16 +1337,15 @@ mod tests {
         let core = SourceCore::new(Some(app), WalkLimits::default());
         assert!(core.read(mapping(), 1).is_some());
         let head = strs(&["AXRole", "AXSubrole"]);
-        // A listed button: role first, then everything else in one call.
+        // 列挙したボタン。まず role、次に残りのすべてを1回の呼び出しで。
         let ok = tree.find_by_title("  OK\n");
         let mut listed = strs(&LISTED);
         listed.push("AXChildren".into());
         assert_eq!(tree.calls_for(ok), vec![head.clone(), listed]);
-        // A listed text field: no children asked (the walk does not
-        // descend into it).
+        // 列挙したテキストフィールド。子は要求しない(走査はその中へ降りない)。
         let field = tree.find("AXPlaceholderValue", "Search");
         assert_eq!(tree.calls_for(field), vec![head.clone(), strs(&LISTED)]);
-        // A group that is only passed through: frame and children.
+        // 通過するだけのグループ。frame と子。
         let group = tree.find("AXRole", "AXGroup");
         assert_eq!(
             tree.calls_for(group),
@@ -1395,7 +1383,7 @@ mod tests {
             .map(|n| n.id())
             .collect();
         assert_eq!(order, vec![w2, w1, w0]);
-        // A walk cut short spends its budget on the focused window.
+        // 途中で打ち切られた走査は、予算をフォーカス中のウィンドウに使う。
         let limits = WalkLimits {
             max_nodes: 2,
             ..WalkLimits::default()
@@ -1418,7 +1406,7 @@ mod tests {
                 .frame(5010.0, 10.0, 50.0, 50.0),
         );
         tree.set_children(there, &[inside]);
-        // A container without a usable frame is still walked.
+        // 使える frame のないコンテナも、走査はする。
         let frameless = tree.add(NodeSpec::new("AXGroup"));
         let near = tree.add(
             NodeSpec::new("AXButton")
@@ -1454,7 +1442,7 @@ mod tests {
             .map(|n| n.id())
             .collect();
         assert_eq!(order, vec![via_focus, child_win]);
-        // A focused window is itself the window.
+        // フォーカス中のウィンドウは、それ自体がウィンドウである。
         tree.set_focused(Some(child_win));
         let order: Vec<usize> = app_windows(&tree.node(app))
             .iter()
@@ -1466,13 +1454,13 @@ mod tests {
     #[test]
     fn a_hung_app_stops_the_walk_and_marks_the_table_truncated() {
         let (tree, app) = wide_tree(20);
-        // One node not answering is skipped; the walk goes on.
+        // 応答しないノードが1つなら飛ばして、走査は続く。
         let b0 = tree.find_by_title("b0");
         tree.set_not_answering(b0);
         let r = walk(app_windows(&app), &mapping(), &WalkLimits::default(), far());
         assert_eq!(r.candidates.len(), 19);
         assert!(!r.cut_short);
-        // Three of them: the app counts as hung; nothing after is read.
+        // 3つ応答しないと、アプリはハングしたとみなされる。それ以降は何も読まない。
         for t in ["b1", "b2"] {
             tree.set_not_answering(tree.find_by_title(t));
         }
@@ -1501,7 +1489,7 @@ mod tests {
         let started = Instant::now();
         let core = SourceCore::new(Some(app), limits);
         let t = core.read(mapping(), 1);
-        // 50 nodes x 2 calls x 5 ms would be 500 ms.
+        // 50ノード x 2回の呼び出し x 5 ms なら 500 ms かかる。
         assert!(started.elapsed() < Duration::from_millis(250));
         let n = t.as_ref().map_or(0, |t| t.elements.len());
         assert!(n > 0 && n < 50, "{n}");
@@ -1515,16 +1503,16 @@ mod tests {
         assert!(core.latest().is_none());
         let first = core.read(mapping(), 5).map(|t| t.table_id);
         let calls = tree.call_count();
-        // `latest` makes no AX call and returns the same table.
+        // `latest` は AX を呼ばず、同じテーブルを返す。
         for _ in 0..3 {
             assert_eq!(core.latest().map(|s| s.table.table_id), first);
         }
         assert_eq!(tree.call_count(), calls);
-        // Reading again for the same frame neither walks nor replaces.
+        // 同じフレームでもう一度読んでも、走査も置き換えもしない。
         assert_eq!(core.read(mapping(), 5).map(|t| t.table_id), first);
         assert_eq!(tree.call_count(), calls);
         assert_eq!(core.latest().map(|s| s.table.table_id), first);
-        // A new frame is a new read.
+        // 新しいフレームは、新しい読み取りになる。
         let second = core.read(mapping(), 6).map(|t| t.table_id);
         assert_ne!(second, first);
         assert!(tree.call_count() > calls);
@@ -1611,17 +1599,17 @@ mod tests {
         assert!(values.contains(&Some("short note".to_owned())));
         assert!(values.contains(&Some("Ada".to_owned())));
         assert!(!values.iter().flatten().any(|v| v.starts_with("xxx")));
-        // The short text area takes two calls; a text field still one.
+        // 短いテキストエリアは2回の呼び出しで読み、テキストフィールドは今までどおり1回。
         assert_eq!(tree.calls_for(note).len(), 3);
         assert_eq!(tree.calls_for(field).len(), 2);
     }
 
-    /// A browser window: a toolbar (back, reload, address field, 40
-    /// bookmark buttons) above a web area (the viewport, y 200..1000 pt)
-    /// with a page of `links` links whose text is a child, a named button,
-    /// a search field with a placeholder, a checkbox, a menu item, a link
-    /// scrolled above the viewport, and 300 paragraphs of text. Returns
-    /// the tree, the app, the address field and the web area.
+    /// ブラウザのウィンドウ。ツールバー(戻る、再読み込み、アドレスフィールド、
+    /// 40個のブックマークボタン)が、web area(viewport、y 200..1000 pt)の上にある。
+    /// web area には、テキストが子にあるリンクが `links` 個、名前つきのボタン、
+    /// placeholder つきの検索フィールド、チェックボックス、メニュー項目、viewport の上に
+    /// スクロールで外れたリンク、300段落のテキストがある。ツリー、アプリ、アドレス
+    /// フィールド、web area を返す。
     fn browser(links: usize) -> (FakeTree, crate::fake::FakeNode, usize, usize) {
         let tree = FakeTree::new();
         let app = tree.add(NodeSpec::new("AXApplication"));
@@ -1665,8 +1653,8 @@ mod tests {
         );
         let doc = tree.add(NodeSpec::new("AXGroup").frame(0.0, -2000.0, 2000.0, 6000.0));
         let mut page = Vec::new();
-        // Scrolled out above the viewport: on screen it would sit over the
-        // toolbar.
+        // viewport の上にスクロールで外れている。画面上なら、ツールバーに重なる位置に
+        // ある。
         let gone = tree.add(NodeSpec::new("AXLink").frame(100.0, 100.0, 200.0, 30.0));
         let gone_text = tree.add(
             NodeSpec::new("AXStaticText")
@@ -1767,8 +1755,7 @@ mod tests {
         ] {
             assert!(all.iter().any(|n| n == want), "{want} missing: {all:?}");
         }
-        // The scrolled-away link is not listed, and link text is not listed
-        // twice.
+        // スクロールで外れたリンクは列挙されず、リンクのテキストも二重には列挙されない。
         assert!(!all.iter().any(|n| n.contains("Scrolled away")), "{all:?}");
         assert!(
             !t.elements
@@ -1776,13 +1763,13 @@ mod tests {
                 .any(|e| e.role == "AXStaticText" && e.value.as_deref() == Some("Link 3")),
             "{all:?}"
         );
-        // With the page focused, page content comes first.
+        // ページにフォーカスがあるときは、ページの内容が先に来る。
         assert_eq!(all.first().map(String::as_str), Some("AXButton Create"));
     }
 
     #[test]
     fn page_links_survive_the_cap_ahead_of_toolbar_chrome_and_text() {
-        // 43 toolbar controls + 4 page controls + 150 links > 150.
+        // ツールバーのコントロール43個 + ページのコントロール4個 + リンク150個 > 150。
         let (tree, app, _, web) = browser(150);
         tree.set_focused(Some(web));
         let core = SourceCore::new(Some(app), WalkLimits::default());
@@ -1794,8 +1781,8 @@ mod tests {
         let all = names(&t);
         assert!(all.iter().any(|n| n == "AXLink Link 140"), "{all:?}");
         assert!(all.iter().any(|n| n == "AXTextField Search mail"));
-        // The page filled the table: the bookmarks bar did not make it, and
-        // no paragraph took a link's place.
+        // ページがテーブルを埋めた。ブックマークバーは入れず、段落がリンクの位置を
+        // 奪うこともなかった。
         assert!(!all.iter().any(|n| n.starts_with("AXButton Bookmark")));
         assert!(!all.iter().any(|n| n.starts_with("AXStaticText")));
     }
@@ -1819,8 +1806,8 @@ mod tests {
 
     #[test]
     fn a_page_full_of_text_does_not_stop_the_walk_before_its_links() {
-        // 300 paragraphs come after the links in this page; put a link
-        // after them too, with a small candidate bound.
+        // このページでは、300段落がリンクの後に来る。それらの後にもリンクを1つ
+        // 置き、候補の上限を小さくする。
         let (tree, app, _, web) = browser(2);
         tree.set_focused(Some(web));
         let limits = WalkLimits {

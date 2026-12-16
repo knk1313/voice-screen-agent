@@ -1,6 +1,6 @@
-//! HTTP plumbing shared by the providers and STT backends: one client per
-//! provider, status mapping with scrubbed messages, and the SSE-to-text
-//! stream adapter.
+//! provider と STT バックエンドが共有する HTTP まわりの部品: provider ごとに1つの
+//! クライアント、スクラブしたメッセージによるステータスの変換、SSE からテキスト
+//! ストリームへのアダプタ。
 
 use std::collections::VecDeque;
 use std::error::Error as _;
@@ -15,34 +15,34 @@ use vsa_types::{ModelError, TextStream};
 use crate::redact::{error_text, scrub};
 use crate::sse::{SseDecoder, SseEvent};
 
-/// Whether a reply's stop reason means the model finished on its own:
-/// `end_turn`, `stop_sequence` (Anthropic), `stop` (Chat Completions) or no
-/// reason at all. Every other reason (`max_tokens`, `length`,
-/// `content_filter`, `refusal`, `pause_turn`, a context-window limit, ...)
-/// cut the reply short, so its unterminated tail must not run.
+/// 返信の停止理由が、モデルが自分で終えたことを意味するかどうか。
+/// `end_turn`、`stop_sequence`(Anthropic)、`stop`(Chat Completions)、または理由
+/// なしがそれに当たる。それ以外の理由(`max_tokens`、`length`、`content_filter`、
+/// `refusal`、`pause_turn`、コンテキストウィンドウの上限など)は返信を途中で打ち切った
+/// ことを表すので、終端のない末尾を実行してはならない。
 pub(crate) fn finished_cleanly(reason: Option<&str>) -> bool {
     matches!(reason, None | Some("end_turn" | "stop_sequence" | "stop"))
 }
 
-/// Longest error description that goes into a [`ModelError`].
+/// [`ModelError`] に入れるエラー説明の最大長。
 const ERROR_LIMIT: usize = 300;
 
-/// Most bytes read from the body of an error response.
+/// エラーレスポンスのボディから読む最大バイト数。
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 
-/// Most bytes read from a transcription response.
+/// 文字起こしのレスポンスから読む最大バイト数。
 pub(crate) const MAX_JSON_BODY: usize = 1024 * 1024;
 
-/// Most text one streamed reply may add up to. Planner replies are a few
-/// hundred tokens; a server that never stops must not fill memory.
+/// ストリームされる1つの返信が足し合わせてよい最大のテキスト量。planner の返信は
+/// 数百トークンで、終わらないサーバーがメモリを埋め尽くしてはならない。
 pub(crate) const MAX_REPLY_BYTES: usize = 512 * 1024;
 
-/// Build the client that a [`ModelConfig`](crate::ModelConfig) shares. Reuses
-/// connections; the request timeout is applied per phase by the callers, not
-/// as a total, because a streamed reply may legitimately run long.
+/// [`ModelConfig`](crate::ModelConfig) が共有するクライアントを作る。接続を再利用する。
+/// リクエストのタイムアウトは、全体の制限ではなく、呼び出し側がフェーズごとに適用する。
+/// ストリームされる返信は、正当に長く続くことがあるためである。
 ///
-/// Redirects are never followed: reqwest would forward the custom
-/// `x-api-key` header to the new host.
+/// リダイレクトは決して辿らない。辿ると reqwest が、独自の `x-api-key` ヘッダを
+/// 新しいホストに転送してしまう。
 pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, ModelError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -52,7 +52,7 @@ pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, ModelEr
         .map_err(|e| ModelError::Transport(describe(&e, &[])))
 }
 
-/// A one-line description of a transport error, without the URL, scrubbed.
+/// トランスポートエラーを1行で説明する。URL は含めず、スクラブ済み。
 pub(crate) fn describe(err: &reqwest::Error, secrets: &[&str]) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
@@ -61,7 +61,7 @@ pub(crate) fn describe(err: &reqwest::Error, secrets: &[&str]) -> String {
         text.push_str(&inner.to_string());
         source = inner.source();
     }
-    // `to_string` of a reqwest error carries the URL in parentheses.
+    // reqwest のエラーの `to_string` は、括弧の中に URL を含む。
     scrub(&strip_url(&text), secrets)
 }
 
@@ -76,7 +76,7 @@ fn strip_url(text: &str) -> String {
     }
 }
 
-/// Map a reqwest error to a [`ModelError`].
+/// reqwest のエラーを [`ModelError`] に変換する。
 pub(crate) fn map_error(err: &reqwest::Error, timeout: Duration, secrets: &[&str]) -> ModelError {
     if err.is_timeout() {
         return ModelError::Timeout(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
@@ -84,8 +84,8 @@ pub(crate) fn map_error(err: &reqwest::Error, timeout: Duration, secrets: &[&str
     ModelError::Transport(describe(err, secrets))
 }
 
-/// Pass a successful response through; turn an error status into
-/// [`ModelError::Http`] with a short message that has the key scrubbed.
+/// 成功したレスポンスはそのまま通す。エラーのステータスは、キーをスクラブした
+/// 短いメッセージを付けて [`ModelError::Http`] にする。
 pub(crate) async fn check_status(
     vendor: &str,
     resp: reqwest::Response,
@@ -119,9 +119,9 @@ pub(crate) async fn check_status(
     })
 }
 
-/// Read a response body, keeping at most `cap` bytes (the rest is dropped
-/// unread; an error body is only a hint). `Err(())` when the read timed out
-/// or failed before the end; for an error body that just means "no text".
+/// レスポンスのボディを、最大 `cap` バイトだけ読む(残りは読まずに捨てる。エラーの
+/// ボディはヒントにすぎない)。終端の前に読み取りがタイムアウトまたは失敗したときは
+/// `Err(())`。エラーのボディでは、「テキストなし」の意味にしかならない。
 pub(crate) async fn read_capped(
     mut resp: reqwest::Response,
     cap: usize,
@@ -153,8 +153,8 @@ struct EventState {
     idle: Duration,
 }
 
-/// Decode a response body into SSE events as the bytes arrive. A pause longer
-/// than `idle` between chunks is a [`ModelError::Timeout`].
+/// レスポンスのボディを、バイトが届くたびに SSE イベントにデコードする。チャンクの
+/// 間隔が `idle` より長く空いたら [`ModelError::Timeout`] になる。
 pub(crate) fn sse_events(resp: reqwest::Response, idle: Duration) -> EventStream {
     let state = EventState {
         bytes: Box::pin(resp.bytes_stream()),
@@ -198,26 +198,25 @@ pub(crate) fn sse_events(resp: reqwest::Response, idle: Duration) -> EventStream
     }))
 }
 
-/// What a vendor handler decides for one event.
+/// ベンダー固有のハンドラが、1つのイベントについて下す判断。
 pub(crate) enum Step {
-    /// Nothing to yield.
+    /// 返すものはない。
     Skip,
-    /// A text delta.
+    /// テキストの差分。
     Text(String),
-    /// The reply is complete.
+    /// 返信が完了した。
     Done,
-    /// The reply stopped at the token limit: end with
-    /// [`ModelError::Truncated`].
+    /// 返信がトークンの上限で止まった。[`ModelError::Truncated`] で終える。
     Truncated,
-    /// The reply failed.
+    /// 返信が失敗した。
     Fail(ModelError),
 }
 
-/// Vendor-specific interpretation of SSE events.
+/// ベンダー固有の SSE イベントの解釈。
 pub(crate) trait EventHandler: Send + 'static {
     fn handle(&mut self, event: &SseEvent) -> Step;
-    /// Called when the connection ends without a [`Step::Done`]; `Some` makes
-    /// that an error ([`ModelError::Truncated`] when the reply was cut off).
+    /// [`Step::Done`] がないまま接続が終わったときに呼ばれる。`Some` を返すとエラーに
+    /// なる(返信が打ち切られた場合は [`ModelError::Truncated`])。
     fn end_of_stream(&mut self) -> Option<ModelError>;
 }
 
@@ -228,7 +227,7 @@ struct TextState<H> {
     total: usize,
 }
 
-/// Turn SSE events into the text stream the planner reads.
+/// SSE イベントを、planner が読むテキストストリームに変換する。
 pub(crate) fn text_stream<H: EventHandler>(events: EventStream, handler: H) -> TextStream {
     let state = TextState {
         events,

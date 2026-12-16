@@ -1,37 +1,37 @@
-//! A small Server-Sent Events decoder.
+//! 小さな Server-Sent Events のデコーダー。
 //!
-//! Network chunks end anywhere: mid-line, mid-UTF-8 character, between the
-//! `\r` and `\n` of a CRLF. The decoder keeps raw bytes until a line is
-//! complete and only then decodes it, so none of those splits matter.
+//! ネットワークのチャンクは、どこで終わるか分からない。行の途中、UTF-8 の文字の
+//! 途中、CRLF の `\r` と `\n` の間などである。デコーダーは、1行が完成するまで生の
+//! バイトを保持し、そのあとでデコードする。そのため、どの位置で分割されても影響しない。
 //!
-//! A server that never sends a newline (or never ends an event) must not
-//! grow memory without bound: a line, and the data of one event, are capped.
+//! 改行を送らない(またはイベントを終わらせない)サーバーに、メモリを際限なく
+//! 増やされてはならない。そのため、1行と、1つのイベントのデータには上限を設ける。
 
 use vsa_types::ModelError;
 
-/// Longest accepted line, and longest accepted event payload, in bytes. A
-/// text delta or a JSON error object is far smaller.
+/// 受け付ける1行の最大長と、1つのイベントのペイロードの最大長(バイト)。テキストの
+/// 差分や JSON のエラーオブジェクトは、これよりずっと小さい。
 pub(crate) const MAX_LINE_BYTES: usize = 256 * 1024;
 
-/// One dispatched event.
+/// ディスパッチした1つのイベント。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct SseEvent {
-    /// The `event:` field, when the server sent one.
+    /// サーバーが送った場合の `event:` フィールド。
     pub(crate) event: Option<String>,
-    /// The `data:` lines joined with `\n`.
+    /// `data:` の各行を `\n` で連結したもの。
     pub(crate) data: String,
 }
 
-/// Incremental decoder: feed bytes with [`push`](Self::push), get events.
+/// 逐次的なデコーダー: [`push`](Self::push) でバイトを渡すと、イベントが得られる。
 #[derive(Debug, Default)]
 pub(crate) struct SseDecoder {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
-    /// Bytes held in `data`.
+    /// `data` に溜まっているバイト数。
     data_len: usize,
     limit: usize,
-    /// The previous chunk ended with `\r`; a leading `\n` belongs to it.
+    /// 前のチャンクが `\r` で終わった。先頭の `\n` は、それに属する。
     skip_lf: bool,
 }
 
@@ -51,8 +51,8 @@ impl SseDecoder {
         ModelError::Protocol(format!("stream line longer than {} KiB", self.limit / 1024))
     }
 
-    /// Add received bytes; returns the events that became complete, or a
-    /// protocol error when a line or an event is longer than the limit.
+    /// 受信したバイトを追加し、完成したイベントを返す。1行またはイベントが上限より
+    /// 長いときは、protocol エラーを返す。
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ModelError> {
         let mut chunk = chunk;
         if self.skip_lf && !chunk.is_empty() {
@@ -98,8 +98,8 @@ impl SseDecoder {
         Ok(events)
     }
 
-    /// The stream ended: treat an unterminated last line and a missing final
-    /// blank line leniently, as some servers close right after the last event.
+    /// ストリームが終わった。終端のない最後の行や、最後の空行がない場合も、寛容に
+    /// 扱う。最後のイベントの直後に接続を閉じるサーバーがあるためである。
     pub(crate) fn finish(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
         if !self.buf.is_empty() {
@@ -185,11 +185,11 @@ mod tests {
     #[test]
     fn split_mid_utf8_multibyte_character() {
         let bytes = "data: こんにちは\n\n".as_bytes();
-        // Cut inside the three-byte encoding of the first kana.
+        // 最初のかなの3バイトのエンコーディングの途中で切る。
         let (a, b) = bytes.split_at(8);
         let ev = decode_all(&[a, b]);
         assert_eq!(data(&ev), ["こんにちは"]);
-        // And one byte at a time.
+        // さらに、1バイトずつでも試す。
         let singles: Vec<&[u8]> = bytes.chunks(1).collect();
         assert_eq!(data(&decode_all(&singles)), ["こんにちは"]);
     }
@@ -201,7 +201,7 @@ mod tests {
             ["a", "b"]
         );
         assert_eq!(data(&decode_all(&[b"data: a\r\rdata: b\r\r"])), ["a", "b"]);
-        // CR at the end of one chunk, LF at the start of the next.
+        // 1つのチャンクの末尾が CR で、次のチャンクの先頭が LF。
         assert_eq!(
             data(&decode_all(&[b"data: a\r", b"\n\r", b"\ndata: b\n\n"])),
             ["a", "b"]
@@ -268,7 +268,7 @@ mod bound_tests {
         line.extend_from_slice(&[b'x'; 100]);
         line.push(b'\n');
         assert!(d.push(&line).is_err());
-        // Many short data lines that never end the event add up.
+        // イベントを終わらせない短い data 行が多数あると、合計で上限に達する。
         let mut d = SseDecoder::with_limit(64);
         let mut failed = false;
         for _ in 0..20 {

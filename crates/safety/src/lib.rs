@@ -1,10 +1,10 @@
-//! Safety for the voice and screen agent: rules and risk gate, the Esc-twice
-//! kill switch, the input arbiter (user takeover) and the pure helpers a
-//! confirmer uses (prompt line, answer rule).
+//! 音声・画面エージェントの安全機構: ルールとリスクのゲート、Esc 2回の kill switch、
+//! 入力の arbiter(ユーザーによる引き継ぎ)、そして confirmer が使う純粋な
+//! ヘルパー(プロンプト行、回答のルール)。
 //!
-//! This crate has no keyword heuristic of its own. The offline heuristic
-//! decider lives in `vsa-models` and is injected as the gate's `fallback`.
-//! The terminal confirmer lives in the CLI, which owns the terminal.
+//! この crate には、独自のキーワードヒューリスティックはない。オフラインの
+//! ヒューリスティック decider は `vsa-models` にあり、ゲートの `fallback` として
+//! 注入される。端末の confirmer は、端末を持つ CLI にある。
 
 mod arbiter;
 mod confirm;

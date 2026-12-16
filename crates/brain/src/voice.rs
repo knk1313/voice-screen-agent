@@ -1,29 +1,28 @@
-//! Voice routing: what each [`VoiceEvent`] of the voice pipeline does.
+//! 音声のルーティング。音声パイプラインの各 [`VoiceEvent`] が何を引き起こすか。
 //!
-//! [`VoiceRouter`] is a pure state machine (no I/O, no time): given an
-//! event and whether the brain is busy, it says to start a task, push a
-//! transcript into the running task's [`crate::Inbox`], or do nothing.
-//! [`run_voice`] is the async driver a front end calls: it connects the
-//! pipeline's events to a [`Brain`], one run at a time.
+//! [`VoiceRouter`] は純粋なステートマシン（I/O も時間も持たない）。イベントと、
+//! brain が実行中かどうかを受け取り、タスクを始める、実行中のタスクの
+//! [`crate::Inbox`] に書き起こしを入れる、何もしない、のいずれかを返す。
+//! [`run_voice`] はフロントエンドが呼ぶ async のドライバで、パイプラインの
+//! イベントを [`Brain`] につなぎ、1 度に 1 つずつ実行する。
 //!
-//! Rules, one utterance at a time (an utterance is `Partial`s, at most one
-//! `Intent`, then a `Final` or an `Ignored`; a failed transcription may send
-//! nothing at all):
+//! 規則は、発話 1 つごとに考える（発話は、`Partial` の並び、多くても 1 つの
+//! `Intent`、そして `Final` か `Ignored` で成る。書き起こしに失敗したときは、
+//! 何も送られないこともある）。
 //!
-//! - An `Intent` while idle starts a planner task from the partial text
-//!   (`from_partial`), unless the text is an instant command: those wait
-//!   for the whole utterance.
-//! - The `Final` of an utterance that started a task goes to that task's
-//!   inbox (it upgrades the task); when that task already ended it is
-//!   dropped, so the same request never runs twice.
-//! - Any other `Final` starts a run when idle (an instant command when it
-//!   is one, else a planner task) and goes to the running task's inbox when
-//!   busy.
-//! - A new `Intent` or an `Ignored` closes the previous utterance, so a
-//!   missing final never swallows the next request.
-//! - Transcripts the running task never read (pushed during its last turn)
-//!   are queued and started, oldest first, once it ends. At most
-//!   [`MAX_QUEUED`] wait; older ones are dropped.
+//! - アイドル中の `Intent` は、途中までのテキストからプランナーのタスクを
+//!   始める（`from_partial`）。ただしテキストが即時コマンドなら始めない。
+//!   即時コマンドは、発話の全体を待つ。
+//! - タスクを始めた発話の `Final` は、そのタスクの inbox に入る（タスクを
+//!   差し替える）。そのタスクがすでに終わっていれば捨てる。同じ依頼が
+//!   2 回実行されることはない。
+//! - それ以外の `Final` は、アイドル中なら実行を始める（即時コマンドならそれを、
+//!   そうでなければプランナーのタスクを）。実行中なら、実行中のタスクの inbox に入る。
+//! - 新しい `Intent` や `Ignored` は、前の発話を閉じる。そのため、final が
+//!   来なかったことで、次の依頼が飲み込まれることはない。
+//! - 実行中のタスクが読まなかった書き起こし（最後のターンの間に
+//!   届いたもの）は、キューに入れ、タスクが終わったら古い順に開始する。
+//!   待てるのは最大 [`MAX_QUEUED`] 件で、それより古いものは捨てる。
 
 use std::collections::VecDeque;
 
@@ -33,38 +32,38 @@ use vsa_types::{AgentState, VoiceEvent};
 use crate::brain::Brain;
 use crate::result::RunResult;
 
-/// Requests that can wait for the running task to end.
+/// 実行中のタスクが終わるまで待てる依頼。
 pub const MAX_QUEUED: usize = 4;
 
-/// What the front end should do with one voice event.
+/// フロントエンドが、1 つの音声イベントに対して何をすべきか。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceStep {
-    /// Start a run. `from_partial`: a planner task from an early intent
-    /// (its final transcript follows through the inbox); otherwise try an
-    /// instant command first ([`Brain::run_request`]).
+    /// 実行を始める。`from_partial` は、早い段階の intent から始めるプランナーの
+    /// タスク（最終的な書き起こしは inbox 経由で続く）。そうでなければ、
+    /// まず即時コマンドとして試す（[`Brain::run_request`]）。
     Start { text: String, from_partial: bool },
-    /// Push this final transcript into the running task's inbox.
+    /// この final の書き起こしを、実行中のタスクの inbox に入れる。
     Inbox(String),
-    /// Nothing to run (the event is only shown).
+    /// 実行するものはない（イベントは表示するだけ）。
     Nothing,
 }
 
-/// The utterance in progress.
+/// 進行中の発話。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Utterance {
-    /// No intent seen since the last final.
+    /// 前回の final 以降、intent は見ていない。
     #[default]
     Open,
-    /// An intent was seen; `started` when it started a task.
+    /// intent を見た。タスクを始めたときは `started`。
     Intent { started: bool },
 }
 
-/// Routes voice events to runs. See the module documentation for the rules.
+/// 音声イベントを実行に振り分ける。規則はモジュールのドキュメントを参照。
 #[derive(Clone, Debug, Default)]
 pub struct VoiceRouter {
     utterance: Utterance,
-    /// Finals pushed to the inbox as the upgrade of the task they started
-    /// (never queued as new requests).
+    /// 始めたタスクの差し替えとして inbox に入れた final
+    /// （新しい依頼としてキューに入れることはない）。
     upgrades: Vec<String>,
     queue: VecDeque<String>,
 }
@@ -74,9 +73,9 @@ impl VoiceRouter {
         Self::default()
     }
 
-    /// Route one event. `busy`: a run is in progress. `is_instant`: whether
-    /// a text is an instant command right now ([`Brain::is_instant`]); only
-    /// asked while idle.
+    /// イベントを 1 つ振り分ける。`busy` は、実行が進行中かどうか。`is_instant` は、
+    /// テキストがいま即時コマンドかどうか（[`Brain::is_instant`]）で、
+    /// アイドル中にだけ尋ねる。
     pub fn event(
         &mut self,
         ev: &VoiceEvent,
@@ -86,13 +85,13 @@ impl VoiceRouter {
         match ev {
             VoiceEvent::Partial { .. } => VoiceStep::Nothing,
             VoiceEvent::Ignored { .. } => {
-                // The utterance ended without a usable final.
+                // 使える final のないまま、発話が終わった。
                 self.utterance = Utterance::Open;
                 VoiceStep::Nothing
             }
             VoiceEvent::Intent { text, .. } => {
-                // A new utterance: whatever the previous one left open is
-                // closed now.
+                // 新しい発話。前の発話が開いたままにしていたものは、
+                // ここで閉じる。
                 let start = !busy && !is_instant(text);
                 self.utterance = Utterance::Intent { started: start };
                 if start {
@@ -114,7 +113,7 @@ impl VoiceRouter {
                         self.upgrades.push(text.clone());
                         VoiceStep::Inbox(text.clone())
                     }
-                    // The task this utterance started already ended.
+                    // この発話が始めたタスクは、すでに終わっている。
                     (true, false) => VoiceStep::Nothing,
                     (false, true) => VoiceStep::Inbox(text.clone()),
                     (false, false) => VoiceStep::Start {
@@ -126,9 +125,9 @@ impl VoiceRouter {
         }
     }
 
-    /// A run ended. `unread`: transcripts pushed to its inbox that it never
-    /// read; requests among them (not the upgrade of the task's own
-    /// utterance) are queued.
+    /// 実行が終わった。`unread` は、inbox に入れたのに実行が読まなかった書き起こし。
+    /// そのうち依頼であるもの（タスク自身の発話の差し替えは除く）を
+    /// キューに入れる。
     pub fn run_ended(&mut self, unread: Vec<String>) {
         let upgrades = std::mem::take(&mut self.upgrades);
         for text in unread {
@@ -142,7 +141,7 @@ impl VoiceRouter {
         }
     }
 
-    /// The next queued request to start while idle.
+    /// アイドル中に開始する、キューの次の依頼。
     pub fn next_queued(&mut self) -> Option<VoiceStep> {
         self.queue.pop_front().map(|text| VoiceStep::Start {
             text,
@@ -151,25 +150,25 @@ impl VoiceRouter {
     }
 }
 
-/// What [`run_voice`] reports to the front end.
+/// [`run_voice`] がフロントエンドに報告するもの。
 #[derive(Debug)]
 pub enum VoiceNotice<'a> {
-    /// An event from the pipeline (for display).
+    /// パイプラインからのイベント（表示用）。
     Heard(&'a VoiceEvent),
-    /// A run is starting.
+    /// 実行が始まる。
     Started { text: &'a str, from_partial: bool },
-    /// A run ended.
+    /// 実行が終わった。
     Finished(&'a RunResult),
 }
 
-/// Drive `brain` from the voice pipeline's events until the event stream
-/// ends or the stop flag fires: one run at a time, routed by a
-/// [`VoiceRouter`]. While a run is in progress, events keep arriving and
-/// final transcripts go to its inbox. Reports `Listening` to the presenter
-/// while waiting for speech and `Idle` when it returns.
+/// 音声パイプラインのイベントで `brain` を動かす。イベントストリームが終わるか、
+/// stop フラグが立つまで続ける。1 度に 1 つの実行を、[`VoiceRouter`] で
+/// 振り分ける。実行の進行中もイベントは届き続け、final の書き起こしは
+/// その inbox に入る。発話を待つ間は presenter に `Listening` を、
+/// 戻るときは `Idle` を報告する。
 ///
-/// Returns the status of the last run, `None` when no request was heard.
-/// A stopped run ends the driver.
+/// 最後の実行のステータスを返す。依頼が 1 つも聞こえなかったときは `None`。
+/// stop された実行は、ドライバを終わらせる。
 pub async fn run_voice(
     brain: &mut Brain,
     mut events: mpsc::Receiver<VoiceEvent>,
@@ -286,7 +285,7 @@ mod tests {
             r.event(&fin("open the downloads folder"), true, instant),
             VoiceStep::Inbox("open the downloads folder".into())
         );
-        // The run read it: nothing is queued.
+        // 実行がそれを読んだので、キューには何も残らない。
         r.run_ended(Vec::new());
         assert_eq!(r.next_queued(), None);
     }
@@ -303,7 +302,7 @@ mod tests {
             r.event(&fin("open mail"), false, instant),
             VoiceStep::Nothing
         );
-        // The next utterance runs normally.
+        // 次の発話は、通常どおり実行される。
         assert_eq!(
             r.event(&intent("scroll down"), false, instant),
             VoiceStep::Nothing
@@ -329,15 +328,15 @@ mod tests {
 
     #[test]
     fn missing_final_does_not_drop_the_next_instant_command() {
-        // The final of an utterance that started a task never comes (its
-        // transcription failed and the pipeline sent nothing).
+        // タスクを始めた発話の final が、届かない
+        // （書き起こしに失敗し、パイプラインは何も送らなかった）。
         let mut r = VoiceRouter::new();
         assert_eq!(
             r.event(&intent("open the downloads"), false, instant),
             start("open the downloads", true)
         );
         r.run_ended(Vec::new());
-        // The next utterance is an instant command.
+        // 次の発話は即時コマンド。
         assert_eq!(
             r.event(&intent("scroll down"), false, instant),
             VoiceStep::Nothing
@@ -346,7 +345,7 @@ mod tests {
             r.event(&fin("scroll down"), false, instant),
             start("scroll down", false)
         );
-        // Same with an `Ignored` for the failed final.
+        // 失敗した final の代わりに `Ignored` が来た場合も同じ。
         let mut r = VoiceRouter::new();
         assert_eq!(
             r.event(&intent("open mail"), false, instant),
@@ -371,7 +370,7 @@ mod tests {
             r.event(&fin("rename the file to notes"), true, instant),
             VoiceStep::Inbox("rename the file to notes".into())
         );
-        // A second request while busy never starts a run itself.
+        // 実行中の 2 つ目の依頼は、それ自身では実行を始めない。
         assert_eq!(
             r.event(&intent("open safari"), true, instant),
             VoiceStep::Nothing
@@ -380,8 +379,8 @@ mod tests {
             r.event(&fin("open safari"), true, instant),
             VoiceStep::Inbox("open safari".into())
         );
-        // The run ended before reading either: the upgrade is dropped, the
-        // new request is queued.
+        // 実行はどちらも読まないまま終わった。差し替えは捨てられ、
+        // 新しい依頼はキューに入る。
         r.run_ended(vec![
             "rename the file to notes".into(),
             "open safari".into(),

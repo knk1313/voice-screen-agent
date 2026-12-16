@@ -1,19 +1,19 @@
-//! Which app is the terminal that runs this process. Platform-free: the
-//! macOS side gathers the clues (the parent-process chain, the environment,
-//! the running apps) and this module decides.
+//! このプロセスを動かしているターミナルがどのアプリか。プラットフォーム非依存。
+//! macOS 側が手がかり(親プロセスのチェーン、環境変数、実行中のアプリ)を集め、
+//! このモジュールが判断する。
 //!
-//! Terminals are identified by bundle identifier, never by display name:
-//! `localizedName` is translated (Apple's Terminal is `ターミナル` on a
-//! Japanese system), bundle identifiers are not.
+//! ターミナルは bundle identifier で識別し、表示名では決して識別しない。
+//! `localizedName` は翻訳される(Apple の Terminal は日本語のシステムでは `ターミナル`)が、
+//! bundle identifier は翻訳されない。
 
 use crate::AppInfo;
 
-/// Most parent links followed before giving up (a loop guard).
+/// 諦めるまでにたどる親リンクの最大数(ループ防止)。
 const MAX_ANCESTORS: usize = 64;
 
-/// `TERM_PROGRAM` values -> bundle identifiers of the apps that set them.
-/// Only a fallback: the parent-process chain and `__CFBundleIdentifier`
-/// come first. `vscode` is set by Visual Studio Code and its forks.
+/// `TERM_PROGRAM` の値から、それを設定するアプリの bundle identifier へ。
+/// あくまでフォールバックで、親プロセスのチェーンと `__CFBundleIdentifier` が先に
+/// 来る。`vscode` は Visual Studio Code とそのフォークが設定する。
 const TERM_PROGRAM_BUNDLES: &[(&str, &[&str])] = &[
     ("Apple_Terminal", &["com.apple.Terminal"]),
     ("iTerm.app", &["com.googlecode.iterm2"]),
@@ -34,7 +34,7 @@ const TERM_PROGRAM_BUNDLES: &[(&str, &[&str])] = &[
     ("Tabby", &["org.tabby"]),
 ];
 
-/// Bundle identifiers for a `TERM_PROGRAM` value we know.
+/// 既知の `TERM_PROGRAM` の値に対応する bundle identifier。
 pub fn term_program_bundles(term_program: &str) -> &'static [&'static str] {
     let t = term_program.trim();
     TERM_PROGRAM_BUNDLES
@@ -43,8 +43,8 @@ pub fn term_program_bundles(term_program: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, ids)| *ids)
 }
 
-/// True when both name a bundle and the bundles are the same app
-/// (bundle identifiers compare case-insensitively).
+/// 両方が bundle を指していて、同じアプリの bundle であれば true
+/// (bundle identifier は大文字小文字を区別せずに比べる)。
 pub fn same_bundle(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()),
@@ -52,11 +52,10 @@ pub fn same_bundle(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-/// The first ancestor of `start` (its parent, the parent's parent, ...)
-/// that `app_of` recognises as a regular app: the "responsible" app a
-/// shell runs under. Stops at launchd (pid 1), on a loop, or after
-/// [`MAX_ANCESTORS`] steps. Under tmux or ssh the chain ends at launchd or
-/// sshd without passing an app, and the answer is `None`.
+/// `start` の最初の祖先(親、親の親、...)のうち、`app_of` が通常のアプリと認識する
+/// もの。シェルが属する「責任を持つ」アプリである。launchd(pid 1)、ループ、
+/// [`MAX_ANCESTORS`] ステップのいずれかで止まる。tmux や ssh の下では、チェーンは
+/// アプリを通らずに launchd や sshd で終わり、答えは `None` になる。
 pub fn first_app_ancestor(
     start: i32,
     parent_of: impl Fn(i32) -> Option<i32>,
@@ -78,25 +77,25 @@ pub fn first_app_ancestor(
     None
 }
 
-/// What is known about where this process runs.
+/// このプロセスがどこで動いているかについて分かっていること。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostClues {
-    /// The first regular app among our ancestors.
+    /// 祖先のうち最初の通常アプリ。
     pub ancestor_app: Option<AppInfo>,
-    /// `__CFBundleIdentifier`: LaunchServices sets it for every app it
-    /// starts, and the shells inside a terminal inherit it.
+    /// `__CFBundleIdentifier`。LaunchServices が起動するすべてのアプリに設定し、
+    /// ターミナルの中のシェルがそれを継承する。
     pub cf_bundle_id: Option<String>,
-    /// `TERM_PROGRAM`.
+    /// `TERM_PROGRAM`。
     pub term_program: Option<String>,
-    /// `SSH_CONNECTION` is set: the environment describes the remote
-    /// client's terminal, which is not an app on this Mac.
+    /// `SSH_CONNECTION` が設定されている。環境変数が表すのはリモートクライアントの
+    /// ターミナルで、この Mac 上のアプリではない。
     pub over_ssh: bool,
 }
 
-/// The terminal app that runs this process: the ancestor app first, then
-/// the app whose bundle identifier `__CFBundleIdentifier` names, then the
-/// first running app for `TERM_PROGRAM`. `running` looks up a running app
-/// by bundle identifier. Over ssh only the ancestor counts.
+/// このプロセスを動かしているターミナルアプリ。まず祖先のアプリ、次に
+/// `__CFBundleIdentifier` が指す bundle identifier のアプリ、次に `TERM_PROGRAM` に
+/// 対応する最初の実行中のアプリ。`running` は bundle identifier で実行中のアプリを
+/// 探す。ssh 越しでは、祖先だけを見る。
 pub fn host_terminal_from(
     clues: &HostClues,
     running: impl Fn(&str) -> Option<AppInfo>,
@@ -142,8 +141,7 @@ mod tests {
 
     #[test]
     fn terminal_is_matched_by_bundle_id() {
-        // A Japanese system: the display name is translated, the bundle
-        // identifier is not.
+        // 日本語のシステム。表示名は翻訳されるが、bundle identifier は翻訳されない。
         let terminal = app(300, "ターミナル", "com.apple.Terminal");
         let clues = HostClues {
             cf_bundle_id: Some("com.apple.Terminal".to_owned()),
@@ -176,8 +174,8 @@ mod tests {
             host_terminal_from(&clues, running(vec![iterm.clone(), code.clone()])),
             Some(code)
         );
-        // __CFBundleIdentifier wins over TERM_PROGRAM (tmux started from
-        // one terminal, attached from another, keeps a stale TERM_PROGRAM).
+        // __CFBundleIdentifier は TERM_PROGRAM に優先する(あるターミナルから起動した
+        // tmux に別のターミナルから attach すると、古い TERM_PROGRAM が残る)。
         let clues = HostClues {
             cf_bundle_id: Some("com.googlecode.iterm2".to_owned()),
             term_program: Some("vscode".to_owned()),
@@ -218,7 +216,7 @@ mod tests {
 
     #[test]
     fn ancestor_walk_finds_the_responsible_app_and_stops_safely() {
-        // vsa (100) <- zsh (90) <- login (80) <- Terminal (70) <- launchd.
+        // vsa (100) <- zsh (90) <- login (80) <- Terminal (70) <- launchd。
         let parents = |p: i32| match p {
             100 => Some(90),
             90 => Some(80),
@@ -231,17 +229,17 @@ mod tests {
             first_app_ancestor(100, parents, apps).map(|a| a.pid),
             Some(70)
         );
-        // tmux: the server's parent is launchd, no app on the way.
+        // tmux: サーバーの親は launchd で、途中にアプリはない。
         let tmux = |p: i32| match p {
             100 => Some(90),
             90 => Some(1),
             _ => None,
         };
         assert_eq!(first_app_ancestor(100, tmux, |_| None), None);
-        // A loop in the table never hangs.
+        // テーブルにループがあっても、ハングしない。
         let looped = |p: i32| Some(if p == 10 { 11 } else { 10 });
         assert_eq!(first_app_ancestor(10, looped, |_| None), None);
-        // An unreadable parent ends the walk.
+        // 読めない親があれば、そこで走査は終わる。
         assert_eq!(first_app_ancestor(100, |_| None, |_| None), None);
     }
 

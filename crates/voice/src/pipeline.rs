@@ -1,9 +1,9 @@
-//! Audio chunks -> VAD -> partial and final transcripts -> decisions -> events.
+//! 音声チャンク -> VAD -> 途中と最終の文字起こし -> 判定 -> イベント。
 //!
-//! One task runs the whole pipeline in a single `select!`: the audio stream,
-//! at most one partial transcription, at most one final transcription and the
-//! event channel. Nothing in the loop body waits, so the VAD keeps consuming
-//! audio while a transcription or a slow event receiver holds things up.
+//! 1つのタスクが、1つの `select!` でパイプライン全体を動かす。対象は、音声
+//! ストリーム、最大1つの途中の文字起こし、最大1つの最終の文字起こし、イベントの
+//! チャネルである。ループ本体は何も待たないので、文字起こしや遅いイベントの
+//! 受信側が詰まっていても、VAD は音声を消費し続ける。
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -24,21 +24,19 @@ use crate::vad::{EnergyVad, VadEvent};
 
 #[derive(Clone, Debug)]
 pub struct VoiceConfig {
-    /// How often the utterance so far is transcribed while speech continues.
+    /// 発話が続いている間に、ここまでの発話を文字起こしする間隔。
     pub partial_every: Duration,
-    /// Act early when min(addressed, intent complete) reaches this.
+    /// min(addressed, intent complete) がこの値に達したら、早めに動く。
     pub act_threshold: f64,
-    /// A partial needs at least this many words before it is judged. See
-    /// [`word_count`] for what a word is in text without spaces.
+    /// 途中の文字起こしは、判定にかけるまでに最低これだけの語数が必要。スペースの
+    /// ないテキストでの語の数え方は [`word_count`] を参照。
     pub min_words: usize,
-    /// A finished utterance is for the agent when the addressed probability
-    /// reaches this.
+    /// 発話が終わったとき、addressed の確率がこの値に達したらエージェント宛てとみなす。
     pub addressed_threshold: f64,
-    /// Longest wait for one decider call; a timeout counts as a failure.
+    /// decider の1回の呼び出しを待つ最大時間。タイムアウトは失敗として扱う。
     pub decide_timeout: Duration,
-    /// How many finished utterances may wait for a final transcription that
-    /// is still busy with an earlier one. When one more arrives the oldest
-    /// waiting one is dropped and reported as `Ignored`.
+    /// 前の発話の最終の文字起こしがまだ処理中のとき、待たせておける終了済みの発話の
+    /// 数。もう1つ届くと、いちばん古い待機中のものを捨て、`Ignored` として報告する。
     pub max_pending_finals: usize,
 }
 
@@ -55,18 +53,17 @@ impl Default for VoiceConfig {
     }
 }
 
-/// Events that wait for the receiver before the next final may start. Keeps
-/// the outbox small when the receiver is slow: the queue of utterances (and
-/// then the drop rule) takes the pressure instead.
+/// 次の final を始める前に、受信側を待ってよいイベントの数。受信側が遅いときに
+/// outbox が大きくなりすぎないようにする。圧力は、発話のキュー(そのあとは破棄の
+/// ルール)が受け持つ。
 const OUTBOX_START_LIMIT: usize = 8;
 
-/// How many "words" a transcript has, for the `min_words` rule.
+/// `min_words` のルールのために、文字起こしが何「語」あるかを数える。
 ///
-/// A word is a whitespace-separated token. Text that has no ASCII whitespace
-/// at all and contains Chinese, Japanese or Korean characters (which are not
-/// written with spaces) counts every 2 of those characters as one word, so
-/// that a short Japanese request can still be judged early. English and any
-/// other spaced text count exactly as `split_whitespace` does.
+/// 語とは、空白で区切ったトークンである。ASCII の空白が1つもなく、中国語、日本語、
+/// 韓国語の文字(スペースで書かない)を含むテキストは、それらの文字2つを1語と
+/// 数える。短い日本語の依頼も早めに判定できるようにするためである。英語など、
+/// スペースで区切るテキストは、`split_whitespace` とまったく同じに数える。
 pub(crate) fn word_count(text: &str) -> usize {
     let tokens = text.split_whitespace().count();
     if text.chars().any(|c| c.is_ascii_whitespace()) {
@@ -78,38 +75,36 @@ pub(crate) fn word_count(text: &str) -> usize {
 
 fn is_cjk(c: char) -> bool {
     matches!(u32::from(c),
-        0x3040..=0x30FF       // hiragana, katakana
-        | 0x3400..=0x4DBF     // han extension A
-        | 0x4E00..=0x9FFF     // han
-        | 0xAC00..=0xD7AF     // hangul syllables
-        | 0xF900..=0xFAFF     // han compatibility
-        | 0xFF66..=0xFF9F     // half-width katakana
-        | 0x20000..=0x2FFFF   // han extensions B and later
+        0x3040..=0x30FF       // ひらがな、カタカナ
+        | 0x3400..=0x4DBF     // 漢字 拡張A
+        | 0x4E00..=0x9FFF     // 漢字
+        | 0xAC00..=0xD7AF     // ハングル音節
+        | 0xF900..=0xFAFF     // 漢字 互換
+        | 0xFF66..=0xFF9F     // 半角カタカナ
+        | 0x20000..=0x2FFFF   // 漢字 拡張B以降
     )
 }
 
-/// Turns audio into [`VoiceEvent`]s.
+/// 音声を [`VoiceEvent`] に変換する。
 ///
-/// `VoicePipeline::run` consumes the stream until it ends or the event
-/// receiver is dropped. While an utterance is open the audio so far is
-/// transcribed every `partial_every` with at most one transcription in
-/// flight; a partial that is clear and addressed to the agent fires `Intent`
-/// once. When the utterance ends any unfinished partial is dropped and the
-/// whole utterance is transcribed for `Final` or `Ignored`.
+/// `VoicePipeline::run` は、ストリームが終わるか、イベントの受信側が drop される
+/// まで消費する。発話が開いている間は、ここまでの音声を `partial_every` ごとに
+/// 文字起こしする(同時に実行する文字起こしは最大1つ)。明瞭で、エージェント宛ての
+/// 途中結果が出たら、`Intent` を1回だけ発行する。発話が終わると、未完了の途中結果は
+/// 捨て、発話全体を文字起こしして `Final` または `Ignored` にする。
 ///
-/// The final transcription runs beside the audio loop, so the VAD keeps
-/// listening while it is busy. Utterances that end meanwhile wait in order,
-/// at most `max_pending_finals` of them; beyond that the oldest waiting one
-/// is dropped with an `Ignored` event. Events keep the order of the
-/// utterances.
+/// 最終の文字起こしは音声のループと並行して動くので、その処理中も VAD は聞き続ける。
+/// その間に終わった発話は順番に待ち、最大 `max_pending_finals` 件まで待てる。それを
+/// 超えると、いちばん古い待機中のものを `Ignored` イベントとともに捨てる。イベントは
+/// 発話の順序を保つ。
 ///
-/// Slow receivers: `Partial` events are dropped when the channel is full (or
-/// while earlier events are still waiting). `Intent`, `Final` and `Ignored`
-/// are never lost: they wait in a small outbox, and when it is full no new
-/// final starts. The audio loop never waits for the receiver.
+/// 遅い受信側への対応: チャネルが満杯のとき(または前のイベントがまだ待っている
+/// とき)、`Partial` イベントは捨てる。`Intent`、`Final`、`Ignored` は失わない。小さな
+/// outbox に溜め、それも満杯になったら新しい final は始めない。音声のループが
+/// 受信側を待つことはない。
 ///
-/// Failures never stop the pipeline: a failed transcription skips that
-/// transcript, and a failed or slow decider means "not addressed".
+/// 失敗してもパイプラインは止まらない。文字起こしが失敗したら、その文字起こしは
+/// 飛ばす。decider が失敗したり遅かったりしたら、「宛先ではない」とみなす。
 pub struct VoicePipeline {
     stt: Arc<dyn Stt>,
     decider: Option<Arc<dyn Decider>>,
@@ -119,11 +114,11 @@ pub struct VoicePipeline {
 
 type Inflight<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// What a partial transcription found.
+/// 途中の文字起こしで分かったこと。
 struct PartialDone {
-    /// The transcript, when there was one.
+    /// 文字起こし。あった場合のみ。
     text: Option<String>,
-    /// Set when it was clear and addressed enough to act on.
+    /// 行動に移せるほど明瞭で、エージェント宛てだったときに設定する。
     intent: Option<(String, f64)>,
 }
 
@@ -137,20 +132,20 @@ enum Wake<'a> {
     ReceiverGone,
 }
 
-/// A finished utterance that waits for (or is in) its final transcription.
+/// 終了済みの発話。最終の文字起こしを待っているか、その処理中のもの。
 struct Utt {
     pcm: Utterance,
     rate: u32,
-    /// An intent already fired for this utterance.
+    /// この発話については、intent をすでに発行した。
     fired: bool,
-    /// That intent has not been sent yet because earlier utterances are still
-    /// ahead of it; the final sends it first.
+    /// 前の発話のイベントがまだ先に控えているため、その intent はまだ送られていない。
+    /// final が、それを先に送る。
     held: Option<(String, f64)>,
 }
 
 enum Slot {
     Utt(Utt),
-    /// This many utterances were dropped here; reported in order.
+    /// ここで捨てた発話の数。順序どおりに報告する。
     Dropped(usize),
 }
 
@@ -167,7 +162,7 @@ struct State {
 }
 
 impl State {
-    /// Forget the open utterance (it was muted away).
+    /// 開いている発話を忘れる(ミュートで消えたもの)。
     fn forget_open_utterance(&mut self) {
         self.fired = false;
         self.held = None;
@@ -175,7 +170,7 @@ impl State {
         self.last_partial = None;
     }
 
-    /// No earlier utterance still has events to come.
+    /// 前の発話に、これから出るイベントが残っていない。
     fn nothing_ahead(&self) -> bool {
         self.fin.is_none() && self.queue.is_empty()
     }
@@ -192,8 +187,8 @@ async fn next_done<T>(slot: &mut Option<Inflight<T>>) -> T {
     }
 }
 
-/// P(true) for each question, combined as the minimum. `None` when there is
-/// no usable answer: the caller fails closed.
+/// 各質問の P(true) を、最小値で組み合わせたもの。使える答えがないときは `None`
+/// で、呼び出し側は fail closed にする。
 async fn judge(
     decider: Option<&dyn Decider>,
     timeout: Duration,
@@ -233,7 +228,7 @@ struct PartialJob {
     cfg: VoiceConfig,
     pcm: Vec<i16>,
     rate: u32,
-    /// An intent already fired for this utterance: publish the partial only.
+    /// この発話については intent をすでに発行している: partial だけを publish する。
     skip_decide: bool,
 }
 
@@ -282,8 +277,7 @@ struct FinalJob {
 }
 
 impl FinalJob {
-    /// Transcribe the whole utterance and decide; returns the events to send,
-    /// in order.
+    /// 発話全体を文字起こしして判定し、送るイベントを順番どおりに返す。
     async fn run(self) -> Vec<VoiceEvent> {
         let Self {
             stt,
@@ -309,8 +303,8 @@ impl FinalJob {
             }
         };
         if text.is_empty() {
-            // An intent may already be out (or held): tell the receiver that
-            // no final follows, so it does not wait for one.
+            // intent がすでに出ている(または保留中)かもしれない。受信側に final は来ない
+            // と伝え、待たせないようにする。
             return if fired {
                 vec![VoiceEvent::Ignored {
                     text: String::new(),
@@ -361,7 +355,7 @@ impl VoicePipeline {
         }
     }
 
-    /// Drop audio while `gate` is muted (see [`MuteGate`]).
+    /// `gate` がミュートされている間は、音声を捨てる([`MuteGate`] を参照)。
     #[must_use]
     pub fn with_mute(mut self, gate: MuteGate) -> Self {
         self.mute = Some(gate);
@@ -417,8 +411,8 @@ impl VoicePipeline {
         if let Some(gate) = &self.mute {
             let epoch = gate.epoch();
             if epoch != state.mute_epoch || gate.is_muted() {
-                // The agent is (or just was) speaking: what was heard so far
-                // may be its own voice.
+                // エージェントが話している(または話したばかり)ので、ここまでに聞こえた音は
+                // エージェント自身の声かもしれない。
                 state.mute_epoch = epoch;
                 if let Some(v) = vad.as_mut() {
                     v.discard();
@@ -433,7 +427,7 @@ impl VoicePipeline {
             return;
         }
         if vad.as_ref().is_some_and(|v| v.rate() != chunk.rate) {
-            // The source changed rate: close what is open.
+            // 音声ソースのサンプルレートが変わったので、開いているものを閉じる。
             if let Some(old) = vad.as_mut() {
                 let rate = old.rate();
                 let tail = old.flush();
@@ -446,11 +440,11 @@ impl VoicePipeline {
         self.on_vad(evs, chunk.rate, state);
     }
 
-    /// Returns false when the receiver is gone.
+    /// 受信側がいなくなったら false を返す。
     fn on_partial(done: PartialDone, state: &mut State, events: &Sender<VoiceEvent>) -> bool {
         if let Some(text) = done.text {
-            // A partial never jumps ahead of earlier utterances' events, and
-            // it is dropped rather than waited for when the channel is full.
+            // 途中結果は、前の発話のイベントを追い越さない。チャネルが満杯のときは、
+            // 待たずに捨てる。
             if state.nothing_ahead() && state.outbox.is_empty() {
                 match events.try_send(VoiceEvent::Partial { text }) {
                     Ok(()) | Err(TrySendError::Full(_)) => {}
@@ -484,7 +478,7 @@ impl VoicePipeline {
                 }
                 VadEvent::Speech { pcm, .. } => self.maybe_start_partial(&pcm, rate, state),
                 VadEvent::End { pcm, .. } => {
-                    // An unfinished partial is superseded by the final.
+                    // 未完了の途中結果は、final に置き換わる。
                     state.partial = None;
                     let utt = Utt {
                         pcm,
@@ -521,8 +515,8 @@ impl VoicePipeline {
         state.partial = Some(Box::pin(job.run()));
     }
 
-    /// Queue a finished utterance; when too many wait, the oldest unstarted
-    /// one becomes a `Dropped` marker in its place so order is kept.
+    /// 終了済みの発話をキューに入れる。待っているものが多すぎるときは、まだ始めて
+    /// いない最古の発話を、その場所の `Dropped` マーカーに置き換えて、順序を保つ。
     fn enqueue(&self, utt: Utt, state: &mut State) {
         let max = self.cfg.max_pending_finals.max(1);
         let waiting = state
@@ -546,9 +540,9 @@ impl VoicePipeline {
         state.queue.push_back(Slot::Utt(utt));
     }
 
-    /// Start the next final when none is running, report drop markers that
-    /// reached the front, and release an intent held for the open utterance
-    /// once nothing is ahead of it.
+    /// 実行中の final がなければ、次の final を開始する。先頭に来た破棄マーカーを
+    /// 報告する。開いている発話のために保留していた intent は、その前に何も
+    /// なくなった時点で放出する。
     fn pump(&self, state: &mut State) {
         while state.fin.is_none() && state.outbox.len() < OUTBOX_START_LIMIT {
             match state.queue.pop_front() {
@@ -596,7 +590,7 @@ mod tests {
 
     const RATE: u32 = 16_000;
 
-    // ---- audio ----
+    // ---- 音声 ----
 
     fn chunk(voiced: bool) -> AudioChunk {
         let n = (RATE / 50) as usize; // 20 ms
@@ -613,7 +607,7 @@ mod tests {
         AudioChunk { pcm, rate: RATE }
     }
 
-    /// `(voiced, milliseconds)` segments, delivered in real (paused) time.
+    /// `(有声か, ミリ秒)` のセグメント。実時間(一時停止した時間)で流す。
     fn audio(segments: &[(bool, u64)]) -> AudioStream {
         let chunks: Vec<AudioChunk> = segments
             .iter()
@@ -628,7 +622,7 @@ mod tests {
     const V: bool = true;
     const S: bool = false;
 
-    // ---- fakes ----
+    // ---- フェイク ----
 
     struct Step {
         delay: Duration,
@@ -818,7 +812,7 @@ mod tests {
         evs.iter().map(tag).collect()
     }
 
-    // ---- tests ----
+    // ---- テスト ----
 
     #[tokio::test(start_paused = true)]
     async fn partials_arrive_once_per_second() {
@@ -830,7 +824,7 @@ mod tests {
             audio(&[(S, 200), (V, 3500), (S, 800)]),
         )
         .await;
-        // Start at ~100 ms into the voice; partials at +1 s, +2 s, +3 s.
+        // 音声の約 100 ms 後に開始する。途中結果は +1 秒、+2 秒、+3 秒。
         assert_eq!(
             tags(&evs),
             ["partial", "partial", "partial", "intent", "final"]
@@ -864,7 +858,7 @@ mod tests {
         .await;
         assert_eq!(stt.max_running.load(Ordering::SeqCst), 1);
         let partials = evs.iter().filter(|e| tag(e) == "partial").count();
-        // 8 s of speech with a 2.5 s transcription: far fewer than one per second.
+        // 8 秒の発話で、文字起こしに 2.5 秒かかる場合: 1秒に1回よりずっと少なくなる。
         assert!((2..=3).contains(&partials), "{partials}");
         assert_eq!(evs.last().map(tag), Some("final"));
     }
@@ -891,8 +885,8 @@ mod tests {
                 probability: 0.8
             }
         );
-        // One judged partial (both questions together); the final reuses the
-        // intent and asks nothing.
+        // 判定にかけた途中結果は1つ(2つの質問をまとめて)。final はその intent を再利用し、
+        // 何も尋ねない。
         let calls = decider.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].0, [ADDRESSED_TO_AGENT, INTENT_COMPLETE]);
@@ -944,7 +938,7 @@ mod tests {
             audio(&[(V, 2500), (S, 800)]),
         )
         .await;
-        // Three words: below min_words, so no partial is judged; the final is.
+        // 3語: min_words に満たないので、途中結果は判定しない。final は判定する。
         assert_eq!(tags(&evs), ["partial", "partial", "intent", "final"]);
         let calls = decider.calls();
         assert_eq!(calls.len(), 1);
@@ -1052,7 +1046,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stt_failure_does_not_kill_the_pipeline() {
-        // First utterance: its final fails. Second: works.
+        // 最初の発話は final が失敗し、2つめは成功する。
         let stt = Arc::new(FakeStt::new("second one works").then(fail()));
         let evs = run(
             &stt,
@@ -1096,7 +1090,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unfinished_partial_is_cancelled_when_the_utterance_ends() {
-        // The first transcription (a partial) would take an hour.
+        // 最初の文字起こし(途中結果)は1時間かかる。
         let stt = Arc::new(FakeStt::new("done now").then(Step {
             delay: Duration::from_secs(3600),
             reply: Ok("never".into()),
@@ -1148,7 +1142,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn closing_the_channel_stops_the_pipeline() {
         let stt = Arc::new(FakeStt::new("hello"));
-        // Speech that never ends.
+        // 終わらない発話。
         let endless: AudioStream = Box::pin(stream::unfold((), |()| async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             Some((chunk(true), ()))
@@ -1178,9 +1172,9 @@ mod tests {
         assert!(matches!(done, Ok(Ok(()))));
     }
 
-    // ---- edge cases ----
+    // ---- エッジケース ----
 
-    /// Wraps an audio stream and records when the last chunk was taken.
+    /// 音声ストリームをラップして、最後のチャンクを取り出した時刻を記録する。
     fn timed(stream: AudioStream, drained: Arc<Mutex<Option<Instant>>>) -> AudioStream {
         Box::pin(stream::unfold(
             (stream, drained),
@@ -1217,7 +1211,7 @@ mod tests {
         }
         handle.await.expect("task");
         let drained_at = drained.lock().expect("lock").expect("stream drained");
-        // 2.4 s of audio is read while the first 3 s transcription runs.
+        // 最初の3秒の文字起こしを実行している間に、2.4 秒分の音声を読む。
         assert!(drained_at < first_at, "audio stalled behind the final");
         assert!(drained_at - start < Duration::from_secs(3));
         assert_eq!(tags(&evs), ["intent", "final", "intent", "final"]);
@@ -1247,8 +1241,8 @@ mod tests {
             ]),
         )
         .await;
-        // 1 runs, 2 waits, 3 evicts 2, 4 evicts 3: only 1 and 4 are
-        // transcribed and the two drops are reported in place.
+        // 1 が実行され、2 が待ち、3 が 2 を追い出し、4 が 3 を追い出す。文字起こしされる
+        // のは 1 と 4 だけで、2つの破棄はその場所で報告される。
         assert_eq!(
             tags(&evs),
             ["intent", "final", "ignored", "intent", "final"]
@@ -1305,7 +1299,7 @@ mod tests {
     ) -> Vec<VoiceEvent> {
         let counter = Arc::new(AtomicUsize::new(0));
         let g = gate.clone();
-        // 30 voiced chunks (600 ms), then silence. Mute at chunk 15.
+        // 有声のチャンクが30個(600 ms)、そのあとは無音。ミュートはチャンク 15 で行う。
         let src: AudioStream = Box::pin(audio(&[(V, 600), (S, 800)]).inspect(move |_| {
             let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 15 {
@@ -1336,9 +1330,8 @@ mod tests {
         let stt = Arc::new(FakeStt::new("what remains"));
         let gate = MuteGate::new();
         let evs = run_with_mute_schedule(&stt, &gate, false).await;
-        // Only the speech after the unmute is transcribed: about 11 500
-        // samples (the tail of the voice plus the closing silence). Keeping
-        // the 14 chunks heard before the mute would give about 15 700.
+        // アンミュート後の発話だけが文字起こしされる: 約 11 500 サンプル(声の後半と、
+        // 閉じる無音)。ミュート前に聞いた 14 チャンクを残すと、約 15 700 になる。
         let calls = stt.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0] <= 12_000, "{calls:?}");
@@ -1352,7 +1345,7 @@ mod tests {
         let evs = run_with_mute_schedule(&stt, &gate, true).await;
         let calls = stt.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        // About 12 800 after the discard; about 17 600 if nothing were dropped.
+        // 破棄後で約 12 800。何も捨てなかった場合は約 17 600。
         assert!(calls[0] <= 14_000, "{calls:?}");
         assert_eq!(tags(&evs), ["intent", "final"]);
     }
@@ -1398,7 +1391,7 @@ mod tests {
         )
         .await;
         assert_eq!(tags(&evs), ["partial", "intent", "final"]);
-        // Judged as a partial (both questions): the early path worked.
+        // 途中結果として判定された(2つの質問とも): 早期経路が動いた。
         let calls = decider.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].0, [ADDRESSED_TO_AGENT, INTENT_COMPLETE]);

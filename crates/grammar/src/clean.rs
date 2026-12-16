@@ -1,16 +1,16 @@
-//! Text-level helpers shared by the parser: line decoration, quoted strings.
-//! Quoting (the inverse) is `vsa_types::quote`.
+//! パーサーが共有する、テキストレベルの補助。行の装飾と、引用符で囲んだ文字列。
+//! 引用符で囲む処理（逆変換）は `vsa_types::quote`。
 
 const BULLETS: &str = "-*\u{2022}>";
 
-/// Remove what models wrap around a command: bullets, numbering, backticks
-/// and `verb(args)` call syntax. Smart quotes are left alone here; string
-/// arguments accept them as delimiters (see [`read_string`]).
+/// モデルがコマンドの周りに付けるものを取り除く。箇条書き、番号、バッククォート、
+/// `verb(args)` という呼び出し構文。ここでは、スマートクォートには手を付けない。
+/// 文字列引数は、それを区切りとして受け付ける（[`read_string`] を参照）。
 pub(crate) fn clean_line(line: &str) -> String {
     let mut s = line.trim();
     let mut wrapped = false;
-    // Each pass peels one layer ("1. `click 3 4`"); the length strictly
-    // shrinks, so the loop ends.
+    // 1 回のパスで 1 層をはがす（"1. `click 3 4`"）。長さは必ず
+    // 短くなるので、ループは終わる。
     loop {
         let next = strip_prefix_once(s).trim_start();
         if next.len() == s.len() {
@@ -22,8 +22,8 @@ pub(crate) fn clean_line(line: &str) -> String {
     let trimmed = s.trim_end();
     let base = trimmed.trim_end_matches('`').trim();
     let ticks = trimmed.len() - trimmed.trim_end_matches('`').len();
-    // After `press` or `cmd+` a backtick is the key itself (`press ``); with
-    // an opening backtick the last one is the closing fence.
+    // `press` や `cmd+` のあとのバッククォートは、キーそのもの（press ``）。
+    // 開きのバッククォートがあるときは、最後の 1 つが閉じのフェンスになる。
     let key_ticks = if wrapped {
         ticks.saturating_sub(1)
     } else {
@@ -37,7 +37,7 @@ pub(crate) fn clean_line(line: &str) -> String {
     unwrap_call(base)
 }
 
-/// Whether `s` ends where a key name is expected (`press`, `cmd+`).
+/// `s` が、キー名が来るはずの位置で終わっているか（`press`、`cmd+`）。
 fn expects_key(s: &str) -> bool {
     if s.ends_with('+') {
         return true;
@@ -64,7 +64,7 @@ fn strip_prefix_once(s: &str) -> &str {
     }
 }
 
-/// `click(10, 20);` -> `click 10, 20`.
+/// `click(10, 20);` -> `click 10, 20`。
 fn unwrap_call(s: &str) -> String {
     let end = s
         .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
@@ -81,9 +81,9 @@ fn unwrap_call(s: &str) -> String {
     s.to_owned()
 }
 
-/// The verb word at the start of a cleaned line and what follows it.
-/// `None` when the line does not start with letters (or the letters run
-/// straight into a digit, as in `click10`).
+/// 整形した行の先頭にある動詞と、その続き。
+/// 行が英字で始まらないとき（英字がそのまま数字につながる `click10` も同じ）は
+/// `None`。
 pub(crate) fn split_verb(s: &str) -> Option<(&str, &str)> {
     let end = s
         .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
@@ -98,14 +98,14 @@ pub(crate) fn split_verb(s: &str) -> Option<(&str, &str)> {
     Some((word, rest.trim()))
 }
 
-/// How a string argument was written.
+/// 文字列引数がどう書かれていたか。
 #[derive(Debug, PartialEq)]
 pub(crate) enum Str {
-    /// Not in quotes: taken as written (trimmed).
+    /// 引用符なし。書かれたまま（前後の空白は除く）受け取る。
     Bare(String),
-    /// In quotes, escapes resolved.
+    /// 引用符あり。エスケープは解決済み。
     Quoted(String),
-    /// Opens a quote that never closes (a cut-off line).
+    /// 閉じない引用符で始まっている（途中で切れた行）。
     Unterminated,
 }
 
@@ -123,9 +123,9 @@ fn quote_class(c: char) -> Option<QuoteClass> {
     }
 }
 
-/// Read a string argument. Straight and curly quotes both delimit; a quoted
-/// string must end the argument (anything after the closing quote makes it
-/// bare text, like the reference).
+/// 文字列引数を読む。まっすぐな引用符も曲がった引用符も、区切りになる。
+/// 引用符で囲んだ文字列は、引数の最後でなければならない（閉じ引用符の
+/// あとに何かあれば、リファレンスと同じく、引用符なしのテキストとして扱う）。
 pub(crate) fn read_string(arg: &str) -> Str {
     let s = arg.trim();
     let mut chars = s.chars();
@@ -136,7 +136,7 @@ pub(crate) fn read_string(arg: &str) -> Str {
         return Str::Bare(s.to_owned());
     };
     let body: Vec<char> = chars.collect();
-    // Index of the last unescaped closing quote in the body.
+    // 本体の中で、エスケープされていない最後の閉じ引用符の位置。
     let mut last_close = None;
     let mut i = 0;
     while let Some(&c) = body.get(i) {

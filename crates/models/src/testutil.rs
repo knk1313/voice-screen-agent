@@ -1,5 +1,5 @@
-//! A tiny HTTP/1.1 server for offline tests: replays canned responses and
-//! records the requests it gets.
+//! オフラインのテスト用の小さな HTTP/1.1 サーバー。用意したレスポンスを順に返し、
+//! 受け取ったリクエストを記録する。
 
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
-/// One request as the server saw it. Header names are lowercase.
+/// サーバーから見た1つのリクエスト。ヘッダ名は小文字。
 #[derive(Debug, Clone)]
 pub struct Captured {
     pub method: String,
@@ -29,12 +29,12 @@ impl Captured {
     }
 }
 
-/// One step of writing a response body.
+/// レスポンスボディを書き出す1ステップ。
 #[derive(Clone)]
 pub enum Piece {
-    /// Send these bytes now (one HTTP chunk when chunked).
+    /// このバイト列を今すぐ送る(chunked のときは HTTP チャンク1つ)。
     Data(Vec<u8>),
-    /// Pause until the test calls `notify_one`.
+    /// テストが `notify_one` を呼ぶまで待つ。
     Wait(Arc<Notify>),
 }
 
@@ -50,12 +50,12 @@ pub struct Canned {
     pub content_type: &'static str,
     pub pieces: Vec<Piece>,
     pub chunked: bool,
-    /// A `location` header (for redirects).
+    /// `location` ヘッダ(リダイレクト用)。
     pub location: Option<String>,
 }
 
 impl Canned {
-    /// A `content-length` response.
+    /// `content-length` 付きのレスポンス。
     pub fn full(status: u16, content_type: &'static str, body: &str) -> Self {
         Self {
             status,
@@ -70,7 +70,7 @@ impl Canned {
         Self::full(status, "application/json", body)
     }
 
-    /// A chunked `text/event-stream` response, one HTTP chunk per piece.
+    /// chunked の `text/event-stream` レスポンス。1つの要素が HTTP チャンク1つになる。
     pub fn sse(pieces: Vec<Piece>) -> Self {
         Self {
             status: 200,
@@ -81,7 +81,7 @@ impl Canned {
         }
     }
 
-    /// An empty redirect response to `to`.
+    /// `to` への、ボディのないリダイレクトのレスポンス。
     pub fn redirect(status: u16, to: &str) -> Self {
         Self {
             location: Some(to.to_owned()),
@@ -96,7 +96,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Serve `responses` in order, one per request; the last repeats.
+    /// `responses` を、リクエスト1つにつき1つ、順に返す。最後のものは繰り返す。
     pub async fn start(responses: Vec<Canned>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

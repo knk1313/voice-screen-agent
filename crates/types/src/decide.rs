@@ -1,8 +1,8 @@
-//! The decision-model contract: bounded, typed judgments from a fast backend.
+//! 判定モデルの契約。高速なバックエンドが返す、範囲を限った型付きの判断。
 //!
-//! The planner model only plans. Quick yes/no, pick-one and how-risky
-//! questions go to a [`Decider`]. The standard questions are built here so
-//! every backend sees identical wording.
+//! プランナーモデルは計画だけを行う。はい/いいえ、1 つ選ぶ、どのくらい危険か
+//! といった素早い質問は [`Decider`] に回す。標準の質問はここで組み立てるので、
+//! どのバックエンドにも同じ文面が届く。
 //!
 //! Question wording follows Freefall (MIT, see NOTICE).
 
@@ -13,11 +13,11 @@ use crate::model::ModelError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuestionKind {
-    /// Answer: a probability 0..=1 that the statement is true.
+    /// 答え: 文が真である確率（0..=1）。
     Predicate,
-    /// Answer: exactly one of the options.
+    /// 答え: 選択肢のうちのちょうど 1 つ。
     Choice { options: Vec<String> },
-    /// Answer: a score from 0 to `levels - 1`. `levels` is 2..=10.
+    /// 答え: 0 から `levels - 1` までの点数。`levels` は 2..=10。
     Score { levels: u8 },
 }
 
@@ -32,7 +32,7 @@ pub struct Question {
 pub enum AnswerValue {
     Probability(f64),
     Choice(String),
-    /// 0 ..= levels-1, may be fractional.
+    /// 0 ..= levels-1。小数でもよい。
     Score(f64),
 }
 
@@ -70,16 +70,16 @@ impl Answer {
 #[async_trait]
 pub trait Decider: Send + Sync {
     fn name(&self) -> &str;
-    /// Whether this backend looks at the screenshot. A decider that does
-    /// not (offline keyword heuristics) cannot judge commands whose risk
-    /// depends on what is on screen; the gate asks the user about those
-    /// instead, and the brain does not trust its `step_done` verdict.
+    /// このバックエンドがスクリーンショットを見るかどうか。見ない decider
+    /// （オフラインのキーワード判定）は、画面に何があるかでリスクが決まる
+    /// コマンドを判定できない。gate はそれらについてユーザーに尋ね、
+    /// brain は decider の `step_done` の判定を信用しない。
     fn sees_screen(&self) -> bool {
         true
     }
-    /// One answer per question, in question order, each of the question's
-    /// kind. A backend that cannot answer all of them returns an error; it
-    /// never guesses or returns a partial list.
+    /// 質問 1 つにつき答え 1 つを、質問の順に返す。各答えは、その質問の種類に
+    /// 合わせる。すべてに答えられないバックエンドは、エラーを返す。
+    /// 推測で答えたり、一部だけを返したりしてはならない。
     async fn decide(
         &self,
         questions: &[Question],

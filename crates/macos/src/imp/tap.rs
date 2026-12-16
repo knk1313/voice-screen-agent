@@ -1,10 +1,11 @@
-//! Listen-only session event tap on its own thread with a run loop. It never
-//! modifies or blocks events; it reports each user (or agent) input, and it
-//! reports its own death: no kill switch means no acting.
+//! 専用のスレッドで run loop とともに動く、listen-only のセッション event tap。イベントを
+//! 変更もブロックもしない。ユーザー(またはエージェント)の入力を1つずつ報告し、
+//! 自身が死んだことも報告する。キルスイッチがなければ、操作はしない。
 //!
-//! While Secure Event Input is on (a focused password field, or a
-//! terminal's Secure Keyboard Entry) session taps receive no key events, so
-//! Esc twice cannot stop the agent then; see [`crate::secure_input_active`].
+//! Secure Event Input がオンの間(パスワードフィールドにフォーカスがある、または
+//! ターミナルの Secure Keyboard Entry)、セッションの tap はキーイベントを受け取れない。
+//! そのため Esc を2回押してもエージェントを止められない。[`crate::secure_input_active`]
+//! を参照。
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,23 +29,23 @@ use vsa_types::event::InputError;
 
 use crate::classify::{TapHealth, TapVerdict, is_tap_disabled, observe, tap_mask};
 
-/// One run-loop slice: how quickly a stop request or a dead tap is seen.
+/// run loop の1スライス。停止要求や tap の死が、どれだけ早く見えるか。
 const SLICE_S: f64 = 0.2;
-/// Reported once, from the tap thread, when the tap is lost.
+/// tap が失われたときに、tap スレッドから1回だけ報告される。
 type OnLost = Box<dyn FnOnce(String) + Send>;
 
 const PERMISSION_HELP: &str = "cannot create the input tap: grant Input Monitoring (System Settings > \
      Privacy & Security > Input Monitoring) or Accessibility to this app, then restart it";
 
-/// State the C callback reaches through its `user_info` pointer. Lives in a
-/// `Box` on the tap thread until after the tap is disabled and released.
+/// C のコールバックが `user_info` ポインタ経由で参照する状態。tap スレッドの `Box` に
+/// あり、tap が無効化されて解放された後まで生きる。
 struct TapState {
     on_input: Box<dyn Fn(ObservedInput) + Send>,
-    /// The tap itself, for re-enabling after the system disables it.
+    /// tap 自身。システムに無効にされた後で、再有効化するため。
     tap: AtomicPtr<CFMachPort>,
 }
 
-/// A running listen-only input tap. Dropping it stops the thread.
+/// 動作中の listen-only の入力 tap。drop するとスレッドが止まる。
 pub struct InputTap {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -67,44 +68,43 @@ unsafe extern "C-unwind" fn tap_callback(
     if state.is_null() {
         return event.as_ptr();
     }
-    // SAFETY: `user_info` is the `TapState` box pointer passed to
-    // `tap_create`; the box outlives the tap (it is dropped only after the
-    // tap is disabled and its run loop source removed).
+    // SAFETY: `user_info` は `tap_create` に渡した `TapState` の box のポインタで、
+    // box は tap より長く生きる(tap を無効にして、run loop の source を外した後で
+    // だけ drop される)。
     let state = unsafe { &*state };
-    // The "tap disabled" pseudo-events may carry no real event: `event` is
-    // only returned, never read, on this path.
+    // 「tap が無効になった」疑似イベントは、本物のイベントを持たないことがある。
+    // この経路では `event` は返すだけで、決して読まない。
     if is_tap_disabled(etype.0) {
         let tap = state.tap.load(Ordering::Acquire);
         if !tap.is_null() {
-            // SAFETY: the pointer was stored from a live CFRetained<CFMachPort>
-            // that the tap thread keeps until after the run loop stops.
+            // SAFETY: このポインタは、生きた CFRetained<CFMachPort> から保存したもので、
+            // tap スレッドが run loop の停止後まで保持する。
             CGEvent::tap_enable(unsafe { &*tap }, true);
         }
         return event.as_ptr();
     }
-    // SAFETY: Quartz passes a valid event for the duration of the callback.
+    // SAFETY: Quartz は、コールバックの間は有効なイベントを渡す。
     let ev = unsafe { event.as_ref() };
     let keycode = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode);
     let user_data = CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUserData);
     if let Some(o) = observe(etype.0, keycode, user_data, super::mono_now()) {
-        // Never unwind into Quartz.
+        // Quartz の中へ unwind してはならない。
         let _ = catch_unwind(AssertUnwindSafe(|| (state.on_input)(o)));
     }
     event.as_ptr()
 }
 
 impl InputTap {
-    /// Start the tap. Fails with [`InputError::Permission`] when the system
-    /// refuses to create it (and then asks the system to list this app
-    /// under Input Monitoring).
+    /// tap を始める。システムが作成を拒否した場合は [`InputError::Permission`] で失敗する
+    /// (その場合、システムに、このアプリを Input Monitoring に一覧表示するよう依頼する)。
     pub fn start(on_input: Box<dyn Fn(ObservedInput) + Send>) -> Result<InputTap, InputError> {
         Self::spawn(on_input, None)
     }
 
-    /// [`InputTap::start`], plus `on_lost`, called once from the tap thread
-    /// with a reason if the tap is invalidated or stays disabled and cannot
-    /// be re-enabled (window server restart, permission revoked). The
-    /// caller should then stop acting. Not called after a normal drop.
+    /// [`InputTap::start`] に加えて `on_lost` を取る。tap が無効化された場合、または
+    /// 無効のままで再有効化できない場合(ウィンドウサーバーの再起動、許可の取り消し)に、
+    /// tap スレッドから理由とともに1回だけ呼ばれる。呼び出し側は、その場合は操作を
+    /// 止めるべきである。通常の drop の後には呼ばれない。
     pub fn start_with_lost(
         on_input: Box<dyn Fn(ObservedInput) + Send>,
         on_lost: Box<dyn FnOnce(String) + Send>,
@@ -112,7 +112,7 @@ impl InputTap {
         Self::spawn(on_input, Some(on_lost))
     }
 
-    /// True while the tap is installed and its thread is running.
+    /// tap が設置されていて、そのスレッドが動いている間は true。
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
@@ -163,9 +163,8 @@ impl Drop for InputTap {
     }
 }
 
-/// Install the tap and run its loop until `stop`. Returns why the tap was
-/// lost, or `None` after a requested stop (or a failed start, reported
-/// through `ready`).
+/// tap を設置し、`stop` まで run loop を回す。tap が失われた理由を返す。要求された
+/// 停止(または、`ready` で報告した開始の失敗)の後は `None`。
 fn run_tap(
     on_input: Box<dyn Fn(ObservedInput) + Send>,
     stop: &AtomicBool,
@@ -177,9 +176,9 @@ fn run_tap(
         tap: AtomicPtr::new(std::ptr::null_mut()),
     });
     let state_ptr: *const TapState = &*state;
-    // SAFETY: the callback only reads `TapState` through this pointer while
-    // the tap exists; `state` is dropped at the end of this function, after
-    // the tap is disabled and released.
+    // SAFETY: コールバックは、tap が存在する間だけ、このポインタ経由で `TapState` を
+    // 読む。`state` はこの関数の終わりで drop され、それは tap が無効化されて解放された
+    // 後である。
     let tap = unsafe {
         CGEvent::tap_create(
             CGEventTapLocation::SessionEventTap,
@@ -211,16 +210,16 @@ fn run_tap(
         )));
         return None;
     };
-    // SAFETY: the run-loop mode constants are CFStrings exported by
-    // CoreFoundation and valid for the life of the process.
+    // SAFETY: run loop のモード定数は CoreFoundation がエクスポートする CFString で、
+    // プロセスが生きている間ずっと有効である。
     let (common, default) = unsafe { (kCFRunLoopCommonModes, kCFRunLoopDefaultMode) };
     run_loop.add_source(Some(&source), common);
     CGEvent::tap_enable(&tap, true);
     alive.store(true, Ordering::Release);
     let _ = ready.send(Ok(()));
 
-    // Short slices so a stop request is seen promptly without a cross-thread
-    // CFRunLoopStop (which could race the first CFRunLoopRun).
+    // 短いスライスにするので、スレッドをまたぐ CFRunLoopStop(最初の CFRunLoopRun と
+    // 競合しうる)なしでも、停止要求がすぐ見える。
     let mut disabled_slices = 0;
     let mut lost = None;
     while !stop.load(Ordering::SeqCst) {

@@ -1,13 +1,13 @@
-//! The one rule for URLs the agent may open (`open "https://..."`): the
-//! grammar, the opener and the brain agree on it.
+//! エージェントが開いてよい URL（`open "https://..."`）の唯一の規則。
+//! grammar、opener、brain がこの規則で一致する。
 
-/// Longest URL `open` accepts, in characters.
+/// `open` が受け付ける URL の最大長（文字数）。
 pub const MAX_URL_CHARS: usize = 2048;
 
-/// Text that names a URL scheme (`https:`, `mailto:`, `file:`...): a letter,
-/// then letters, digits, `+`, `-` or `.`, then a colon directly followed
-/// by something that is not whitespace. App and folder names never look
-/// like this; such text is judged as a URL and must pass [`check_web_url`].
+/// URL スキームを名乗るテキスト（`https:`、`mailto:`、`file:` など）。英字で始まり、
+/// 英字、数字、`+`、`-`、`.` が続き、そのあとにコロンが来て、コロンの
+/// 直後が空白でないもの。アプリ名やフォルダ名がこの形になることはない。
+/// この形のテキストは URL として判定し、[`check_web_url`] を通らなければならない。
 pub fn looks_like_url(text: &str) -> bool {
     let t = text.trim();
     let Some((scheme, rest)) = t.split_once(':') else {
@@ -21,9 +21,9 @@ pub fn looks_like_url(text: &str) -> bool {
         && rest.chars().next().is_some_and(|c| !c.is_whitespace())
 }
 
-/// `Ok` for an http or https URL with a host, at most [`MAX_URL_CHARS`]
-/// characters, without whitespace, control or invisible characters.
-/// `Err` says why not, in words the model can act on.
+/// ホストを持つ http または https の URL で、[`MAX_URL_CHARS`] 文字以内、
+/// 空白・制御文字・不可視文字を含まなければ `Ok`。
+/// `Err` は、モデルが対処できる言葉で理由を伝える。
 pub fn check_web_url(url: &str) -> Result<(), &'static str> {
     let lower = url.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("https://") {
@@ -48,7 +48,7 @@ pub fn check_web_url(url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// True for text `open` takes as a web URL ([`check_web_url`] passes).
+/// `open` が Web の URL として受け取るテキストなら true（[`check_web_url`] を通る）。
 pub fn is_web_url(text: &str) -> bool {
     check_web_url(text).is_ok()
 }

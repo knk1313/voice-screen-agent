@@ -1,8 +1,8 @@
-//! The task and notes store: what the user asked for, which request is
-//! active, and the notes the model keeps for later turns.
+//! タスクとメモの保存先。ユーザーが頼んだこと、どの依頼が有効か、
+//! モデルが後のターンのために残すメモ。
 //!
-//! In memory and owned by one brain: it lives across runs of that brain, so
-//! a follow-up request still sees earlier tasks and notes.
+//! メモリ上にあり、1 つの brain が持つ。その brain の実行をまたいで残るので、
+//! 続きの依頼でも、前のタスクとメモが見える。
 
 use std::fmt;
 
@@ -42,7 +42,7 @@ struct Note {
     text: String,
 }
 
-/// At most one task is active at a time.
+/// 有効なタスクは、同時に最大 1 つ。
 #[derive(Clone, Debug, Default)]
 pub struct TaskStore {
     tasks: Vec<Task>,
@@ -55,8 +55,8 @@ impl TaskStore {
         Self::default()
     }
 
-    /// Add a task. It becomes active when `activate` is set or nothing is
-    /// active; otherwise it is queued.
+    /// タスクを追加する。`activate` が立っているか、有効なタスクがなければ
+    /// 有効になる。そうでなければキューに入る。
     pub fn add(&mut self, title: &str, activate: bool) -> Task {
         self.last_id += 1;
         let status = if activate || self.active().is_none() {
@@ -82,7 +82,7 @@ impl TaskStore {
         }
     }
 
-    /// Make `id` the active task. `None` when there is no such task.
+    /// `id` を有効なタスクにする。そのタスクがなければ `None`。
     pub fn activate(&mut self, id: u64) -> Option<Task> {
         self.get(id)?;
         self.deactivate();
@@ -91,7 +91,7 @@ impl TaskStore {
         Some(task.clone())
     }
 
-    /// Mark `id` done. `None` when there is no such task.
+    /// `id` を完了にする。そのタスクがなければ `None`。
     pub fn done(&mut self, id: u64) -> Option<Task> {
         let task = self.tasks.iter_mut().find(|t| t.id == id)?;
         task.status = TaskStatus::Done;
@@ -106,12 +106,12 @@ impl TaskStore {
         self.tasks.iter().find(|t| t.status == TaskStatus::Active)
     }
 
-    /// Every task, oldest first.
+    /// すべてのタスク。古い順。
     pub fn list(&self) -> &[Task] {
         &self.tasks
     }
 
-    /// Keep a note for the active task (or for none).
+    /// 有効なタスクのメモを残す（有効なタスクがなければ、どのタスクにも属さないメモ）。
     pub fn note(&mut self, text: &str) {
         let task = self.active().map(|t| t.id);
         self.notes.push(Note {
@@ -120,7 +120,7 @@ impl TaskStore {
         });
     }
 
-    /// The newest `limit` notes, oldest first: of `task`, or of all tasks.
+    /// 新しいほうから `limit` 件のメモ。古い順に返す。`task` のもの、または全タスクのもの。
     pub fn notes(&self, task: Option<u64>, limit: usize) -> Vec<String> {
         let mut out: Vec<String> = self
             .notes
@@ -134,7 +134,7 @@ impl TaskStore {
         out
     }
 
-    /// `#1 [active] title` per open task, or "none".
+    /// 未完了のタスクごとに `#1 [active] title`。なければ "none"。
     pub fn summary(&self) -> String {
         let lines: Vec<String> = self
             .tasks

@@ -1,4 +1,4 @@
-//! A shared switch that keeps the agent from hearing itself.
+//! エージェントが自分の声を聞いてしまわないようにする、共有のスイッチ。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,47 +7,46 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 
-/// How often speech output is checked while the gate is muted: speech has
-/// no "ended" signal to wait for. Nothing is checked while unmuted.
+/// ゲートがミュートされている間に、音声出力を確認する間隔。音声出力には待てる
+/// 「終了」の合図がない。ミュートされていない間は何も確認しない。
 const SPEECH_CHECK: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]
 struct Inner {
     muted: AtomicBool,
-    /// Counts every call to `mute`, so a mute that starts and ends between
-    /// two audio chunks is still noticed and the open utterance is dropped.
+    /// `mute` の呼び出しをすべて数える。2つの音声チャンクの間にミュートが始まって
+    /// 終わっても気づけるようにし、開いている発話を捨てるためのもの。
     epoch: AtomicU64,
-    /// Woken by `mute`, for [`MuteGate::unmute_after`].
+    /// `mute` が起こす。[`MuteGate::unmute_after`] 用。
     muted_now: Notify,
 }
 
-/// A cloneable mute switch for [`crate::VoicePipeline`].
+/// [`crate::VoicePipeline`] 用の、clone できるミュートスイッチ。
 ///
-/// While the gate is muted the pipeline drops audio before the voice
-/// detector, and an utterance that was being heard when the mute began is
-/// thrown away. The CLI mutes it while the agent speaks (`say`), so the
-/// microphone does not pick the agent's own voice up as a request.
+/// ゲートがミュートされている間、パイプラインは音声を VAD の前で捨て、ミュートの
+/// 開始時点で聞いていた発話も捨てる。CLI はエージェントが話している間(`say`)
+/// ミュートにして、マイクがエージェント自身の声を依頼として拾わないようにする。
 ///
-/// All clones share one state. Cloning is cheap.
+/// すべての clone が1つの状態を共有する。clone は軽い。
 #[derive(Clone, Debug, Default)]
 pub struct MuteGate {
     inner: Arc<Inner>,
 }
 
 impl MuteGate {
-    /// A new gate, not muted.
+    /// ミュートされていない、新しいゲート。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Start dropping audio.
+    /// 音声を捨て始める。
     pub fn mute(&self) {
         self.inner.epoch.fetch_add(1, Ordering::SeqCst);
         self.inner.muted.store(true, Ordering::SeqCst);
         self.inner.muted_now.notify_waiters();
     }
 
-    /// Let audio through again. Whatever was dropped stays dropped.
+    /// 音声をふたたび通す。捨てた分は捨てたままになる。
     pub fn unmute(&self) {
         self.inner.muted.store(false, Ordering::SeqCst);
     }
@@ -56,17 +55,17 @@ impl MuteGate {
         self.inner.muted.load(Ordering::SeqCst)
     }
 
-    /// How many times the gate has been muted so far.
+    /// これまでにゲートがミュートされた回数。
     pub(crate) fn epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::SeqCst)
     }
 
-    /// Open the gate again after each mute, once `is_speaking` has been
-    /// false for `tail` (the room's echo of the agent's own voice). A new
-    /// mute or speech during the tail starts it again. Sleeps until the
-    /// next `mute` while the gate is open; while muted it checks speech
-    /// every 50 ms. Runs until dropped: spawn it for the voice session and
-    /// abort it at the end.
+    /// ミュートのたびに、`is_speaking` が `tail` の間 false であり続けたらゲートを
+    /// ふたたび開く(`tail` は、部屋に残るエージェント自身の声の反響を待つ時間)。
+    /// tail の間に新たなミュートや発話があれば、tail を最初からやり直す。ゲートが
+    /// 開いている間は次の `mute` まで眠り、ミュート中は 50 ms ごとに発話を確認する。
+    /// drop されるまで動き続けるので、音声セッションの開始時に spawn し、終了時に
+    /// abort すること。
     pub async fn unmute_after(&self, is_speaking: impl Fn() -> bool, tail: Duration) {
         loop {
             let muted = self.inner.muted_now.notified();
@@ -135,7 +134,7 @@ mod tests {
         sleep(Duration::from_millis(200)).await;
         assert!(!gate.is_muted(), "open after the tail");
         assert!(t0.elapsed() < Duration::from_millis(1000));
-        // The next mute is noticed at once: a new say, a new tail.
+        // 次のミュートはすぐに検知される: 新しい say、新しい tail。
         gate.mute();
         sleep(Duration::from_millis(200)).await;
         assert!(gate.is_muted());

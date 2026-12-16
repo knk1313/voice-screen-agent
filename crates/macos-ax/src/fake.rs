@@ -1,6 +1,6 @@
-//! An in-memory accessibility tree for tests. Records every attribute
-//! request (and every batched request as one call), so tests can prove what
-//! was (and was not) read and how many cross-process calls a read took.
+//! テスト用のメモリ上の accessibility ツリー。属性の要求をすべて記録する(バッチの
+//! 要求は1回の呼び出しとして記録する)ので、テストは何を読んだか(読まなかったか)と、
+//! 1回の読み取りでプロセス間呼び出しが何回あったかを証明できる。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,13 +15,13 @@ pub(crate) struct NodeSpec {
     frame: Option<GlobalRect>,
     actions: Vec<String>,
     settable: HashSet<String>,
-    /// Setting `AXSelectedText` appends to the value (like a real field).
+    /// `AXSelectedText` を設定すると値に追記される(本物のフィールドと同様)。
     insert_applies: bool,
-    /// Setting `AXValue` changes the value.
+    /// `AXValue` を設定すると値が変わる。
     value_applies: bool,
-    /// Every read of this node fails with "cannot complete" (a hung app).
+    /// このノードの読み取りはすべて "cannot complete" で失敗する(ハングしたアプリ)。
     not_answering: bool,
-    /// Every read of this node takes this long.
+    /// このノードの読み取りはすべて、この時間がかかる。
     delay: Option<Duration>,
 }
 
@@ -50,7 +50,7 @@ impl NodeSpec {
     pub fn value(self, v: &str) -> Self {
         self.string(attr::VALUE, v)
     }
-    /// Any boolean attribute.
+    /// 任意の boolean 属性。
     pub fn flag(mut self, k: &str, v: bool) -> Self {
         self.bools.insert(k.into(), v);
         self
@@ -71,13 +71,13 @@ impl NodeSpec {
         self.settable.insert(a.into());
         self
     }
-    /// A field whose whole value can be written (but not its selection).
+    /// 値全体は書き込めるが、選択範囲は書き込めないフィールド。
     pub fn value_writable(self) -> Self {
         let mut s = self.settable(attr::VALUE);
         s.value_applies = true;
         s
     }
-    /// A text field whose selected-text and value writes take effect.
+    /// selected-text と value の書き込みが反映されるテキストフィールド。
     pub fn editable(self) -> Self {
         let mut s = self
             .settable(attr::SELECTED_TEXT)
@@ -103,7 +103,7 @@ struct Data {
 struct Inner {
     nodes: Vec<Option<Data>>,
     requests: Vec<(usize, String)>,
-    /// One entry per cross-process call: single reads and batches alike.
+    /// プロセス間呼び出し1回につき1エントリ。単一の読み取りもバッチも同じ扱い。
     calls: Vec<(usize, Vec<String>)>,
     performed: Vec<(usize, String)>,
     sets: Vec<(usize, String, String)>,
@@ -187,12 +187,12 @@ impl FakeTree {
         self.with(id, |d| d.spec.frame = Some(GlobalRect::new(x, y, w, h)));
     }
 
-    /// Make every read of `id` fail as from a hung app.
+    /// `id` の読み取りをすべて、ハングしたアプリのように失敗させる。
     pub fn set_not_answering(&self, id: usize) {
         self.with(id, |d| d.spec.not_answering = true);
     }
 
-    /// Make every read of `id` take `delay`.
+    /// `id` の読み取りをすべて `delay` かかるようにする。
     pub fn set_delay(&self, id: usize, delay: Duration) {
         self.with(id, |d| d.spec.delay = Some(delay));
     }
@@ -221,8 +221,8 @@ impl FakeTree {
             .collect()
     }
 
-    /// The cross-process calls made on `id`, each as the attribute names it
-    /// asked for (one name for a single read).
+    /// `id` に対して行ったプロセス間呼び出し。それぞれ、要求した属性名で表す
+    /// (単一の読み取りは名前1つ)。
     pub fn calls_for(&self, id: usize) -> Vec<Vec<String>> {
         lock(&self.inner)
             .calls
@@ -232,7 +232,7 @@ impl FakeTree {
             .collect()
     }
 
-    /// All cross-process calls so far.
+    /// これまでのプロセス間呼び出しすべて。
     pub fn call_count(&self) -> usize {
         lock(&self.inner).calls.len()
     }
@@ -282,9 +282,9 @@ impl FakeNode {
             .map(|d| f(d, focused))
     }
 
-    /// One attribute's value, as the real batch call decodes it. Element
-    /// handles are made without an existence check; `read_attrs` drops
-    /// those of removed nodes.
+    /// 1つの属性の値。本物のバッチ呼び出しがデコードするのと同じ形にする。要素の
+    /// ハンドルは存在確認をせずに作り、`read_attrs` が、削除されたノードのものを
+    /// 取り除く。
     fn value_of(&self, d: &Data, focused: Option<usize>, name: &str) -> AttrValue<Self> {
         let node =
             |id: Option<usize>| id.map_or(AttrValue::Missing, |i| AttrValue::Node(self.other(i)));
@@ -303,7 +303,7 @@ impl FakeNode {
             attr::PARENT => node(d.parent),
             attr::FOCUSED_ELEMENT => node(focused),
             attr::FOCUSED => AttrValue::Bool(focused == Some(self.id)),
-            // Like a real text element: the length of its value.
+            // 本物のテキスト要素と同じく、その値の長さ。
             attr::NUMBER_OF_CHARACTERS => d
                 .spec
                 .strings

@@ -1,13 +1,12 @@
-//! The one threading model of `vsa run` and `vsa capture`: the async work
-//! always runs on a worker thread with its own tokio runtime; the main
-//! thread runs the overlay's AppKit loop (`--overlay`) or
-//! `vsa_macos::run_main_queue`, which keeps the keyboard-layout table and
-//! the running-app list current. The worker drops every input backend
-//! before it reports done, so the main thread is still servicing its queue
-//! when they go.
+//! `vsa run` と `vsa capture` に共通のスレッドのモデル: 非同期の処理は、必ず専用の
+//! tokio ランタイムを持つワーカースレッドで動く。メインスレッドは、overlay の
+//! AppKit ループ(`--overlay`)か、キーボードレイアウトの表と実行中のアプリの一覧を
+//! 最新に保つ `vsa_macos::run_main_queue` を動かす。ワーカーは、完了を報告する前に、
+//! すべての入力バックエンドを drop する。そのため、drop されるときもメインスレッドは
+//! まだキューを処理している。
 //!
-//! The worker reports done however it ends, a panic included, so a panic
-//! never leaves the main loop (and the overlay) running for ever.
+//! ワーカーは、panic を含めどんな終わり方でも完了を報告する。そのため、panic で
+//! メインループ(と overlay)が動き続けたままになることはない。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +18,10 @@ use vsa_overlay::OverlayApp;
 use crate::run::EXIT_ERROR;
 use crate::term::errln;
 
-/// How long shutdown waits for blocking tasks.
+/// shutdown がブロッキングタスクを待つ時間。
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(200);
 
-/// Build a runtime, run `f`, shut down without waiting on stuck reads.
+/// ランタイムを作って `f` を実行し、固まった読み取りを待たずに shutdown する。
 pub fn with_runtime(f: impl FnOnce(&Runtime) -> u8) -> u8 {
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -40,8 +39,8 @@ pub fn with_runtime(f: impl FnOnce(&Runtime) -> u8) -> u8 {
     }
 }
 
-/// Sets the done flag and runs the "work is over" callback when dropped:
-/// at the normal end of the work and while a panic unwinds past it.
+/// drop されたときに、完了フラグを立て、「作業が終わった」コールバックを実行する。
+/// 作業が正常に終わったときと、panic の巻き戻しがそこを通るときの両方。
 struct Done<F: FnOnce()> {
     flag: Arc<AtomicBool>,
     on_done: Option<F>,
@@ -56,10 +55,10 @@ impl<F: FnOnce()> Drop for Done<F> {
     }
 }
 
-/// Run `work` on a worker thread while the main thread runs `app` (or the
-/// main queue) until the work is done. `on_done` runs on the worker right
-/// after the work, also when it panicked (the overlay's quit). A panicked
-/// worker counts as an error.
+/// ワーカースレッドで `work` を実行し、作業が終わるまで、メインスレッドで `app`
+/// (またはメインキュー)を動かす。`on_done` は、作業の直後にワーカー上で実行され、
+/// panic したときも実行される(overlay の終了)。panic したワーカーは、エラーとして
+/// 扱う。
 pub fn on_worker(
     app: Option<OverlayApp>,
     work: impl FnOnce() -> u8 + Send + 'static,
@@ -90,8 +89,8 @@ pub fn on_worker(
     {
         errln!("vsa: overlay stopped: {e}");
     }
-    // Without the overlay (or after it stopped early) service the main
-    // queue until the work is done.
+    // overlay がない場合(または早く止まった場合)は、作業が終わるまでメインキューを
+    // 処理する。
     vsa_macos::run_main_queue(until);
     worker.join().unwrap_or(EXIT_ERROR)
 }
@@ -113,7 +112,7 @@ mod tests {
     fn a_panicking_worker_ends_the_main_loop_and_runs_on_done() {
         let called = Arc::new(AtomicBool::new(false));
         let c = Arc::clone(&called);
-        // Returns at all only because the panic still reports done.
+        // そもそも返ってくるのは、panic しても完了が報告されるからである。
         let code = on_worker(
             None,
             || std::panic::panic_any("worker failed"),

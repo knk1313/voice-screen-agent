@@ -1,6 +1,6 @@
-//! Commands judged on the screen: which frame they are judged on once the
-//! reply has acted, what an approval given at a prompt is worth, and the
-//! turn ending after `open` in a live drive run.
+//! 画面で判定するコマンド。返信が操作したあと、どのフレームで判定するか、
+//! プロンプトで与えた承認にどれだけ価値があるか、そして live の drive の
+//! 実行で `open` のあとにターンが終わること。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -29,13 +29,13 @@ async fn a_later_on_screen_command_is_judged_on_the_frame_after_the_earlier_acti
     h.cfg.verify_done = false;
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // The sink pushes a changed frame after every action (frames 2, 3, 4).
+    // シンクは、操作のたびに変化したフレームを入れる（フレーム 2、3、4）。
     assert_eq!(assessed_on(&h, "click 100 100 left"), [Some(1)]);
     assert_eq!(assessed_on(&h, "click 400 300 left"), [Some(2)]);
     assert_eq!(assessed_on(&h, "press return"), [Some(4)]);
-    // Text is judged from its line, concurrently, on the turn's frame.
+    // テキストは、その行から、ターンのフレームで並行して判定される。
     assert_eq!(assessed_on(&h, "type \"a\""), [Some(1)]);
-    // The second click was judged after the first one ran.
+    // 2 回目の click は、最初の click が実行されたあとに判定された。
     let first_ran = h.executed()[0].end;
     let second = lock(&h.gate.assessed)
         .iter()
@@ -64,7 +64,7 @@ async fn only_commands_before_the_first_action_are_assessed_while_streaming() {
     h.cfg.verify_done = false;
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // One assessment each: no decider call is wasted on the old frame.
+    // 評価はそれぞれ 1 回。古いフレームのために decider を無駄に呼ばない。
     let mut lines = h.gate.assessed_lines();
     lines.sort();
     assert_eq!(
@@ -92,7 +92,7 @@ async fn a_changed_display_ends_the_turn_before_the_next_on_screen_command() {
         ],
     );
     h.cfg.verify_done = false;
-    // The click moves the work to another display.
+    // click によって、作業が別のディスプレイに移る。
     let feed = Arc::clone(&h.feed);
     let calls = Arc::new(AtomicU32::new(0));
     *lock(&h.gate.on_finalize) = Some(Box::new(move || {
@@ -144,7 +144,7 @@ async fn an_approved_click_is_not_run_when_the_screen_around_it_changed() {
     h.feed.verify_now.store(true, Ordering::SeqCst);
     h.gate.rule("click", Assessment::confirm("risky"));
     *lock(&h.gate.ask_delay) = ms(3000);
-    // While the user is asked the first time, the screen changes.
+    // ユーザーに最初に尋ねている間に、画面が変わる。
     let feed = Arc::clone(&h.feed);
     let calls = Arc::new(AtomicU32::new(0));
     *lock(&h.gate.on_finalize) = Some(Box::new(move || {
@@ -170,8 +170,8 @@ async fn an_approved_click_is_not_run_when_the_screen_around_it_changed() {
         next.contains("click 1 1 was approved but not run: the screen around it changed"),
         "{next}"
     );
-    // The second time the gate's `Confirm` reached the prompt again: no
-    // approval is carried over to a changed screen.
+    // 2 回目も、gate の `Confirm` がもう一度プロンプトに届いた。
+    // 承認は、変わった画面に持ち越されない。
     let verdicts = lock(&h.gate.finalized_verdicts).clone();
     assert_eq!(
         verdicts,
@@ -184,7 +184,7 @@ async fn an_approval_without_a_fresh_frame_is_not_run() {
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("click 1 1\n")]);
     h.cfg.verify_done = false;
     h.cfg.max_turns = 1;
-    // The capture never confirms the screen after the prompt.
+    // キャプチャは、プロンプトのあとの画面を一度も確認しない。
     h.gate.rule("click", Assessment::confirm("risky"));
     *lock(&h.gate.ask_delay) = ms(3000);
     let r = h.brain().run("t").await;
@@ -210,7 +210,7 @@ async fn open_ends_the_turn_in_a_live_drive_run() {
         next.contains("open \"Notes\" ran; the rest of that reply was not run"),
         "{next}"
     );
-    // Not in a dry run: nothing reaches an app.
+    // dry-run では行わない。どのアプリにも何も届かない。
     let mut h = Harness::dry(vec![Reply::text(
         "open \"Notes\"\ntype \"hi\"\ndone \"x\"\n",
     )]);
@@ -259,8 +259,8 @@ fn refused_with(h: &Harness, line: &str, why: &str) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn a_command_after_an_action_is_not_judged_on_the_frame_from_before_it() {
-    // The capture shows nothing after the first click (a stalled or failing
-    // capture): the frame from before the click must not clear the rest.
+    // キャプチャは、最初の click のあと何も写さない（止まった、または
+    // 失敗しているキャプチャ）。click より前のフレームで、残りを許可してはならない。
     let mut h = Harness::new(
         Mode::Drive,
         vec![Reply::text("click 100 100\nclick 400 300\npress return\n")],
@@ -284,8 +284,8 @@ async fn a_command_after_an_action_is_not_judged_on_the_frame_from_before_it() {
 
 #[tokio::test(start_paused = true)]
 async fn a_click_runs_only_on_the_screen_it_was_judged_on_while_the_screen_keeps_changing() {
-    // The first click's result keeps drawing: a second change arrives while
-    // the second click is judged (the decider takes 1 s).
+    // 最初の click の結果が描画され続ける。2 回目の click を判定している間に
+    // （decider は 1 秒かかる）、2 回目の変化が届く。
     let mut h = Harness::new(
         Mode::Drive,
         vec![Reply::text("click 100 100\nclick 400 300\n")],
@@ -302,11 +302,11 @@ async fn a_click_runs_only_on_the_screen_it_was_judged_on_while_the_screen_keeps
     });
     h.brain().run("t").await;
     assert_eq!(h.lines(), ["click 100 100 left", "click 400 300 left"]);
-    // Judged on frame 2 (after the first click), then again on frame 3,
-    // the screen it ran on.
+    // フレーム 2（最初の click のあと）で判定し、次に、
+    // 実行時の画面であるフレーム 3 でもう一度判定した。
     assert_eq!(assessed_on(&h, "click 400 300 left"), [Some(2), Some(3)]);
-    // Frame 4 is the second click's own result: nothing came between
-    // frame 3 and the click.
+    // フレーム 4 は、2 回目の click 自身の結果。フレーム 3 と click の
+    // 間には、何も入っていない。
     let newest = vsa_types::FrameFeed::newest(&*h.feed).map(|f| f.seq);
     assert_eq!(newest, Some(4));
 }
@@ -329,8 +329,8 @@ async fn a_click_after_wait_or_move_is_judged_again_when_the_screen_changed() {
             feed.push(true, Some(vsa_types::Rect::new(380, 280, 60, 40)));
         });
         h.brain().run("t").await;
-        // Assessed while the model wrote (frame 1), judged again on the
-        // changed screen (frame 2), and run on it.
+        // モデルが書いている間に評価し（フレーム 1）、変わった画面
+        // （フレーム 2）で判定し直し、そこで実行した。
         assert_eq!(
             assessed_on(&h, "click 400 300 left"),
             [Some(1), Some(2)],
@@ -345,8 +345,8 @@ async fn a_click_after_wait_or_move_is_judged_again_when_the_screen_changed() {
 
 #[tokio::test(start_paused = true)]
 async fn an_approved_key_press_is_not_run_when_the_screen_changed_while_asked() {
-    // While the user reads the question a dialog comes up: Return would
-    // reach its default button.
+    // ユーザーが質問を読んでいる間に、ダイアログが出る。Return は
+    // その既定のボタンに届いてしまう。
     let mut h = Harness::new(Mode::Drive, vec![Reply::text("press return\ndone \"x\"\n")]);
     h.cfg.verify_done = false;
     h.cfg.max_turns = 1;
@@ -373,8 +373,8 @@ async fn an_approved_key_press_is_not_run_when_the_screen_changed_while_asked() 
 
 #[tokio::test(start_paused = true)]
 async fn a_screen_that_keeps_changing_drops_the_command_after_a_bounded_number_of_checks() {
-    // Every assessment takes 1 s and the screen around the target changes
-    // during each one: the click is judged at most three times, never run.
+    // 評価は毎回 1 秒かかり、そのたびに対象の周りの画面が変わる。
+    // click は最大 3 回判定され、実行されない。
     let mut h = Harness::new(
         Mode::Drive,
         vec![Reply::text("click 400 300\ndone \"x\"\n")],
@@ -422,7 +422,7 @@ async fn a_dry_run_does_not_check_the_screen_again() {
 
 #[tokio::test(start_paused = true)]
 async fn an_action_with_no_visible_effect_does_not_wait_the_whole_response_timeout() {
-    // The capture keeps confirming an unchanged screen after each click.
+    // キャプチャは、click のたびに、画面が変わっていないことを確認し続ける。
     let mut h = Harness::new(
         Mode::Drive,
         vec![Reply::text("click 100 100\nclick 200 200\nclick 300 300\n")],
@@ -443,8 +443,8 @@ async fn an_action_with_no_visible_effect_does_not_wait_the_whole_response_timeo
 
 #[tokio::test(start_paused = true)]
 async fn the_reply_is_not_read_further_once_the_rest_of_it_will_not_run() {
-    // `open` ends the reply in a live drive run: the stream is dropped at
-    // once instead of being read to its end 5 s later.
+    // live の drive の実行では、`open` が返信を終わらせる。ストリームは、
+    // 5 秒後に最後まで読まれるのではなく、すぐに drop される。
     let mut h = Harness::new(
         Mode::Drive,
         vec![

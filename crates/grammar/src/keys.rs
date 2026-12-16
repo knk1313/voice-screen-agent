@@ -1,8 +1,8 @@
-//! Key-name normalisation: what models write -> canonical [`Key`]s.
+//! キー名の正規化。モデルが書いたもの -> 正規の [`Key`]。
 
 use vsa_types::Key;
 
-/// Spellings models use, mapped to canonical names.
+/// モデルが使う綴りと、対応する正規名。
 const ALIASES: &[(&str, &str)] = &[
     ("command", "cmd"),
     ("meta", "cmd"),
@@ -61,13 +61,13 @@ const ALIASES: &[(&str, &str)] = &[
     ("plus", "+"),
 ];
 
-/// Characters that are keys on their own (ANSI layout, no shift state).
+/// それだけでキーになる文字（ANSI 配列、shift の状態は考えない）。
 fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "=+-][';\\,/.`".contains(c)
 }
 
-/// The canonical key for a name, or `None` when it is not a key we can press.
-/// Case and surrounding whitespace do not matter.
+/// 名前に対応する正規のキー。押せないキーなら `None`。
+/// 大文字小文字と、前後の空白は問わない。
 pub fn normalize_key(name: &str) -> Option<Key> {
     let lower = name.trim().to_lowercase();
     if lower.is_empty() {
@@ -86,9 +86,9 @@ pub fn normalize_key(name: &str) -> Option<Key> {
     Key::canonical(resolved)
 }
 
-/// `"cmd+shift+t"` -> modifiers first (in the order written), then the other
-/// keys. `None` when any part is unknown or empty. `"cmd++"` is cmd and the
-/// plus key; a lone `"+"` is the plus key.
+/// `"cmd+shift+t"` -> 修飾キーが先（書いた順）、そのあとにほかのキー。
+/// どこか 1 つでも不明か空なら `None`。`"cmd++"` は cmd と plus キー。
+/// `"+"` だけなら plus キー。
 pub fn parse_combo(text: &str) -> Option<Vec<Key>> {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.is_empty() {

@@ -1,12 +1,12 @@
-//! Element lines (press, click, type and focus #N, point #N) and the
-//! guide-mode drawing lines (point, circle, arrow, highlight, clear).
+//! 要素の行（press、click、type、focus の #N と point #N）と、
+//! guide モードの描画の行（point、circle、arrow、highlight、clear）。
 
 use vsa_types::{Command, Point, Rect};
 
 use super::*;
 use crate::clean::{Str, read_string};
 
-/// An optional quoted label: `Ok(None)` when absent, `Err` when malformed.
+/// 引用符で囲んだラベル（省略可）。なければ `Ok(None)`、形が崩れていれば `Err`。
 fn parse_label(tail: &str) -> Result<Option<String>, ()> {
     let tail = tail.trim();
     let tail = match tail.strip_prefix(':') {

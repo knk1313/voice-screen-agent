@@ -1,4 +1,4 @@
-//! The rule-and-risk safety gate.
+//! ルールとリスク判定による安全ゲート。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,45 +16,43 @@ use crate::keys::{confirm_combo, held_check};
 use crate::rules::{Receiver, needs_risk_check, receiver_check, rule_check, sends_image};
 use crate::shell::{shell_assessment, shell_text};
 
-/// Longest decider error carried into a reason.
+/// 理由に含める decider のエラーの最大文字数。
 const MAX_ERROR_CHARS: usize = 120;
-/// How the brain marks the element line in the risk context.
+/// リスクのコンテキストの中で、brain が要素の行に付ける目印。
 const TARGET_PREFIX: &str = "Target element (untrusted app text): ";
-/// Longest element description carried into a reason (and so a prompt).
+/// 理由(つまりプロンプト)に含める要素の説明の最大文字数。
 const MAX_TARGET_CHARS: usize = 200;
 
-/// Gate settings.
+/// ゲートの設定。
 #[derive(Clone, Debug)]
 pub struct GateConfig {
-    /// Normalised risk (0..=1) at or above which the gate asks. Default 0.6.
+    /// ゲートが確認を求める、正規化したリスク(0..=1)のしきい値。この値以上で確認する。
+    /// デフォルトは 0.6。
     pub threshold: f64,
-    /// How long the primary decider may take before the fallback answers.
+    /// プライマリの decider が答えるまで待つ時間。過ぎるとフォールバックが答える。
     pub timeout: Duration,
-    /// Number of score levels in the risk question (scores run 0..=levels-1).
+    /// リスクの質問に使うスコアの段階数(スコアは 0..=levels-1)。
     pub levels: u8,
-    /// When false, `finalize` does not ask: a `Confirm` that some rule or
-    /// model judged becomes `Allow`, one that nobody could judge
-    /// ([`Assessment::unjudged`]) becomes `Deny`. Deny rules hold.
+    /// false のとき、`finalize` は確認しない。ルールやモデルが判定した `Confirm` は
+    /// `Allow` になり、誰も判定できなかったもの([`Assessment::unjudged`])は `Deny` に
+    /// なる。Deny ルールは有効なまま。
     pub confirmations: bool,
-    /// Whether the user can be asked. The CLI sets it from `live`: a run
-    /// that is not live never asks and reports "would ask".
+    /// ユーザーに確認できるかどうか。CLI が `live` から設定する。live でない実行は
+    /// 確認せず、"would ask" と報告する。
     pub can_ask: bool,
-    /// Pids of the terminal that runs the agent: the one found from the
-    /// process tree or the environment, and the app the user typed "yes"
-    /// in, when they differ (tmux attached from another terminal). Input
-    /// that would reach any of them is refused (`--allow-terminal-focus`
-    /// leaves this empty).
+    /// エージェントを動かしている端末の pid。プロセスツリーまたは環境変数から見つけた
+    /// もの、およびユーザーが "yes" を入力したアプリ(tmux を別の端末からアタッチして
+    /// いるときなど、両者が異なる場合)。これらのどれかに届く入力は拒否する
+    /// (`--allow-terminal-focus` を付けると空になる)。
     pub own_terminal: Vec<i32>,
-    /// The run reads the app that would receive the input before every
-    /// command (a live run with a receiver hook). When it then cannot tell
-    /// ([`Situation::receiver`] is `None`), every command that sends input
-    /// is refused: the receiver could be a terminal.
+    /// 実行が、コマンドごとに入力の届き先のアプリを読む(receiver フックのある live の
+    /// 実行)。そのうえで判別できなかった([`Situation::receiver`] が `None`)とき、入力を
+    /// 送るコマンドはすべて拒否する。届き先が端末かもしれないためである。
     pub receiver_expected: bool,
-    /// `Ask` (the default here): every rule and risk check, asking when
-    /// they say `Confirm`. `Auto`: no risk calls to the decider and no
-    /// prompts; only verdicts of `Deny` stand (dangerous shell text, input
-    /// to the host terminal or app, an unknown receiver, holding a
-    /// non-modifier), every `Confirm` runs.
+    /// `Ask`(ここでのデフォルト): すべてのルールとリスクの検査を行い、`Confirm` と
+    /// 判定されたら確認する。`Auto`: decider にリスクを問い合わせず、プロンプトも出さない。
+    /// `Deny` の判定(危険なシェル文字列、ホスト端末やホストアプリへの入力、届き先不明、
+    /// 修飾キー以外の押しっぱなし)だけが有効で、`Confirm` はすべて実行される。
     pub autonomy: Autonomy,
 }
 
@@ -73,25 +71,23 @@ impl Default for GateConfig {
     }
 }
 
-/// Safety gate: fixed rules first, then a risk score from a [`Decider`]
-/// with a timeout and an offline fallback, failing closed (`Confirm`) when
-/// neither can answer or only a decider that cannot see the screen judged a
-/// command whose risk depends on it. `finalize` adds the rules that need the
-/// moment the command runs: what the agent holds, the app that would receive
-/// the input, and shell text split over consecutive `type` commands.
+/// 安全ゲート。まず固定ルールを適用し、次に [`Decider`] からリスクスコアを得る。
+/// decider にはタイムアウトとオフラインのフォールバックがあり、どちらも答えられない
+/// 場合や、画面に依存するリスクのコマンドを画面を見られない decider だけが判定した
+/// 場合は、安全側に倒して `Confirm` にする(fail closed)。`finalize` は、コマンドを
+/// 実行する瞬間にしか分からないルールを加える。エージェントが押さえているキー、
+/// 入力の届き先のアプリ、連続した `type` コマンドに分割されたシェル文字列である。
 pub struct RuleGate {
     cfg: GateConfig,
     decider: Option<Arc<dyn Decider>>,
     fallback: Option<Arc<dyn Decider>>,
     confirmer: Option<Arc<dyn Confirmer>>,
-    /// Text of the `type` commands run since the last command that may move
-    /// the caret to another place (at most [`MAX_TYPE_CHARS`] characters,
-    /// newest kept).
+    /// 最後に、キャレットを別の場所へ動かしうるコマンドが実行されて以降の、`type`
+    /// コマンドのテキスト([`MAX_TYPE_CHARS`] 文字まで、新しいものを残す)。
     typed: Mutex<String>,
 }
 
-/// A normalised score, the name of the decider that gave it, and whether
-/// that decider looks at the screen.
+/// 正規化したスコア、それを出した decider の名前、その decider が画面を見るかどうか。
 struct Scored {
     risk: f64,
     backend: String,
@@ -118,9 +114,9 @@ impl RuleGate {
         self.typed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Shell text split over consecutive `type` commands (`su`, then
-    /// `do reboot`): judged on the joined text, and only when joining makes
-    /// it worse than either part alone.
+    /// 連続した `type` コマンドに分割されたシェル文字列(`su`、次に `do reboot`)。
+    /// 連結したテキストで判定し、連結によって各部分単独よりも悪化する場合だけ該当と
+    /// する。
     fn sequence_check(&self, cmd: &Command) -> Option<Assessment> {
         let text = cmd.typed_text()?;
         let before = self.typed();
@@ -138,11 +134,11 @@ impl RuleGate {
         })
     }
 
-    /// Remember what ran: typed text is appended; a command that may put the
-    /// caret somewhere else (pointer presses, `open`, element commands) ends
-    /// the sequence. Keys do not: `press right` between `su` and `do reboot`
-    /// leaves the caret where the shell joins them. Denied commands did not
-    /// run.
+    /// 実行した内容を記録する。typed テキストは追記し、キャレットを別の場所へ動かしうる
+    /// コマンド(ポインタの押下、`open`、要素コマンド)で列を打ち切る。キーでは
+    /// 打ち切らない。`su` と `do reboot` の間の `press right` は、シェルが両者を連結
+    /// する位置にキャレットを残したままにするためである。Deny されたコマンドは実行
+    /// されなかったので記録しない。
     fn record(&self, cmd: &Command, verdict: Verdict) {
         if verdict == Verdict::Deny {
             return;
@@ -161,13 +157,13 @@ impl RuleGate {
         }
     }
 
-    /// Ask the user (or not) about an assessment that says `Confirm`.
+    /// `Confirm` と判定された assessment について、ユーザーに確認する(または確認しない)。
     async fn resolve(&self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment {
         if assessment.verdict != Verdict::Confirm {
             return assessment;
         }
         if self.cfg.autonomy == Autonomy::Auto {
-            // Only deny rules stand in Auto; nothing is asked.
+            // Auto では Deny ルールだけが有効で、何も確認しない。
             let mut a = assessment;
             a.verdict = Verdict::Allow;
             a.reason.push_str(" (autonomy auto: not asked)");
@@ -206,9 +202,9 @@ impl RuleGate {
         a
     }
 
-    /// Ask one decider for the risk score, bounded by the timeout. A
-    /// timeout, error or malformed answer is `Err` with a short reason (the
-    /// model crate already scrubs keys from errors; this caps the length).
+    /// decider 1つにリスクスコアを問い合わせる。タイムアウトで打ち切る。タイムアウト、
+    /// エラー、不正な応答は、短い理由を付けた `Err` にする(キーのスクラブは models
+    /// crate がエラーに対してすでに行っており、ここでは長さを制限する)。
     async fn ask(
         &self,
         decider: &dyn Decider,
@@ -249,11 +245,11 @@ impl RuleGate {
         let on_screen = cmd.command.judged_on_screen();
 
         let mut scored = None;
-        // Why the primary did not answer: `(name, error)`.
+        // プライマリが答えなかった理由: `(name, error)`。
         let mut failed_primary: Option<(String, String)> = None;
         if let Some(primary) = &self.decider {
-            // Only commands whose risk depends on the screen carry it;
-            // `type`, safe keys and `open` are judged from their text.
+            // 画面に依存するリスクのコマンドだけが画像を付ける。`type`、safe key、`open` は
+            // テキストから判定する。
             let images: Vec<SharedFrame> = if sends_image(&cmd.command) {
                 frame.into_iter().collect()
             } else {
@@ -272,7 +268,7 @@ impl RuleGate {
                 Ok(mut s) => {
                     if failed_primary.is_some() {
                         s.backend = format!("{} (fallback)", s.backend);
-                        // The fallback gets no image, whatever it is.
+                        // フォールバックには、何があっても画像を渡さない。
                         s.sees_screen = false;
                     }
                     scored = Some(s);
@@ -286,8 +282,8 @@ impl RuleGate {
             .map(|(name, e)| format!("risk model unavailable ({name}: {e})"));
 
         let mut out = match scored {
-            // A low score from a model that did not see the screen says
-            // nothing about what a click or Return would hit.
+            // 画面を見ていないモデルが低いスコアを出しても、クリックや Return が何に当たるか
+            // については何も言えない。
             Some(s) if on_screen && !s.sees_screen => {
                 let reason = match &unavailable {
                     Some(u) => format!("{u}; the fallback cannot see the screen"),
@@ -327,8 +323,7 @@ impl RuleGate {
     }
 }
 
-/// A press that, with the keys held, is one of the always-confirm combos
-/// (the cmd+delete family).
+/// 押さえているキーと合わせると、常に確認する combo(cmd+delete 系)になる press。
 fn held_combo_confirms(cmd: &Command, held: &vsa_types::HeldState) -> bool {
     let Command::Press { keys } = cmd else {
         return false;
@@ -338,8 +333,8 @@ fn held_combo_confirms(cmd: &Command, held: &vsa_types::HeldState) -> bool {
     confirm_combo(&all).is_some()
 }
 
-/// Commands after which the caret may be somewhere else, so typed text
-/// before and after them is not one shell line.
+/// キャレットが別の場所へ動きうるコマンド。この前後の typed テキストは、1本のシェル
+/// 行にならない。
 fn ends_typing(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -353,7 +348,7 @@ fn ends_typing(cmd: &Command) -> bool {
     )
 }
 
-/// At most `max` characters of `text`, with "..." when cut.
+/// `text` の先頭から最大 `max` 文字。切り詰めたときは "..." を付ける。
 fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -363,7 +358,7 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
-/// `score / (levels - 1)` clamped to 0..=1.
+/// `score / (levels - 1)` を 0..=1 に収めた値。
 fn normalise(score: f64, levels: u8) -> f64 {
     let top = f64::from(levels.saturating_sub(1));
     let s = if top > 0.0 { score / top } else { score };
@@ -378,9 +373,9 @@ impl SafetyGate for RuleGate {
         frame: Option<SharedFrame>,
         context: &str,
     ) -> Assessment {
-        // Rules come first, and a low risk score never overrides them.
+        // ルールが先で、リスクスコアが低くてもルールの判定は覆らない。
         let mut out = match rule_check(&cmd.command) {
-            // Auto asks nobody: an always-confirm rule becomes a pause.
+            // Auto は誰にも確認しない。常に確認するルールは、一時停止(pause)になる。
             Some(mut rule) if self.cfg.autonomy == Autonomy::Auto => {
                 rule.pause = rule.verdict == Verdict::Confirm;
                 rule
@@ -391,8 +386,8 @@ impl SafetyGate for RuleGate {
             }
             None => Assessment::allow(),
         };
-        // The user is asked about an element they cannot see in the line
-        // (`press #12`): name it, as the app does (untrusted, sanitised).
+        // 行の中では見えない要素(`press #12`)についてユーザーに確認するので、アプリと
+        // 同じ形で要素名を出す(信頼できないテキストなので、サニタイズ済みのもの)。
         if out.verdict == Verdict::Confirm
             && cmd.command.element_id().is_some()
             && let Some(target) = target_of(context)
@@ -403,13 +398,12 @@ impl SafetyGate for RuleGate {
         out
     }
 
-    /// Adds the rules that need the moment the command runs, then asks when
-    /// the result is `Confirm`: input that would reach the terminal running
-    /// the agent, or an app the run could not identify, is refused; typed
-    /// text and key presses other than safe keys into another terminal
-    /// ask; held keys and button are combined with the command (shortcuts,
-    /// modified clicks, drags); typed text is also judged joined to the
-    /// `type` commands just before it. None of them can lower a verdict.
+    /// コマンドを実行する瞬間にしか分からないルールを加え、結果が `Confirm` なら
+    /// 確認する。エージェントを動かしている端末に届く入力や、実行が特定できなかった
+    /// アプリへの入力は拒否する。ほかの端末への typed テキストと、safe key 以外の
+    /// キー押下は確認する。押さえているキーとボタンはコマンドと組み合わせて判定する
+    /// (ショートカット、修飾キー付きのクリック、ドラッグ)。typed テキストは、直前の
+    /// `type` コマンドと連結したものでも判定する。どれも判定を下げることはない。
     async fn finalize(
         &self,
         cmd: &ParsedCommand,
@@ -426,7 +420,7 @@ impl SafetyGate for RuleGate {
             a = escalate(a, rule);
         }
         if let Some(mut rule) = held_check(&cmd.command, now.held) {
-            // With held keys a press may be the cmd+delete family too.
+            // キーを押さえている場合、press も cmd+delete 系になりうる。
             rule.pause = self.cfg.autonomy == Autonomy::Auto
                 && rule.verdict == Verdict::Confirm
                 && held_combo_confirms(&cmd.command, now.held);
@@ -449,8 +443,8 @@ fn severity(v: Verdict) -> u8 {
     }
 }
 
-/// The stricter of an assessment and a rule's verdict. A risk score already
-/// taken is kept, and so is "nobody judged it".
+/// assessment とルールの判定のうち、厳しい方。取得済みのリスクスコアと、
+/// 「誰も判定しなかった」という状態は維持する。
 fn escalate(a: Assessment, rule: Assessment) -> Assessment {
     if severity(rule.verdict) <= severity(a.verdict) {
         return a;
@@ -464,8 +458,8 @@ fn escalate(a: Assessment, rule: Assessment) -> Assessment {
     }
 }
 
-/// The element description the brain put into the risk context, cleaned of
-/// control and invisible characters and capped.
+/// brain がリスクのコンテキストに入れた要素の説明。制御文字と不可視文字を取り除き、
+/// 長さを制限したもの。
 fn target_of(context: &str) -> Option<String> {
     let line = context
         .lines()

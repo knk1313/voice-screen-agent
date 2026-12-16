@@ -1,5 +1,5 @@
-//! Quartz event-type numbers and the pure classification the input tap and
-//! the event poster use. No FFI: the numbers are `CGEventType` values.
+//! Quartz のイベント型の番号と、入力 tap とイベント post が使う純粋な分類。FFI は
+//! なく、番号は `CGEventType` の値である。
 
 use vsa_types::control::{InputKind, ObservedInput};
 use vsa_types::key::MouseButton;
@@ -7,7 +7,7 @@ use vsa_types::key::MouseButton;
 use crate::AGENT_TAG;
 use crate::keycodes::ESCAPE_KEY_CODE;
 
-/// `CGEventType` raw values.
+/// `CGEventType` の生の値。
 pub mod event_type {
     pub const LEFT_MOUSE_DOWN: u32 = 1;
     pub const LEFT_MOUSE_UP: u32 = 2;
@@ -27,14 +27,14 @@ pub mod event_type {
     pub const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 }
 
-/// `CGMouseButton` raw values.
+/// `CGMouseButton` の生の値。
 pub mod cg_button {
     pub const LEFT: u32 = 0;
     pub const RIGHT: u32 = 1;
     pub const CENTER: u32 = 2;
 }
 
-/// The event types the listen-only tap asks for.
+/// listen-only の tap が要求するイベント型。
 const TAPPED: &[u32] = &[
     event_type::KEY_DOWN,
     event_type::LEFT_MOUSE_DOWN,
@@ -47,17 +47,17 @@ const TAPPED: &[u32] = &[
     event_type::SCROLL_WHEEL,
 ];
 
-/// `CGEventMask` for the tap.
+/// tap 用の `CGEventMask`。
 pub fn tap_mask() -> u64 {
     TAPPED.iter().fold(0u64, |m, t| m | (1u64 << t))
 }
 
-/// True for the pseudo-events the system sends when it disables a tap.
+/// システムが tap を無効にするときに送る疑似イベントなら true。
 pub fn is_tap_disabled(etype: u32) -> bool {
     etype == event_type::TAP_DISABLED_BY_TIMEOUT || etype == event_type::TAP_DISABLED_BY_USER_INPUT
 }
 
-/// Which [`InputKind`] an event type is, or `None` for types we ignore.
+/// イベント型が対応する [`InputKind`]。無視する型は `None`。
 pub fn classify(etype: u32) -> Option<InputKind> {
     use event_type as t;
     Some(match etype {
@@ -72,8 +72,8 @@ pub fn classify(etype: u32) -> Option<InputKind> {
     })
 }
 
-/// Reduce one tapped event to an [`ObservedInput`]. `keycode` is only read
-/// for key-downs; `user_data` is the `kCGEventSourceUserData` field.
+/// tap したイベント1つを [`ObservedInput`] にまとめる。`keycode` はキーダウンのときだけ
+/// 読む。`user_data` は `kCGEventSourceUserData` フィールド。
 pub fn observe(etype: u32, keycode: i64, user_data: i64, t: f64) -> Option<ObservedInput> {
     let kind = classify(etype)?;
     Some(ObservedInput {
@@ -84,7 +84,7 @@ pub fn observe(etype: u32, keycode: i64, user_data: i64, t: f64) -> Option<Obser
     })
 }
 
-/// (down, up, dragged) event types and the `CGMouseButton` for a button.
+/// (down、up、dragged の)イベント型と、ボタンに対応する `CGMouseButton`。
 pub fn mouse_types(button: MouseButton) -> (u32, u32, u32, u32) {
     use event_type as t;
     match button {
@@ -109,8 +109,8 @@ pub fn mouse_types(button: MouseButton) -> (u32, u32, u32, u32) {
     }
 }
 
-/// The event type for a pointer move: a drag of the held button when the
-/// agent holds one (apps expect dragged events then), else a plain move.
+/// ポインタ移動のイベント型。エージェントがボタンを押下中ならそのボタンのドラッグ
+/// (その場合、アプリはドラッグのイベントを期待する)、そうでなければ普通の移動。
 pub fn move_type(held: Option<MouseButton>) -> (u32, u32) {
     match held {
         Some(b) => {
@@ -121,14 +121,14 @@ pub fn move_type(held: Option<MouseButton>) -> (u32, u32) {
     }
 }
 
-/// Consecutive slices the tap may stay disabled (after our re-enable)
-/// before it counts as lost.
+/// tap が(こちらが再有効化した後に)無効のままでいてよい連続スライス数。これを超えると
+/// 失われたとみなす。
 pub const MAX_DISABLED_SLICES: u32 = 3;
 
-/// What the tap loop saw after one slice.
+/// 1スライスの後に tap のループが見たもの。
 pub struct TapHealth {
     pub port_valid: bool,
-    /// The run loop returned "finished" at once: the tap's source is gone.
+    /// run loop が即座に「finished」を返した。tap の source はなくなっている。
     pub mode_empty: bool,
     pub enabled: bool,
 }
@@ -141,8 +141,8 @@ pub enum TapVerdict {
 }
 
 impl TapHealth {
-    /// Decide what to do; `disabled_slices` counts consecutive slices the
-    /// tap was found disabled.
+    /// 何をすべきかを決める。`disabled_slices` は、tap が無効になっているのを見つけた
+    /// 連続スライスの数。
     pub fn verdict(&self, disabled_slices: &mut u32) -> TapVerdict {
         if !self.port_valid || self.mode_empty {
             return TapVerdict::Lost(
@@ -201,7 +201,7 @@ mod tests {
         let a = observe(event_type::KEY_DOWN, 0, 0, 0.0).unwrap();
         assert!(!a.is_escape);
 
-        // Keycode is meaningless for mouse events.
+        // キーコードはマウスイベントでは意味を持たない。
         let click = observe(event_type::LEFT_MOUSE_DOWN, 53, 0, 0.0).unwrap();
         assert_eq!(click.kind, InputKind::MouseDown);
         assert!(!click.is_escape);
@@ -264,7 +264,7 @@ mod tests {
             health(true, false, false).verdict(&mut n),
             TapVerdict::Lost(_)
         ));
-        // A tap that recovers resets the count.
+        // 復帰した tap は、カウントをリセットする。
         let mut n = 0;
         assert_eq!(
             health(true, false, false).verdict(&mut n),

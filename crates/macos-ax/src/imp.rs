@@ -1,17 +1,16 @@
-//! macOS: real `AXUIElement`s behind the platform-free node trait.
+//! macOS: プラットフォーム非依存の node trait の裏にある、本物の `AXUIElement`。
 //!
-//! Ownership: every `AXUIElementRef` / `CFTypeRef` we hold lives inside a
-//! `core_foundation` RAII wrapper. Values returned by `...Create...` and
-//! `...Copy...` functions are +1 and wrapped with the create rule; values
-//! borrowed from inside a container (array elements, framework constants)
-//! are wrapped with the get rule, which retains them. Every pointer is
-//! null-checked before it is wrapped.
+//! 所有権: 保持する `AXUIElementRef` / `CFTypeRef` はすべて、`core_foundation` の RAII
+//! ラッパーの中にある。`...Create...` と `...Copy...` 関数が返す値は +1 で、create rule で
+//! ラップする。コンテナの内側から借りた値(配列の要素やフレームワークの定数)は、
+//! 保持(retain)する get rule でラップする。どのポインタも、ラップする前に null を
+//! 確認する。
 //!
-//! Batched reads (`AXUIElementCopyMultipleAttributeValues`): the returned
-//! CFArray is +1 and wrapped with the create rule; its elements are
-//! borrowed and retained (get rule) for as long as we keep them; a slot
-//! whose attribute failed holds an `AXValue` of type `kAXValueAXErrorType`
-//! carrying the `AXError`, which we decode instead of treating as data.
+//! バッチ読み取り(`AXUIElementCopyMultipleAttributeValues`): 返される CFArray は +1 で、
+//! create rule でラップする。その要素は借りたもので、保持している間は retain する
+//! (get rule)。属性の読み取りに失敗したスロットには、`AXError` を持つ
+//! `kAXValueAXErrorType` 型の `AXValue` が入っており、これをデータとして扱わず
+//! デコードする。
 
 use std::ffi::c_void;
 use std::ptr;
@@ -37,17 +36,17 @@ use crate::table::{FullTree, SourceCore, WalkLimits};
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;
 const AX_SUCCESS: AXError = 0;
-/// `kAXValueCGPointType`.
+/// `kAXValueCGPointType`。
 const AX_VALUE_CG_POINT: u32 = 1;
-/// `kAXValueCGSizeType`.
+/// `kAXValueCGSizeType`。
 const AX_VALUE_CG_SIZE: u32 = 2;
-/// `kAXValueAXErrorType`: the placeholder a batched read puts in the slot
-/// of an attribute that failed.
+/// `kAXValueAXErrorType`。バッチ読み取りが、失敗した属性のスロットに入れる
+/// プレースホルダ。
 const AX_VALUE_AX_ERROR: u32 = 5;
-/// `kAXErrorCannotComplete`: the app did not answer (busy or hung).
+/// `kAXErrorCannotComplete`。アプリが応答しなかった(ビジーまたはハング)。
 const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
-/// Seconds any one AX call may wait for the target app before giving up
-/// (the system default is about 6 s, too long for a turn).
+/// 1回の AX 呼び出しが、対象アプリを待ってから諦めるまでの秒数
+/// (システムの既定は約6秒で、1ターンには長すぎる)。
 const MESSAGING_TIMEOUT_S: f32 = 1.0;
 
 #[repr(C)]
@@ -106,50 +105,49 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
-/// Take ownership of a +1 reference (Create/Copy rule). `None` for null.
+/// +1 の参照(Create/Copy rule)の所有権を取る。null なら `None`。
 fn own(raw: CFTypeRef) -> Option<CFType> {
     if raw.is_null() {
         return None;
     }
-    // SAFETY: `raw` is non-null and we own one reference to it (it came from
-    // a Create/Copy function); the wrapper releases exactly that reference.
+    // SAFETY: `raw` は null でなく、その参照を1つ所有している(Create/Copy 関数から
+    // 得たもの)。ラッパーは、まさにその1つの参照を解放する。
     Some(unsafe { CFType::wrap_under_create_rule(raw) })
 }
 
-/// Retain a borrowed reference (Get rule). `None` for null.
+/// 借りた参照を retain する(Get rule)。null なら `None`。
 fn retain(raw: CFTypeRef) -> Option<CFType> {
     if raw.is_null() {
         return None;
     }
-    // SAFETY: `raw` is non-null and alive for the duration of this call
-    // (its container is alive); the wrapper adds and later drops one
-    // reference of its own.
+    // SAFETY: `raw` は null でなく、この呼び出しの間は生きている(コンテナが生きている)。
+    // ラッパーは自前の参照を1つ追加し、後で drop する。
     Some(unsafe { CFType::wrap_under_get_rule(raw) })
 }
 
 fn ax_element_type() -> CFTypeID {
-    // SAFETY: no arguments; returns a constant.
+    // SAFETY: 引数なし。定数を返す。
     unsafe { AXUIElementGetTypeID() }
 }
 
 fn ax_value_type() -> CFTypeID {
-    // SAFETY: no arguments; returns a constant.
+    // SAFETY: 引数なし。定数を返す。
     unsafe { AXValueGetTypeID() }
 }
 
-/// A retained `AXUIElementRef`.
+/// retain 済みの `AXUIElementRef`。
 #[derive(Clone, Debug)]
 pub(crate) struct AxRef(CFType);
 
-// SAFETY: an AXUIElementRef is an immutable CF object; CF retain/release
-// are thread-safe, and the Accessibility client calls only send messages to
-// the target process, so they may be made from any thread.
+// SAFETY: AXUIElementRef は不変の CF オブジェクトである。CF の retain/release は
+// スレッドセーフで、Accessibility クライアントの呼び出しは対象プロセスにメッセージを
+// 送るだけなので、どのスレッドからでも行える。
 unsafe impl Send for AxRef {}
-// SAFETY: as above; no method mutates the wrapper itself.
+// SAFETY: 上と同じ。ラッパー自体を変更するメソッドはない。
 unsafe impl Sync for AxRef {}
 
 impl AxRef {
-    /// Accept a CF object only when it really is an AXUIElement.
+    /// CF オブジェクトは、本当に AXUIElement であるときだけ受け入れる。
     fn from_cf(obj: CFType) -> Option<Self> {
         (obj.type_of() == ax_element_type()).then_some(Self(obj))
     }
@@ -158,30 +156,30 @@ impl AxRef {
         self.0.as_CFTypeRef()
     }
 
-    /// The application element for a process. Creating it does not check
-    /// that the process exists; reads on it simply fail when it does not.
+    /// プロセスのアプリケーション要素。作るときにプロセスの存在は確認しない。
+    /// 存在しない場合は、その要素への読み取りが失敗するだけである。
     fn application(pid: i32) -> Option<Self> {
-        // SAFETY: plain value argument; the result is +1 (Create rule) or
-        // null, and `own` handles both.
+        // SAFETY: 引数は単なる値。結果は +1(Create rule)または null で、`own` が
+        // どちらも扱う。
         let raw = unsafe { AXUIElementCreateApplication(pid) };
         own(raw).and_then(Self::from_cf)
     }
 
-    /// Copy one attribute value (+1, owned by the returned wrapper).
+    /// 属性値を1つコピーする(+1 で、返すラッパーが所有する)。
     fn copy_attr(&self, name: &str) -> Option<CFType> {
         let key = CFString::new(name);
         let mut value: CFTypeRef = ptr::null();
-        // SAFETY: `self.raw()` is a live AXUIElement retained by `self`,
-        // `key` outlives the call, and `value` is a valid out pointer.
+        // SAFETY: `self.raw()` は `self` が retain している生きた AXUIElement で、
+        // `key` は呼び出しの間生きており、`value` は有効な出力用ポインタである。
         let err = unsafe {
             AXUIElementCopyAttributeValue(self.raw(), key.as_concrete_TypeRef(), &mut value)
         };
-        // Wrap whatever came back so it is released even on an error.
+        // 何が返ってきても、エラーの場合でも解放されるようにラップする。
         let owned = own(value);
         if err == AX_SUCCESS { owned } else { None }
     }
 
-    /// The value of a batched read, decoded by its CF type.
+    /// バッチ読み取りの値。CF の型に従ってデコードする。
     fn decode(v: CFType) -> Result<AttrValue<Self>, ReadError> {
         if v.type_of() == ax_value_type() {
             return Ok(match ax_value_kind(&v) {
@@ -239,23 +237,23 @@ impl AxRef {
     }
 }
 
-/// The kind of a live `AXValue`.
+/// 生きた `AXValue` の種類。
 fn ax_value_kind(v: &CFType) -> u32 {
-    // SAFETY: the caller checked that `v` is a live AXValue.
+    // SAFETY: 呼び出し側が、`v` が生きた AXValue であることを確認している。
     unsafe { AXValueGetType(v.as_CFTypeRef()) }
 }
 
-/// An `AXValue` of the given kind (`CGPoint`, `CGSize`, `AXError`) read
-/// into `T`. `None` when `v` is not an `AXValue` of that kind.
+/// 指定した種類(`CGPoint`、`CGSize`、`AXError`)の `AXValue` を `T` に読み込んだもの。
+/// `v` がその種類の `AXValue` でなければ `None`。
 fn ax_value_get<T: Copy + Default>(v: &CFType, kind: u32) -> Option<T> {
     if v.type_of() != ax_value_type() {
         return None;
     }
     let mut out = T::default();
-    // SAFETY: `v` is a live AXValue; `out` is a properly aligned `T` whose
-    // layout matches `kind` (CGPoint / CGSize are two f64s, AXError is an
-    // i32, as AX writes them); AXValueGetValue returns 0 and writes nothing
-    // when the value's kind differs from `kind`.
+    // SAFETY: `v` は生きた AXValue で、`out` は `kind` とレイアウトが一致する、正しく
+    // アラインされた `T` である(CGPoint と CGSize は f64 が2つ、AXError は i32 で、
+    // AX がそう書き込む)。値の種類が `kind` と違う場合、AXValueGetValue は 0 を返し、
+    // 何も書き込まない。
     let ok = unsafe { AXValueGetValue(v.as_CFTypeRef(), kind, (&mut out as *mut T).cast()) };
     (ok != 0).then_some(out)
 }
@@ -276,11 +274,11 @@ impl AxNode for AxRef {
         let keys: Vec<CFString> = names.iter().map(|n| CFString::new(n)).collect();
         let list = CFArray::from_CFTypes(&keys);
         let mut values: CFArrayRef = ptr::null();
-        // SAFETY: `self.raw()` is a live AXUIElement retained by `self`;
-        // `list` is a live CFArray of CFStrings that outlives the call;
-        // options 0 asks for an error placeholder per failed attribute
-        // instead of stopping; `values` is a valid out pointer that gets a
-        // +1 CFArray (Copy rule) or stays null.
+        // SAFETY: `self.raw()` は `self` が retain している生きた AXUIElement で、
+        // `list` は CFString の生きた CFArray で呼び出しより長く生きる。options の 0 は、
+        // 失敗した属性ごとに、止まらずにエラーのプレースホルダを返すよう求める。
+        // `values` は有効な出力用ポインタで、+1 の CFArray(Copy rule)を受け取るか、
+        // null のままになる。
         let err = unsafe {
             AXUIElementCopyMultipleAttributeValues(
                 self.raw(),
@@ -289,7 +287,7 @@ impl AxNode for AxRef {
                 &mut values,
             )
         };
-        // Owned under the create rule so it is released even on an error.
+        // create rule で所有するので、エラーの場合でも解放される。
         let owned = own(values.cast());
         if err != AX_SUCCESS {
             return Err(read_error(err));
@@ -298,8 +296,8 @@ impl AxNode for AxRef {
             .and_then(|v| v.downcast::<CFArray>())
             .ok_or(ReadError::Failed)?;
         let mut out = Vec::with_capacity(names.len());
-        // Elements are borrowed from `arr`: `retain` takes our own
-        // reference before `arr` is dropped.
+        // 要素は `arr` から借りたもの。`arr` が drop される前に、`retain` が自前の
+        // 参照を取る。
         for raw in arr.get_all_values().into_iter().take(names.len()) {
             out.push(match retain(raw) {
                 Some(v) => Self::decode(v)?,
@@ -332,7 +330,7 @@ impl AxNode for AxRef {
 
     fn actions(&self) -> Vec<String> {
         let mut names: CFArrayRef = ptr::null();
-        // SAFETY: `self.raw()` is live; `names` is a valid out pointer.
+        // SAFETY: `self.raw()` は生きており、`names` は有効な出力用ポインタである。
         let err = unsafe { AXUIElementCopyActionNames(self.raw(), &mut names) };
         let Some(owned) = own(names.cast()) else {
             return Vec::new();
@@ -352,8 +350,8 @@ impl AxNode for AxRef {
     }
 
     fn same_as(&self, other: &Self) -> bool {
-        // CFType's equality is CFEqual, which compares AX elements by
-        // identity in the target process.
+        // CFType の等価性は CFEqual で、AX の要素を、対象プロセス内での同一性で
+        // 比較する。
         self.0 == other.0
     }
 
@@ -362,8 +360,8 @@ impl AxNode for AxRef {
             return None;
         }
         let mut out: AXUIElementRef = ptr::null();
-        // SAFETY: `self.raw()` is live; `out` is a valid out pointer; the
-        // result is +1 (Copy rule) or null.
+        // SAFETY: `self.raw()` は生きており、`out` は有効な出力用ポインタである。
+        // 結果は +1(Copy rule)または null である。
         let err =
             unsafe { AXUIElementCopyElementAtPosition(self.raw(), x as f32, y as f32, &mut out) };
         let owned = own(out);
@@ -376,7 +374,7 @@ impl AxNode for AxRef {
 
     fn perform(&self, action: &str) -> bool {
         let name = CFString::new(action);
-        // SAFETY: `self.raw()` and `name` are live for the call.
+        // SAFETY: `self.raw()` と `name` は、呼び出しの間生きている。
         let err = unsafe { AXUIElementPerformAction(self.raw(), name.as_concrete_TypeRef()) };
         err == AX_SUCCESS
     }
@@ -384,8 +382,8 @@ impl AxNode for AxRef {
     fn is_settable(&self, name: &str) -> bool {
         let key = CFString::new(name);
         let mut settable: u8 = 0;
-        // SAFETY: `self.raw()` and `key` are live; `settable` is a valid out
-        // pointer to a Boolean (unsigned char).
+        // SAFETY: `self.raw()` と `key` は生きており、`settable` は Boolean
+        // (unsigned char)への有効な出力用ポインタである。
         let err = unsafe {
             AXUIElementIsAttributeSettable(self.raw(), key.as_concrete_TypeRef(), &mut settable)
         };
@@ -395,8 +393,8 @@ impl AxNode for AxRef {
     fn set_bool(&self, name: &str, value: bool) -> bool {
         let key = CFString::new(name);
         let v = CFBoolean::from(value);
-        // SAFETY: element, key and value are live CF objects for the call;
-        // the setter does not take ownership.
+        // SAFETY: element、key、value は呼び出しの間、生きた CF オブジェクトである。
+        // setter は所有権を取らない。
         let err = unsafe {
             AXUIElementSetAttributeValue(self.raw(), key.as_concrete_TypeRef(), v.as_CFTypeRef())
         };
@@ -406,8 +404,8 @@ impl AxNode for AxRef {
     fn set_string(&self, name: &str, value: &str) -> bool {
         let key = CFString::new(name);
         let v = CFString::new(value);
-        // SAFETY: element, key and value are live CF objects for the call;
-        // the setter does not take ownership.
+        // SAFETY: element、key、value は呼び出しの間、生きた CF オブジェクトである。
+        // setter は所有権を取らない。
         let err = unsafe {
             AXUIElementSetAttributeValue(self.raw(), key.as_concrete_TypeRef(), v.as_CFTypeRef())
         };
@@ -415,16 +413,16 @@ impl AxNode for AxRef {
     }
 }
 
-/// Cap how long any AX call of this process may block on an unresponsive
-/// app. Set once on the system-wide element, which makes it the global
-/// default for our process.
+/// このプロセスの AX 呼び出しが、応答しないアプリでブロックする時間の上限を設定する。
+/// システム全体の要素に一度だけ設定すると、それがこのプロセスのグローバルな既定に
+/// なる。
 fn set_messaging_timeout() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // SAFETY: no arguments; the result is +1 or null.
+        // SAFETY: 引数なし。結果は +1 または null である。
         let raw = unsafe { AXUIElementCreateSystemWide() };
         if let Some(system) = own(raw) {
-            // SAFETY: `system` is a live AXUIElement for the call.
+            // SAFETY: `system` は呼び出しの間、生きた AXUIElement である。
             let _ = unsafe {
                 AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), MESSAGING_TIMEOUT_S)
             };
@@ -432,12 +430,12 @@ fn set_messaging_timeout() {
     });
 }
 
-/// Reads the element table of one app (by pid) and remembers the newest
-/// table's live elements for [`BackgroundExecutor`].
+/// 1つのアプリ(pid 指定)の要素テーブルを読み、最新テーブルの生きた要素を
+/// [`BackgroundExecutor`] 向けに覚えておく。
 pub struct AxElementSource {
     pid: i32,
     core: Arc<SourceCore<AxRef>>,
-    /// Turns `AXManualAccessibility` back off when the source goes.
+    /// source がなくなるとき、`AXManualAccessibility` を再びオフにする。
     _full_tree: Option<FullTree<AxRef>>,
 }
 
@@ -450,11 +448,11 @@ impl std::fmt::Debug for AxElementSource {
 }
 
 impl AxElementSource {
-    /// Also asks the app to build its full accessibility tree
-    /// (`AXManualAccessibility`, for Electron and Chromium apps); see
-    /// `table::FullTree`. That write only makes the tree readable and is
-    /// done whether or not the run is live; it is undone when the source is
-    /// dropped (unless the app had it on already).
+    /// アプリに、フルの accessibility ツリーを構築するよう求めることもする
+    /// (`AXManualAccessibility`。Electron と Chromium のアプリ向け)。`table::FullTree` を
+    /// 参照。この書き込みはツリーを読めるようにするだけで、実行が live かどうかに
+    /// かかわらず行う。source が drop されたときに元に戻す(アプリがもともとオンに
+    /// していた場合を除く)。
     pub fn new(pid: i32) -> Self {
         set_messaging_timeout();
         let app = AxRef::application(pid);
@@ -481,27 +479,27 @@ impl ElementSource for AxElementSource {
         table.fits(frame).then_some(table)
     }
 
-    /// Cheap: no AX call, no walk; the table `#N` resolves against.
+    /// 軽い。AX 呼び出しも走査もしない。`#N` はこのテーブルに対して解決される。
     fn latest(&self) -> Option<Arc<ElementTable>> {
         self.core.latest().map(|stored| Arc::clone(&stored.table))
     }
 }
 
-/// Background mode: acts on the target app without moving the user's
-/// pointer or taking focus. Accessibility first; whatever it cannot do goes
-/// to the `fallback` sink. See the crate docs.
+/// Background モード。ユーザーのポインタを動かしたりフォーカスを奪ったりせずに、
+/// 対象アプリを操作する。まず accessibility を使い、それでできないことは `fallback` の
+/// sink に回す。クレートのドキュメントを参照。
 pub struct BackgroundExecutor {
     pid: i32,
     core: ExecCore<AxRef>,
 }
 
 impl BackgroundExecutor {
-    /// `fallback` runs whatever accessibility cannot: the CLI passes an
-    /// event executor that posts to `PostTarget::Process(pid)`. `source`
-    /// must read the same app (its newest table resolves `#N`). With
-    /// `live == false` accessibility routes are decided but not performed
-    /// (`Via::DryRun`), `open` only resolves the name, and `fallback` must
-    /// not be live either.
+    /// `fallback` は、accessibility でできないことを実行する。CLI は
+    /// `PostTarget::Process(pid)` に post するイベント executor を渡す。`source` は
+    /// 同じアプリを読むものでなければならない(その最新テーブルが `#N` を解決する)。
+    /// `live == false` のときは、accessibility の経路は判断するだけで実行せず
+    /// (`Via::DryRun`)、`open` は名前を解決するだけで、`fallback` も live であっては
+    /// ならない。
     pub fn new(
         pid: i32,
         fallback: Box<dyn CommandSink>,
@@ -525,18 +523,18 @@ impl BackgroundExecutor {
         }
     }
 
-    /// Fail every pixel pointer press (`click`, `double`, `drag`, `hold
-    /// mouse` at screenshot coordinates) unless `front` says the target app
-    /// is the app in front: the screenshot, and so the planner and the
-    /// safety check, show the app in front at that point, not the target.
-    /// `front` returns the frontmost app's pid (`None`: cannot tell, which
-    /// fails too). Element commands (`press #N`) are not affected.
+    /// `front` が、対象アプリが最前面のアプリだと言わない限り、ピクセルのポインタ press
+    /// (スクリーンショット座標での `click`、`double`、`drag`、`hold mouse`)をすべて
+    /// 失敗させる。スクリーンショット、つまりプランナーと安全チェックが見ているのは、
+    /// その点で最前面にあるアプリであり、対象アプリではないため。`front` は最前面の
+    /// アプリの pid を返す(`None` は判別不能で、これも失敗させる)。要素コマンド
+    /// (`press #N`)は影響を受けない。
     pub fn with_front_check(mut self, front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
         self.core.set_front_check(self.pid, front);
         self
     }
 
-    /// The target app's process id.
+    /// 対象アプリのプロセス ID。
     pub fn pid(&self) -> i32 {
         self.pid
     }
@@ -557,11 +555,11 @@ impl CommandSink for BackgroundExecutor {
     }
 }
 
-/// Drive mode: the element table of the app in front, read again every
-/// turn. `front` returns the frontmost app's pid, or `None` when that app
-/// must not be read (the app or terminal hosting the agent) or is unknown.
-/// Each new app is asked for its full tree (`AXManualAccessibility`, for
-/// Chromium and Electron), undone when another app comes to the front.
+/// Drive モード。最前面にあるアプリの要素テーブルを、毎ターン読み直す。`front` は
+/// 最前面のアプリの pid を返す。そのアプリが読んではいけないもの(エージェントを
+/// ホストするアプリやターミナル)または不明の場合は `None`。新しいアプリごとに
+/// フルツリーを要求し(`AXManualAccessibility`。Chromium と Electron 向け)、別の
+/// アプリが最前面に来たら元に戻す。
 pub struct DriveElementSource {
     core: Arc<DriveSourceCore<AxRef>>,
 }
@@ -578,7 +576,7 @@ impl DriveElementSource {
         }
     }
 
-    /// The pid of the app whose table was read last.
+    /// 最後にテーブルを読んだアプリの pid。
     pub fn pid(&self) -> Option<i32> {
         self.core.pid()
     }
@@ -599,9 +597,9 @@ impl ElementSource for DriveElementSource {
     }
 }
 
-/// Drive mode: `#N` commands with the real pointer and keyboard (AXPress
-/// for plain controls when nothing is held), everything else to
-/// `fallback`, the drive event executor. `source` resolves `#N`.
+/// Drive モード。`#N` コマンドを実際のポインタとキーボードで実行する(何も押下されて
+/// いなければ、普通のコントロールには AXPress)。それ以外はすべて drive 用イベント
+/// executor である `fallback` に渡す。`source` が `#N` を解決する。
 pub struct DriveExecutor {
     core: DriveExecCore<AxRef>,
 }
@@ -636,17 +634,17 @@ impl CommandSink for DriveExecutor {
     }
 }
 
-/// Whether this process may use Accessibility. With `prompt`, macOS shows
-/// its "allow in System Settings" dialog when it may not.
+/// このプロセスが Accessibility を使えるか。`prompt` が真のときは、使えない場合に
+/// macOS が「システム設定で許可」のダイアログを表示する。
 pub fn is_trusted(prompt: bool) -> bool {
-    // SAFETY: reading an immutable framework constant (a CFStringRef).
+    // SAFETY: 不変のフレームワーク定数(CFStringRef)を読むだけである。
     let key_raw = unsafe { kAXTrustedCheckOptionPrompt };
     let Some(key) = retain(key_raw.cast()) else {
         return false;
     };
     let value = CFBoolean::from(prompt).as_CFType();
     let options = CFDictionary::from_CFType_pairs(&[(key, value)]);
-    // SAFETY: `options` is a live CFDictionary for the call.
+    // SAFETY: `options` は呼び出しの間、生きた CFDictionary である。
     let trusted = unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
     trusted != 0
 }

@@ -1,9 +1,8 @@
-//! Model configuration: which environment variable holds each vendor's key,
-//! where each vendor lives, and how long to wait.
+//! モデルの設定: ベンダーごとのキーを入れる環境変数、各ベンダーの接続先、待ち時間。
 //!
-//! The config never holds a key. It holds the *name* of the variable, and the
-//! providers read the value at call time, so a key rotated while the agent is
-//! running is picked up and a `Debug` print of anything here is safe.
+//! config はキーを持たない。持つのは変数の*名前*だけで、値は provider が呼び出しの
+//! 時点で読む。そのため、エージェントの実行中にキーをローテーションしても反映され、
+//! ここにあるものを `Debug` で出力しても安全である。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,26 +13,26 @@ use vsa_types::ModelError;
 
 type KeyFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 
-/// Resolves an environment-variable name to its value.
+/// 環境変数の名前を値に解決する。
 ///
-/// The default reads the process environment. Embedders and tests can swap in
-/// another source with [`ModelConfig::with_key_lookup`]; this is the only way
-/// a key value enters this crate. It prints as `KeySource(..)`.
+/// デフォルトではプロセスの環境を読む。組み込み側とテストは
+/// [`ModelConfig::with_key_lookup`] で別の取得元に差し替えられる。キーの値がこの
+/// crate に入る経路はここだけである。出力すると `KeySource(..)` と表示される。
 #[derive(Clone)]
 pub(crate) struct KeySource(Arc<KeyFn>);
 
 impl KeySource {
-    /// Read from the process environment.
+    /// プロセスの環境から読む。
     pub(crate) fn env() -> Self {
         Self(Arc::new(|name| std::env::var(name).ok()))
     }
 
-    /// Read from a custom function.
+    /// 任意の関数から読む。
     pub(crate) fn from_fn(f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
-    /// The trimmed value of `name`; `None` when unset or blank.
+    /// `name` の値を trim したもの。未設定または空白のみなら `None`。
     pub(crate) fn get(&self, name: &str) -> Option<String> {
         let value = (self.0)(name)?;
         let value = value.trim();
@@ -51,16 +50,17 @@ impl fmt::Debug for KeySource {
     }
 }
 
-/// Key environment variables, base-URL overrides and the request timeout.
+/// キーの環境変数、base URL の上書き、リクエストのタイムアウト。
 ///
-/// `ModelConfig::default()` reads nothing: environment variables are looked up
-/// only when a request is made.
+/// `ModelConfig::default()` は何も読まない。環境変数は、リクエストを送るときに
+/// 初めて参照する。
 ///
-/// One HTTP client is built lazily, on the first request, and shared by every
-/// provider, decider and speech-to-text backend created from this config or a
-/// clone of it, so they reuse connections and TLS sessions. The client never
-/// follows redirects: a key must not travel to a host the user did not name.
-/// Changing the timeout starts a fresh client for the returned config.
+/// HTTP クライアントは最初のリクエスト時に遅延して1つだけ作り、この config
+/// またはそのクローンから作った provider、decider、speech-to-text バックエンドの
+/// すべてで共有する。これにより、接続と TLS セッションを使い回せる。クライアントは
+/// リダイレクトを決して辿らない。キーを、ユーザーが指定していないホストに送っては
+/// ならないためである。タイムアウトを変えると、返される config のために新しい
+/// クライアントを作り直す。
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     key_envs: BTreeMap<String, String>,
@@ -87,31 +87,31 @@ fn norm(vendor: &str) -> String {
 }
 
 impl ModelConfig {
-    /// Use environment variable `env` for `vendor`'s key instead of the default.
+    /// `vendor` のキーに、デフォルトの代わりに環境変数 `env` を使う。
     pub fn with_key_env(mut self, vendor: &str, env: &str) -> Self {
         self.key_envs.insert(norm(vendor), env.to_owned());
         self
     }
 
-    /// Send `vendor`'s requests to `url` instead of its default endpoint.
+    /// `vendor` のリクエストを、デフォルトのエンドポイントの代わりに `url` へ送る。
     ///
-    /// Anthropic's base is the host (`https://api.anthropic.com`); the
-    /// OpenAI-style vendors' bases include the version (`.../v1`).
+    /// Anthropic の base はホスト(`https://api.anthropic.com`)で、OpenAI 形式の
+    /// ベンダーの base はバージョンまで含む(`.../v1`)。
     pub fn with_base_url(mut self, vendor: &str, url: &str) -> Self {
         self.base_urls
             .insert(norm(vendor), url.trim_end_matches('/').to_owned());
         self
     }
 
-    /// How long to wait for response headers and between streamed chunks.
+    /// レスポンスヘッダと、ストリームのチャンクの間を、どれだけ待つか。
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
-        // The connect timeout is part of the client.
+        // 接続のタイムアウトはクライアントの一部である。
         self.client = Arc::default();
         self
     }
 
-    /// Resolve key names to values with `f` instead of the process environment.
+    /// キー名を、プロセスの環境の代わりに `f` で値に解決する。
     pub fn with_key_lookup(
         mut self,
         f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
@@ -120,24 +120,24 @@ impl ModelConfig {
         self
     }
 
-    /// The request timeout.
+    /// リクエストのタイムアウト。
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// The key source (a handle; it holds no key).
+    /// キーの取得元(ハンドルであり、キーは持たない)。
     pub(crate) fn key_source(&self) -> KeySource {
         self.keys.clone()
     }
 
-    /// The shared HTTP client, built on first use.
+    /// 共有の HTTP クライアント。初めて使うときに作る。
     pub(crate) fn client(&self) -> Result<reqwest::Client, ModelError> {
         if let Some(client) = self.client.get() {
             return Ok(client.clone());
         }
         let built = crate::http::build_client(self.timeout)?;
-        // Two threads may both build one; the first stored wins and both
-        // callers get the same client.
+        // 2つのスレッドが同時に作ることがある。先に保存された方が採用され、両方の
+        // 呼び出し側が同じクライアントを受け取る。
         let _ = self.client.set(built);
         self.client
             .get()
@@ -155,8 +155,8 @@ impl ModelConfig {
         Arc::ptr_eq(&self.client, &other.client)
     }
 
-    /// Name of the environment variable that holds `vendor`'s key, or `None`
-    /// for vendors that do not need one (local servers).
+    /// `vendor` のキーを入れる環境変数の名前。キーが不要なベンダー(ローカルサーバー)
+    /// では `None`。
     pub(crate) fn key_env(&self, vendor: &str) -> Option<String> {
         let vendor = norm(vendor);
         if let Some(env) = self.key_envs.get(&vendor) {
@@ -173,8 +173,8 @@ impl ModelConfig {
         Some(default.to_owned())
     }
 
-    /// The endpoint for `vendor`: the override, else the default, else `None`
-    /// (`openai-compatible` has no default).
+    /// `vendor` のエンドポイント。上書きがあればそれ、なければデフォルト、それも
+    /// なければ `None`(`openai-compatible` にはデフォルトがない)。
     pub(crate) fn base_url(&self, vendor: &str) -> Option<String> {
         let vendor = norm(vendor);
         if let Some(url) = self.base_urls.get(&vendor) {

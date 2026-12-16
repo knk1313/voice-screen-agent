@@ -1,6 +1,6 @@
-//! `Autonomy::Auto`: lines dispatch the moment they parse, nothing is
-//! judged again on a later frame, no early `step_done` and no replan watch;
-//! `done` is verified once. `Autonomy::Ask` (the default) keeps every check.
+//! `Autonomy::Auto`: 行はパースした瞬間にディスパッチし、あとのフレームでの
+//! 判定し直しはせず、早期の `step_done` も再計画の監視もない。
+//! `done` は 1 度だけ検証する。`Autonomy::Ask`（既定）は、すべての検査を行う。
 
 use tokio::time::{Instant, sleep};
 use vsa_types::{Autonomy, Mode};
@@ -16,8 +16,8 @@ fn assessed_on(h: &Harness, line: &str) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// A live drive reply whose lines arrive 100 ms apart; the stream ends at
-/// 1500 ms.
+/// 行が 100 ms 間隔で届く、live の drive の返信。ストリームは
+/// 1500 ms で終わる。
 fn streamed() -> Reply {
     Reply::chunks(&[
         (0, "click 1 1\n"),
@@ -55,7 +55,7 @@ async fn auto_dispatches_every_line_as_it_parses_before_the_stream_ends() {
     let ex = h.executed();
     let lines: Vec<&str> = ex.iter().map(|e| e.line.as_str()).collect();
     assert_eq!(lines, ["click 1 1 left", "click 2 2 left", "press return"]);
-    // Each line runs when its newline arrives: no settle, no second look.
+    // 各行は、改行が届いたときに実行される。待ちも、見直しもない。
     assert_eq!(ex[0].start - t0, ms(0));
     assert_eq!(ex[1].start - t0, ms(100));
     assert_eq!(ex[2].start - t0, ms(200));
@@ -65,10 +65,10 @@ async fn auto_dispatches_every_line_as_it_parses_before_the_stream_ends() {
         .and_then(|c| c.chunks.lock().ok().and_then(|c| c.last().map(|x| x.0)))
         .expect("chunks");
     assert!(ex.iter().all(|e| e.start < stream_end));
-    // Every command was judged once, on the turn's frame, while streaming.
+    // どのコマンドも、ストリーム中にターンのフレームで 1 度だけ判定された。
     assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(1)]);
     assert_eq!(assessed_on(&h, "press return"), [Some(1)]);
-    // `done` is verified once; nothing else asks the decider.
+    // `done` は 1 度だけ検証する。ほかに decider に尋ねるものはない。
     assert_eq!(h.decider.calls_for("step_done").len(), 1);
     assert_eq!(lock(&h.decider.calls).len(), 1, "only the done check");
 }
@@ -79,8 +79,8 @@ async fn ask_judges_the_same_reply_again_after_each_action() {
     h.cfg.autonomy = Autonomy::Ask;
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // The sink pushes a changed frame after each action: the second click
-    // and the key press are judged on the frames after the earlier ones.
+    // シンクは、操作のたびに変化したフレームを入れる。2 回目の click と
+    // キーの press は、それ以前のあとのフレームで判定される。
     assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(2)]);
     assert_eq!(assessed_on(&h, "press return"), [Some(3)]);
 }
@@ -101,7 +101,7 @@ async fn auto_has_no_early_done_and_no_replan_watch() {
     let mut brain = h.brain();
     let feed = h.feed.clone();
     let (r, ()) = tokio::join!(brain.run("t"), async move {
-        // An unexpected screen change while the first reply streams.
+        // 最初の返信がストリームされている間に、想定外の画面変化が起きる。
         sleep(ms(300)).await;
         feed.push(true, None);
     });
@@ -126,9 +126,9 @@ async fn ask_still_overlaps_an_early_step_done() {
     assert_eq!(h.lines(), ["click 1 1 left"]);
 }
 
-// ------------------------------------------------------------ auto pause
+// ------------------------------------------------------------ auto の一時停止
 
-/// A live Auto run whose gate marks `press cmd+delete` as a rule pause.
+/// gate が `press cmd+delete` をルールによる一時停止として扱う、live の Auto の実行。
 fn pausing(replies: Vec<Reply>) -> Harness {
     let mut h = Harness::new(Mode::Drive, replies);
     h.cfg.autonomy = Autonomy::Auto;

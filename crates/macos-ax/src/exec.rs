@@ -1,10 +1,10 @@
-//! The Background-mode executor, platform-free: a decorator over another
-//! [`CommandSink`]. It carries out what it can through accessibility (press,
-//! focus, insert text, confirm or cancel) so the user's real pointer never
-//! moves, and hands everything else to the inner `fallback` sink unchanged.
-//! The CLI passes an event executor that posts to `PostTarget::Process(pid)`,
-//! so the one event-posting loop (sleeps, stop checks, held input, release)
-//! lives in that executor, not here.
+//! プラットフォーム非依存の Background モードの executor。別の [`CommandSink`] を
+//! ラップするデコレータである。accessibility でできること(press、focus、テキスト
+//! 挿入、確定またはキャンセル)はそれで実行するので、ユーザーの実際のポインタは
+//! 動かない。それ以外はすべて、内側の `fallback` の sink に変更せずに渡す。
+//! CLI は `PostTarget::Process(pid)` に post するイベント executor を渡す。そのため、
+//! イベント post のループ(sleep、停止チェック、押下中の入力、release)は、ここではなく
+//! そちらの executor に1つだけある。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,23 +21,23 @@ use crate::plan::{
 };
 use crate::table::{SourceCore, Staleness, check_stale, snapshot_of};
 
-/// Failure reasons that have no variant of their own in [`ExecError`].
+/// [`ExecError`] に専用の variant がない失敗の理由。
 pub(crate) mod reason {
     pub const INSERT_UNCONFIRMED: &str = "ax_insert_unconfirmed";
     pub const AX_FAILED: &str = "ax_failed";
     pub const OPEN_FAILED: &str = "open_failed";
 }
 
-/// The process id of the app in front right now (`None`: cannot tell).
+/// 現在最前面にあるアプリのプロセス ID(`None` は判別できない)。
 pub(crate) type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
 
-/// What a pixel pointer press fails with when the target app is not in
-/// front (or nobody can tell which app is).
+/// 対象アプリが最前面にない(またはどのアプリか誰にも分からない)ときの、ピクセルの
+/// ポインタ press の失敗内容。
 pub(crate) const NOT_IN_FRONT: &str = "the target app is not in front: use #N";
 
-/// Pointer presses at a screenshot point: `click`, `double`, `drag` and
-/// `hold mouse`. Moving the pointer and scrolling do not press anything;
-/// element commands name their target from the app's own tree.
+/// スクリーンショット上の点でのポインタ press。`click`、`double`、`drag`、
+/// `hold mouse` が該当する。ポインタの移動とスクロールは何も押さない。要素コマンドは、
+/// アプリ自身のツリーから対象を指名する。
 fn presses_at_a_point(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -48,15 +48,15 @@ fn presses_at_a_point(cmd: &Command) -> bool {
     )
 }
 
-/// Tunables; the defaults follow the reference client.
+/// 調整可能な値。既定値はリファレンスクライアントに合わせている。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExecConfig {
-    /// How long an AX text insert may take to show in the field's value.
+    /// AX のテキスト挿入が、フィールドの値に現れるまでにかけてよい時間。
     pub insert_settle: Duration,
-    /// Nodes a hit-test refinement may visit.
+    /// ヒットテストの絞り込みが訪れてよいノード数。
     pub hit_nodes: usize,
-    /// How long a hit-test refinement may take; it then
-    /// answers with the best node found so far.
+    /// ヒットテストの絞り込みにかけてよい時間。過ぎたら、それまでに見つけた最良の
+    /// ノードを返す。
     pub hit_time: Duration,
 }
 
@@ -70,20 +70,19 @@ impl Default for ExecConfig {
     }
 }
 
-/// Whether the blocking AX step may act. Asked right before every AX
-/// action (press, focus, write), so a stop that arrives while the step is
-/// reading still prevents the action, and a run that is not live never
-/// acts at all.
+/// ブロッキングの AX ステップが動作してよいか。AX のアクション(press、focus、書き込み)
+/// の直前に毎回尋ねる。そのため、ステップが読み取り中に届いた停止でもアクションは
+/// 防がれ、live でない実行は一切動作しない。
 #[derive(Clone, Debug)]
 pub(crate) struct Acting {
-    /// `false`: decide from reads only and assume the action succeeds.
+    /// `false`: 読み取りだけで判断し、アクションは成功したものとみなす。
     pub live: bool,
     pub stop: StopFlag,
 }
 
 impl Acting {
-    /// `Err(Stopped)` when the kill switch is set; else whether to really
-    /// perform the next action (`false` when not live).
+    /// キルスイッチが立っていれば `Err(Stopped)`。そうでなければ、次のアクションを
+    /// 実際に行うか(live でないときは `false`)。
     fn next(&self) -> Result<bool, ExecError> {
         if self.stop.is_stopped() {
             Err(ExecError::Stopped)
@@ -93,8 +92,8 @@ impl Acting {
     }
 }
 
-/// Run blocking accessibility work off the async runtime when there is
-/// one. `None` when the worker failed.
+/// 非同期ランタイムがあれば、その外でブロッキングの accessibility 処理を実行する。
+/// ワーカーが失敗したときは `None`。
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
@@ -104,9 +103,8 @@ pub(crate) async fn blocking<T: Send + 'static>(
     }
 }
 
-/// The command an element command falls back to: a left single click at
-/// `at` (frame pixels). `index` is the element command's own, so logs line
-/// up.
+/// 要素コマンドがフォールバックするコマンド。`at`(フレームのピクセル)での左
+/// シングルクリック。`index` は要素コマンド自身のもので、ログの対応が取れる。
 pub(crate) fn click_command(at: Point, index: usize) -> ParsedCommand {
     ParsedCommand::canonical(
         Command::Click {
@@ -118,8 +116,8 @@ pub(crate) fn click_command(at: Point, index: usize) -> ParsedCommand {
     )
 }
 
-/// The command `type #N "..."` falls back to after focusing or clicking
-/// the element: `type "..."`.
+/// `type #N "..."` が、要素にフォーカスまたはクリックした後でフォールバックする
+/// コマンド。`type "..."`。
 pub(crate) fn type_command(text: &str, index: usize) -> ParsedCommand {
     ParsedCommand::canonical(
         Command::Type {
@@ -129,7 +127,7 @@ pub(crate) fn type_command(text: &str, index: usize) -> ParsedCommand {
     )
 }
 
-/// The model-facing detail of a stale element.
+/// 古くなった要素について、モデルに見せる詳細。
 fn stale(why: Staleness) -> ExecError {
     let detail = match why {
         Staleness::Gone => "the element is gone",
@@ -140,27 +138,26 @@ fn stale(why: Staleness) -> ExecError {
     ExecError::StaleTarget(detail.to_owned())
 }
 
-/// What the blocking AX step decided.
+/// ブロッキングの AX ステップが決めたこと。
 enum AxStep<N> {
-    /// Done through accessibility; `focused` is the field that now has focus.
+    /// accessibility で実行した。`focused` は、今フォーカスを持つフィールド。
     Done {
         via: Via,
         focused: Option<N>,
     },
     Failed(ExecError),
-    /// No AX route: hand the command to the fallback.
+    /// AX の経路がない。コマンドを fallback に渡す。
     Fallback,
-    /// Element command without its AX action: click the element's centre.
+    /// AX のアクションがない要素コマンド。要素の中心をクリックする。
     ClickCenter,
-    /// `type #N` without an AX insert: optionally click the element first,
-    /// then type through the fallback.
+    /// AX の挿入がない `type #N`。必要なら先に要素をクリックし、その後 fallback で
+    /// 入力する。
     TypeKeys {
         click_first: bool,
     },
 }
 
-/// A successful outcome; `t` is taken after the AX call (or, when not
-/// live, the decision) returned.
+/// 成功した結果。`t` は AX の呼び出し(live でないときは判断)が戻った後に取る。
 pub(crate) fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     ExecOutcome {
         via,
@@ -169,9 +166,9 @@ pub(crate) fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     }
 }
 
-/// Blocking: try the AX route for a pixel command. When not live the
-/// route is decided from reads only (hit test, roles, available actions)
-/// and the action itself is assumed to succeed.
+/// ブロッキング。ピクセルコマンドの AX の経路を試す。live でないときは、経路を
+/// 読み取りだけ(ヒットテスト、role、使えるアクション)で判断し、アクション自体は
+/// 成功したものとみなす。
 fn try_pixel_ax<N: AxNode>(
     app: &N,
     attempt: AxAttempt,
@@ -234,8 +231,8 @@ fn try_pixel_ax<N: AxNode>(
     }
 }
 
-/// Insert `text` into `field` through AX (when live), mapping the result
-/// to a step; `not_possible` is the step when no AX write was accepted.
+/// (live の場合は)AX で `field` に `text` を挿入し、結果をステップに対応づける。
+/// `not_possible` は、AX の書き込みが1つも受け付けられなかったときのステップ。
 fn insert_step<N: AxNode>(
     field: &N,
     text: &str,
@@ -268,9 +265,9 @@ fn unconfirmed() -> ExecError {
     ExecError::Failed(reason::INSERT_UNCONFIRMED.to_owned())
 }
 
-/// Blocking: re-check a listed element and act on it through AX. When not
-/// live the checks run (stale, disabled, available actions) and the action
-/// itself is assumed to succeed.
+/// ブロッキング。列挙済みの要素を再確認し、AX で操作する。live でないときは
+/// チェック(古い、無効、使えるアクション)は行い、アクション自体は成功したものと
+/// みなす。
 fn try_element_ax<N: AxNode>(
     app: Option<&N>,
     node: &N,
@@ -290,7 +287,7 @@ fn try_element_ax<N: AxNode>(
     if !is_focus && !now.enabled {
         return AxStep::Failed(ExecError::ElementDisabled);
     }
-    // Focus `n` (when live): Ok(true) when focused or assumed focused.
+    // (live の場合は)`n` にフォーカスする。フォーカスした、またはしたとみなした場合は Ok(true)。
     let try_focus = |n: &N| acting.next().map(|perform| !perform || focus(n));
     let focused = |n: &N| AxStep::Done {
         via: Via::AxFocus,
@@ -349,22 +346,22 @@ fn ax_failed() -> ExecError {
     ExecError::Failed(reason::AX_FAILED.to_owned())
 }
 
-/// The executor state, generic over the accessibility node type.
+/// executor の状態。accessibility のノード型についてジェネリック。
 pub(crate) struct ExecCore<N: AxNode> {
     source: Arc<SourceCore<N>>,
     fallback: Box<dyn CommandSink>,
     opener: Arc<dyn AppOpener>,
     clock: SessionClock,
     stop: StopFlag,
-    /// When false nothing reaches the app: AX routes are decided from reads
-    /// and reported as `Via::DryRun`, `open` only resolves the name, and the
-    /// fallback (itself not live) plans the rest.
+    /// false のときは何もアプリに届かない。AX の経路は読み取りから判断して
+    /// `Via::DryRun` として報告し、`open` は名前を解決するだけで、残りは
+    /// (自身も live でない)fallback が計画する。
     live: bool,
     last_focused: Option<N>,
     cfg: ExecConfig,
-    /// The target app's pid and how to read the app in front: a pixel
-    /// pointer press needs the target app in front (see
-    /// [`ExecCore::set_front_check`]). `None`: no check.
+    /// 対象アプリの pid と、最前面のアプリを読む方法。ピクセルのポインタ press には、
+    /// 対象アプリが最前面にあることが必要([`ExecCore::set_front_check`] を参照)。
+    /// `None` はチェックなし。
     front: Option<(i32, FrontPid)>,
 }
 
@@ -390,17 +387,17 @@ impl<N: AxNode> ExecCore<N> {
         }
     }
 
-    /// Require the app `pid` to be in front for every pixel pointer press
-    /// (`click`, `double`, `drag`, `hold mouse` at screenshot coordinates).
-    /// The screenshot shows the app in front: when the target app is
-    /// covered, the planner and the safety check saw another app at X Y,
-    /// and the press would reach whatever the hidden target app has there.
+    /// すべてのピクセルのポインタ press(スクリーンショット座標での `click`、`double`、
+    /// `drag`、`hold mouse`)で、アプリ `pid` が最前面にあることを要求する。
+    /// スクリーンショットに写るのは最前面のアプリである。対象アプリが覆われているとき、
+    /// プランナーと安全チェックが X Y に見たのは別のアプリであり、press は隠れている
+    /// 対象アプリのその位置にあるものに届いてしまう。
     pub fn set_front_check(&mut self, pid: i32, front: FrontPid) {
         self.front = Some((pid, front));
     }
 
-    /// `Err` when `cmd` presses at a screenshot point and the target app is
-    /// not known to be in front.
+    /// `cmd` がスクリーンショット上の点を press し、対象アプリが最前面にあると
+    /// 分かっていない場合は `Err`。
     fn check_front(&self, cmd: &Command) -> Result<(), ExecError> {
         let Some((pid, front)) = &self.front else {
             return Ok(());
@@ -423,7 +420,7 @@ impl<N: AxNode> ExecCore<N> {
         self.cfg = cfg;
     }
 
-    /// What the fallback holds: this executor never holds input itself.
+    /// fallback が保持しているもの。この executor 自身は入力を保持しない。
     pub fn held(&self) -> HeldState {
         self.fallback.held()
     }
@@ -473,8 +470,8 @@ impl<N: AxNode> ExecCore<N> {
         }
     }
 
-    /// Record a successful AX step (when not live: one that would be taken).
-    /// Stamped now, after the AX call returned.
+    /// 成功した AX ステップを記録する(live でないときは、取るはずだったもの)。
+    /// AX の呼び出しが戻った後の、今の時刻を付ける。
     fn ax_done(&mut self, via: Via, focused: Option<N>) -> ExecOutcome {
         let t = self.clock.now();
         if !self.live {
@@ -486,8 +483,8 @@ impl<N: AxNode> ExecCore<N> {
         ok(via, t, true)
     }
 
-    /// A pixel command with an AX shortcut: try it, else hand the command
-    /// to the fallback as it is.
+    /// AX のショートカットがあるピクセルコマンド。まず試し、だめならコマンドを
+    /// そのまま fallback に渡す。
     async fn pixel(
         &mut self,
         cmd: &ParsedCommand,
@@ -530,8 +527,8 @@ impl<N: AxNode> ExecCore<N> {
             try_element_ax(app.as_ref(), &node, &then_for_ax, &op_for_ax, cfg, &acting)
         })
         .await;
-        // The element's centre in the pixels of the frame the fallback gets
-        // (the table's own mapping when there is no frame).
+        // fallback が受け取るフレームのピクセルでの要素の中心(フレームがなければ
+        // テーブル自身の mapping)。
         let center = {
             let (cx, cy) = then.frame.center();
             let mapping = frame.map(Mapping::for_frame).unwrap_or(stored.mapping);

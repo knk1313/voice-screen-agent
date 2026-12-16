@@ -1,18 +1,17 @@
-//! Fixed rules that run before any risk score: the deny and always-confirm
-//! rules for one command, the rules for the app that would receive the
-//! input, and which commands get a risk check at all. Shell text is
-//! classified in [`crate::shell`], key and held-input rules live in
-//! [`crate::keys`].
+//! どのリスクスコアよりも先に動く固定ルール: 1つのコマンドに対する deny と
+//! 常に確認するルール、入力の届き先のアプリに対するルール、そしてリスク検査を
+//! 行うコマンドの範囲。シェル文字列は [`crate::shell`] で分類し、キーと
+//! 押さえている入力のルールは [`crate::keys`] にある。
 
 use vsa_types::{AppRef, Assessment, Command, HoldTarget};
 
 use crate::keys::confirm_combo;
 use crate::shell::{shell_assessment, shell_text};
 
-/// Characters that act like a key press when typed: line breaks press
-/// Return; other control characters (tab, U+0003 keypad Enter, vertical tab,
-/// form feed, NEL, DEL, ...) and the Unicode line and paragraph separators
-/// can submit a field or move focus.
+/// タイプすると、キー押下と同じ働きをする文字: 改行は Return を押す。ほかの
+/// 制御文字(タブ、U+0003 のテンキー Enter、垂直タブ、改ページ、NEL、DEL など)と、
+/// Unicode の行区切りと段落区切りは、フィールドを確定したりフォーカスを動かしたり
+/// しうる。
 fn break_or_control(text: &str) -> Option<&'static str> {
     if text.contains(['\n', '\r']) {
         return Some("multiline text presses Return");
@@ -22,9 +21,9 @@ fn break_or_control(text: &str) -> Option<&'static str> {
         .then_some("control character in text can submit or move focus")
 }
 
-/// Deny and always-confirm rules for one command on its own. `None` means
-/// no rule applies (the command may still need a risk check, see
-/// [`needs_risk_check`]). Keys the agent holds are judged in `finalize`.
+/// 1つのコマンド単独に対する、deny と常に確認するルール。`None` はどのルールにも
+/// 該当しないことを表す(それでもリスク検査が必要な場合がある。[`needs_risk_check`]
+/// を参照)。エージェントが押さえているキーは `finalize` で判定する。
 pub(crate) fn rule_check(cmd: &Command) -> Option<Assessment> {
     if let Some(text) = cmd.typed_text() {
         if let Some(a) = shell_assessment(shell_text(text)) {
@@ -35,8 +34,8 @@ pub(crate) fn rule_check(cmd: &Command) -> Option<Assessment> {
         }
     }
     match cmd {
-        // The grammar only accepts modifiers for `hold`; a held ordinary key
-        // would be a key press no rule sees.
+        // 文法は `hold` に修飾キーしか許さない。修飾キー以外を押さえると、どのルールも
+        // 見ないキー押下になってしまう。
         Command::Hold(HoldTarget::Key(k)) if !k.is_modifier() => Some(backend(Assessment::deny(
             format!("hold takes modifier keys only, not {}", k.name()),
         ))),
@@ -50,8 +49,8 @@ pub(crate) fn backend(mut a: Assessment) -> Assessment {
     a
 }
 
-/// Bundle identifiers of terminal emulators: input that reaches one of
-/// these runs as shell. Compared exactly; never compare display names.
+/// 端末エミュレータの bundle identifier。これらに届く入力はシェルとして実行される。
+/// 完全一致で比較し、表示名では絶対に比較しない。
 const TERMINAL_BUNDLE_IDS: &[&str] = &[
     "com.apple.Terminal",
     "com.googlecode.iterm2",
@@ -71,56 +70,54 @@ const TERMINAL_BUNDLE_IDS: &[&str] = &[
     "org.xquartz.X11",
 ];
 
-/// Whether `app` is a terminal emulator (by bundle identifier).
+/// `app` が端末エミュレータ(bundle identifier で判定)かどうか。
 pub fn is_terminal_app(app: &AppRef) -> bool {
     app.bundle_id
         .as_deref()
         .is_some_and(|id| TERMINAL_BUNDLE_IDS.contains(&id))
 }
 
-/// Commands that send input to the app that receives it. `open` launches
-/// through a helper and is not input; `move`, `wait` and `release` change
-/// nothing in the app by themselves (a `release` that drops a drag is
-/// judged by the held-input rules).
+/// 入力の届き先のアプリに入力を送るコマンド。`open` はヘルパー経由で起動するので
+/// 入力ではない。`move`、`wait`、`release` は、それ自体ではアプリに何も変化を
+/// 与えない(ドラッグを終わらせる `release` は、押さえている入力のルールで判定する)。
 fn sends_input(cmd: &Command) -> bool {
     cmd.is_mutating() && !matches!(cmd, Command::Open { .. })
 }
 
-/// What the terminal rule asks about: everything that types or presses
-/// keys (`type`, `type #N`, and every `press` that is not a safe press:
-/// `press c`, `press control+m` (a line feed), `press cmd+v` (paste) run as
-/// shell just like `type` and Return), and every pointer press (`click`,
-/// `double`, `drag`, `hold mouse`, `press #N`): a middle click pastes in
-/// many terminals, and a click can reach a Paste menu item. Moving the
-/// pointer, scrolling, releasing and safe keys (arrows, Tab, Escape, the
-/// safe combos) are not covered: exactly the commands judged on screen
-/// ([`Command::judged_on_screen`]) plus typed text.
+/// 端末ルールが確認の対象にするもの。キーを入力または押すものすべて(`type`、
+/// `type #N`、そして safe でないすべての `press`。`press c`、`press control+m`(改行)、
+/// `press cmd+v`(貼り付け)は、`type` と Return のようにシェルとして実行される)と、
+/// ポインタの押下すべて(`click`、`double`、`drag`、`hold mouse`、`press #N`)。
+/// 中クリックは多くの端末で貼り付けになり、クリックは Paste メニュー項目に届く
+/// ことがある。ポインタの移動、スクロール、release、safe key(矢印、Tab、Escape、
+/// safe combo)は対象外で、画面で判定するコマンド([`Command::judged_on_screen`])に
+/// typed テキストを加えたものに一致する。
 fn asks_in_terminal(cmd: &Command) -> bool {
     types_text(cmd) || cmd.judged_on_screen()
 }
 
-/// `type` and `type #N`.
+/// `type` と `type #N`。
 fn types_text(cmd: &Command) -> bool {
     matches!(cmd, Command::Type { .. } | Command::TypeElement { .. })
 }
 
-/// The app that would receive the input, as far as the gate knows.
+/// 入力の届き先のアプリ。ゲートに分かる範囲のもの。
 pub(crate) enum Receiver<'a> {
-    /// Known: the app in front (drive) or the target app (background).
+    /// 判明している: 前面のアプリ(drive)、または対象のアプリ(background)。
     App(&'a AppRef),
-    /// The run reads the receiver before each command, and this time it
-    /// could not tell: it may be a terminal, even the one that runs vsa.
+    /// 実行はコマンドごとに届き先を読むが、今回は判別できなかった。端末かもしれず、
+    /// vsa を動かしている端末の可能性もある。
     Unknown,
-    /// The run does not read a receiver (not live, or no hook wired).
+    /// 実行は届き先を読まない(live でない、またはフックが接続されていない)。
     NotChecked,
 }
 
-/// Rules for the app that would receive the input. `own_terminal` holds
-/// the pids of the terminal that runs the agent (the one found from the
-/// process tree or the environment and the one the user typed "yes" in):
-/// every command that sends input there is refused. Any other terminal
-/// emulator: every command that [`asks_in_terminal`] covers asks. A receiver the run
-/// could not read fails closed: every command that sends input is refused.
+/// 入力の届き先のアプリに対するルール。`own_terminal` はエージェントを動かして
+/// いる端末の pid(プロセスツリーまたは環境変数から見つけたものと、ユーザーが
+/// "yes" を入力した端末)で、そこへ入力を送るコマンドはすべて拒否する。それ以外の
+/// 端末エミュレータでは、[`asks_in_terminal`] が対象とするコマンドをすべて確認
+/// する。読み取れなかった届き先は安全側に倒し(fail closed)、入力を送るコマンドを
+/// すべて拒否する。
 pub(crate) fn receiver_check(
     cmd: &Command,
     receiver: Receiver<'_>,
@@ -156,15 +153,15 @@ pub(crate) fn receiver_check(
     ))))
 }
 
-/// Commands whose risk question carries the screenshot: those judged on
-/// screen ([`Command::judged_on_screen`]) plus `type #N` (an element
-/// command). Plain `type` and `open` are judged from their text.
+/// リスクの質問にスクリーンショットを付けるコマンド。画面で判定するもの
+/// ([`Command::judged_on_screen`])に `type #N`(要素コマンド)を加えたもの。
+/// 通常の `type` と `open` は、テキストから判定する。
 pub(crate) fn sends_image(cmd: &Command) -> bool {
     cmd.judged_on_screen() || matches!(cmd, Command::TypeElement { .. })
 }
 
-/// Whether the command gets a risk score: anything that can click, send,
-/// type or open, except safe presses ([`Command::is_safe_press`]).
+/// リスクスコアを付けるコマンドかどうか。safe な press([`Command::is_safe_press`])
+/// を除き、クリック、送信、入力、オープンのいずれかができるものすべて。
 pub(crate) fn needs_risk_check(cmd: &Command) -> bool {
     match cmd {
         Command::Click { .. }
@@ -276,7 +273,7 @@ mod tests {
         }
     }
 
-    /// Obfuscated and indirect forms of dangerous commands.
+    /// 難読化された形や間接的な形の危険なコマンド。
     #[test]
     fn dangerous_shell_text_is_denied() {
         let bad = [
@@ -315,8 +312,8 @@ mod tests {
         }
     }
 
-    /// Ordinary text that mentions dangerous commands: asked about (or
-    /// allowed), never denied.
+    /// 危険なコマンドに触れているだけの普通のテキスト: 確認する(または許可する)が、
+    /// deny はしない。
     #[test]
     fn benign_text_is_not_denied() {
         let asked = [
@@ -475,7 +472,7 @@ mod tests {
 
     #[test]
     fn held_cmd_turns_press_into_the_shortcut() {
-        // Delete combos split over hold + press.
+        // hold + press に分割された削除 combo。
         for (h, p) in [
             (&["cmd"][..], &["delete"][..]),
             (&["cmd", "shift"], &["delete"]),
@@ -485,7 +482,7 @@ mod tests {
             assert_eq!(a.verdict, Verdict::Confirm, "{h:?} {p:?}");
             assert!(a.reason.starts_with("deletes: "), "{}", a.reason);
         }
-        // Any other shortcut that is not known safe asks.
+        // safe と分かっていないそのほかのショートカットは、確認する。
         for (h, p) in [
             (&["cmd"][..], &["q"][..]),
             (&["cmd"], &["w"]),
@@ -537,7 +534,7 @@ mod tests {
                 assert_eq!(a.verdict, Verdict::Confirm, "{h:?} {text:?}");
             }
         }
-        // Every character a safe combo with the held key, or no chord held.
+        // どの文字も、押さえているキーとの safe combo になるか、chord を押さえていない。
         assert!(held_check(&ty("cl"), &held(&["cmd"])).is_none());
         assert!(held_check(&ty("hello"), &held(&["shift"])).is_none());
         assert!(held_check(&ty(""), &held(&["cmd"])).is_none());
@@ -576,7 +573,7 @@ mod tests {
         }
     }
 
-    /// A held non-modifier never gets here: `rule_check` denies it first.
+    /// 修飾キー以外のキーを押さえた状態はここに来ない。`rule_check` が先に deny する。
     #[test]
     fn commands_that_skip_the_risk_check() {
         let no = [
@@ -603,7 +600,7 @@ mod tests {
         assert!(rule_check(&Command::Hold(HoldTarget::Key(key("return")))).is_some());
     }
 
-    /// `space` is not among them: it activates the focused control.
+    /// `space` は含まれない。フォーカスのあるコントロールを操作するため。
     #[test]
     fn safe_keys_and_combos_skip_the_risk_check() {
         let safe: &[&[&str]] = &[

@@ -1,7 +1,7 @@
-//! Pixel layout detection and conversion of 32-bit bitmaps (as Quartz hands
-//! them out, rows possibly padded) to tightly packed RGBA8.
+//! 32ビットビットマップ(Quartz が渡す形で、行にパディングがありうる)のピクセル
+//! レイアウトの検出と、パディングなしの RGBA8 への変換。
 
-/// Byte offsets of the colour channels inside one 4-byte pixel.
+/// 4バイトのピクセル内での、色チャンネルのバイトオフセット。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelLayout {
     pub r: usize,
@@ -10,7 +10,7 @@ pub struct PixelLayout {
 }
 
 impl PixelLayout {
-    /// B, G, R, A in memory (ScreenCaptureKit's SDR output).
+    /// メモリ上の並びが B, G, R, A(ScreenCaptureKit の SDR 出力)。
     pub const BGRA: Self = Self { r: 2, g: 1, b: 0 };
     pub const RGBA: Self = Self { r: 0, g: 1, b: 2 };
     pub const ARGB: Self = Self { r: 1, g: 2, b: 3 };
@@ -22,12 +22,12 @@ const BYTE_ORDER_MASK: u32 = 0x7000;
 const BYTE_ORDER_DEFAULT: u32 = 0;
 const BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
 const BYTE_ORDER_32_BIG: u32 = 4 << 12;
-/// `kCGImagePixelFormatMask`: anything but packed 8-bit channels is refused.
+/// `kCGImagePixelFormatMask`。パックされた8ビットのチャンネル以外は拒否する。
 const PIXEL_FORMAT_MASK: u32 = 0xF_0000;
 const FLOAT_COMPONENTS: u32 = 1 << 8;
 
-/// The channel layout of a `CGImage` with these properties, or `None` when
-/// it is not a plain 8-bit, 4-channel bitmap (convert those another way).
+/// これらのプロパティを持つ `CGImage` のチャンネルレイアウト。普通の8ビット4チャンネルの
+/// ビットマップでなければ `None`(それは別の方法で変換する)。
 pub fn layout_from_bitmap_info(
     bits_per_pixel: usize,
     bits_per_component: usize,
@@ -60,7 +60,7 @@ pub fn layout_from_bitmap_info(
     })
 }
 
-/// [`to_rgba_into`] into a new buffer (tests).
+/// [`to_rgba_into`] を新しいバッファに対して行う(テスト用)。
 #[cfg(test)]
 pub fn to_rgba(
     data: &[u8],
@@ -74,16 +74,15 @@ pub fn to_rgba(
     Some(out)
 }
 
-/// Copy a 32-bit bitmap with `bytes_per_row` (>= `width * 4`) into packed
-/// RGBA8. Alpha is set to 255: a screen grab is opaque, and premultiplied or
-/// skipped alpha would only confuse later stages. `None` when the buffer is
-/// too short for the stated geometry.
+/// `bytes_per_row`(`width * 4` 以上)を持つ32ビットビットマップを、パディングなしの
+/// RGBA8 にコピーする。アルファは 255 にする。画面の grab は不透明であり、
+/// premultiplied やスキップされたアルファは、後段を混乱させるだけだから。宣言された
+/// ジオメトリに対してバッファが短い場合は `None`。
 ///
-/// `out` is resized to exactly
-/// `width * height * 4` bytes (reusing its allocation) and every pixel is
-/// written in place, so a grabber keeps one allocation for the whole
-/// session and never pushes pixel by pixel. On `None` its content is
-/// unspecified.
+/// `out` は、ちょうど `width * height * 4` バイトにリサイズされ(確保済みのメモリを
+/// 再利用する)、すべてのピクセルがその場で書き込まれる。そのため grabber は、
+/// セッション全体で確保を1回に保て、ピクセルを1つずつ push することもない。
+/// `None` のとき、その内容は未規定である。
 pub fn to_rgba_into(
     data: &[u8],
     width: usize,
@@ -110,8 +109,8 @@ pub fn to_rgba_into(
     if row_bytes == 0 {
         return Some(());
     }
-    // One monomorphised loop per common layout keeps the inner loop free of
-    // run-time channel offsets.
+    // 一般的なレイアウトごとに単相化したループを1つ用意することで、内側のループが
+    // 実行時のチャンネルオフセットを持たずに済む。
     match layout {
         PixelLayout::BGRA => convert(data, bytes_per_row, row_bytes, out, |[b, g, r, _]| {
             [r, g, b]
@@ -132,10 +131,9 @@ pub fn to_rgba_into(
     }
 }
 
-/// Write every destination row of `out` (rows of `row_bytes`) from the
-/// matching source row of `data` (rows of `bytes_per_row`), mapping each
-/// source pixel to R, G, B and setting alpha to 255. The caller has checked
-/// that `data` holds all rows.
+/// `out` のすべての出力行(`row_bytes` ずつの行)を、`data` の対応する元の行
+/// (`bytes_per_row` ずつの行)から書き込む。元の各ピクセルを R, G, B に対応づけ、
+/// アルファを 255 にする。呼び出し側が、`data` がすべての行を持つことを確認済みである。
 fn convert(
     data: &[u8],
     bytes_per_row: usize,
@@ -157,7 +155,7 @@ fn convert(
     Some(())
 }
 
-/// BGRA rows (ScreenCaptureKit's default) -> packed RGBA8.
+/// BGRA の行(ScreenCaptureKit の既定)から、パディングなしの RGBA8 へ。
 #[cfg(test)]
 pub fn bgra_to_rgba(
     data: &[u8],
@@ -184,7 +182,7 @@ mod tests {
             layout_from_bitmap_info(32, 8, 6 | (2 << 12)),
             Some(PixelLayout::BGRA)
         );
-        // kCGImageAlphaPremultipliedLast, default order.
+        // kCGImageAlphaPremultipliedLast、バイトオーダーは既定。
         assert_eq!(layout_from_bitmap_info(32, 8, 1), Some(PixelLayout::RGBA));
         assert_eq!(
             layout_from_bitmap_info(32, 8, 4 | (4 << 12)),
@@ -200,15 +198,15 @@ mod tests {
     fn refuses_other_formats() {
         assert_eq!(layout_from_bitmap_info(24, 8, 0), None);
         assert_eq!(layout_from_bitmap_info(64, 16, 1), None);
-        assert_eq!(layout_from_bitmap_info(32, 8, 0), None); // no alpha slot
-        assert_eq!(layout_from_bitmap_info(32, 8, 1 | (1 << 12)), None); // 16-bit order
-        assert_eq!(layout_from_bitmap_info(32, 8, 1 | (1 << 16)), None); // packed 10-bit
+        assert_eq!(layout_from_bitmap_info(32, 8, 0), None); // アルファのスロットがない
+        assert_eq!(layout_from_bitmap_info(32, 8, 1 | (1 << 12)), None); // 16ビットのバイトオーダー
+        assert_eq!(layout_from_bitmap_info(32, 8, 1 | (1 << 16)), None); // パックされた10ビット
         assert_eq!(layout_from_bitmap_info(32, 8, 1 | (1 << 8)), None); // float
     }
 
     #[test]
     fn converts_bgra_with_row_padding() {
-        // 2x2 image, 12 bytes per row (4 bytes padding, filled with 0xEE).
+        // 2x2 の画像。1行12バイト(4バイトのパディングを 0xEE で埋める)。
         let data = [
             1, 2, 3, 9, 4, 5, 6, 9, 0xEE, 0xEE, 0xEE, 0xEE, //
             7, 8, 9, 9, 10, 11, 12, 9, 0xEE, 0xEE, 0xEE, 0xEE,
@@ -230,7 +228,7 @@ mod tests {
     #[test]
     fn short_or_inconsistent_buffers_fail() {
         assert_eq!(bgra_to_rgba(&[0; 15], 2, 2, 8), None);
-        assert_eq!(bgra_to_rgba(&[0; 64], 4, 2, 8), None); // stride < width*4
+        assert_eq!(bgra_to_rgba(&[0; 64], 4, 2, 8), None); // stride が width*4 未満
         assert_eq!(bgra_to_rgba(&[], 0, 0, 0), Some(vec![]));
     }
 
@@ -255,7 +253,7 @@ mod tests {
         to_rgba_into(&data, 2, 1, 8, PixelLayout::BGRA, &mut out).unwrap();
         assert_eq!(out, vec![3, 2, 1, 255, 7, 6, 5, 255]);
         assert_eq!(out.as_ptr(), ptr, "no new allocation");
-        // A smaller frame shrinks the length, keeps the allocation.
+        // 小さいフレームは長さを縮めるが、確保済みのメモリは保つ。
         to_rgba_into(&data[..4], 1, 1, 4, PixelLayout::RGBA, &mut out).unwrap();
         assert_eq!(out, vec![1, 2, 3, 255]);
         assert_eq!(out.as_ptr(), ptr);

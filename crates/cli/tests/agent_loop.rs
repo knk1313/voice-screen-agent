@@ -1,6 +1,6 @@
-//! The planner loop wired from the real parts (rule gate, event executor,
-//! frame ring), with a scripted model, a scripted user and a backend that
-//! makes "the app" react to every click with a new frame.
+//! 実物の部品(ルールゲート、イベント executor、フレームの ring)をつないだ planner
+//! のループ。台本どおりに動くモデル、台本どおりに答えるユーザー、そしてクリックの
+//! たびに「アプリ」が新しいフレームで反応するバックエンドを使う。
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,8 +37,8 @@ fn frame(t: f64) -> Frame {
     }
 }
 
-/// Risk depends on the frame it is shown: frame 1 is a harmless screen
-/// (score 0), any later frame has a Send button under the pointer (score 4).
+/// リスクは、表示されたフレームによって決まる。フレーム 1 は無害な画面(スコア 0)で、
+/// それ以降のフレームは、ポインタの下に Send ボタンがある(スコア 4)。
 #[derive(Default)]
 struct ByFrame {
     seen: Mutex<Vec<(String, Vec<u64>)>>,
@@ -78,7 +78,7 @@ fn answers(q: &[Question], score: f64) -> Vec<Answer> {
         .collect()
 }
 
-/// Always the same risk.
+/// 常に同じリスク。
 struct Always(f64);
 
 #[async_trait]
@@ -96,8 +96,7 @@ impl Decider for Always {
     }
 }
 
-/// Records what is posted; every mouse-up makes the app react with a new
-/// frame.
+/// 送られたものを記録する。マウスアップのたびに、アプリが新しいフレームで反応する。
 struct Reacting {
     ring: Arc<FrameRing>,
     clock: SessionClock,
@@ -117,7 +116,7 @@ impl InputBackend for Reacting {
     }
 }
 
-/// Says yes after `wait`.
+/// `wait` のあとで yes と答える。
 struct SlowYes {
     asked: AtomicU32,
     wait: Duration,
@@ -147,8 +146,8 @@ impl Rig {
             .count()
     }
 
-    /// What a running capture does between kept frames: confirm that the
-    /// newest frame still shows the screen.
+    /// 実行中のキャプチャが、残したフレームの合間に行うこと: 最新のフレームが、まだ
+    /// 画面を表していることを確認する。
     fn verify_continuously(&self) -> tokio::task::JoinHandle<()> {
         let (ring, clock) = (Arc::clone(&self.ring), self.clock);
         tokio::spawn(async move {
@@ -246,7 +245,7 @@ async fn the_second_click_of_a_reply_is_judged_on_the_frame_after_the_first() {
         .iter()
         .find(|(line, _)| line.contains("click 640 360"))
         .map(|(_, seqs)| seqs.clone());
-    // Judged on the frame the first click produced, so it was asked about.
+    // 最初のクリックが生んだフレームで判定されたので、確認の対象になった。
     assert_eq!(second, Some(vec![2]), "{seen:?}");
     assert_eq!(yes.asked.load(Ordering::SeqCst), 1);
     assert_eq!(rig.clicks(), 2);
@@ -254,9 +253,9 @@ async fn the_second_click_of_a_reply_is_judged_on_the_frame_after_the_first() {
 
 #[tokio::test]
 async fn an_approval_is_not_reused_on_a_changed_screen() {
-    // Turn 1: a risky click; the user says yes after 300 ms, but the screen
-    // changed while they were asked: not run. Turn 2: the same line on the
-    // new screen is asked about again, and then runs.
+    // ターン 1: リスクのあるクリック。ユーザーは 300 ms 後に yes と答えるが、確認して
+    // いる間に画面が変わったので、実行しない。ターン 2: 新しい画面での同じ行は、もう
+    // 一度確認され、そのあとで実行される。
     let yes = yes_after(300);
     let mut rig = rig(
         vec![
@@ -283,8 +282,8 @@ async fn an_approval_is_not_reused_on_a_changed_screen() {
 
 #[tokio::test]
 async fn an_approval_on_an_unchanged_screen_runs_without_costing_a_turn() {
-    // The model re-reads each screenshot and writes the point one pixel off
-    // every turn: every approval runs at once.
+    // モデルがスクリーンショットを読み直し、毎ターン1ピクセルずれた点を書く: 承認は
+    // すべて、すぐに実行される。
     let yes = yes_after(300);
     let mut rig = rig(
         vec![
@@ -307,8 +306,8 @@ async fn an_approval_on_an_unchanged_screen_runs_without_costing_a_turn() {
 
 #[tokio::test]
 async fn an_approval_asked_by_a_finalize_rule_is_not_run_on_a_changed_screen() {
-    // The decider allows the click; the held-key rule in `finalize` asks
-    // ("click with cmd held"), and the screen changes before the answer.
+    // decider はクリックを許可する。`finalize` の、キーを押さえているときのルールが
+    // 確認する("click with cmd held")。そして、回答の前に画面が変わる。
     let yes = yes_after(300);
     let mut rig = rig(
         vec!["hold cmd\nclick 640 360\n".into()],
@@ -331,8 +330,8 @@ async fn an_approval_asked_by_a_finalize_rule_is_not_run_on_a_changed_screen() {
 
 #[tokio::test]
 async fn auto_runs_risky_clicks_with_the_real_gate_and_never_asks_the_decider() {
-    // A decider that scores everything at the top: in Ask every click
-    // would be asked about; in Auto it is never even consulted.
+    // すべてに最高点を付ける decider: Ask ではすべてのクリックが確認される。Auto では
+    // 問い合わせすらされない。
     let d = Arc::new(ByFrame::default());
     let yes = yes_after(0);
     let mut rig = rig_with(

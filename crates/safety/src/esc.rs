@@ -1,18 +1,18 @@
-//! The kill-switch pattern: Escape pressed twice within a short window.
+//! kill switch のパターン: 短い時間内に Escape を2回押す。
 
-/// Seconds within which the second Escape must follow the first.
+/// 1回目の Escape に続いて2回目が来なければならない秒数。
 const WINDOW_SECS: f64 = 1.0;
 
-/// Detects Esc twice within one second. Pure logic: the caller supplies time.
+/// 1秒以内の Esc 2回押しを検出する。純粋なロジックで、時刻は呼び出し側が渡す。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EscDetector {
     last: Option<f64>,
 }
 
 impl EscDetector {
-    /// Feed an Escape key-down at time `t` (seconds, monotonic). Returns true
-    /// when this is the second Esc within one second (inclusive). A trigger
-    /// resets the detector, so a third quick Esc starts a new pair.
+    /// 時刻 `t`(秒、単調増加)の Escape キーダウンを渡す。1秒以内(境界を含む)に
+    /// 2回目の Esc が来たとき true を返す。発火すると検出器をリセットするので、
+    /// 続けて3回押したときは3回目から新しい組が始まる。
     pub(crate) fn on_escape(&mut self, t: f64) -> bool {
         match self.last {
             Some(prev) if t >= prev && t - prev <= WINDOW_SECS => {

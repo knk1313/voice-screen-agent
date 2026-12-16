@@ -1,4 +1,4 @@
-//! Instant commands: a tiny English grammar matched before any model call.
+//! 即時コマンド。モデルを呼ぶ前に照合する、小さな英語の文法。
 //!
 //! ```text
 //! open <app or folder>            scroll up|down [N | a bit | a lot | more]
@@ -7,10 +7,10 @@
 //! type <text>                     again | a little more   (after a scroll)
 //! ```
 //!
-//! A match becomes ordinary command lines ([`plan`]) that run through the
-//! safety gate like lines a model wrote. Anything that only looks like one
-//! of these ("open the settings and turn on dark mode", "type a reply to
-//! Anna") is not matched and goes to the model.
+//! 一致したものは、通常のコマンド行（[`plan`]）になり、モデルが書いた行と同じように
+//! 安全 gate を通って実行される。これらの形に見えるだけのもの
+//! （"open the settings and turn on dark mode"、"type a reply to Anna"）は
+//! 一致させず、モデルに回す。
 
 use vsa_types::limits::SCROLL_PX_PER_LINE;
 use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
@@ -18,31 +18,31 @@ use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
 use crate::keys::{normalize_key, parse_combo};
 use crate::parse::{MAX_OPEN_CHARS, MAX_SCROLL_PX, MAX_TYPE_CHARS};
 
-/// "again" and "a little more" only count this long after a scroll.
+/// "again" と "a little more" は、スクロールからこの時間内のものだけを数える。
 pub const REPEAT_WINDOW_S: f64 = 15.0;
-/// One scroll notch in screenshot pixels.
+/// スクロール 1 ノッチ分のスクリーンショットのピクセル数。
 pub const NOTCH_PX: i32 = 120;
 pub const DEFAULT_NOTCHES: i32 = 3;
 pub const MAX_NOTCHES: i32 = 30;
-/// The smallest scroll a repeat produces: one scroll line.
+/// 繰り返しで生じる最小のスクロール量。スクロール 1 行分。
 const MIN_REPEAT_PX: i32 = SCROLL_PX_PER_LINE;
 
-/// The last scroll that ran in the session, for "again".
+/// セッションで最後に実行したスクロール。"again" のために持つ。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LastScroll {
-    /// When it ran, in session seconds (the same clock as `now`).
+    /// 実行した時刻。セッション秒（`now` と同じ時計）。
     pub t: f64,
     pub dx: i32,
     pub dy: i32,
 }
 
-/// What an utterance asks for.
+/// 発話が求めているもの。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     Open {
         name: String,
     },
-    /// `dy > 0` scrolls down.
+    /// `dy > 0` は下へスクロールする。
     Scroll {
         dx: i32,
         dy: i32,
@@ -50,7 +50,7 @@ pub enum Intent {
     Press {
         keys: Vec<Key>,
     },
-    /// At the pointer: `count` 2 is a double click.
+    /// ポインタの位置で行う。`count` が 2 ならダブルクリック。
     Click {
         button: MouseButton,
         count: u8,
@@ -58,7 +58,7 @@ pub enum Intent {
     Type {
         text: String,
     },
-    /// The last scroll again; `half` for "a little more".
+    /// 最後のスクロールをもう一度行う。"a little more" のときは `half`。
     Repeat {
         dx: i32,
         dy: i32,
@@ -66,7 +66,7 @@ pub enum Intent {
     },
 }
 
-/// A matched command that cannot run right now. The message is for the user.
+/// 一致したが、いまは実行できないコマンド。メッセージはユーザー向け。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InstantError {
     #[error("no screen frame yet")]
@@ -75,7 +75,7 @@ pub enum InstantError {
     NoPointer,
 }
 
-/// Words that make a phrase a task for the model, not an instant command.
+/// 含まれていると、その文が即時コマンドではなく、モデルへのタスクになる語。
 const TASKY: &[&str] = &[
     "and", "then", "in", "into", "on", "onto", "to", "with", "for", "from", "at", "about", "after",
     "before", "until", "so", "that", "which", "if",
@@ -113,7 +113,7 @@ fn starts_with_article(s: &str) -> bool {
         .is_some_and(|w| ARTICLES.contains(&w.to_lowercase().as_str()))
 }
 
-/// Drop leading politeness and trailing "please", ".", "!".
+/// 先頭の丁寧語と、末尾の "please"、"."、"!" を落とす。
 fn tidy(text: &str) -> String {
     let mut s = text.trim().replace('\u{2019}', "'");
     loop {
@@ -144,7 +144,7 @@ fn tidy(text: &str) -> String {
     s.trim_end_matches([' ', '.', '!']).trim().to_owned()
 }
 
-/// The text between matching quotes, when `s` is wholly quoted.
+/// `s` の全体が引用符で囲まれているとき、その間のテキスト。
 fn quoted_body(s: &str) -> Option<&str> {
     let first = s.chars().next()?;
     let last = s.chars().next_back()?;
@@ -162,10 +162,10 @@ fn chord(names: &[&str]) -> Option<Vec<Key>> {
     names.iter().map(|n| normalize_key(n)).collect()
 }
 
-/// The instant command `text` asks for, or `None` (send it to the model).
+/// `text` が求める即時コマンド。なければ `None`（モデルに送る）。
 ///
-/// `last_scroll` is the last scroll that ran; "again" and "a little more"
-/// match only within [`REPEAT_WINDOW_S`] of it, measured to `now`.
+/// `last_scroll` は最後に実行したスクロール。"again" と "a little more" は、
+/// `now` までで測って、その [`REPEAT_WINDOW_S`] 以内のときだけ一致する。
 pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Option<Intent> {
     if text.trim().contains('\n') || text.chars().count() > MAX_TYPE_CHARS + 16 {
         return None;
@@ -199,8 +199,8 @@ pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Op
 fn type_intent(rest: &str) -> Option<Intent> {
     let body = match quoted_body(rest) {
         Some(body) => body,
-        // Literal text only when it does not read like a task: "type a
-        // reply to Anna" goes to the model; quote the text to type it.
+        // タスクのように読めないときだけ、リテラルのテキストとして扱う。
+        // "type a reply to Anna" はモデルに回す。入力したいテキストは引用符で囲む。
         None if starts_with_article(rest) || is_tasky(rest) => return None,
         None => rest,
     };
@@ -381,7 +381,7 @@ fn repeat_intent(toks: &[&str], last: Option<LastScroll>, now: f64) -> Option<In
     })
 }
 
-/// `v` times `k`, at least one 40 px line, same direction.
+/// `v` の `k` 倍。最低でも 40 px の 1 行分で、向きは同じ。
 fn scaled(v: i32, k: f64) -> i32 {
     if v == 0 {
         return 0;
@@ -392,11 +392,12 @@ fn scaled(v: i32, k: f64) -> i32 {
     v.signum() * magnitude as i32
 }
 
-/// Command lines for `intent` on a frame of `width` x `height` pixels.
+/// `width` x `height` ピクセルのフレームでの、`intent` に対するコマンド行。
 ///
-/// `pointer` is the user's pointer in that frame's pixels, or `None` when it
-/// is unknown or outside the frame. Scrolls land at the pointer when known
-/// (so it does not jump), else at the frame centre. A click needs the pointer.
+/// `pointer` は、そのフレームのピクセルで表したユーザーのポインタ。
+/// 不明なとき、またはフレームの外にあるときは `None`。スクロールは、
+/// ポインタが分かっていればその位置で行い（飛ばないようにするため）、
+/// 分からなければフレームの中心で行う。click にはポインタが要る。
 pub fn plan(
     intent: &Intent,
     width: u32,
@@ -722,7 +723,7 @@ mod tests {
             ["scroll 10 20 0 360"]
         );
         assert_eq!(lines(plan(&i, 1000, 600, None)), ["scroll 500 300 0 360"]);
-        // A pointer outside the frame is treated as unknown.
+        // フレームの外にあるポインタは、不明として扱う。
         assert_eq!(
             lines(plan(&i, 1000, 600, Some(Point::new(1000, 5)))),
             ["scroll 500 300 0 360"]

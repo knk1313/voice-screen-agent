@@ -1,9 +1,9 @@
-//! Local telemetry: structured events, never sent anywhere.
+//! ローカルのテレメトリ。構造化したイベントで、どこにも送らない。
 
 use serde_json::Value;
 
 pub trait EventLog: Send + Sync {
-    /// Record one event. `fields` is a JSON object.
+    /// イベントを 1 件記録する。`fields` は JSON オブジェクト。
     fn event(&self, kind: &str, fields: Value);
 }
 

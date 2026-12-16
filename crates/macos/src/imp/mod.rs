@@ -1,6 +1,6 @@
-//! macOS implementation. Every FFI call sits in a small function with a
-//! `// SAFETY:` note; everything that can be decided without the OS lives in
-//! the platform-free modules of the crate.
+//! macOS の実装。FFI の呼び出しはすべて小さな関数に収め、`// SAFETY:` の注記を付ける。
+//! OS なしで判断できることはすべて、クレートのプラットフォーム非依存のモジュールに
+//! ある。
 
 mod apps;
 mod displays;
@@ -33,30 +33,29 @@ use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode
 
 use crate::handoff::Handoff;
 
-/// One slice of the main run loop in [`run_main_queue`]: how often `until`
-/// is checked.
+/// [`run_main_queue`] でメインの run loop を回す1スライス。`until` を確認する頻度。
 const MAIN_SLICE_S: f64 = 0.1;
 
-/// Monotonic seconds since the first call in this process.
+/// このプロセスでの最初の呼び出しからの、単調増加する秒数。
 pub(crate) fn mono_now() -> f64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// True on the process's main thread.
+/// プロセスのメインスレッドなら true。
 pub(crate) fn is_main_thread() -> bool {
     unsafe extern "C" {
         fn pthread_main_np() -> std::ffi::c_int;
     }
-    // SAFETY: pthread_main_np takes no arguments and only reads thread state.
+    // SAFETY: pthread_main_np は引数を取らず、スレッドの状態を読むだけである。
     unsafe { pthread_main_np() == 1 }
 }
 
-/// Run `f` on the main thread and return its result: directly when already
-/// there, else through the main dispatch queue, waiting at most `timeout`.
-/// `None` when the main thread did not get to it in time (it is not running
-/// [`run_main_queue`] or the overlay loop). A late `f` still runs later; its
-/// result is then dropped.
+/// `f` をメインスレッドで実行し、その結果を返す。すでにメインスレッドなら直接、
+/// そうでなければメインの dispatch queue を通し、最大 `timeout` だけ待つ。メイン
+/// スレッドが時間内に処理しなかった場合(それが [`run_main_queue`] やオーバーレイの
+/// ループを回していない)は `None`。遅れた `f` は後で実行されるが、その結果は
+/// 捨てられる。
 pub(crate) fn on_main<T: Send + 'static>(
     timeout: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -71,9 +70,9 @@ pub(crate) fn on_main<T: Send + 'static>(
     rx.recv_timeout(timeout).ok()
 }
 
-/// Like [`on_main`], except that a late `f` never runs: once the wait
-/// timed out, the job is cancelled. For jobs whose
-/// effect someone must undo, such as switching the input source.
+/// [`on_main`] と同じだが、遅れた `f` は決して実行されない。待ちがタイムアウトした時点で
+/// ジョブは取り消される。入力ソースの切り替えのように、効果を誰かが元に戻さなければ
+/// ならないジョブ向け。
 pub(crate) fn on_main_unless_late<T: Send + 'static>(
     timeout: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -83,15 +82,15 @@ pub(crate) fn on_main_unless_late<T: Send + 'static>(
     }
     let handoff = Arc::new(Handoff::<T>::default());
     let job = Arc::clone(&handoff);
-    // Nothing in the job panics: dispatch calls it through an `extern "C"`
-    // trampoline.
+    // ジョブの中に panic するものはない。dispatch は `extern "C"` の trampoline を
+    // 通して呼ぶため。
     DispatchQueue::main().exec_async(move || {
         autoreleasepool(|_| job.run(f));
     });
     handoff.wait(timeout)
 }
 
-/// See [`crate::run_main_queue`].
+/// [`crate::run_main_queue`] を参照。
 pub fn run_main_queue(until: impl Fn() -> bool) {
     if !is_main_thread() {
         while !until() {
@@ -100,17 +99,17 @@ pub fn run_main_queue(until: impl Fn() -> bool) {
         return;
     }
     layout::warm_keyboard_layout();
-    // SAFETY: kCFRunLoopDefaultMode is a constant CFString exported by
-    // CoreFoundation, valid for the life of the process.
+    // SAFETY: kCFRunLoopDefaultMode は CoreFoundation がエクスポートする定数の CFString で、
+    // プロセスが生きている間ずっと有効である。
     let mode = unsafe { kCFRunLoopDefaultMode };
     while !until() {
-        // The default mode of the main run loop always includes the main
-        // dispatch queue, so this services `DispatchQueue::main()` work and
-        // run-loop sources (notifications) for one slice.
+        // メインの run loop の default モードは、常にメインの dispatch queue を含む。
+        // そのため、これで `DispatchQueue::main()` の処理と、run loop の source
+        // (通知)を1スライス分サービスする。
         let result = autoreleasepool(|_| CFRunLoop::run_in_mode(mode, MAIN_SLICE_S, false));
         if result == CFRunLoopRunResult::Finished {
-            // Nothing to run in this mode (should not happen on main): do
-            // not spin.
+            // このモードで実行するものがない(メインスレッドでは起きないはず)。
+            // 空回りしないようにする。
             std::thread::sleep(Duration::from_secs_f64(MAIN_SLICE_S));
         }
     }

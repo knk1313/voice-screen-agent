@@ -1,20 +1,18 @@
-//! The dispatcher: runs queued commands strictly in order.
+//! ディスパッチャ。キューのコマンドを、厳密に順番どおり実行する。
 //!
-//! It owns the sink and the run state for the length of a turn. For each
-//! command: skip it when the run is stopping, refuse it when the mode does
-//! not allow it, judge it (the assessment started while the model wrote,
-//! or a new one on a frame after the reply's last action), let the gate
-//! finalize it in order (asking the user when needed), check that the
-//! screen it was judged on is still the screen, then run it: brain
-//! commands (say, note, task, inspect, done) here, show commands on the
-//! presenter, everything else through the sink; and record how it went.
+//! ターンの間、シンクと実行の状態を持つ。コマンドごとに次のことを行う。
+//! 実行が止まりかけていれば飛ばす。モードが許さなければ拒否する。判定する
+//! （モデルが書いている間に始めた評価、または返信の最後の操作のあとのフレームでの
+//! 新しい評価）。gate に順番どおり確定させる（必要ならユーザーに尋ねる）。
+//! 判定した画面がいまも同じ画面かを確かめる。それから実行する。brain の
+//! コマンド（say、note、task、inspect、done）はここで、show コマンドは
+//! presenter で、それ以外はシンクを通して実行する。そして結果を記録する。
 //!
-//! Every wait (the queue, the early-done hold, the settle, the assessment,
-//! the user's confirmation, the screen check, the sink) is bounded or
-//! raced against the stop and interrupt flags. The moment either is seen,
-//! held keys and buttons are released; a command the sink is running is
-//! cut short (its future is dropped: the executor releases what it
-//! pressed) and nothing later runs.
+//! すべての待機（キュー、早期 done の保留、画面の落ち着き待ち、評価、
+//! ユーザーの確認、画面の確認、シンク）は、時間で区切るか、stop と
+//! interrupt のフラグと競わせる。どちらかを見た瞬間に、押されているキーと
+//! ボタンを離す。シンクが実行中のコマンドは途中で打ち切り（その future を
+//! drop する。executor が、押したものを離す）、それ以降は何も実行しない。
 
 use std::sync::Arc;
 
@@ -34,11 +32,11 @@ use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
 use crate::util::{Abort, AbortOnDrop, corner, halted, point_label, pointer_target, release};
 
-/// How a command that was handed to the executor (or would have been, in
-/// a dry run) went, in the words the log, the model's context and the
-/// terminal use: `ok`, `ok, simulated`, `error: ...`, `cut short: stopped`
-/// or `cut short: interrupted`, plus `, would ask user` when a run that is
-/// not live could not ask about it.
+/// executor に渡したコマンド（dry-run なら渡すはずだったコマンド）がどうなったか。
+/// ログ、モデルのコンテキスト、ターミナルが使う言葉で表す。`ok`、
+/// `ok, simulated`、`error: ...`、`cut short: stopped`、`cut short: interrupted`。
+/// live でない実行が、そのコマンドについて尋ねられなかったときは、
+/// さらに `, would ask user` が付く。
 pub fn status_text(verdict: &Assessment, outcome: &ExecOutcome) -> String {
     let mut status = match (&outcome.error, outcome.via) {
         (Some(e @ (ExecError::Stopped | ExecError::Interrupted)), _) => format!("cut short: {e}"),
@@ -58,11 +56,11 @@ pub(crate) struct Dispatcher<'a> {
     tasks: &'a mut TaskStore,
     run: &'a mut Run,
     turn: &'a mut Turn,
-    /// Set when nothing more of the reply runs (by the producer when the
-    /// reply failed, here when the screen moved or `open` ran): pending
-    /// commands are dropped and the producer stops reading.
+    /// 返信の残りがもう実行されないときに立てる（返信が失敗したときはプロデューサーが、
+    /// 画面が動いた、または `open` が実行されたときはここで）。保留中のコマンドは
+    /// 捨てられ、プロデューサーは読むのをやめる。
     abort: &'a Abort,
-    /// A stop or interrupt was seen and held input was released.
+    /// stop または割り込みを見て、押されていた入力を離した。
     halt_seen: bool,
 }
 
@@ -102,9 +100,9 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// Dispatch everything the producer queues, in order. Commands wait for
-    /// `hold` to become true first. Held input is released as soon as a
-    /// stop or interrupt is seen, even while waiting for the next line.
+    /// プロデューサーがキューに入れたものを、順にすべてディスパッチする。コマンドは、
+    /// 先に `hold` が true になるのを待つ。stop や割り込みを見たら、次の行を
+    /// 待っている間でも、押されていた入力をすぐに離す。
     pub(crate) async fn drain(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Item>,
@@ -134,7 +132,7 @@ impl<'a> Dispatcher<'a> {
                         tokio::select! {
                             biased;
                             () = halted(&self.sh.stop, &self.sh.interrupt) => self.on_halt(),
-                            // A closed channel means nobody holds us back.
+                            // チャネルが閉じていれば、私たちを止めるものはない。
                             _ = hold.wait_for(|released| *released) => {}
                         }
                     }
@@ -144,8 +142,8 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// A stop or interrupt was seen: release held input now, not when the
-    /// turn unwinds.
+    /// stop または割り込みを見た。ターンが巻き戻るのを待たず、
+    /// 押されていた入力をいま離す。
     fn on_halt(&mut self) {
         self.halt_seen = true;
         release(&mut *self.sink, &self.sh.release_report());
@@ -159,7 +157,7 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// The run is stopping: this command does not run.
+    /// 実行が止まりかけている。このコマンドは実行しない。
     fn skip(&mut self, cmd: &ParsedCommand, written: &str) {
         self.on_halt();
         let reason = format!("skipped: {}", self.halt_reason());
@@ -185,9 +183,8 @@ impl<'a> Dispatcher<'a> {
         self.run.timings.push(timing);
     }
 
-    /// Run one queued command: refuse it when the mode does not allow it,
-    /// get its verdict (judge, finalize, check the screen), then run it and
-    /// record how it went.
+    /// キューのコマンドを 1 つ実行する。モードが許さなければ拒否する。
+    /// 判定を得て（判定、確定、画面の確認）、実行し、結果を記録する。
     pub(crate) async fn dispatch(&mut self, q: Queued) {
         let Queued {
             cmd,
@@ -244,22 +241,21 @@ impl<'a> Dispatcher<'a> {
         self.run_and_record(&cmd, &written, &verdict, timing).await;
     }
 
-    /// The verdict `cmd` runs under: judged on the right frame, finalized
-    /// by the gate in order (asking the user when needed), and, for a
-    /// command judged on the screen, only while that screen is still the
-    /// screen ([`Self::screen_still_as_judged`]). When the screen changed
-    /// without a prompt, the command is judged again on the new screen, at
-    /// most [`MAX_REJUDGE`] times; then it is dropped with the rest of the
-    /// reply. `Err` says why it does not run.
+    /// `cmd` を実行するときの判定。正しいフレームで判定し、gate に順番どおり
+    /// 確定させ（必要ならユーザーに尋ねる）、画面で判定するコマンドなら、
+    /// その画面がまだ同じ画面のときだけ実行する（[`Self::screen_still_as_judged`]）。
+    /// 確認なしに画面が変わったときは、新しい画面でもう一度判定する。
+    /// 回数は最大 [`MAX_REJUDGE`] 回で、それを超えたら、返信の残りと一緒に捨てる。
+    /// `Err` は、実行しない理由。
     async fn verdict(
         &mut self,
         cmd: &ParsedCommand,
         assess: Option<AbortOnDrop<Assessment>>,
         timing: &mut ActionTiming,
     ) -> Result<Assessment, NotRun> {
-        // Once this reply has acted, a command judged on the screen is judged
-        // on a frame that shows the result. The assessment started while the
-        // model was writing (on the turn's frame) is dropped.
+        // この返信がすでに操作を行ったあとは、画面で判定するコマンドは、
+        // その結果が写っているフレームで判定する。モデルが書いている間に
+        // （ターンのフレームで）始めた評価は捨てる。
         let (mut pending, mut judged) = if self.judged_after_action(&cmd.command) {
             drop(assess);
             (None, self.frame_after_action().await?)
@@ -306,10 +302,10 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// The frame a command is judged on once the reply has acted: the
-    /// newest frame after the screen settled, which must show the screen
-    /// after the last action (taken after it, or confirmed unchanged since)
-    /// and have the turn's size and display.
+    /// 返信がすでに操作を行ったあとに、コマンドを判定するフレーム。画面が
+    /// 落ち着いたあとの最新のフレームで、最後の操作のあとの画面が写っていなければ
+    /// ならない（その操作のあとに撮ったか、それ以降変わっていないことを確認済み）。
+    /// そして、ターンと同じサイズとディスプレイでなければならない。
     async fn frame_after_action(&mut self) -> Result<SharedFrame, NotRun> {
         let sh = self.sh;
         let last = self.run.last_dispatch_t;
@@ -325,8 +321,8 @@ impl<'a> Dispatcher<'a> {
         Ok(fresh)
     }
 
-    /// `Err` when `frame` is of another size or display than the turn's:
-    /// the reply's coordinates mean nothing on it.
+    /// `frame` が、ターンと別のサイズまたはディスプレイなら `Err`。
+    /// 返信の座標は、そのフレームでは意味を持たない。
     fn same_space(&self, frame: &Frame) -> Result<(), NotRun> {
         let turn = &self.turn.frame;
         if frame.width == turn.width && frame.height == turn.height && frame.display == turn.display
@@ -339,8 +335,8 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// The gate's risk assessment of `cmd`: the one started while the model
-    /// was writing, or a new one on `judged`.
+    /// `cmd` に対する gate のリスク評価。モデルが書いている間に始めたもの、
+    /// または `judged` での新しいもの。
     async fn assess_on(
         &mut self,
         cmd: &ParsedCommand,
@@ -369,10 +365,10 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// Let the gate finalize `assessment` in order (it may ask the user).
-    /// Returns the final verdict and the session time it was known. A
-    /// pending question is abandoned (as "no") when the run stops or the
-    /// user takes over; a live run never runs a `Confirm` nobody answered.
+    /// gate に `assessment` を順番どおり確定させる（ユーザーに尋ねることがある）。
+    /// 最終的な判定と、それが分かったセッション時刻を返す。保留中の質問は、
+    /// 実行が stop されるか、ユーザーが操作を取り戻すと、放棄される（「いいえ」として）。
+    /// live の実行は、誰も答えなかった `Confirm` を実行しない。
     async fn finalize(
         &mut self,
         cmd: &ParsedCommand,
@@ -380,23 +376,24 @@ impl<'a> Dispatcher<'a> {
     ) -> Result<(Assessment, f64), NotRun> {
         let sh = self.sh;
         let acts = sh.cfg.acts();
-        // Only a run that acts can ask; a dry run reports "would ask". A
-        // rule in `finalize` may ask too: `Assessment::asked` says so after.
+        // 尋ねられるのは、操作する実行だけ。dry-run は「尋ねることになる」と報告する。
+        // `finalize` の中のルールが尋ねることもある。そのときは、あとで
+        // `Assessment::asked` が示す。
         let prompting = acts && assessment.verdict == Verdict::Confirm;
         if prompting {
             sh.presenter
                 .state(AgentState::Paused, &format!("confirm: {}", cmd.line));
         }
         let held = self.sink.held();
-        // Who would receive this input right now: the gate refuses the
-        // terminal that runs the agent.
+        // この入力が、いま誰に届くか。gate は、エージェントを動かしている
+        // ターミナルへの入力を拒否する。
         let receiver = sh.receiver.as_ref().and_then(|f| f());
         let now = Situation {
             held: &held,
             receiver: receiver.as_ref(),
         };
-        // Time at a prompt does not count against the run. Any `finalize`
-        // of a run that acts may ask; one that does not returns at once.
+        // プロンプトで過ごした時間は、実行の時間に数えない。操作する実行の
+        // `finalize` はすべて尋ねることがある。操作しない実行は、すぐに返る。
         let pause = acts.then(|| sh.pauses.begin());
         let finalized = tokio::select! {
             biased;
@@ -407,8 +404,8 @@ impl<'a> Dispatcher<'a> {
         let answered_t = sh.clock.now();
         let mut verdict = finalized.ok_or(NotRun::Halted)?;
         if verdict.verdict == Verdict::Confirm && acts {
-            // The gate could not ask: a live run never runs an unconfirmed
-            // command.
+            // gate が尋ねられなかった。live の実行は、確認されていない
+            // コマンドを実行しない。
             verdict.verdict = Verdict::Deny;
             verdict.reason.push_str(" (not confirmed: could not ask)");
         }
@@ -416,18 +413,19 @@ impl<'a> Dispatcher<'a> {
             sh.presenter
                 .state(AgentState::Working, &format!("turn {}", self.turn.n));
         }
-        // The flags may have been set while the command was judged or
-        // confirmed: it must not start now.
+        // コマンドを判定または確認している間に、フラグが立っているかもしれない。
+        // いま開始してはならない。
         if sh.halted() {
             return Err(NotRun::Halted);
         }
         Ok((verdict, answered_t))
     }
 
-    /// `Autonomy::Auto`: before a command a fixed rule would have asked
-    /// about (`Assessment::pause`), show it and wait `auto_pause`, so the
-    /// user can stop it or take over. `Err`: the run halted meanwhile and
-    /// the command must not run. Only in a run that acts.
+    /// `Autonomy::Auto`: 固定のルールなら尋ねるはずのコマンド
+    /// （`Assessment::pause`）の前で、それを表示して `auto_pause` だけ待つ。
+    /// その間にユーザーが止めるか、操作を取り戻せるようにする。`Err` は、
+    /// その間に実行が止まったことを表し、コマンドを実行してはならない。
+    /// 操作する実行でだけ行う。
     async fn auto_pause(&mut self, cmd: &ParsedCommand, verdict: &Assessment) -> Result<(), ()> {
         let sh = self.sh;
         let wait = sh.cfg.auto_pause;
@@ -452,23 +450,21 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// Whether the screen a command was judged on is still the screen now.
+    /// コマンドを判定した画面が、いまも同じ画面かどうか。
     ///
-    /// Invariant: a command whose risk depends on the screen
-    /// ([`Command::judged_on_screen`]) runs only on a screen that was judged
-    /// for it. It is called after the verdict and before the run, in a run
-    /// that acts (a dry run never changes the screen):
+    /// 不変条件: リスクが画面で決まるコマンド
+    /// （[`Command::judged_on_screen`]）は、そのために判定した画面でしか
+    /// 実行しない。これは、判定のあと、実行の前に、操作する実行で呼ばれる
+    /// （dry-run は画面を変えない）。
     ///
-    /// - "now" is the first frame known to show the screen after the user
-    ///   answered when the gate asked (`answered_t`), else the newest frame.
-    ///   No such frame: [`Screen::Unconfirmed`].
-    /// - The same frame as `judged`: [`Screen::AsJudged`].
-    /// - Otherwise the screen around the command's target points (both ends
-    ///   of a drag) is compared; a command without a point (a key press)
-    ///   compares the whole frame against `replan_min_area`.
+    /// - 「いま」の画面は、gate が尋ねたときは、ユーザーが答えたあとの画面が写って
+    ///   いると分かっている最初のフレーム（`answered_t`）、そうでなければ最新のフレーム。
+    ///   そのようなフレームがなければ [`Screen::Unconfirmed`]。
+    /// - `judged` と同じフレームなら [`Screen::AsJudged`]。
+    /// - それ以外は、コマンドの対象の点（drag なら両端）の周りの画面を比べる。
+    ///   点のないコマンド（キーの press）は、フレーム全体を `replan_min_area` と比べる。
     ///
-    /// It never waits longer than the app-response timeout, and only after
-    /// a prompt.
+    /// 待つ時間は、アプリの応答のタイムアウトを超えず、プロンプトのあとに限る。
     async fn screen_still_as_judged(
         &mut self,
         cmd: &Command,
@@ -514,8 +510,8 @@ impl<'a> Dispatcher<'a> {
         })
     }
 
-    /// Run an allowed command (or show what it would do) and record it: the
-    /// timing, the model's context, the log and the presenter.
+    /// 許可されたコマンドを実行する（または、何をするはずかを見せる）。そして
+    /// タイミング、モデルのコンテキスト、ログ、presenter に記録する。
     async fn run_and_record(
         &mut self,
         cmd: &ParsedCommand,
@@ -548,8 +544,8 @@ impl<'a> Dispatcher<'a> {
         }
         let status = status_text(verdict, &outcome);
         if verdict.verdict == Verdict::Confirm {
-            // The gate could not ask (not live): the status says what a live
-            // run would do.
+            // gate が尋ねられなかった（live でない）。status は、live の
+            // 実行が何をするかを表す。
             sh.log(
                 kinds::WOULD_ASK,
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": verdict.reason }),
@@ -584,20 +580,20 @@ impl<'a> Dispatcher<'a> {
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": status }),
             );
         }
-        // A `say` line was already shown through `Presenter::say`.
+        // `say` の行は、`Presenter::say` ですでに表示済み。
         if !matches!(cmd.command, Command::Say { .. }) {
             sh.presenter.command(cmd, verdict, &outcome);
         }
         if outcome.error.is_none() {
             match &cmd.command {
                 Command::Open { name } => {
-                    // A URL opens in the browser: there is no app named
-                    // after it to find in front at `done`.
+                    // URL はブラウザで開く。`done` のときに最前面で
+                    // 探すべき、その名前のアプリはない。
                     self.run.opened = (!vsa_types::url::is_web_url(name)).then(|| name.clone());
                     if sh.cfg.mode == Mode::Drive && sh.cfg.acts() {
-                        // The opened app comes to the front some time after
-                        // `open` returns: input written after it in the same
-                        // reply could reach whatever was in front before.
+                        // 開いたアプリは、`open` が返ってからしばらくして前面に出る。
+                        // 同じ返信でそのあとに書かれた入力は、それまで最前面にあった
+                        // ものに届いてしまうかもしれない。
                         self.abort.set();
                         self.run.feedback(format!(
                             "{written} ran; the rest of that reply was not run. Look at the new \
@@ -618,7 +614,7 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// The gate refused the command.
+    /// gate がコマンドを拒否した。
     fn denied(
         &mut self,
         cmd: &ParsedCommand,
@@ -637,21 +633,21 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// Whether `cmd` must be judged on a frame taken after this reply's
-    /// previous action took effect (see [`Command::judged_on_screen`]).
-    /// Only in a run that acts: otherwise the screen never changes.
+    /// `cmd` を、この返信の前の操作が反映されたあとに撮ったフレームで
+    /// 判定しなければならないか（[`Command::judged_on_screen`] を参照）。
+    /// 操作する実行でだけ。そうでなければ、画面は変わらない。
     fn judged_after_action(&self, cmd: &Command) -> bool {
         self.checks_screen(cmd) && self.turn.mutated
     }
 
-    /// Whether `cmd` may only run on the screen it was judged on
-    /// ([`Self::screen_still_as_judged`]): a command judged on the screen,
-    /// in a run that acts with `Autonomy::Ask` (`Auto` dispatches at once).
+    /// `cmd` を、判定した画面でしか実行してはならないか
+    /// （[`Self::screen_still_as_judged`]）。画面で判定するコマンドで、
+    /// `Autonomy::Ask` で操作する実行のとき（`Auto` は、すぐにディスパッチする）。
     fn checks_screen(&self, cmd: &Command) -> bool {
         self.sh.cfg.acts() && self.sh.cfg.asks() && cmd.judged_on_screen()
     }
 
-    /// Record a command that does not run, and why.
+    /// 実行しないコマンドと、その理由を記録する。
     fn not_run(&mut self, cmd: &ParsedCommand, written: &str, why: NotRun, timing: ActionTiming) {
         match why {
             NotRun::Halted => self.skip(cmd, written),
@@ -660,10 +656,10 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// An approved command that was not run: the screen changed while the
-    /// user was asked, or no fresh frame showed it. The rest of the reply
-    /// does not run either. No approval is kept: written again, it is
-    /// judged and asked again.
+    /// 承認されたが実行されなかったコマンド。ユーザーに尋ねている間に画面が
+    /// 変わった、または画面が写ったフレームがなかった。返信の残りも
+    /// 実行しない。承認は残さない。もう一度書かれたら、判定し直して
+    /// 尋ね直す。
     fn not_run_after_prompt(
         &mut self,
         cmd: &ParsedCommand,
@@ -702,8 +698,8 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// This command and the rest of the reply are not run (the screen
-    /// moved under the reply's coordinates).
+    /// このコマンドと返信の残りは実行しない（返信の座標が指す画面が
+    /// 動いた）。
     fn drop_rest(
         &mut self,
         cmd: &ParsedCommand,
@@ -726,10 +722,10 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// `Err` when the command would post input and the front end says the
-    /// agent may not act right now (Secure Input hides keys from the kill
-    /// switch). Only checked when the run acts. `wait` posts nothing and
-    /// `release` only lets go of what the agent holds.
+    /// コマンドが入力を投稿するはずで、フロントエンドがエージェントはいま
+    /// 操作してはならないと言っているときは `Err`（Secure Input はキーを
+    /// kill switch から隠す）。操作する実行でだけ検査する。`wait` は何も
+    /// 投稿せず、`release` はエージェントが押しているものを離すだけ。
     fn can_act(&self, cmd: &Command) -> Result<(), String> {
         let posts = !matches!(
             cmd,
@@ -747,8 +743,8 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// The agent may not act right now: release held input, skip this
-    /// command and end the turn.
+    /// エージェントはいま操作してはならない。押されている入力を離し、
+    /// このコマンドを飛ばして、ターンを終わらせる。
     fn blocked(&mut self, cmd: &ParsedCommand, written: &str, why: &str, timing: ActionTiming) {
         release(&mut *self.sink, &self.sh.release_report());
         self.drop_rest(cmd, written, why, timing);
@@ -800,8 +796,8 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
-    /// Run an allowed command. `None`: a stop or interrupt cut the sink's
-    /// command short (its future was dropped).
+    /// 許可されたコマンドを実行する。`None` は、stop や割り込みがシンクの
+    /// コマンドを途中で打ち切ったこと（その future は drop された）。
     async fn perform(&mut self, cmd: &ParsedCommand) -> Option<ExecOutcome> {
         let outcome = match &cmd.command {
             Command::Say { text } => {
@@ -867,8 +863,8 @@ impl<'a> Dispatcher<'a> {
         self.run.feedback(note);
     }
 
-    /// Crop the newest frame (the turn's frame when the size changed) and
-    /// attach it to the next turn.
+    /// 最新のフレーム（サイズが変わったときはターンのフレーム）を切り抜き、
+    /// 次のターンに添付する。
     async fn inspect(&mut self, rect: vsa_types::Rect) {
         let frame = self
             .sh
@@ -890,7 +886,7 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// Show commands draw on the presenter, in global points.
+    /// show コマンドは、presenter にグローバルなポイントで描く。
     fn show(&mut self, cmd: &Command) -> ExecOutcome {
         let m = self.turn.mapping;
         let p = &self.sh.presenter;
@@ -932,46 +928,45 @@ impl<'a> Dispatcher<'a> {
     }
 }
 
-/// How many times a command whose screen changed between its verdict and
-/// its run (without a prompt) is judged again on the new screen before it
-/// is dropped with the rest of the reply: the check cannot hold a run up
-/// for longer than a few decider calls.
+/// 判定から実行までの間に（確認なしに）画面が変わったコマンドを、新しい画面で
+/// 判定し直す回数。これを超えたら、返信の残りと一緒に捨てる。
+/// この検査が実行を引き止めるのは、decider を数回呼ぶ時間までに抑える。
 const MAX_REJUDGE: u32 = 2;
 
-/// Why a command judged on the screen after an action did not run.
+/// 操作のあとに画面で判定したコマンドが、実行されなかった理由。
 const NO_SCREENSHOT: &str = "no screenshot showed the screen after the last action";
 
-/// What [`Dispatcher::screen_still_as_judged`] found.
+/// [`Dispatcher::screen_still_as_judged`] が見つけたもの。
 enum Screen {
-    /// The screen the command was judged on is still the screen: run it.
+    /// コマンドを判定した画面は、いまも同じ画面。実行する。
     AsJudged,
-    /// It changed: this is the newest frame.
+    /// 変わった。これが最新のフレーム。
     Changed(SharedFrame),
-    /// No frame showed the screen (after the prompt, when there was one).
+    /// 画面が写ったフレームがなかった（プロンプトがあれば、そのあとで）。
     Unconfirmed,
 }
 
-/// Why an approved command did not run.
+/// 承認されたコマンドが実行されなかった理由。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recheck {
-    /// The screen changed while the user was asked.
+    /// ユーザーに尋ねている間に、画面が変わった。
     Changed,
-    /// No frame confirmed the screen after the answer.
+    /// 答えのあとの画面を確認したフレームがなかった。
     Unconfirmed,
 }
 
-/// Why a command does not run.
+/// コマンドが実行されない理由。
 enum NotRun {
-    /// The run is stopping or the user took over.
+    /// 実行が止まりかけている、またはユーザーが操作を取り戻した。
     Halted,
-    /// This command and the rest of the reply are dropped, for this reason.
+    /// このコマンドと返信の残りを、この理由で捨てる。
     DropRest(String),
-    /// The user approved it, but the screen did not hold.
+    /// ユーザーは承認したが、画面が保たれなかった。
     AfterPrompt(Recheck),
 }
 
-/// Points whose surroundings must be unchanged for a pointer command to
-/// run: its target, and both ends of a drag. Empty for key presses.
+/// ポインタのコマンドを実行するために、周りが変わっていてはならない点。
+/// その対象と、drag の両端。キーの press では空。
 fn screen_points(cmd: &Command) -> Vec<Point> {
     let mut points: Vec<Point> = pointer_target(cmd).into_iter().collect();
     if let Command::Drag { to, .. } = cmd {

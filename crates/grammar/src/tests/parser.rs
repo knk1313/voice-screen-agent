@@ -267,7 +267,7 @@ fn smart_quotes_delimit_strings() {
         cmd("say \u{2018}ok\u{2019}"),
         Command::Say { text: "ok".into() }
     );
-    // Curly quotes inside the text are kept as typed.
+    // テキストの中の曲がった引用符は、入力されたまま残す。
     assert_eq!(
         cmd("type \"it\u{2019}s fine\""),
         Command::Type {
@@ -418,7 +418,7 @@ fn limits() {
     assert!(matches!(cmd(&ok), Command::Type { .. }));
     let long = format!("type \"{}\"", "a".repeat(2001));
     assert_eq!(reason(&long), "type text longer than 2000 chars");
-    // Characters, not bytes.
+    // バイトではなく文字で数える。
     let multibyte = format!("type \"{}\"", "\u{3042}".repeat(2000));
     assert!(matches!(cmd(&multibyte), Command::Type { .. }));
 
@@ -436,7 +436,7 @@ fn bounds_follow_the_config() {
         parsed("click 1280 0", &px()),
         Some(Parsed::Rejected(_))
     ));
-    // No size: only non-negative is checked.
+    // サイズなし。負でないことだけを検査する。
     assert!(matches!(
         cmd_with("click 99999 99999", &unbounded()),
         Command::Click { .. }
@@ -445,7 +445,7 @@ fn bounds_follow_the_config() {
         reason_with("click -1 5", &unbounded()),
         "point -1,5 outside screenshot"
     );
-    // One side alone does not bound.
+    // 片側だけでは上限にならない。
     let half = ParserConfig {
         width: Some(100),
         ..ParserConfig::default()
@@ -466,7 +466,7 @@ fn fractional_numbers_round() {
     );
 }
 
-// ------------------------------------------------------------- elements
+// ------------------------------------------------------------- 要素
 
 fn with_table() -> ParserConfig {
     px().with_elements(table())
@@ -531,7 +531,7 @@ fn element_lines_validate_against_the_table() {
         reason_with(r#"type #2 "x""#, &cfg),
         "element #2 is disabled"
     );
-    // Focusing or pointing at a disabled element is harmless.
+    // 無効な要素を focus したり指したりしても、害はない。
     assert_eq!(cmd_with("focus #2", &cfg), Command::FocusElement { id: 2 });
     assert_eq!(
         cmd_with("point #2", &cfg),
@@ -687,7 +687,7 @@ fn norm1000_converts_points() {
             at: Point::new(0, 0)
         }
     );
-    // 1000 is the edge: clamped to the last pixel.
+    // 1000 は端。最後のピクセルに丸める。
     assert_eq!(
         cmd_with("move 1000 1000", &grid()),
         Command::Move {
@@ -720,7 +720,7 @@ fn norm1000_validates_on_the_grid() {
         reason_with("click 5 -1", &grid()),
         "point 5,-1 outside screenshot"
     );
-    // 1280 is a fine pixel, not a fine grid number.
+    // 1280 はピクセルとしては正常だが、グリッドの数値としては正常でない。
     assert!(matches!(
         parsed("click 1280 5", &grid()),
         Some(Parsed::Rejected(_))
@@ -743,7 +743,7 @@ fn norm1000_scales_lengths_and_keeps_scroll_amounts() {
             rect: Rect::new(128, 80, 640, 400)
         }
     );
-    // A one-unit length never collapses to zero pixels.
+    // 長さ 1 ユニットは、0 ピクセルにつぶれない。
     assert_eq!(
         cmd_with("highlight 0 0 1 1", &grid()),
         Command::Highlight {
@@ -758,7 +758,7 @@ fn norm1000_scales_lengths_and_keeps_scroll_amounts() {
 
 #[test]
 fn norm1000_circle_radius_uses_the_mean_size() {
-    // mean(1280, 800) = 1040; 100/1000 of that is 104.
+    // mean(1280, 800) = 1040。その 100/1000 は 104。
     assert_eq!(
         cmd_with("circle 500 500 100", &grid()),
         Command::Circle {
@@ -820,7 +820,7 @@ fn open_takes_http_and_https_urls_with_a_longer_cap() {
             name: "http://example.com".to_owned()
         }
     );
-    // The canonical line round-trips.
+    // 正規の行は、往復しても変わらない。
     let line = cmd(&format!("open \"{cal}\"")).to_string();
     assert_eq!(cmd(&line).to_string(), line);
     let long = format!("open \"https://example.com/{}\"", "a".repeat(2100));
@@ -836,7 +836,7 @@ fn open_takes_http_and_https_urls_with_a_longer_cap() {
         let r = reason(bad);
         assert!(r.contains(why), "{bad}: {r}");
     }
-    // App and folder names are unchanged.
+    // アプリ名とフォルダ名は変わらない。
     assert_eq!(
         cmd(r#"open "Google Chrome""#),
         Command::Open {

@@ -1,5 +1,5 @@
-//! Offline tests against a local HTTP server: providers, speech-to-text and
-//! the key-handling rules.
+//! ローカルの HTTP サーバーを相手にしたオフラインのテスト: provider、speech-to-text、
+//! キーの扱いのルール。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,7 +58,7 @@ async fn next(stream: &mut TextStream) -> Option<Result<String, ModelError>> {
         .expect("stream stalled: deltas are not delivered incrementally")
 }
 
-/// Everything the stream yields: the text and the first error, if any.
+/// ストリームが返すものすべて: テキストと、あれば最初のエラー。
 async fn drain(mut stream: TextStream) -> (String, Option<ModelError>) {
     let mut text = String::new();
     while let Some(item) = next(&mut stream).await {
@@ -105,7 +105,7 @@ async fn anthropic_streams_deltas_incrementally_and_sends_the_right_request() {
     assert_eq!(p.name(), "anthropic:claude-haiku-5-5");
     let mut stream = p.stream(request(true)).await.unwrap();
 
-    // The first delta arrives while the server is still holding the rest back.
+    // 最初の差分は、サーバーが残りを止めている間に届く。
     assert_eq!(next(&mut stream).await.unwrap().unwrap(), "open \"Saf");
     gate.notify_one();
     let (rest, err) = drain(stream).await;
@@ -272,7 +272,7 @@ async fn missing_key_names_the_variable_and_sends_nothing() {
     assert!(e.to_string().contains("VSA_TEST_DEFINITELY_UNSET_KEY"));
     assert!(server.captured().is_empty());
 
-    // A blank value counts as missing.
+    // 空白だけの値は、未設定として扱う。
     let c = cfg("anthropic", &server.base).with_key_lookup(|_| Some("  \n".into()));
     let p = AnthropicProvider::new("m", &c).unwrap();
     assert!(matches!(
@@ -401,7 +401,8 @@ async fn local_vendors_need_no_key_and_send_none() {
         Piece::text("data: [DONE]\n\n"),
     ])])
     .await;
-    // Defaults would read OLLAMA-less env; only the base URL is overridden.
+    // デフォルトの config は OLLAMA 関連の環境変数を読まないので、上書きするのは
+    // base URL だけにする。
     let c = ModelConfig::default().with_base_url("ollama", &format!("{}/v1", server.base));
     let p = OpenAiCompatProvider::new("ollama", "llama3.2:3b", &c).unwrap();
     let (text, err) = drain(p.stream(request(false)).await.unwrap()).await;
@@ -571,7 +572,7 @@ async fn http_stt_sends_a_multipart_wav() {
         .position(|w| w == b"RIFF")
         .expect("wav payload");
     assert_eq!(&r.body[riff + 8..riff + 12], b"WAVE");
-    // Header plus 1600 samples of 2 bytes.
+    // ヘッダに加えて、2バイトのサンプル1600個。
     let data_len = u32::from_le_bytes(r.body[riff + 40..riff + 44].try_into().unwrap());
     assert_eq!(data_len, 3200);
 }
@@ -590,12 +591,12 @@ async fn http_stt_errors_and_edge_cases() {
     assert!(!e.to_string().contains(KEY));
     assert_eq!(server.captured()[0].path, "/openai/v1/audio/transcriptions");
 
-    // Empty audio: no request at all.
+    // 空の音声: リクエストは一切送らない。
     let before = server.captured().len();
     assert_eq!(s.transcribe(&[], 16_000).await.unwrap(), "");
     assert_eq!(server.captured().len(), before);
 
-    // Missing key.
+    // キーがない。
     let c = ModelConfig::default()
         .with_base_url("openai", &server.base)
         .with_key_env("openai", "VSA_TEST_DEFINITELY_UNSET_KEY");
@@ -643,7 +644,7 @@ async fn anthropic_max_tokens_ends_with_truncated() {
         "Truncated is the last item"
     );
 
-    // A normal stop stays a clean end.
+    // 通常の停止は、正常終了のままにする。
     let ok = format!(
         "{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\n{MESSAGE_STOP}",
         anthropic_delta("done\n")
@@ -673,7 +674,7 @@ async fn openai_finish_reason_length_ends_with_truncated() {
         );
         assert!(next(&mut stream).await.is_none());
     }
-    // finish_reason stop with [DONE] is a clean end.
+    // finish_reason が stop で [DONE] もあれば、正常終了である。
     let body = format!(
         "{}{}data: [DONE]\n\n",
         chat_chunk("ok"),
@@ -719,12 +720,12 @@ async fn everything_from_one_config_shares_one_client() {
     let c = cfg("anthropic", &server.base);
     let clone = c.clone();
     assert!(!c.client_built(), "built lazily");
-    // A provider and a decider built from different clones fill one cell.
+    // 別々の clone から作った provider と decider は、1つのセルを共有する。
     let _p = provider("anthropic:m", &clone).unwrap();
     assert!(c.client_built(), "the clone built the shared client");
     let _d = crate::decider("structured:anthropic:m", &c).unwrap();
     assert!(c.shares_client_with(&clone));
-    // A changed timeout is a new config with its own client.
+    // タイムアウトを変えると、専用のクライアントを持つ新しい config になる。
     let slower = c.clone().with_timeout(Duration::from_secs(5));
     assert!(!slower.client_built());
     assert!(c.client_built());
@@ -741,7 +742,7 @@ async fn error_body_and_json_body_reads_are_capped() {
         .unwrap();
     assert_eq!(got.len(), 1000);
 
-    // An error status with a huge body still maps to a short message.
+    // 巨大なボディを持つエラーステータスも、短いメッセージに変換される。
     let server = TestServer::start(vec![Canned::full(500, "text/plain", &big)]).await;
     let p = AnthropicProvider::new("m", &cfg("anthropic", &server.base)).unwrap();
     match start_err(&p, request(false)).await {
@@ -790,7 +791,7 @@ mod command_stt {
         fn script(&self, body: &str) -> String {
             let path = self.0.join("stt.sh");
             std::fs::write(&path, body).unwrap();
-            // Run through `sh` so the file needs no exec bit.
+            // `sh` 経由で実行するので、ファイルに実行ビットは不要。
             format!("sh {}", path.display())
         }
     }
@@ -804,7 +805,7 @@ mod command_stt {
     #[tokio::test]
     async fn runs_the_program_with_the_wav_path_last_and_cleans_up() {
         let dir = Dir::new("ok");
-        // Prints: the first arg, the wav magic and size, then the path itself.
+        // 出力するもの: 最初の引数、wav のマジックとサイズ、そしてパスそのもの。
         let line = dir.script(
             "for last; do :; done\n\
              printf '  %s|%s|%s|%s \\n' \"$1\" \"$(head -c 4 \"$last\")\" \"$(wc -c < \"$last\" | tr -d ' ')\" \"$last\"\n",
@@ -847,14 +848,14 @@ mod command_stt {
             Err(ModelError::Protocol(m)) if m.contains("cannot run")
         ));
 
-        // Silence: nothing is run.
+        // 無音: 何も実行しない。
         assert_eq!(s.transcribe(&[], 16_000).await.unwrap(), "");
     }
 
     #[tokio::test]
     async fn command_output_is_bounded_and_the_child_never_blocks() {
         let dir = Dir::new("flood");
-        // 3 MB on each pipe; a reader that stopped early would deadlock it.
+        // 各パイプに3 MB を流す。途中で読むのをやめるリーダーがあると、デッドロックする。
         let ok = dir.script(
             "head -c 3000000 /dev/zero | tr '\\0' 'a'\nhead -c 3000000 /dev/zero | tr '\\0' 'e' >&2\n",
         );

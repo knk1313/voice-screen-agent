@@ -1,11 +1,11 @@
-//! Who is in control: the user or the agent.
+//! 操作の主導権がユーザーとエージェントのどちらにあるかを決める。
 //!
-//! The arbiter sees every input event from the listen-only monitor. Events
-//! the agent posted itself carry a tag and are ignored. Everything else is
-//! the user: Esc twice stops the whole run, other input marks the user as
-//! active and (in drive mode) interrupts the current turn. While a
-//! confirmation prompt is open, the user's typing is the answer, not a
-//! takeover.
+//! arbiter は、listen-only のモニターが観測するすべての入力イベントを見る。
+//! エージェント自身が送ったイベントにはタグが付いていて、無視する。それ以外は
+//! すべてユーザーの操作として扱う。Esc の2回押しは実行全体を止め、それ以外の入力は
+//! ユーザーが操作中であることを記録し、(drive モードでは)現在のターンを中断する。
+//! 確認プロンプトが開いている間は、ユーザーのキー入力は回答であり、操作の引き継ぎ
+//! ではない。
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -15,27 +15,27 @@ use vsa_types::{Activity, InputKind, InterruptFlag, Mode, ObservedInput, StopFla
 
 use crate::esc::EscDetector;
 
-/// Mouse-move events needed inside [`MOVE_WINDOW`] before motion counts as the
-/// user. A bumped trackpad produces one or two; a hand on the mouse, many.
+/// [`MOVE_WINDOW`] の間に何回マウス移動イベントが来たら、ユーザーの操作とみなすか。
+/// トラックパッドに軽く触れただけなら1〜2回、マウスを握っていれば多数になる。
 const MOVE_EVENTS: usize = 3;
-/// Seconds within which those move events must fall.
+/// 上の移動イベントが収まっていなければならない秒数。
 const MOVE_WINDOW: f64 = 0.3;
 
-/// What user input does to a running turn.
+/// ユーザーの入力が、実行中のターンに与える影響。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
-    /// User input interrupts the turn: live drive mode, where the agent
-    /// shares the pointer and keyboard with the user.
+    /// ユーザーの入力でターンを中断する。ポインタとキーボードをユーザーと共有する
+    /// live の drive モードが該当する。
     Interrupt,
-    /// User input is only recorded; the agent keeps going: background and
-    /// guide modes (the agent does not share the pointer), and every dry run
-    /// (it posts nothing, so the user's own typing must not stall a preview).
+    /// ユーザーの入力は記録するだけで、エージェントは続行する。background モードと
+    /// guide モード(エージェントはポインタを共有しない)、およびすべてのドライラン
+    /// (何も送らないので、ユーザー自身のキー入力でプレビューを止めてはならない)が該当する。
     Ignore,
 }
 
 impl Takeover {
-    /// The takeover policy of a run: only a live drive run interrupts on
-    /// user input. Esc twice stops every run either way.
+    /// 実行ごとの引き継ぎポリシー。ユーザーの入力で中断するのは live の drive 実行だけ
+    /// である。Esc の2回押しは、どの実行でも止める。
     pub fn for_mode(mode: Mode, live: bool) -> Self {
         match (mode, live) {
             (Mode::Drive, true) => Self::Interrupt,
@@ -49,25 +49,23 @@ struct State {
     esc: EscDetector,
     moves: VecDeque<f64>,
     last_input: Option<Instant>,
-    /// Confirmation prompts open right now.
+    /// 現在開いている確認プロンプトの数。
     prompts: u32,
-    /// Agent-posted key-downs seen so far.
+    /// これまでに観測したエージェント発のキーダウンの数。
     agent_keys: u64,
 }
 
-/// An open confirmation prompt, from [`InputArbiter::open_prompt`] until it
-/// is dropped. While any prompt is open, user input other than the Esc-twice
-/// kill switch neither interrupts nor counts as activity: the user is
-/// answering, not taking over.
+/// 開いている確認プロンプト。[`InputArbiter::open_prompt`] で開き、drop されるまで続く。
+/// プロンプトが開いている間は、Esc 2回の kill switch 以外のユーザー入力は、中断も
+/// 操作中の記録もしない。ユーザーは引き継いでいるのではなく、答えているためである。
 pub struct PromptGuard<'a> {
     arbiter: &'a InputArbiter,
     agent_keys_at_open: u64,
 }
 
 impl PromptGuard<'_> {
-    /// True when the agent posted a key-down since the prompt opened. Such a
-    /// key may have reached the terminal, so the caller must reject the
-    /// answer.
+    /// プロンプトを開いてから、エージェントがキーダウンを送ったときに true を返す。
+    /// そのキーが端末に届いた可能性があるため、呼び出し側は回答を拒否しなければならない。
     pub fn agent_typed(&self) -> bool {
         self.arbiter.lock().agent_keys > self.agent_keys_at_open
     }
@@ -80,11 +78,11 @@ impl Drop for PromptGuard<'_> {
     }
 }
 
-/// Turns raw observed input into the stop flag, the interrupt flag and an
-/// idle timer. Safe to call from any thread.
+/// 観測した生の入力を、停止フラグ、中断フラグ、アイドルタイマーに変換する。
+/// どのスレッドからでも呼べる。
 pub struct InputArbiter {
-    /// The flag Esc triggers: the running task's, swapped per task by a
-    /// front end that runs several tasks ([`InputArbiter::set_stop`]).
+    /// Esc が立てるフラグ。実行中のタスクのもので、複数のタスクを動かすフロントエンドが
+    /// タスクごとに差し替える([`InputArbiter::set_stop`])。
     stop: Mutex<StopFlag>,
     interrupt: InterruptFlag,
     takeover: Takeover,
@@ -103,19 +101,18 @@ impl InputArbiter {
         }
     }
 
-    /// Which Escape pattern stops: twice within a second (the default) or
-    /// a single press.
+    /// どの Escape パターンで止めるか。1秒以内の2回押し(デフォルト)か、1回押しか。
     pub fn with_stop_key(mut self, key: StopKey) -> Self {
         self.stop_key = key;
         self
     }
 
-    /// The flag Esc triggers from now on (a new task's).
+    /// 以後 Esc が立てるフラグ(新しいタスクのもの)。
     pub fn set_stop(&self, stop: StopFlag) {
         *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = stop;
     }
 
-    /// The flag Esc triggers right now.
+    /// 現時点で Esc が立てるフラグ。
     pub fn stop_flag(&self) -> StopFlag {
         self.stop.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -124,8 +121,8 @@ impl InputArbiter {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Mark a confirmation prompt as open until the returned guard drops.
-    /// Open it before printing the prompt.
+    /// 返されたガードが drop されるまで、確認プロンプトを開いた状態にする。
+    /// プロンプトを表示する前に開くこと。
     pub fn open_prompt(&self) -> PromptGuard<'_> {
         let mut st = self.lock();
         st.prompts = st.prompts.saturating_add(1);
@@ -135,7 +132,7 @@ impl InputArbiter {
         }
     }
 
-    /// Feed one observed input event.
+    /// 観測した入力イベントを1件渡す。
     pub fn handle(&self, input: ObservedInput) {
         self.handle_at(input, Instant::now());
     }
@@ -342,7 +339,7 @@ mod tests {
 
     #[test]
     fn esc_key_up_style_events_are_not_escapes() {
-        // `is_escape` only means something on a key-down.
+        // `is_escape` はキーダウンのときだけ意味を持つ。
         let (a, stop, _) = arbiter(Takeover::Ignore);
         a.handle(ObservedInput {
             kind: InputKind::MouseDown,
@@ -429,7 +426,7 @@ mod tests {
             a.handle(input(InputKind::MouseMove, t));
         }
         assert!(!intr.is_set());
-        // Just outside: first and third are 0.31 s apart.
+        // ぎりぎり範囲外: 1回目と3回目は0.31秒離れている。
         a.handle(input(InputKind::MouseMove, 10.0));
         a.handle(input(InputKind::MouseMove, 10.15));
         a.handle(input(InputKind::MouseMove, 10.31));
@@ -507,11 +504,11 @@ mod tests {
             assert!(!intr.is_set());
             assert!(!stop.is_stopped());
             assert_eq!(a.idle_at(t0), Duration::MAX);
-            // The kill switch still works while a prompt is open.
+            // プロンプトが開いていても kill switch は効く。
             a.handle_at(esc(3.2), t0);
             assert!(stop.is_stopped());
         }
-        // Closed again: input interrupts as before.
+        // 閉じたので、入力は元どおり中断を起こす。
         a.handle_at(input(InputKind::KeyDown, 5.0), t0);
         assert!(intr.is_set());
     }
@@ -523,7 +520,7 @@ mod tests {
             tagged: true,
             ..input(kind, t)
         };
-        // Agent keys before the prompt opened do not count.
+        // プロンプトを開く前のエージェントのキーは数えない。
         a.handle(tagged(InputKind::KeyDown, 0.5));
         let prompt = a.open_prompt();
         assert!(!prompt.agent_typed());

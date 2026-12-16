@@ -1,8 +1,8 @@
-//! Safety verdicts and the gate contract.
+//! 安全性の判定結果と、gate の契約。
 //!
-//! Every command passes the gate before it runs. Assessment (rules plus a
-//! risk score) has no side effects and may run concurrently for several
-//! streamed commands; finalising (asking the user) happens in command order.
+//! すべてのコマンドは、実行前に gate を通る。評価（ルールとリスクスコア）には
+//! 副作用がなく、ストリームで届く複数のコマンドについて並行して行ってよい。
+//! 確定（ユーザーへの確認）は、コマンドの順に行う。
 
 use async_trait::async_trait;
 
@@ -13,7 +13,7 @@ use crate::frame::SharedFrame;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allow,
-    /// Needs the user's yes before it may run.
+    /// 実行する前に、ユーザーの了承が要る。
     Confirm,
     Deny,
 }
@@ -32,22 +32,21 @@ impl Verdict {
 pub struct Assessment {
     pub verdict: Verdict,
     pub reason: String,
-    /// Normalised 0..=1 when a risk score was taken.
+    /// リスクスコアを取ったときは、0..=1 に正規化した値。
     pub risk: Option<f64>,
     pub decision_ms: Option<f64>,
     pub backend: String,
-    /// True when nobody judged the command: it needed a risk score and no
-    /// decider answered, or only one that cannot see the screen did. With
-    /// confirmations turned off such a `Confirm` becomes `Deny`, never
-    /// `Allow`.
+    /// 誰もコマンドを判定しなかったとき true。リスクスコアが必要なのに
+    /// decider が答えなかった、または画面を見られない decider しか答えなかった。
+    /// 確認を切っているときは、このような `Confirm` は `Deny` になり、
+    /// `Allow` になることはない。
     pub unjudged: bool,
-    /// True when the gate asked the user about this command (the confirmer
-    /// was called), whatever the answer. The screen may have changed while
-    /// the question was open.
+    /// gate がこのコマンドについてユーザーに尋ねたとき（confirmer が呼ばれた）true。
+    /// 答えは問わない。質問が開いている間に、画面が変わっていることがある。
     pub asked: bool,
-    /// `Autonomy::Auto` only: a fixed rule (no decider) would have asked
-    /// about this command. It is allowed, and the brain pauses before it
-    /// runs (`BrainConfig::auto_pause`) so the user can stop it.
+    /// `Autonomy::Auto` のときだけ。固定のルール（decider なし）なら、このコマンドに
+    /// ついて尋ねていた。コマンドは許可されるが、ユーザーが止められるように、
+    /// brain は実行前に一時停止する（`BrainConfig::auto_pause`）。
     pub pause: bool,
 }
 
@@ -81,8 +80,8 @@ impl Assessment {
         }
     }
 
-    /// `Confirm` because nobody could judge the command (see
-    /// [`Assessment::unjudged`]).
+    /// 誰もコマンドを判定できなかったための `Confirm`
+    /// （[`Assessment::unjudged`] を参照）。
     pub fn unjudged(reason: impl Into<String>) -> Self {
         Self {
             unjudged: true,
@@ -91,31 +90,29 @@ impl Assessment {
     }
 }
 
-/// An app that input may reach.
+/// 入力が届きうるアプリ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppRef {
     pub pid: i32,
-    /// Display name, for messages only: never compare identities by it.
+    /// 表示名。メッセージ専用で、これで同一性を比べてはならない。
     pub name: String,
-    /// The bundle identifier (`com.apple.Terminal`), when the app has one.
+    /// バンドル識別子（`com.apple.Terminal`）。アプリが持っている場合。
     pub bundle_id: Option<String>,
 }
 
-/// What is true at the moment a command would run, for the rules that
-/// depend on it.
+/// コマンドを実行する時点で成り立っていること。それに依存するルールが使う。
 #[derive(Clone, Copy, Debug)]
 pub struct Situation<'a> {
-    /// What the agent holds right now (keys and button a rule may combine
-    /// with this command).
+    /// エージェントがいま保持しているもの（このコマンドと組み合わせて
+    /// ルールが見るキーとボタン）。
     pub held: &'a HeldState,
-    /// The app the input would reach: the frontmost app in Drive, the target
-    /// app in Background. `None` when unknown (and in a dry run with no
-    /// target).
+    /// 入力が届くアプリ。Drive では最前面のアプリ、Background では
+    /// 対象アプリ。不明なら `None`（対象のない dry-run も同じ）。
     pub receiver: Option<&'a AppRef>,
 }
 
 impl<'a> Situation<'a> {
-    /// Holding `held`, receiver unknown.
+    /// `held` を保持していて、受信先は不明。
     pub fn held(held: &'a HeldState) -> Self {
         Self {
             held,
@@ -126,9 +123,8 @@ impl<'a> Situation<'a> {
 
 #[async_trait]
 pub trait SafetyGate: Send + Sync {
-    /// Rules plus risk score. No user interaction, no state change.
-    /// `context` is short free text (task, recent commands) for the risk
-    /// question.
+    /// ルールとリスクスコア。ユーザーとのやり取りも、状態の変更もない。
+    /// `context` は、リスクの質問に添える短い自由記述（タスクや直近のコマンド）。
     async fn assess(
         &self,
         cmd: &ParsedCommand,
@@ -136,15 +132,16 @@ pub trait SafetyGate: Send + Sync {
         context: &str,
     ) -> Assessment;
 
-    /// Turn an assessment into the final verdict, asking the user when it
-    /// says `Confirm`. Called in command order, just before the command
-    /// would run, so `now` is the situation at that moment: what the agent
-    /// holds and which app would receive the input. Rules that depend on it
-    /// (held keys, the terminal that runs the agent) apply here.
+    /// 評価を最終的な判定にする。`Confirm` のときは、ユーザーに尋ねる。
+    /// コマンドの順に、実行の直前で呼ばれる。そのため `now` は、その時点の状況を
+    /// 表す。エージェントが保持しているものと、入力を受け取るアプリである。
+    /// それに依存するルール（押されているキー、エージェントを動かしている
+    /// ターミナル）は、ここで適用する。
     ///
-    /// The result is `Allow` or `Deny` when the gate can ask. A result of
-    /// `Confirm` means "could not ask": when not live the caller reports
-    /// "would ask"; when live the caller must not execute the command.
+    /// gate が尋ねられるときの結果は `Allow` か `Deny`。`Confirm` が返るのは
+    /// 「尋ねられなかった」という意味である。live でなければ、呼び出し側は
+    /// 「尋ねることになる」と報告する。live なら、呼び出し側はコマンドを
+    /// 実行してはならない。
     async fn finalize(
         &self,
         cmd: &ParsedCommand,
@@ -153,7 +150,7 @@ pub trait SafetyGate: Send + Sync {
     ) -> Assessment;
 }
 
-/// Asks the user whether a command may run. No answer means no.
+/// コマンドを実行してよいか、ユーザーに尋ねる。答えがなければ、拒否と同じ。
 #[async_trait]
 pub trait Confirmer: Send + Sync {
     async fn confirm(&self, cmd: &ParsedCommand, assessment: &Assessment) -> bool;

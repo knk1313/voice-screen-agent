@@ -1,10 +1,10 @@
-//! One line -> one validated command, a rejection, or nothing (prose).
+//! 1 行 -> 検証済みのコマンド 1 つ、却下、または何もなし（地の文）。
 //!
-//! This module holds the configuration, the verb table, the dispatch and
-//! the shared number helpers; each family of lines has its own module:
-//! [`pointer`] (move, click, drag, scroll, inspect, wait), [`keys`] (press,
-//! hold, release), [`strings`] (type, say, note, done, open, task) and
-//! [`guide`] (element commands, point and ink).
+//! このモジュールは、設定、動詞の表、振り分け、共通の数値の補助を持つ。
+//! 行の系統ごとに、専用のモジュールがある。
+//! [`pointer`]（move、click、drag、scroll、inspect、wait）、[`keys`]（press、
+//! hold、release）、[`strings`]（type、say、note、done、open、task）、
+//! [`guide`]（要素コマンド、point、ink）。
 
 use std::sync::Arc;
 
@@ -25,36 +25,36 @@ use pointer::{click_line, drag_line, inspect_line, move_line, scroll_line, wait_
 use strings::{string_line, task_line};
 
 pub use vsa_types::limits::{MAX_LABEL_CHARS, MAX_TYPE_CHARS};
-/// Longest name in `open` (characters).
+/// `open` の名前の最大長（文字数）。
 pub const MAX_OPEN_CHARS: usize = 60;
-/// Highest element id a line may name.
+/// 行が指してよい要素 id の最大値。
 pub const MAX_ELEMENT_ID: u32 = 9999;
-/// Longest `wait`, in milliseconds.
+/// `wait` の最大値（ミリ秒）。
 pub const MAX_WAIT_MS: u32 = 10_000;
 
-/// Largest `scroll` DX or DY (absolute), in screenshot pixels: a few screens.
+/// `scroll` の DX または DY の最大値（絶対値、スクリーンショットのピクセル）。数画面分。
 pub const MAX_SCROLL_PX: i32 = 10_000;
-/// Largest coordinate or size when no frame size is known.
+/// フレームサイズが分からないときの、座標またはサイズの最大値。
 const MAX_UNBOUNDED_PX: i32 = 100_000;
 
-/// The grid size of [`CoordinateSpace::Norm1000`]: numbers run 0..=1000.
+/// [`CoordinateSpace::Norm1000`] のグリッドサイズ。数値は 0..=1000。
 const GRID: i32 = 1000;
 
-/// What a parser needs to know about the frame the model was looking at.
+/// モデルが見ていたフレームについて、パーサーが知っておくべきこと。
 #[derive(Clone, Debug, Default)]
 pub struct ParserConfig {
-    /// Frame size in pixels; `None` means no upper bound check.
+    /// フレームのサイズ（ピクセル）。`None` は、上限を検査しないことを表す。
     pub width: Option<u32>,
     pub height: Option<u32>,
-    /// How the model writes X and Y. `Norm1000` needs both sizes.
+    /// モデルが X と Y をどう書くか。`Norm1000` には、両方のサイズが要る。
     pub space: CoordinateSpace,
-    /// The element table shown to the model this turn. Without it, element
-    /// lines (`press #3`) are rejected so the model falls back to pixels.
+    /// このターンにモデルへ見せた要素テーブル。これがなければ、要素の行
+    /// （`press #3`）は却下する。そしてモデルはピクセルに戻る。
     pub elements: Option<Arc<ElementTable>>,
 }
 
 impl ParserConfig {
-    /// Pixel coordinates on a frame of this size.
+    /// このサイズのフレーム上のピクセル座標。
     pub fn pixels(width: u32, height: u32) -> Self {
         Self {
             width: Some(width),
@@ -63,7 +63,7 @@ impl ParserConfig {
         }
     }
 
-    /// 0-1000 grid coordinates, converted to a frame of this size.
+    /// 0-1000 のグリッド座標。このサイズのフレームに変換する。
     pub fn norm1000(width: u32, height: u32) -> Self {
         Self {
             space: CoordinateSpace::Norm1000,
@@ -76,7 +76,7 @@ impl ParserConfig {
         self
     }
 
-    /// The frame size when both sides are known and positive.
+    /// 両側が分かっていて正のときの、フレームサイズ。
     pub(crate) fn frame_size(&self) -> Option<(i32, i32)> {
         let w = i32::try_from(self.width?).ok().filter(|v| *v > 0)?;
         let h = i32::try_from(self.height?).ok().filter(|v| *v > 0)?;
@@ -136,7 +136,7 @@ fn canonical_verb(lower: &str) -> Option<&'static str> {
     VERBS.iter().find(|v| **v == name).copied()
 }
 
-/// What one line turned into before it is wrapped as [`Parsed`].
+/// [`Parsed`] に包む前の、1 行の変換結果。
 enum Out {
     Prose,
     Command(Command),
@@ -147,16 +147,16 @@ fn reject(reason: impl Into<String>) -> Out {
     Out::Reject(reason.into())
 }
 
-/// A rejection, or prose when the line is a capitalised sentence.
+/// 却下。または、行が大文字で始まる文なら地の文。
 fn reject_or_prose(capital: bool, reason: impl Into<String>) -> Out {
     if capital { Out::Prose } else { reject(reason) }
 }
 
 struct Ctx<'a> {
-    /// Exclusive upper bounds for points; `None` only checks `>= 0`.
+    /// 点の上限（その値を含まない）。`None` のときは `>= 0` だけを検査する。
     bounds: Option<(i32, i32)>,
-    /// Largest width and height of an inspect/highlight rect, and largest
-    /// circle radius: the frame (or the grid) itself.
+    /// inspect/highlight の矩形の幅と高さの最大値と、円の半径の最大値。
+    /// フレーム（またはグリッド）そのもの。
     extent: (i32, i32),
     elements: Option<&'a ElementTable>,
 }
@@ -174,12 +174,12 @@ impl Ctx<'_> {
     }
 }
 
-/// Parse one line. `None` means blank or prose (not addressed to us).
+/// 1 行をパースする。`None` は、空行または地の文（こちら宛てではない）。
 ///
-/// A line that starts like a command but is wrong comes back as
-/// [`Parsed::Rejected`] with a reason written for the model. In
-/// `Norm1000` the numbers are validated on the 0..=1000 grid and converted
-/// to frame pixels; `source` keeps what the model wrote.
+/// コマンドとして始まったが間違っている行は、モデル向けに書いた理由を付けた
+/// [`Parsed::Rejected`] として返る。`Norm1000` では、数値を 0..=1000 の
+/// グリッドで検証してからフレームのピクセルに変換する。`source` には、
+/// モデルが書いたままの内容を残す。
 pub fn parse_line(line: &str, index: usize, cfg: &ParserConfig) -> Option<Parsed> {
     let cleaned = clean_line(line);
     if cleaned.is_empty() || cleaned.starts_with('#') || cleaned.starts_with("//") {
@@ -282,17 +282,17 @@ fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-/// Control characters (and Unicode line separators) that act as keys when
-/// typed: everything except `\n`, `\r` and `\t`, which the gate knows about.
+/// 入力するとキーとして働いてしまう制御文字（と Unicode の行区切り）。
+/// `\n`、`\r`、`\t` 以外のすべて。この 3 つは gate が把握している。
 fn has_bad_control(s: &str) -> bool {
     s.chars().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
     })
 }
 
-// ---------------------------------------------------------------- numbers
+// ---------------------------------------------------------------- 数値
 
-/// Read `-?digits(.digits)?` at the start of `s`.
+/// `s` の先頭にある `-?digits(.digits)?` を読む。
 fn take_num(s: &str) -> Option<(f64, &str)> {
     let body = s.strip_prefix('-').unwrap_or(s);
     let int_len = body
@@ -320,7 +320,7 @@ fn to_i32(v: f64) -> Option<i32> {
     (r >= f64::from(i32::MIN) && r <= f64::from(i32::MAX)).then_some(r as i32)
 }
 
-/// A whole token that is a number.
+/// トークン全体が数値であるもの。
 fn token_int(t: &str) -> Option<i32> {
     match take_num(t) {
         Some((v, "")) => to_i32(v),
@@ -337,14 +337,14 @@ fn starts_numeric(s: &str) -> bool {
     take_num(s).is_some()
 }
 
-/// Tokens split on whitespace, commas and brackets.
+/// 空白、カンマ、括弧で区切ったトークン。
 fn tokens(rest: &str) -> Vec<&str> {
     rest.split(|c: char| c.is_whitespace() || ",()[]".contains(c))
         .filter(|t| !t.is_empty())
         .collect()
 }
 
-/// The first `N` tokens as integers.
+/// 先頭の `N` 個のトークンを整数として読む。
 fn ints<const N: usize>(toks: &[&str]) -> Option<[i32; N]> {
     if toks.len() < N {
         return None;
@@ -366,21 +366,21 @@ fn outside(what: &str, p: Point) -> Out {
 
 // ------------------------------------------------------------- Norm1000
 
-/// A grid position -> frame pixel in `0..size`.
+/// グリッド上の位置 -> `0..size` のフレームのピクセル。
 fn grid_pos(v: i32, size: i32) -> i32 {
     let v = i64::from(v.clamp(0, GRID));
     let px = v * i64::from(size) / i64::from(GRID);
     px.clamp(0, i64::from(size - 1)) as i32
 }
 
-/// A grid length -> pixels, at least 1.
+/// グリッド上の長さ -> ピクセル。最低でも 1。
 fn grid_len(v: i32, size: i32) -> i32 {
     let v = i64::from(v.clamp(0, GRID));
     ((v * i64::from(size) + i64::from(GRID) / 2) / i64::from(GRID)).max(1) as i32
 }
 
-/// Convert a command written on the 0-1000 grid to frame pixels. Scroll
-/// amounts are not places, so they stay as written.
+/// 0-1000 のグリッドで書かれたコマンドを、フレームのピクセルに変換する。
+/// スクロール量は位置ではないので、書かれたままにする。
 fn rescale(cmd: Command, size: Option<(i32, i32)>) -> Result<Command, String> {
     let has_coords = matches!(
         cmd,

@@ -1,4 +1,4 @@
-//! Runtime tests: offline, with replayed frames and a scripted planner.
+//! runtime のテスト: オフラインで、再生するフレームと台本どおりに動く planner を使う。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,8 +22,8 @@ fn frame(dir: &Path) -> PathBuf {
     a
 }
 
-/// Records commands; stops the task through `stop_on_turn` at its first
-/// turn when set.
+/// コマンドを記録する。`stop_on_turn` が設定されていれば、最初のターンでタスクを
+/// 止める。
 #[derive(Default)]
 struct Rec {
     lines: Mutex<Vec<String>>,
@@ -91,8 +91,8 @@ async fn two_tasks_run_back_to_back_and_a_stop_ends_only_the_first() {
     assert_eq!(second.status, RunStatus::Done, "{second:?}");
     assert_eq!(second.summary, "second");
     let lines = rec.lines.lock().expect("lock").clone();
-    // The first task was stopped before the planner was asked: the one
-    // scripted reply went to the second.
+    // 最初のタスクは planner に尋ねる前に止められたので、用意した1つの返信は
+    // 2つめのタスクに渡った。
     assert_eq!(lines, ["click 20 20 left", "done \"second\""]);
     assert_ne!(rt.last_log(), Some(first_log), "a log file per task");
     rt.shutdown();
@@ -111,7 +111,7 @@ async fn a_stop_while_idle_does_not_carry_into_the_next_task() {
     rt.stop_handle().stop("Esc pressed");
     let r = rt.run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    // Instant commands run through the same entry point.
+    // 即時コマンドも、同じ入口を通って実行される。
     assert!(rt.is_instant("scroll down"));
     let r = rt.run("scroll down").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
@@ -142,7 +142,7 @@ async fn steer_reaches_only_a_running_task() {
     })
     .await;
     assert_eq!(steered, Ok(true));
-    // The planner sees it as something the user said, at its next turn.
+    // planner には、次のターンで、ユーザーが言ったこととして見える。
     let log = rt.last_log().expect("log");
     let seen = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -187,7 +187,7 @@ fn a_missing_key_names_the_variable() {
         "{e:?}"
     );
     assert!(e.to_string().contains("ANTHROPIC_API_KEY"));
-    // A key from the lookup (the menu bar app's Keychain) is enough.
+    // lookup のキー(メニューバーアプリの Keychain)だけで足りる。
     let o = RuntimeOptions {
         provider: "anthropic:claude-haiku-5-5".into(),
         decider: Some("local".into()),

@@ -1,8 +1,7 @@
-//! OpenAI-style Chat Completions provider (streamed SSE).
+//! OpenAI 形式の Chat Completions provider(SSE でストリーミングする)。
 //!
-//! One implementation serves OpenAI, OpenRouter, Ollama, LM Studio and any
-//! compatible server. They differ only in base URL, key variable and whether
-//! a key is required.
+//! 1つの実装で、OpenAI、OpenRouter、Ollama、LM Studio、および互換サーバーのすべてを
+//! 扱う。違いは base URL、キーの変数、キーが必要かどうかだけである。
 
 use std::time::Duration;
 
@@ -19,19 +18,19 @@ use crate::http::{
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
 
-/// How a vendor differs from plain Chat Completions.
+/// ベンダーが素の Chat Completions とどう違うか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flavor {
-    /// api.openai.com: newer models want `max_completion_tokens` and only
-    /// accept the default temperature.
+    /// api.openai.com: 新しいモデルは `max_completion_tokens` を求め、temperature は
+    /// デフォルトしか受け付けない。
     OpenAi,
-    /// openrouter.ai: reasoning off for latency, usage accounting on.
+    /// openrouter.ai: レイテンシのため reasoning はオフ、usage の集計はオン。
     OpenRouter,
-    /// Local or self-hosted servers.
+    /// ローカルまたは自前でホストするサーバー。
     Plain,
 }
 
-/// Talks to `POST {base}/chat/completions` with `stream: true`.
+/// `stream: true` で `POST {base}/chat/completions` を呼ぶ。
 #[derive(Debug)]
 pub(crate) struct OpenAiCompatProvider {
     name: String,
@@ -47,8 +46,8 @@ pub(crate) struct OpenAiCompatProvider {
 }
 
 impl OpenAiCompatProvider {
-    /// A provider for `vendor` (`openai`, `openrouter`, `ollama`, `lmstudio`
-    /// or `openai-compatible`) serving `model`.
+    /// `model` を提供する `vendor`(`openai`、`openrouter`、`ollama`、`lmstudio`、
+    /// `openai-compatible`)用の provider。
     pub(crate) fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let (flavor, key_required) = match vendor {
             "openai" => (Flavor::OpenAi, true),
@@ -79,7 +78,7 @@ impl OpenAiCompatProvider {
         })
     }
 
-    /// The JSON request body.
+    /// JSON のリクエストボディ。
     pub(crate) fn body(&self, req: &ChatRequest) -> Value {
         let user: Value = if req.images.is_empty() {
             Value::String(req.user.clone())
@@ -125,12 +124,12 @@ impl Provider for OpenAiCompatProvider {
         &self.name
     }
 
-    /// The model family's default. The caller may override it (the brain's
-    /// `BrainConfig.coordinate_space`), for example for a gateway whose
-    /// model name does not say which family it serves.
+    /// モデルファミリーのデフォルト。呼び出し側は上書きできる(brain の
+    /// `BrainConfig.coordinate_space`)。たとえば、モデル名からどのファミリーか
+    /// 分からないゲートウェイの場合などである。
     fn coordinate_space(&self) -> CoordinateSpace {
-        // One endpoint serves many vendors' models; Gemini models point on a
-        // 0-1000 grid, the rest in pixels.
+        // 1つのエンドポイントが多くのベンダーのモデルを提供する。Gemini のモデルは
+        // 0-1000 のグリッドで位置を指し、それ以外はピクセルで指す。
         if self.model.to_ascii_lowercase().contains("gemini") {
             CoordinateSpace::Norm1000
         } else {
@@ -175,15 +174,14 @@ impl Provider for OpenAiCompatProvider {
     }
 }
 
-/// Interprets Chat Completions stream chunks.
+/// Chat Completions のストリームのチャンクを解釈する。
 struct ChatEvents {
     vendor: String,
-    /// Kept only to scrub error payloads; never printed.
+    /// エラーのペイロードをスクラブするためだけに保持する。出力はしない。
     key: String,
-    /// A `finish_reason` was seen: the model completed even if the server
-    /// never sends `[DONE]`.
+    /// `finish_reason` を見た: サーバーが `[DONE]` を送らなくても、モデルは完了している。
     finished: bool,
-    /// `finish_reason` was `length`: the reply stopped at the token limit.
+    /// `finish_reason` が `length` だった: 返信がトークンの上限で止まった。
     truncated: bool,
 }
 
@@ -228,7 +226,7 @@ impl EventHandler for ChatEvents {
         };
         if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
             self.finished = true;
-            // A reason that is not a string is not a clean stop either.
+            // 文字列でない理由も、正常な停止ではない。
             if !reason.as_str().is_some_and(|r| finished_cleanly(Some(r))) {
                 self.truncated = true;
             }

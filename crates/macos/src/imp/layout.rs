@@ -1,17 +1,17 @@
-//! Character -> key stroke table for the active keyboard layout, and the
-//! input-source switch around typed text.
+//! アクティブなキーボードレイアウトの、文字からキー入力へのテーブルと、入力した
+//! テキストの前後での入力ソースの切り替え。
 //!
-//! The Text Input Sources API (TIS) asserts that it runs on the main thread
-//! on recent macOS, while input is posted from worker threads. So the table
-//! is built on the main thread (directly when we are on it, else through
-//! the main dispatch queue) and cached; workers only read the cache. The
-//! main thread must service its queue ([`super::run_main_queue`] or the
-//! overlay loop): without it, a worker that finds no table fails with a
-//! clear error after a short wait instead of guessing.
+//! Text Input Sources API(TIS)は、最近の macOS ではメインスレッドで実行されることを
+//! assert するが、入力は worker スレッドから post される。そのためテーブルはメイン
+//! スレッドで(すでにメインスレッドなら直接、そうでなければメインの dispatch queue を
+//! 通して)作ってキャッシュし、worker はキャッシュを読むだけにする。メインスレッドは
+//! キューをサービスしなければならない([`super::run_main_queue`] またはオーバーレイの
+//! ループ)。そうしないと、テーブルを見つけられない worker は、推測せず、少し待った後に
+//! 分かりやすいエラーで失敗する。
 //!
-//! The table is rebuilt when the system announces a layout switch
-//! (`kTISNotifySelectedKeyboardInputSourceChanged`, delivered through the
-//! main run loop) and, as a backstop, when it is older than [`MAX_AGE`].
+//! テーブルは、システムがレイアウトの切り替えを通知したとき
+//! (`kTISNotifySelectedKeyboardInputSourceChanged`。メインの run loop 経由で届く)に
+//! 作り直す。バックストップとして、[`MAX_AGE`] より古くなったときにも作り直す。
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -30,15 +30,15 @@ use objc2_core_foundation::{
 use crate::ime::{SourceInfo, SwitchSlot, needs_ascii_switch};
 use crate::keycodes::{Stroke, build_layout_table, unless_dead_key};
 
-/// How long a built table is trusted before it is rebuilt, in case a
-/// layout-switch notification was missed.
+/// 作ったテーブルを信頼する時間。レイアウト切り替えの通知を取りこぼした場合に備え、
+/// これを過ぎたら作り直す。
 const MAX_AGE: Duration = Duration::from_secs(2);
-/// How long a worker waits for the main thread to build the first table.
+/// worker が、メインスレッドが最初のテーブルを作るのを待つ時間。
 const FIRST_WAIT: Duration = Duration::from_millis(250);
-/// How long a worker waits for a requested rebuild of a stale table before
-/// it answers from the old one.
+/// worker が、古くなったテーブルの作り直しを要求してから待つ時間。これを過ぎたら、
+/// 古いテーブルで答える。
 const STALE_WAIT: Duration = Duration::from_millis(100);
-/// How long a worker waits for the main thread to switch input sources.
+/// worker が、メインスレッドによる入力ソースの切り替えを待つ時間。
 const SWITCH_WAIT: Duration = Duration::from_millis(500);
 
 const NO_MAIN_LOOP: &str = "the keyboard layout is not available: the main thread is not \
@@ -48,7 +48,7 @@ const NO_MAIN_LOOP: &str = "the keyboard layout is not available: the main threa
 struct Cache {
     table: Option<HashMap<char, Stroke>>,
     built: Option<Instant>,
-    /// A rebuild was queued on the main thread and has not run yet.
+    /// 作り直しがメインスレッドにキューされていて、まだ実行されていない。
     pending: bool,
 }
 
@@ -100,11 +100,11 @@ unsafe extern "C" {
 const K_UC_KEY_ACTION_DOWN: u16 = 0;
 const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
 
-/// Take ownership of a +1 CF object returned by a TIS "Copy" function.
+/// TIS の "Copy" 関数が返す +1 の CF オブジェクトの所有権を取る。
 fn owned(ptr: *mut c_void) -> Option<CFRetained<CFType>> {
     let nn = NonNull::new(ptr.cast::<CFType>())?;
-    // SAFETY: the TIS Copy functions return a +1 reference (or null, handled
-    // above), so wrapping it without an extra retain balances the count.
+    // SAFETY: TIS の Copy 関数は +1 の参照(または null で、上で処理済み)を返すので、
+    // 余分な retain なしでラップすると、参照カウントが釣り合う。
     Some(unsafe { CFRetained::from_raw(nn) })
 }
 
@@ -112,26 +112,26 @@ fn as_source(source: &CFType) -> *mut c_void {
     (source as *const CFType).cast_mut().cast()
 }
 
-/// A property of an input source, borrowed from it (Get rule).
+/// 入力ソースのプロパティ。ソースから借りたもの(Get rule)。
 fn property(source: &CFType, key: *const c_void) -> Option<&CFType> {
-    // SAFETY: `source` is a live TISInputSourceRef and `key` one of the TIS
-    // property-name constants. The result is not retained and stays valid
-    // while `source` lives, which the returned lifetime enforces.
+    // SAFETY: `source` は生きた TISInputSourceRef で、`key` は TIS のプロパティ名の定数の
+    // 1つである。結果は retain されておらず、`source` が生きている間は有効で、それは
+    // 返す lifetime が保証する。
     let value = unsafe { TISGetInputSourceProperty(as_source(source), key) };
-    // SAFETY: a non-null property value is a live CF object.
+    // SAFETY: null でないプロパティ値は、生きた CF オブジェクトである。
     NonNull::new(value.cast::<CFType>()).map(|p| unsafe { p.as_ref() })
 }
 
-/// The `uchr` layout bytes of an input source (copied out).
+/// 入力ソースの `uchr` レイアウトのバイト列(コピーして取り出したもの)。
 fn layout_bytes(source: &CFType) -> Option<Vec<u8>> {
-    // SAFETY: a constant CFString exported by Carbon.
+    // SAFETY: Carbon がエクスポートする定数の CFString。
     let key = unsafe { kTISPropertyUnicodeKeyLayoutData };
     let data = property(source, key)?.downcast_ref::<CFData>()?;
     let v = data.to_vec();
     (!v.is_empty()).then_some(v)
 }
 
-/// One `UCKeyTranslate` call: the typed text and the dead-key state after it.
+/// `UCKeyTranslate` の1回の呼び出し。入力されるテキストと、その後のデッドキーの状態。
 fn uc_translate(
     uchr: &[u32],
     code: u16,
@@ -142,8 +142,8 @@ fn uc_translate(
     let mut dead: u32 = 0;
     let mut chars = [0u16; 4];
     let mut len: usize = 0;
-    // SAFETY: `uchr` holds a complete `uchr` resource (u32-aligned); the
-    // out-pointers are valid and `chars` has room for `chars.len()` units.
+    // SAFETY: `uchr` は完全な `uchr` リソースを持ち(u32 にアラインされている)、
+    // 出力用ポインタは有効で、`chars` は `chars.len()` 個の単位の余裕がある。
     let err = unsafe {
         UCKeyTranslate(
             uchr.as_ptr().cast(),
@@ -165,8 +165,8 @@ fn uc_translate(
     (text, dead)
 }
 
-/// What `code` types with `uc_mod` on the layout in `uchr`; `None` for a
-/// dead key (it would start an accent sequence instead of typing).
+/// `uchr` のレイアウトで、`uc_mod` を付けたときに `code` が入力するもの。デッドキー
+/// なら `None`(入力ではなく、アクセントのシーケンスを始めてしまう)。
 fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<String> {
     let (text, _) = uc_translate(
         uchr,
@@ -180,7 +180,7 @@ fn translate(uchr: &[u32], code: u16, uc_mod: u32, kbd_type: u32) -> Option<Stri
     unless_dead_key(text, dead)
 }
 
-/// Bytes -> u32 words so the `uchr` structure is suitably aligned.
+/// バイト列から u32 のワードへ。`uchr` 構造体が適切にアラインされるようにする。
 fn aligned(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks(4)
@@ -202,18 +202,19 @@ fn table_for(source: &CFType, kbd_type: u32) -> HashMap<char, Stroke> {
     build_layout_table(|code, m| translate(&uchr, code, m, kbd_type))
 }
 
-/// Build the table with TIS. Must run on the main thread.
+/// TIS でテーブルを作る。メインスレッドで実行しなければならない。
 fn build_with_tis() -> HashMap<char, Stroke> {
-    // SAFETY: LMGetKbdType takes no arguments.
+    // SAFETY: LMGetKbdType は引数を取らない。
     let kbd_type = u32::from(unsafe { LMGetKbdType() });
-    // SAFETY: plain Copy functions; ownership handled by `owned`.
+    // SAFETY: 単なる Copy 関数。所有権は `owned` が扱う。
     let current = owned(unsafe { TISCopyCurrentKeyboardLayoutInputSource() });
     let mut table = current
         .as_deref()
         .map(|s| table_for(s, kbd_type))
         .unwrap_or_default();
-    // Non-Latin layouts: merge an ASCII-capable layout so `cmd+c` resolves.
-    // SAFETY: as above.
+    // ラテン文字でないレイアウト: `cmd+c` が解決できるよう、ASCII 入力可能な
+    // レイアウトを統合する。
+    // SAFETY: 上と同じ。
     if let Some(ascii) = owned(unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() }) {
         for (k, v) in table_for(&ascii, kbd_type) {
             table.entry(k).or_insert(v);
@@ -231,8 +232,8 @@ fn store(table: HashMap<char, Stroke>) {
     s.ready.notify_all();
 }
 
-/// Called by CoreFoundation (through the main run loop) when the user
-/// switches keyboard layout or input source.
+/// ユーザーがキーボードレイアウトや入力ソースを切り替えたときに、CoreFoundation が
+/// (メインの run loop 経由で)呼ぶ。
 unsafe extern "C-unwind" fn layout_changed(
     _center: *mut CFNotificationCenter,
     _observer: *mut c_void,
@@ -240,7 +241,7 @@ unsafe extern "C-unwind" fn layout_changed(
     _object: *const c_void,
     _info: *const CFDictionary,
 ) {
-    // Never unwind into CoreFoundation.
+    // CoreFoundation の中へ unwind してはならない。
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if super::is_main_thread() {
             store(build_with_tis());
@@ -252,8 +253,8 @@ unsafe extern "C-unwind" fn layout_changed(
     }));
 }
 
-/// Register [`layout_changed`] once (on the main thread, so delivery goes
-/// through the main run loop).
+/// [`layout_changed`] を1回だけ登録する(メインスレッドで行うので、配信は
+/// メインの run loop 経由になる)。
 fn watch_layout_changes() {
     static WATCHING: AtomicBool = AtomicBool::new(false);
     if WATCHING.swap(true, Ordering::AcqRel) {
@@ -263,21 +264,21 @@ fn watch_layout_changes() {
         WATCHING.store(false, Ordering::Release);
         return;
     };
-    // SAFETY: a constant CFString exported by Carbon, valid for the life of
-    // the process.
+    // SAFETY: Carbon がエクスポートする定数の CFString で、プロセスが生きている間
+    // 有効である。
     let name = unsafe { kTISNotifySelectedKeyboardInputSourceChanged };
-    // SAFETY: as above; a non-null constant is a live CFString.
+    // SAFETY: 上と同じ。null でない定数は、生きた CFString である。
     let name = NonNull::new(name.cast_mut().cast::<CFString>()).map(|p| unsafe { p.as_ref() });
     if name.is_none() {
         WATCHING.store(false, Ordering::Release);
         return;
     }
-    // The observer is only a token for removal (never removed: the watch
-    // lasts for the process); the address of a static is unique and stable.
+    // observer は、外すときのトークンにすぎない(外すことはない。監視はプロセスの間
+    // 続く)。static のアドレスは一意で、変わらない。
     let token: *const c_void = (&WATCHING as *const AtomicBool).cast();
-    // SAFETY: `layout_changed` matches CFNotificationCallback and touches
-    // only process-wide state; the name is a valid CFString; a null object
-    // matches any sender.
+    // SAFETY: `layout_changed` は CFNotificationCallback に合い、プロセス全体の状態
+    // だけに触れる。名前は有効な CFString で、null のオブジェクトは、どの送信元にも
+    // 一致する。
     unsafe {
         center.add_observer(
             token,
@@ -289,8 +290,8 @@ fn watch_layout_changes() {
     }
 }
 
-/// Build now and watch for layout switches, if on the main thread. See
-/// [`crate::warm_keyboard_layout`].
+/// メインスレッドなら、今すぐ作り、レイアウトの切り替えを監視する。
+/// [`crate::warm_keyboard_layout`] を参照。
 pub fn warm_keyboard_layout() {
     if super::is_main_thread() {
         watch_layout_changes();
@@ -298,7 +299,7 @@ pub fn warm_keyboard_layout() {
     }
 }
 
-/// Queue a rebuild on the main thread unless one is already queued.
+/// すでにキューされていなければ、メインスレッドに作り直しをキューする。
 fn request_main_rebuild(c: &mut Cache) {
     if c.pending {
         return;
@@ -307,9 +308,9 @@ fn request_main_rebuild(c: &mut Cache) {
     DispatchQueue::main().exec_async(|| store(build_with_tis()));
 }
 
-/// The stroke that types `ch` (lower-cased) on the active layout. `Ok(None)`
-/// when the layout has no key for it. Fails when no table exists and the
-/// main thread did not build one within [`FIRST_WAIT`].
+/// アクティブなレイアウトで `ch`(小文字にしたもの)を入力するキー入力。レイアウトに
+/// その文字のキーがなければ `Ok(None)`。テーブルがなく、メインスレッドが
+/// [`FIRST_WAIT`] 以内に作らなかった場合は失敗する。
 pub fn stroke_for(ch: char) -> Result<Option<Stroke>, String> {
     let ch = ch.to_lowercase().next().unwrap_or(ch);
     let s = shared();
@@ -345,15 +346,15 @@ pub fn stroke_for(ch: char) -> Result<Option<Stroke>, String> {
     }
 }
 
-/// An input source selected before typing, to select again afterwards.
+/// 入力の前に選んでおき、後で選び直す入力ソース。
 pub struct SavedSource(CFRetained<CFType>);
 
-// SAFETY: a TISInputSourceRef is an immutable CF object with thread-safe
-// reference counting; it is only passed to TIS on the main thread.
+// SAFETY: TISInputSourceRef は、参照カウントがスレッドセーフな不変の CF オブジェクトで、
+// TIS に渡すのはメインスレッドでだけである。
 unsafe impl Send for SavedSource {}
 
 fn source_info(source: &CFType) -> SourceInfo {
-    // SAFETY: constant CFStrings exported by Carbon.
+    // SAFETY: Carbon がエクスポートする定数の CFString。
     let (k_id, k_type, k_ascii) = unsafe {
         (
             kTISPropertyInputSourceID,
@@ -376,28 +377,28 @@ fn source_info(source: &CFType) -> SourceInfo {
     }
 }
 
-/// On the main thread: the current source and the ASCII-capable one, when
-/// the current one may compose typed text.
+/// メインスレッドで: 現在のソースと、ASCII 入力可能なソース。現在のソースが入力した
+/// テキストを変換しうる場合に限る。
 fn composing_sources() -> Option<(CFRetained<CFType>, CFRetained<CFType>)> {
-    // SAFETY: plain Copy functions; ownership handled by `owned`.
+    // SAFETY: 単なる Copy 関数。所有権は `owned` が扱う。
     let current = owned(unsafe { TISCopyCurrentKeyboardInputSource() })?;
-    // SAFETY: as above.
+    // SAFETY: 上と同じ。
     let ascii = owned(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() })?;
     needs_ascii_switch(&source_info(&current), &source_info(&ascii)).then_some((current, ascii))
 }
 
-/// On the main thread: select `source` and rebuild the character table for
-/// it at once (the first key after a switch must not use the previous
-/// source's table). Returns the TIS status.
+/// メインスレッドで: `source` を選び、そのための文字テーブルをすぐに作り直す
+/// (切り替え後の最初のキーが、前のソースのテーブルを使ってはならない)。TIS の
+/// ステータスを返す。
 fn select_on_main(source: &CFType) -> i32 {
-    // SAFETY: `source` is a live input source for the call.
+    // SAFETY: `source` は、呼び出しの間、生きた入力ソースである。
     let err = unsafe { TISSelectInputSource(as_source(source)) };
     store(build_with_tis());
     err
 }
 
-/// On the main thread: select the ASCII-capable source when the current one
-/// may compose text. Returns the source to restore.
+/// メインスレッドで: 現在のソースが入力したテキストを変換しうるなら、ASCII 入力可能な
+/// ソースを選ぶ。復元するソースを返す。
 fn select_ascii_on_main() -> Result<Option<SavedSource>, String> {
     let Some((current, ascii)) = composing_sources() else {
         return Ok(None);
@@ -411,11 +412,11 @@ fn select_ascii_on_main() -> Result<Option<SavedSource>, String> {
     Ok(Some(SavedSource(current)))
 }
 
-/// How long text events may still be on their way to the app after the
-/// last one was posted: the source is given back only after this.
+/// 最後のテキストイベントを post した後も、テキストイベントがアプリに向かっている
+/// 間はある。ソースは、この時間が過ぎた後でだけ返す。
 const RESTORE_DELAY: Duration = Duration::from_millis(150);
-/// With no explicit restore, the source is given back this long after the
-/// last text event (a backstop so a switch never outlives a command).
+/// 明示的な復元がない場合、最後のテキストイベントからこの時間たつとソースを返す
+/// (切り替えがコマンドより長く続かないようにする、バックストップ)。
 const IDLE_RESTORE: Duration = Duration::from_millis(400);
 
 const MAIN_BUSY: &str = "cannot check the input method before typing: the main thread is not \
@@ -427,16 +428,15 @@ fn lock_slot(slot: &Slot) -> MutexGuard<'_, SwitchSlot<SavedSource>> {
     slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The input-source switch around typed text, for one backend.
+/// 1つのバックエンド向けの、入力したテキストの前後での入力ソースの切り替え。
 ///
-/// A composing input method (Japanese, Chinese, Korean...) would turn
-/// posted text into kana or leave it uncommitted, so before system-wide
-/// text the current ASCII-capable source is selected. The user's source
-/// is selected again by [`TypingSource::restore`] (before the next
-/// non-text event, at the end of a command, on drop) and, failing that,
-/// automatically [`IDLE_RESTORE`] after the last text event. A switch
-/// whose main-thread job comes too late never happens (see
-/// [`crate::handoff`]).
+/// 変換中の入力メソッド(日本語、中国語、韓国語など)は、post したテキストを仮名に
+/// したり、未確定のまま残したりする。そのため、システム全体へのテキストの前に、
+/// 現在の ASCII 入力可能なソースを選ぶ。ユーザーのソースは、[`TypingSource::restore`]
+/// (次のテキスト以外のイベントの前、コマンドの終わり、drop のとき)で選び直す。
+/// それができなければ、最後のテキストイベントの [`IDLE_RESTORE`] 後に自動で選び直す。
+/// メインスレッドのジョブが遅れすぎた切り替えは、行われない([`crate::handoff`] を
+/// 参照)。
 pub struct TypingSource {
     slot: Slot,
 }
@@ -450,14 +450,14 @@ impl Default for TypingSource {
 }
 
 impl TypingSource {
-    /// Before a text event. With `may_switch == false` (text posted to one
-    /// process, Background mode) the system-wide source is never changed:
-    /// when the active source would compose the text, this fails instead.
+    /// テキストイベントの前。`may_switch == false`(1つのプロセスに post するテキスト、
+    /// Background モード)の場合、システム全体のソースは決して変えない。アクティブな
+    /// ソースがテキストを変換してしまうなら、代わりに失敗する。
     pub fn before_text(&self, may_switch: bool) -> Result<(), String> {
         {
             let mut slot = lock_slot(&self.slot);
             if slot.is_switched() {
-                // Typing goes on: no idle restore scheduled before now may run.
+                // 入力は続く。今より前に予約されたアイドル時の復元は、実行してはならない。
                 slot.typed();
                 return Ok(());
             }
@@ -480,7 +480,7 @@ impl TypingSource {
         Ok(())
     }
 
-    /// After a text event: schedule the idle restore.
+    /// テキストイベントの後。アイドル時の復元を予約する。
     pub fn after_text(&self) {
         let generation = {
             let mut slot = lock_slot(&self.slot);
@@ -493,8 +493,8 @@ impl TypingSource {
             return;
         };
         let slot = Arc::clone(&self.slot);
-        // Runs on the main thread; nothing in it panics (dispatch calls it
-        // through an `extern "C"` trampoline).
+        // メインスレッドで実行される。中に panic するものはない(dispatch は
+        // `extern "C"` の trampoline を通して呼ぶ)。
         let _ = DispatchQueue::main().after(when, move || {
             let saved = lock_slot(&slot).take_if_idle(generation);
             if let Some(saved) = saved
@@ -505,11 +505,10 @@ impl TypingSource {
         });
     }
 
-    /// Select the user's source again now, if we switched it: after
-    /// [`RESTORE_DELAY`], on the main thread. If the main thread is late,
-    /// the restore still runs there later (and is taken as done). `Err`
-    /// with the TIS status when selecting failed; the failure is also
-    /// recorded for [`crate::take_restore_failure`].
+    /// 切り替えていたなら、ユーザーのソースを今すぐ選び直す。[`RESTORE_DELAY`] 後に、
+    /// メインスレッドで行う。メインスレッドが遅れた場合、復元は後でそこで実行される
+    /// (そして完了したものとして扱う)。選び直しに失敗したときは TIS のステータスを
+    /// 持つ `Err`。失敗は [`crate::take_restore_failure`] 向けにも記録する。
     pub fn restore(&self) -> Result<(), i32> {
         let saved = lock_slot(&self.slot).take();
         let Some(saved) = saved else {
@@ -517,7 +516,7 @@ impl TypingSource {
         };
         std::thread::sleep(RESTORE_DELAY);
         let status = super::on_main(SWITCH_WAIT, move || {
-            // Move the whole `SavedSource` (it is `Send`), not its field.
+            // フィールドではなく、`SavedSource` 全体(`Send`)を move する。
             let saved = saved;
             select_on_main(&saved.0)
         });
@@ -531,6 +530,6 @@ impl TypingSource {
     }
 }
 
-/// Pause around a switch to the ASCII source so events already posted are
-/// handled under the source they were posted for.
+/// ASCII のソースへの切り替えの前後に置く待ち。すでに post したイベントが、post した
+/// 時点のソースの下で処理されるようにする。
 const SOURCE_SETTLE: Duration = Duration::from_millis(30);

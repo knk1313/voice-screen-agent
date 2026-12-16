@@ -1,19 +1,18 @@
-//! vsa-overlay: a small click-through on-screen overlay that shows where the
-//! agent is about to act (a marker with a label), a short state line, the
-//! last `say` text, and ink (circle, arrow, highlight) for Guide mode.
+//! vsa-overlay: クリックを透過する小さな画面上オーバーレイ。エージェントがこれから操作する
+//! 場所(ラベル付きのマーカー)、短い状態行、直近の `say` のテキスト、Guide モード用の
+//! インク(円、矢印、ハイライト)を表示する。
 //!
-//! [`overlay`] returns a pair: an [`OverlayHandle`] (a [`vsa_types::Presenter`]
-//! that any thread may call; it queues messages and wakes the main thread)
-//! and an [`OverlayApp`] whose `run` must be called on the main thread, where
-//! it owns AppKit.
+//! [`overlay`] は組を返す。[`OverlayHandle`] は [`vsa_types::Presenter`] で、どのスレッド
+//! からでも呼べる(メッセージをキューに積み、メインスレッドを起こす)。もう一方の
+//! [`OverlayApp`] は `run` をメインスレッドで呼ぶ必要があり、AppKit を所有する。
 //!
-//! The drawing model (`scene`), the screen geometry (`screens`), the layout
-//! (`layout`) and the loop's timing (`schedule`) are platform-free private
-//! modules; the macOS part only renders.
+//! 描画モデル(`scene`)、画面のジオメトリ(`screens`)、レイアウト(`layout`)、ループの
+//! タイミング(`schedule`)はプラットフォーム非依存の非公開モジュールで、macOS 側は
+//! 描画だけを行う。
 
 mod handle;
-// Only the macOS renderer uses most of these; elsewhere they are still built
-// and unit-tested.
+// 大半は macOS のレンダラだけが使う。それ以外のプラットフォームでも、
+// ビルドとユニットテストは行う。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod layout;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -34,7 +33,7 @@ pub use imp::{OverlayApp, overlay};
 #[cfg(not(target_os = "macos"))]
 pub use stub::{OverlayApp, overlay};
 
-/// Why the overlay cannot start or run.
+/// オーバーレイを起動または実行できない理由。
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayError {
     #[error("the on-screen overlay is only available on macOS")]

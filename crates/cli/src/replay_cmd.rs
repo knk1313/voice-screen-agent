@@ -1,5 +1,5 @@
-//! `vsa replay <dir>`: the outcome and timing table of the last run in the
-//! newest log, read back with `vsa_brain::RunSummary`.
+//! `vsa replay <dir>`: 最新のログにある最後の実行の、結果とタイミングの表。
+//! `vsa_brain::RunSummary` で読み戻す。
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use vsa_brain::{RunSummary, read_log, timing_table};
 use crate::args::{self, ReplayArgs};
 use crate::term::{errln, outln, shown};
 
-/// The newest `*.jsonl` file in `dir` (by modification time, then name).
+/// `dir` にある最新の `*.jsonl` ファイル(更新時刻、次に名前で決める)。
 pub fn newest_log(dir: &Path) -> Result<PathBuf, String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
@@ -23,7 +23,7 @@ pub fn newest_log(dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no run logs (*.jsonl) in {}", dir.display()))
 }
 
-/// The report for one run, without the log path.
+/// 1回の実行のレポート。ログのパスは含まない。
 pub fn summary_text(s: &RunSummary) -> String {
     let what = if s.instant { "instant command" } else { "task" };
     let mut out = format!("{what}: {}", shown(&s.task));

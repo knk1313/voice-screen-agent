@@ -1,15 +1,14 @@
-//! The one sanitiser for untrusted text (model replies, app labels,
-//! transcripts) shown to a person.
+//! 信頼できないテキスト（モデルの返信、アプリのラベル、書き起こし）を
+//! 人に見せるときの、唯一のサニタイザ。
 //!
-//! Every crate that shows such text uses these functions; no crate keeps its
-//! own list of characters.
+//! そのようなテキストを見せるクレートは、すべてこの関数を使う。
+//! 文字の一覧を、クレートごとに持ってはならない。
 
 use std::fmt::Write as _;
 
-/// Invisible format characters that can make shown text read differently
-/// from what it is: bidi overrides and marks, zero-width characters, the
-/// line and paragraph separators, tags, and the other Unicode `Cf`
-/// characters that render as nothing.
+/// 表示したテキストの見え方を、実際の中身と違うものにできる不可視の
+/// 書式文字。bidi の上書きとマーク、ゼロ幅文字、行区切りと段落区切り、
+/// タグ、そして何も描画されないその他の Unicode `Cf` 文字。
 pub fn is_hidden_format(c: char) -> bool {
     matches!(
         u32::from(c),
@@ -35,21 +34,21 @@ pub fn is_hidden_format(c: char) -> bool {
     )
 }
 
-/// A control character (C0, DEL, C1: so also ESC and CSI) or a hidden
-/// format character.
+/// 制御文字（C0、DEL、C1。ESC と CSI も含む）、または不可視の
+/// 書式文字。
 pub fn is_hidden_or_control(c: char) -> bool {
     c.is_control() || is_hidden_format(c)
 }
 
-/// `text` safe for one terminal line: every character for which
-/// [`is_hidden_or_control`] holds is shown as a visible `\u{..}` escape
-/// (lowercase hex). No escape sequence survives, no line break, and the
-/// reader still sees that the text contained one.
+/// ターミナルの 1 行に安全に出せる `text`。[`is_hidden_or_control`] が成り立つ
+/// 文字は、すべて目に見える `\u{..}` のエスケープ（16 進は小文字）として表示する。
+/// エスケープシーケンスも改行も残らない。それでも読む人は、テキストに
+/// そのような文字が含まれていたことが分かる。
 pub fn escape_hidden(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_hidden_or_control(c) {
-            // Writing to a String cannot fail.
+            // String への書き込みは失敗しない。
             let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
         } else {
             out.push(c);
@@ -58,9 +57,9 @@ pub fn escape_hidden(text: &str) -> String {
     out
 }
 
-/// Terminal columns of `c`: 2 for East Asian wide and fullwidth
-/// characters (CJK, kana, hangul, fullwidth forms, most emoji), else 1.
-/// A small range check, close enough for aligning tables.
+/// `c` のターミナル上の桁数。東アジアの全角・半角幅の文字（CJK、かな、ハングル、
+/// 全角形、大半の絵文字）は 2、それ以外は 1。
+/// 範囲を簡単に調べるだけだが、表の位置合わせには十分な精度である。
 pub fn char_width(c: char) -> usize {
     let wide = matches!(u32::from(c),
         0x1100..=0x115F
@@ -81,7 +80,7 @@ pub fn char_width(c: char) -> usize {
     if wide { 2 } else { 1 }
 }
 
-/// Terminal columns of `text` (see [`char_width`]).
+/// `text` のターミナル上の桁数（[`char_width`] を参照）。
 pub fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }

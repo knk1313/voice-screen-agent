@@ -1,7 +1,7 @@
-//! Minimal WAV encoding for speech-to-text uploads.
+//! speech-to-text のアップロード用の、最小限の WAV エンコード。
 
-/// Encode mono PCM16 samples as an in-memory WAV file (44-byte header,
-/// little-endian samples).
+/// モノラルの PCM16 サンプルを、メモリ上の WAV ファイルにエンコードする(44バイトの
+/// ヘッダ、サンプルはリトルエンディアン)。
 pub(crate) fn encode_wav(pcm: &[i16], rate: u32) -> Vec<u8> {
     const CHANNELS: u16 = 1;
     const BITS: u16 = 16;

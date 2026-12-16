@@ -1,4 +1,4 @@
-//! Quoted-text lines: type, say, note, done, open, and task.
+//! 引用符で囲んだテキストの行。type、say、note、done、open、task。
 
 use vsa_types::{Command, TaskOp};
 
@@ -14,9 +14,9 @@ pub(super) fn string_line(verb: &str, capital: bool, rest: &str) -> Out {
         Str::Quoted(t) => t,
         Str::Bare(_) | Str::Unterminated if capital => return Out::Prose,
         Str::Unterminated => return reject("unterminated quoted string"),
-        // Text that is not in quotes is taken as written only where it
-        // cannot do harm: a reader would not call `type the address into
-        // the bar` or `done with step 1` a command.
+        // 引用符のないテキストは、害にならない場合に限って、書かれたまま受け取る。
+        // `type the address into the bar` や `done with step 1` を、
+        // 読む人はコマンドとは呼ばない。
         Str::Bare(t) if matches!(verb, "say" | "note") || (verb == "done" && t.is_empty()) => t,
         Str::Bare(t) if verb == "type" && t.is_empty() => return reject("type needs text"),
         Str::Bare(_) => {
@@ -54,8 +54,8 @@ pub(super) fn string_line(verb: &str, capital: bool, rest: &str) -> Out {
             }
             Out::Command(Command::Open { name: text })
         }
-        // Every sink cleans its own copy, but raw control sequences stop
-        // here, at the source. Format characters pass (emoji joiners).
+        // 各シンクが自分でコピーを掃除するが、生の制御シーケンスは
+        // ここ、つまり入口で止める。書式文字は通す（絵文字の結合子）。
         _ if has_bad_control(&text) => reject(format!(
             "{verb} text has a control character; write plain text"
         )),

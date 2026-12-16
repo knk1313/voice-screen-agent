@@ -1,25 +1,24 @@
-//! macOS: one transparent, click-through window per screen, drawn with
-//! AppKit vector calls from the platform-free layout.
+//! macOS: 画面ごとに透明でクリックを透過するウィンドウを1つ作り、プラットフォーム非依存の
+//! レイアウトに従って AppKit のベクタ描画で描く。
 //!
-//! Threading: everything here runs on the main thread (`MainThreadMarker`)
-//! except the waker, which any thread may call. Other threads only touch the
-//! message queue in [`crate::handle`] and then call the waker, which posts an
-//! application-defined `NSEvent` to the app (`postEvent:atStart:` is
-//! documented as callable from secondary threads). The main thread runs its
-//! own event loop: it handles the queue, renders, then sleeps in
-//! `nextEventMatchingMask` until an event (such as that wake event) arrives
-//! or the next scheduled time (a scene expiry or the 1 s screen check).
+//! スレッド: ここにあるものはすべてメインスレッド(`MainThreadMarker`)で動く。例外は
+//! waker で、これはどのスレッドからも呼べる。他のスレッドは [`crate::handle`] の
+//! メッセージキューに触れて waker を呼ぶだけで、waker はアプリケーション定義の
+//! `NSEvent` をアプリに post する(`postEvent:atStart:` はセカンダリスレッドからも
+//! 呼べると文書化されている)。メインスレッドは自前のイベントループを回す。キューを
+//! 処理し、描画し、`nextEventMatchingMask` で眠る。眠りは、(起床イベントのような)
+//! イベントが届くか、次の予定時刻(シーンの失効、または1秒ごとの画面チェック)で終わる。
 //!
-//! The main dispatch queue keeps running: `nextEventMatchingMask` runs the
-//! main run loop in the default mode while it waits, and the run loop drains
-//! the main dispatch queue in the common modes (which include the default
-//! mode). So work that other crates dispatch to the main queue (for example
-//! keyboard-layout lookups) runs while the overlay waits.
+//! メインの dispatch queue は動き続ける。`nextEventMatchingMask` は待っている間、
+//! メインの run loop を default モードで回し、run loop は common モード(default モードを
+//! 含む)でメインの dispatch queue を drain する。そのため、他のクレートがメインキューに
+//! dispatch した処理(たとえばキーボードレイアウトの参照)は、オーバーレイが待っている間も
+//! 実行される。
 //!
-//! Objective-C exceptions from AppKit calls (window set-up, event dispatch,
-//! drawing) are caught with `objc2::exception::catch` and the step is
-//! skipped. This only works when the binary unwinds on panic; with
-//! `panic = "abort"` an exception still ends the process.
+//! AppKit 呼び出し(ウィンドウのセットアップ、イベントのディスパッチ、描画)で出る
+//! Objective-C の例外は `objc2::exception::catch` で捕まえ、そのステップを飛ばす。
+//! これは panic 時にバイナリがアンワインドする場合にしか効かない。`panic = "abort"` では、
+//! 例外が起きるとプロセスが終了する。
 
 use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
@@ -50,14 +49,14 @@ use crate::schedule::{SCREEN_CHECK_SECONDS, wait_seconds};
 use crate::screens::{AppKitRect, ScreenGeom, screens_from_appkit};
 use crate::{OverlayError, OverlayHandle};
 
-/// `data1` of the application-defined event the waker posts ("vsaw").
+/// waker が post するアプリケーション定義イベントの `data1`("vsaw")。
 const WAKE_DATA1: isize = 0x7673_6177;
-/// Most events dispatched in one pass before the loop looks at its queue.
+/// ループが自分のキューを見に行くまでに、1回のパスでディスパッチするイベントの最大数。
 const MAX_EVENTS_PER_PASS: usize = 64;
 
 type TextAttributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
-/// Create the overlay. Nothing touches AppKit until [`OverlayApp::run`].
+/// オーバーレイを作る。[`OverlayApp::run`] までは AppKit に何も触れない。
 pub fn overlay() -> Result<(OverlayHandle, OverlayApp), OverlayError> {
     let (handle, rx) = channel();
     Ok((
@@ -69,7 +68,7 @@ pub fn overlay() -> Result<(OverlayHandle, OverlayApp), OverlayError> {
     ))
 }
 
-/// The main-thread half of the overlay.
+/// オーバーレイのメインスレッド側。
 pub struct OverlayApp {
     rx: Receiver,
     on_windows_changed: Option<Box<dyn Fn() + Send>>,
@@ -85,22 +84,22 @@ impl std::fmt::Debug for OverlayApp {
 }
 
 impl OverlayApp {
-    /// Call `f` on the main thread each time the overlay windows were
-    /// created or rebuilt (at start and when displays change). The capture
-    /// side uses it to rebuild its content filter, since `sharingType = none`
-    /// no longer keeps windows out of ScreenCaptureKit on recent macOS.
+    /// オーバーレイのウィンドウを作成または再構築するたびに(開始時とディスプレイの
+    /// 変更時)、メインスレッドで `f` を呼ぶ。キャプチャ側はこれを使って content filter を
+    /// 作り直す。最近の macOS では `sharingType = none` では、もはやウィンドウを
+    /// ScreenCaptureKit から隠せないため。
     pub fn on_windows_changed(mut self, f: Box<dyn Fn() + Send>) -> Self {
         self.on_windows_changed = Some(f);
         self
     }
 
-    /// Run the overlay until [`OverlayHandle::quit`] is called. Must be
-    /// called on the main thread (the process's first thread); otherwise
-    /// returns [`OverlayError::NotMainThread`] at once.
+    /// [`OverlayHandle::quit`] が呼ばれるまでオーバーレイを実行する。メインスレッド
+    /// (プロセスの最初のスレッド)で呼ぶ必要があり、そうでなければ
+    /// 即座に [`OverlayError::NotMainThread`] を返す。
     ///
-    /// Sets the accessory activation policy (no Dock icon, never activates),
-    /// shows one click-through window per screen and runs the AppKit event
-    /// loop. The windows are closed before it returns.
+    /// accessory の activation policy を設定し(Dock アイコンなし、アクティブにならない)、
+    /// 画面ごとにクリックを透過するウィンドウを1つ表示して、AppKit のイベントループを
+    /// 回す。ウィンドウは、戻る前に閉じる。
     pub fn run(self) -> Result<(), OverlayError> {
         let mtm = MainThreadMarker::new().ok_or(OverlayError::NotMainThread)?;
         let app = NSApplication::sharedApplication(mtm);
@@ -162,21 +161,21 @@ impl OverlayApp {
     }
 }
 
-/// The application object, usable as a wake-up target from any thread.
+/// アプリケーションオブジェクト。どのスレッドからも起床の対象として使える。
 struct AppPtr(*const NSApplication);
 
-// SAFETY: the pointer is only used to send `postEvent:atStart:`, which
-// AppKit documents as callable from secondary threads. `NSApp` is a
-// process-wide singleton that is never deallocated, so the pointer stays
-// valid for the life of the process.
+// SAFETY: このポインタは `postEvent:atStart:` を送るためだけに使う。AppKit は
+// これをセカンダリスレッドから呼べると文書化している。`NSApp` はプロセス全体の
+// シングルトンで解放されることがないので、ポインタはプロセスが生きている間ずっと
+// 有効である。
 unsafe impl Send for AppPtr {}
-// SAFETY: as above; the pointer is never written through.
+// SAFETY: 上と同じ。ポインタを通じて書き込むことはない。
 unsafe impl Sync for AppPtr {}
 
 impl AppPtr {
     fn post(&self, event: &NSEvent) {
-        // SAFETY: see the `Send` impl: the singleton outlives every caller,
-        // and posting an event is allowed from any thread.
+        // SAFETY: `Send` の impl を参照。シングルトンはすべての呼び出し元より長く
+        // 生きており、イベントの post はどのスレッドからでも許されている。
         let app = unsafe { &*self.0 };
         guarded("posting the wake event", || {
             app.postEvent_atStart(event, false)
@@ -184,12 +183,12 @@ impl AppPtr {
     }
 }
 
-/// A waker that posts one application-defined event to the app, which makes
-/// the main thread's `nextEventMatchingMask` return at once.
+/// アプリケーションに、アプリケーション定義イベントを1つ post する waker。これにより、
+/// メインスレッドの `nextEventMatchingMask` が即座に戻る。
 fn waker(app: &Retained<NSApplication>) -> Waker {
     let target = AppPtr(Retained::as_ptr(app));
     Arc::new(move || {
-        // The calling thread may have no autorelease pool of its own.
+        // 呼び出し元のスレッドには、自前の autorelease pool がないかもしれない。
         autoreleasepool(|_| {
             let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
                 NSEventType::ApplicationDefined,
@@ -209,18 +208,18 @@ fn waker(app: &Retained<NSApplication>) -> Waker {
     })
 }
 
-/// True for the event our waker posts. The type is checked first because
-/// `data1` raises for most event types.
+/// 自前の waker が post したイベントなら true。ほとんどのイベント型では `data1` が
+/// 例外を投げるため、先に型を確認する。
 fn is_wake_event(event: &NSEvent) -> bool {
     event.r#type() == NSEventType::ApplicationDefined && event.data1() == WAKE_DATA1
 }
 
-/// Wait up to `wait` seconds for AppKit events, then dispatch every event
-/// already queued without waiting again. Wake events are swallowed: their
-/// only job is to make this return.
+/// AppKit のイベントを最大 `wait` 秒待ち、その後、すでにキューにあるイベントを
+/// 再び待たずにすべてディスパッチする。起床イベントは捨てる。その唯一の役目は、
+/// この関数を戻らせることだから。
 fn pump_events(app: &NSApplication, wait: f64) {
-    // SAFETY: `NSDefaultRunLoopMode` is an immutable NSString constant
-    // exported by Foundation, valid for the life of the process.
+    // SAFETY: `NSDefaultRunLoopMode` は Foundation がエクスポートする不変の NSString
+    // 定数で、プロセスが生きている間ずっと有効である。
     let mode = unsafe { NSDefaultRunLoopMode };
     let mut until = NSDate::dateWithTimeIntervalSinceNow(wait);
     for _ in 0..MAX_EVENTS_PER_PASS {
@@ -244,8 +243,8 @@ fn pump_events(app: &NSApplication, wait: f64) {
     guarded("updating windows", || app.updateWindows());
 }
 
-/// Run `f`, turning an Objective-C exception into a skipped step (with a
-/// note on stderr) instead of an abort.
+/// `f` を実行し、Objective-C の例外を(stderr への注記つきで)abort ではなく、
+/// 飛ばしたステップとして扱う。
 fn guarded(what: &str, f: impl FnOnce()) {
     if catch(AssertUnwindSafe(f)).is_err() {
         eprintln!("vsa-overlay: an AppKit exception while {what} was ignored");
@@ -264,14 +263,13 @@ struct LoopState {
     frames: Vec<NSRect>,
     geoms: Vec<ScreenGeom>,
     windows: Vec<ScreenWindow>,
-    /// Scene time of the next screen-layout check.
+    /// 次に画面レイアウトを確認するシーン時刻。
     next_screen_check: f64,
 }
 
 impl LoopState {
-    /// Re-read the screens; rebuild the windows when they changed (or when a
-    /// window could not be made last time). Returns true when windows were
-    /// rebuilt.
+    /// 画面を再読み込みし、変化があった場合(または前回ウィンドウを作れなかった場合)は
+    /// ウィンドウを作り直す。ウィンドウを作り直したときは true を返す。
     fn refresh_screens(&mut self, mtm: MainThreadMarker, attrs: &Retained<TextAttributes>) -> bool {
         let Ok(frames) = catch(AssertUnwindSafe(|| {
             NSScreen::screens(mtm)
@@ -323,7 +321,7 @@ impl LoopState {
     }
 }
 
-/// One overlay window and its view, for screen `screen` of the layout.
+/// レイアウトの画面 `screen` 向けの、オーバーレイのウィンドウとそのビュー。
 struct ScreenWindow {
     screen: usize,
     window: Retained<NSWindow>,
@@ -331,22 +329,21 @@ struct ScreenWindow {
 }
 
 impl ScreenWindow {
-    /// A borderless, transparent window covering `frame` (AppKit screen
-    /// coordinates) that ignores the mouse, sits above normal windows and
-    /// menus, joins every space and asks to be left out of screen capture
-    /// (`sharingType = none`; recent macOS ignores this for ScreenCaptureKit,
-    /// so the capture side also filters our process, see
-    /// [`OverlayApp::on_windows_changed`]). Borderless windows never become
-    /// key or main.
+    /// `frame`(AppKit の画面座標)を覆う、枠なしで透明なウィンドウ。マウスを無視し、
+    /// 通常のウィンドウとメニューの上に載り、すべての space に参加し、画面キャプチャから
+    /// 外すよう要求する(`sharingType = none`。最近の macOS は ScreenCaptureKit に
+    /// 対してこれを無視するので、キャプチャ側でも自プロセスをフィルタする。
+    /// [`OverlayApp::on_windows_changed`] を参照)。枠なしのウィンドウが key や main に
+    /// なることはない。
     fn new(
         mtm: MainThreadMarker,
         screen: usize,
         frame: NSRect,
         attrs: &Retained<TextAttributes>,
     ) -> Self {
-        // SAFETY: the window is created outside a window controller, so
-        // `releasedWhenClosed` is turned off right below, before it can ever
-        // be closed; we keep our own strong reference.
+        // SAFETY: ウィンドウは window controller の外で作られる。そのため
+        // `releasedWhenClosed` は、閉じられうる前に、すぐ下で無効にする。
+        // 自前の強参照を保持する。
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -356,7 +353,7 @@ impl ScreenWindow {
                 false,
             )
         };
-        // SAFETY: see above; we own the window and close it ourselves.
+        // SAFETY: 上を参照。ウィンドウは自分たちが所有し、自分たちで閉じる。
         unsafe { window.setReleasedWhenClosed(false) };
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -394,22 +391,22 @@ struct ViewIvars {
 
 define_class!(
     // SAFETY:
-    // - NSView has no subclassing requirements beyond correct method
-    //   signatures, which the two overrides below have.
-    // - `OverlayView` does not implement `Drop`.
+    // - NSView には、正しいメソッドシグネチャ以外にサブクラス化の要件はない。
+    //   下の2つのオーバーライドは正しいシグネチャを持つ。
+    // - `OverlayView` は `Drop` を実装しない。
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ViewIvars]
     struct OverlayView;
 
     impl OverlayView {
-        // SAFETY: `isFlipped` takes no arguments and returns BOOL.
+        // SAFETY: `isFlipped` は引数を取らず、BOOL を返す。
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
         }
 
-        // SAFETY: `drawRect:` takes an NSRect and returns void.
+        // SAFETY: `drawRect:` は NSRect を取り、void を返す。
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.draw(dirty);
@@ -427,8 +424,8 @@ impl OverlayView {
             ops: RefCell::new(Vec::new()),
             attrs,
         });
-        // SAFETY: `initWithFrame:` is NSView's designated initializer; it
-        // takes an NSRect and returns the initialised view.
+        // SAFETY: `initWithFrame:` は NSView の designated initializer で、
+        // NSRect を取り、初期化済みのビューを返す。
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
@@ -438,12 +435,11 @@ impl OverlayView {
         }
     }
 
-    /// Clear `dirty` and draw the current ops. Each AppKit step runs under
-    /// its own exception catch, right where it is called, so an exception
-    /// never unwinds out through AppKit's drawing machinery; a failed shape
-    /// is skipped and the rest still draw.
+    /// `dirty` をクリアし、現在の ops を描く。AppKit の各ステップは、呼び出す箇所の
+    /// すぐそばでそれぞれ例外を catch する。これにより、例外が AppKit の描画機構を
+    /// 突き抜けてアンワインドすることがなく、失敗した図形は飛ばされて残りは描画される。
     fn draw(&self, dirty: NSRect) {
-        // Start from fully transparent pixels.
+        // 完全に透明なピクセルから始める。
         if catch(|| NSRectFillUsingOperation(dirty, NSCompositingOperation::Clear)).is_err() {
             return;
         }
@@ -452,8 +448,8 @@ impl OverlayView {
         };
         let attrs = &self.ivars().attrs;
         for op in ops.iter() {
-            // Errors are not printed here: drawing repeats, and one line per
-            // frame would flood stderr.
+            // ここではエラーを出力しない。描画は繰り返されるので、フレームごとに
+            // 1行出すと stderr があふれる。
             let _ = catch(AssertUnwindSafe(|| draw_op(op, attrs)));
         }
     }
@@ -561,9 +557,9 @@ fn draw_op(op: &DrawOp, attrs: &TextAttributes) {
             pill_color(*kind).setFill();
             path.fill();
             let s = NSString::from_str(text);
-            // SAFETY: `attrs` maps NSFontAttributeName to an NSFont and
-            // NSForegroundColorAttributeName to an NSColor, the value types
-            // AppKit expects for those keys.
+            // SAFETY: `attrs` は NSFontAttributeName を NSFont に、
+            // NSForegroundColorAttributeName を NSColor に対応づける。これは AppKit が
+            // それらのキーに期待する値の型である。
             unsafe {
                 s.drawAtPoint_withAttributes(
                     NSPoint::new(text_origin.x, text_origin.y),
@@ -574,23 +570,22 @@ fn draw_op(op: &DrawOp, attrs: &TextAttributes) {
     }
 }
 
-/// Text attributes for every pill: semibold system font, white.
+/// すべての pill のテキスト属性。semibold のシステムフォントで白。
 fn text_attributes() -> Retained<TextAttributes> {
     let font = NSFont::boldSystemFontOfSize(FONT_SIZE);
     let white = color(0xFFFFFF, 1.0);
-    // SAFETY: the attribute-name constants are immutable NSString statics
-    // exported by AppKit, valid for the life of the process.
+    // SAFETY: 属性名の定数は AppKit がエクスポートする不変の NSString static で、
+    // プロセスが生きている間ずっと有効である。
     let (font_key, color_key) = unsafe { (NSFontAttributeName, NSForegroundColorAttributeName) };
     let font_obj: &AnyObject = &font;
     let color_obj: &AnyObject = &white;
     NSDictionary::from_slices(&[font_key, color_key], &[font_obj, color_obj])
 }
 
-/// Width and height of one line of `text` drawn with `attrs`.
+/// `attrs` で描画した `text` 1行の幅と高さ。
 fn measure_text(text: &str, attrs: &TextAttributes) -> (f64, f64) {
     let s = NSString::from_str(text);
-    // SAFETY: see `draw_op`: the dictionary holds an NSFont and an NSColor
-    // under their AppKit keys.
+    // SAFETY: `draw_op` を参照。辞書は AppKit のキーの下に NSFont と NSColor を持つ。
     let size = catch(AssertUnwindSafe(|| unsafe {
         s.sizeWithAttributes(Some(attrs))
     }));

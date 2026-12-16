@@ -1,5 +1,5 @@
-//! Non-macOS stand-ins: constructors fail with a clear error, queries return
-//! nothing.
+//! macOS 以外の代替実装。コンストラクタは分かりやすいエラーで失敗し、クエリは
+//! 何も返さない。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -76,14 +76,14 @@ pub fn screen_recording_allowed() -> bool {
     false
 }
 
-/// No main run loop to service here: wait for `until`.
+/// ここにはサービスすべきメインの run loop がない。`until` を待つだけ。
 pub fn run_main_queue(until: impl Fn() -> bool) {
     while !until() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// ScreenCaptureKit grabber (macOS only).
+/// ScreenCaptureKit の grabber(macOS のみ)。
 #[derive(Debug)]
 pub struct ScreenshotGrabber {
     display: DisplayGeometry,
@@ -119,7 +119,7 @@ impl ScreenGrabber for ScreenshotGrabber {
     }
 }
 
-/// CGEvent input backend (macOS only).
+/// CGEvent の入力バックエンド(macOS のみ)。
 #[derive(Debug)]
 pub struct CgEventBackend {
     _private: (),
@@ -138,8 +138,8 @@ impl InputBackend for CgEventBackend {
         "cgevent"
     }
 
-    /// Puts the input source back after typed text (the inherent
-    /// [`CgEventBackend::settle`]).
+    /// 入力したテキストの後で、入力ソースを元に戻す(固有メソッドの
+    /// [`CgEventBackend::settle`])。
     fn settle(&mut self) {
         CgEventBackend::settle(self);
     }
@@ -149,7 +149,7 @@ impl InputBackend for CgEventBackend {
     }
 }
 
-/// Listen-only input tap (macOS only).
+/// listen-only の入力 tap(macOS のみ)。
 #[derive(Debug)]
 pub struct InputTap {
     _private: (),
@@ -174,7 +174,7 @@ impl InputTap {
     }
 }
 
-/// Microphone (macOS only).
+/// マイク(macOS のみ)。
 #[derive(Debug)]
 pub struct MicSource {
     _private: (),

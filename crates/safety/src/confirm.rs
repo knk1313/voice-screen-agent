@@ -1,16 +1,16 @@
-//! Pure helpers for asking the user: the prompt line and the answer rule.
+//! ユーザーに確認するための純粋なヘルパー。プロンプト行と、回答の判定ルールを持つ。
 //!
-//! The terminal confirmer itself lives in the CLI (it owns the terminal);
-//! these are shared so every prompt looks the same and cannot be forged.
+//! 端末の confirmer 本体は CLI にある(端末を持っているため)。ここは、どのプロンプトも
+//! 同じ見た目になり、偽装もできないように共有している部分である。
 
 use vsa_types::text::escape_hidden;
 use vsa_types::{Assessment, ParsedCommand};
 
-/// The one-line confirmation prompt, without a line break:
-/// `[confirm] <line> (<reason>). Run it? [y/N] `. The canonical line and the
-/// reason (which may quote app text, such as an element's name) are passed
-/// through [`escape_hidden`], so model or app text cannot write terminal control
-/// sequences or fake a second line.
+/// 改行を含まない1行の確認プロンプト:
+/// `[confirm] <line> (<reason>). Run it? [y/N] `。正規化した行と理由(要素名など
+/// アプリのテキストを引用することがある)は [`escape_hidden`] を通すので、モデルや
+/// アプリのテキストが端末の制御シーケンスを書き込んだり、2行目を偽装したりすることは
+/// できない。
 pub fn confirmation_prompt(cmd: &ParsedCommand, assessment: &Assessment) -> String {
     let line = escape_hidden(&cmd.line);
     if assessment.reason.is_empty() {
@@ -21,8 +21,8 @@ pub fn confirmation_prompt(cmd: &ParsedCommand, assessment: &Assessment) -> Stri
     }
 }
 
-/// True only for "y" or "yes" (any case, surrounding whitespace ignored).
-/// Anything else, including an empty line, is no.
+/// "y" または "yes" のときだけ true(大文字小文字は問わず、前後の空白は無視する)。
+/// 空行を含め、それ以外はすべて no とする。
 pub fn parse_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }

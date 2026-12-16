@@ -1,4 +1,4 @@
-//! How a run ended.
+//! 実行がどう終わったか。
 
 use std::fmt;
 
@@ -6,16 +6,16 @@ use crate::timing::ActionTiming;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
-    /// The task is complete (verified, or nothing could verify it).
+    /// タスクは完了した（検証済み、または検証する手段がなかった）。
     Done,
-    /// The model put a question to the user (`say` only); the user answers
-    /// with a new request.
+    /// モデルがユーザーに質問した（`say` だけ）。ユーザーは、新しい依頼で
+    /// 答える。
     Asked,
-    /// The model said done but the decider did not confirm it.
+    /// モデルは done と言ったが、decider は確認しなかった。
     Unverified,
     MaxTurns,
     Timeout,
-    /// The kill switch fired.
+    /// kill switch が作動した。
     Stopped,
     Error,
 }
@@ -33,7 +33,7 @@ impl RunStatus {
         }
     }
 
-    /// The status [`RunStatus::name`] gives this name.
+    /// [`RunStatus::name`] がこの名前を返すステータス。
     pub fn from_name(name: &str) -> Option<Self> {
         [
             Self::Done,
@@ -59,18 +59,18 @@ impl fmt::Display for RunStatus {
 pub struct RunResult {
     pub status: RunStatus,
     pub summary: String,
-    /// Planner turns that ran (a turn abandoned by early done is not counted).
+    /// 実行したプランナーのターン（早期の done で放棄したターンは数えない）。
     pub turns: u32,
-    /// Command lines the model wrote (rejected lines not counted).
+    /// モデルが書いたコマンド行（却下された行は数えない）。
     pub commands: u32,
     pub timings: Vec<ActionTiming>,
     pub error: Option<String>,
-    /// `step_done` probability when the run was verified.
+    /// 実行が検証されたときの、`step_done` の確率。
     pub verified_p: Option<f64>,
 }
 
 impl RunResult {
-    /// A run that could not start (or ended in an error), with the reason.
+    /// 開始できなかった（またはエラーで終わった）実行。理由を付ける。
     pub fn failed(error: impl Into<String>) -> Self {
         Self {
             error: Some(error.into()),

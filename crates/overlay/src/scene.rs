@@ -1,31 +1,30 @@
-//! What the overlay shows, folded from the messages received so far.
+//! これまでに受け取ったメッセージを畳み込んだ、オーバーレイの表示内容。
 //!
-//! Platform-free so it can be unit-tested. Every text that reaches the scene
-//! may come from the model or from the screen, so it is cleaned to one short
-//! printable line and the number of ink shapes is capped: nothing a message
-//! carries can make the scene grow without bound.
+//! ユニットテストできるよう、プラットフォームに依存しない。シーンに届くテキストはすべて
+//! モデルや画面から来うるので、表示可能な短い1行に整え、インクの図形の数にも上限を
+//! 設ける。メッセージの中身によってシーンが無制限に大きくなることはない。
 
 use std::collections::VecDeque;
 
 use vsa_types::text::is_hidden_or_control;
 use vsa_types::{AgentState, GlobalPoint, Ink};
 
-/// Longest marker label, in characters (the grammar's label limit).
+/// マーカーのラベルの最大長(文字数)。文法側のラベル上限に合わせる。
 pub use vsa_types::limits::MAX_LABEL_CHARS;
-/// Longest state line, in characters.
+/// 状態行の最大長(文字数)。
 pub const MAX_STATE_CHARS: usize = 80;
-/// Longest `say` text shown, in characters.
+/// 表示する `say` テキストの最大長(文字数)。
 pub const MAX_SAY_CHARS: usize = 160;
-/// Most ink shapes kept at once; older ones are dropped first.
+/// 同時に保持するインク図形の上限。古いものから捨てる。
 pub const MAX_INK: usize = 24;
-/// Coordinates further than this from the origin (points) are rejected.
+/// 原点からこれより離れた座標(ポイント)は拒否する。
 pub const MAX_COORD: f64 = 100_000.0;
-/// Largest circle radius / highlight side, in points.
+/// 円の半径、またはハイライトの一辺の最大値(ポイント)。
 pub const MAX_EXTENT: f64 = 20_000.0;
-/// How long a `done` or `error` state line stays up, in seconds.
+/// `done` または `error` の状態行を表示し続ける秒数。
 pub const FINAL_STATE_SECONDS: f64 = 4.0;
 
-/// One update for the overlay, as sent by [`crate::OverlayHandle`].
+/// オーバーレイへの1回の更新。[`crate::OverlayHandle`] が送る。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     State { state: AgentState, detail: String },
@@ -36,28 +35,28 @@ pub enum Message {
     Quit,
 }
 
-/// The target marker: where the agent is about to act or is pointing.
+/// ターゲットのマーカー。エージェントがこれから操作する場所、または指している場所。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Marker {
     pub at: GlobalPoint,
     pub label: String,
 }
 
-/// The short state line.
+/// 短い状態行。
 #[derive(Clone, Debug, PartialEq)]
 pub struct StateLine {
     pub state: AgentState,
     pub text: String,
 }
 
-/// The last `say` text and when it stops being shown (scene seconds).
+/// 直近の `say` テキストと、その表示が終わる時刻(シーン秒数)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Said {
     pub text: String,
     pub until: f64,
 }
 
-/// Everything on screen right now.
+/// 今この瞬間に画面にあるものすべて。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     marker: Option<Marker>,
@@ -77,12 +76,12 @@ impl Scene {
         self.marker.as_ref()
     }
 
-    /// The state line, or `None` while idle.
+    /// 状態行。アイドル中は `None`。
     pub fn state_line(&self) -> Option<&StateLine> {
         self.state.as_ref()
     }
 
-    /// Ink shapes, oldest first. All coordinates are finite.
+    /// インク図形。古いものが先頭。座標はすべて有限値。
     pub fn ink(&self) -> impl ExactSizeIterator<Item = &Ink> {
         self.ink.iter()
     }
@@ -91,20 +90,19 @@ impl Scene {
         self.said.as_ref()
     }
 
-    /// True once a quit message arrived.
+    /// quit メッセージが届いていれば true。
     pub fn quit(&self) -> bool {
         self.quit
     }
 
-    /// True when nothing would be drawn.
+    /// 何も描画されない状態なら true。
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.marker.is_none() && self.state.is_none() && self.ink.is_empty() && self.said.is_none()
     }
 
-    /// Fold one message in at scene time `now` (seconds). Returns true when
-    /// what is drawn changed. Invalid geometry (non-finite or absurd
-    /// coordinates) is ignored.
+    /// シーン時刻 `now`(秒)にメッセージを1つ畳み込む。描画内容が変わったときは true を
+    /// 返す。不正なジオメトリ(有限でない座標や極端な座標)は無視する。
     pub fn apply(&mut self, msg: Message, now: f64) -> bool {
         let before = self.clone();
         match msg {
@@ -143,9 +141,8 @@ impl Scene {
         *self != before
     }
 
-    /// The earliest scene time at which [`Scene::tick`] will change
-    /// something (the said text or a final state line expiring), or `None`
-    /// when nothing is scheduled.
+    /// [`Scene::tick`] が何かを変える最も早いシーン時刻(`say` テキストや最終状態の
+    /// 状態行の失効)。予定がなければ `None`。
     pub fn next_expiry(&self) -> Option<f64> {
         let said = self.said.as_ref().map(|s| s.until);
         match (said, self.state_until) {
@@ -154,8 +151,8 @@ impl Scene {
         }
     }
 
-    /// Expire timed parts (the said text, a final state line). Returns true
-    /// when what is drawn changed.
+    /// 時限つきの部分(`say` テキスト、最終状態の状態行)を失効させる。描画内容が
+    /// 変わったときは true を返す。
     pub fn tick(&mut self, now: f64) -> bool {
         let mut changed = false;
         if self.said.as_ref().is_some_and(|s| now >= s.until) {
@@ -190,7 +187,7 @@ impl Scene {
     }
 }
 
-/// The word shown for a state when no detail is given.
+/// 詳細が与えられていないときに、状態として表示する語。
 pub fn state_word(state: AgentState) -> &'static str {
     match state {
         AgentState::Idle => "",
@@ -203,19 +200,17 @@ pub fn state_word(state: AgentState) -> &'static str {
     }
 }
 
-/// How long a said text stays up: 3 s plus 0.3 s per word, at most 12 s.
+/// `say` テキストを表示し続ける長さ。3秒に1語あたり0.3秒を足し、最大12秒。
 fn say_seconds(text: &str) -> f64 {
     let words = text.split_whitespace().count() as f64;
     (3.0 + 0.3 * words).min(12.0)
 }
 
-/// One printable line of at most `max_chars` characters: control characters
-/// (C0, DEL, C1, so no escape sequence survives) and invisible format
-/// characters (bidi overrides, zero-width and tag characters) become spaces,
-/// whitespace runs collapse, and a cut line ends with an ellipsis. Text on the
-/// overlay comes from the model, the screen and speech, so it must not be
-/// able to reorder or hide what is shown. The character list is the one in
-/// `vsa_types::text`.
+/// 最大 `max_chars` 文字の、表示可能な1行。制御文字(C0、DEL、C1。これでエスケープ
+/// シーケンスは残らない)と不可視の書式文字(bidi override、ゼロ幅文字、タグ文字)は
+/// 空白にし、連続する空白は1つにまとめ、切り詰めた行は省略記号で終える。オーバーレイの
+/// テキストはモデル、画面、音声から来るので、表示内容の順序を入れ替えたり隠したり
+/// できてはならない。文字の一覧は `vsa_types::text` のものと同じ。
 pub fn clean_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
@@ -261,8 +256,8 @@ fn valid_point(p: GlobalPoint) -> bool {
     valid_coord(p.x) && valid_coord(p.y)
 }
 
-/// Ink with finite, bounded geometry; highlights normalised to a positive
-/// size; `None` when it cannot be drawn.
+/// 幾何情報が有限かつ範囲内のインク。ハイライトは正のサイズに正規化する。
+/// 描画できない場合は `None`。
 fn sanitize_ink(ink: Ink) -> Option<Ink> {
     match ink {
         Ink::Circle { center, radius } => {
@@ -345,19 +340,20 @@ mod tests {
     #[test]
     fn no_control_or_invisible_format_character_reaches_the_overlay() {
         let cases: &[(&str, &str)] = &[
-            // Terminal escape sequences: ESC and BEL go, the rest is inert text.
+            // ターミナルのエスケープシーケンス。ESC と BEL は取り除かれ、
+            // 残りは無害なテキストになる。
             ("\u{1b}]0;owned\u{7}\u{1b}[2Jhi", "]0;owned [2Jhi"),
-            // C1 controls (CSI as one code point) and DEL.
+            // C1 制御文字(CSI が1つのコードポイントになったもの)と DEL。
             ("a\u{9b}31mb\u{7f}c", "a 31mb c"),
-            // Bidi override, isolate and pop: shown order equals stored order.
+            // bidi の override、isolate、pop。表示順と保存順が一致する。
             ("pay \u{202E}cod.exe\u{202C}", "pay cod.exe"),
             ("x\u{2067}y\u{2069}z", "x y z"),
-            // Zero-width, word joiner, soft hyphen, BOM, tag characters.
+            // ゼロ幅文字、word joiner、soft hyphen、BOM、タグ文字。
             ("de\u{200B}l\u{2060}e\u{AD}t\u{FEFF}e", "de l e t e"),
             ("ok\u{E0041}\u{E007F}", "ok"),
-            // Line and paragraph separators are not line breaks on the overlay.
+            // 行区切りと段落区切りは、オーバーレイでは改行として扱わない。
             ("one\u{2028}two\u{2029}three", "one two three"),
-            // Ordinary non-ASCII text is kept.
+            // 通常の非 ASCII テキストは残す。
             ("Café — 東京", "Café — 東京"),
         ];
         for (input, want) in cases {
@@ -380,7 +376,7 @@ mod tests {
         let said_until = s.said().map(|x| x.until);
         assert_eq!(s.next_expiry(), said_until);
         s.apply(state(AgentState::Done, ""), 2.0);
-        // said ends at 1 + 3.3 = 4.3, done at 2 + 4 = 6.
+        // say は 1 + 3.3 = 4.3 に終わり、done は 2 + 4 = 6 に終わる。
         assert_eq!(s.next_expiry(), said_until);
         s.tick(5.0);
         assert_eq!(s.next_expiry(), Some(2.0 + FINAL_STATE_SECONDS));
@@ -412,11 +408,11 @@ mod tests {
         assert!(s.state_line().is_some());
         assert!(s.tick(10.0 + FINAL_STATE_SECONDS));
         assert!(s.state_line().is_none());
-        // A working state does not expire.
+        // 作業中の状態は失効しない。
         s.apply(state(AgentState::Working, ""), 20.0);
         assert!(!s.tick(1000.0));
         assert!(s.state_line().is_some());
-        // A new non-final state cancels a pending expiry.
+        // 新しい最終状態でない状態は、保留中の失効を取り消す。
         s.apply(state(AgentState::Error, ""), 30.0);
         s.apply(state(AgentState::Thinking, ""), 31.0);
         assert!(!s.tick(40.0));

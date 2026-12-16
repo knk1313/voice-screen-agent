@@ -1,9 +1,10 @@
-//! Accessibility element tables.
+//! アクセシビリティの要素テーブル。
 //!
-//! When the agent works inside one target app, the platform reads that app's
-//! accessibility tree into a numbered table. The planner gets it next to the
-//! screenshot and may act on an element by id (`press #12`) instead of
-//! guessing pixels. Text in a table comes from the app and is untrusted.
+//! エージェントが 1 つの対象アプリの中で作業するとき、プラットフォームは
+//! そのアプリのアクセシビリティツリーを読み、番号付きのテーブルにする。
+//! プランナーはこれをスクリーンショットと一緒に受け取り、ピクセルを推測する
+//! 代わりに、id（`press #12`）で要素を操作できる。テーブルのテキストは
+//! アプリから来るので、信頼しない。
 
 use std::sync::Arc;
 
@@ -14,29 +15,29 @@ use crate::geometry::Rect;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
-    /// 1-based id, unique within its table.
+    /// 1 始まりの id。テーブルの中で一意。
     pub id: u32,
-    /// Platform role, e.g. "AXButton".
+    /// プラットフォームの role。例: "AXButton"。
     pub role: String,
-    /// Best human name (title, label, placeholder), if any.
+    /// 人が読んで分かる最良の名前（title、label、placeholder）。なければ `None`。
     pub name: Option<String>,
     pub value: Option<String>,
     pub enabled: bool,
-    /// In the pixels of the frame the table belongs to.
+    /// このテーブルが属するフレームのピクセルで表す。
     pub rect: Rect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementTable {
-    /// Identifies this read in logs.
+    /// この読み取りを、ログ上で識別する。
     pub table_id: u64,
-    /// The frame this table was read for.
+    /// このテーブルを読んだ対象のフレーム。
     pub frame_seq: u64,
     pub width: u32,
     pub height: u32,
-    /// Actionable and enabled elements first.
+    /// 操作できて有効な要素を先頭に置く。
     pub elements: Vec<Element>,
-    /// True when the app has more elements than the table carries.
+    /// アプリの要素が、テーブルに載せた数より多いとき true。
     pub truncated: bool,
 }
 
@@ -50,15 +51,15 @@ impl ElementTable {
     }
 }
 
-/// Reads element tables. Secure (password) fields and everything under them
-/// are never read or listed.
+/// 要素テーブルを読む。セキュア（パスワード）フィールドと、その下にあるものは
+/// 読まず、一覧にも載せない。
 #[async_trait]
 pub trait ElementSource: Send + Sync {
-    /// The table for this frame, or `None` when there is no target app, the
-    /// read failed, or it would not match the frame's size.
+    /// このフレームのテーブル。対象アプリがない、読み取りに失敗した、
+    /// フレームのサイズと合わないときは `None`。
     async fn table_for(&self, frame: &Frame) -> Option<Arc<ElementTable>>;
-    /// The newest table already read; never walks the tree. Use it to look
-    /// at the table element commands resolve against without replacing it.
+    /// すでに読んだ最新のテーブル。ツリーはたどらない。要素コマンドが
+    /// 照合するテーブルを、置き換えずに見たいときに使う。
     fn latest(&self) -> Option<Arc<ElementTable>> {
         None
     }

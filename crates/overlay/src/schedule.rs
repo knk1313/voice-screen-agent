@@ -1,17 +1,16 @@
-//! When the main loop must look again, without polling.
+//! メインループがいつ再確認すべきか。ポーリングはしない。
 //!
-//! Messages wake the loop themselves (see [`crate::handle`]). Apart from
-//! them, only two things are time-based: re-reading the screen layout
-//! (displays added, moved, removed) and expiring timed parts of the scene
-//! (the said text, a `done`/`error` state line). The loop sleeps until the
-//! earlier of the two. Times are scene seconds since the loop started.
+//! メッセージはループ自身を起こす([`crate::handle`] を参照)。それ以外で時間に
+//! 基づくものは2つだけである。画面レイアウトの再読み込み(ディスプレイの追加、移動、
+//! 取り外し)と、シーンの時限つきの部分の失効(`say` のテキスト、`done`/`error` の
+//! 状態行)。ループは2つのうち早いほうまで sleep する。時刻はループ開始からの
+//! シーン秒数。
 
-/// How often the screen layout is re-read, in seconds.
+/// 画面レイアウトを再読み込みする間隔(秒)。
 pub const SCREEN_CHECK_SECONDS: f64 = 1.0;
 
-/// How long the loop may sleep at time `now`: until the scene's next
-/// expiry or the next screen check, whichever comes first. Zero when one is
-/// already due; never negative or NaN.
+/// 時刻 `now` にループが sleep してよい長さ。シーンの次の失効か次の画面チェックの
+/// うち早いほうまで。すでに期限が来ているものがあれば0。負の値や NaN にはならない。
 pub fn wait_seconds(now: f64, next_expiry: Option<f64>, next_screen_check: f64) -> f64 {
     let deadline = match next_expiry {
         Some(t) if t < next_screen_check => t,
@@ -33,8 +32,8 @@ mod tests {
 
     #[test]
     fn idle_loop_sleeps_until_the_screen_check_not_a_tick() {
-        // Nothing scheduled in the scene: the only wake-up is the 1 s
-        // screen check (before: a 33 ms tick forever).
+        // シーンに予定がない場合、起きる契機は1秒ごとの画面チェックだけになる
+        // (以前は33ms の tick が延々と続いていた)。
         assert_eq!(wait_seconds(10.0, None, 11.0), 1.0);
         assert_eq!(wait_seconds(10.25, None, 11.0), 0.75);
     }
@@ -42,16 +41,16 @@ mod tests {
     #[test]
     fn wait_table() {
         let cases: &[(f64, Option<f64>, f64, f64)] = &[
-            // An expiry before the screen check wins.
+            // 画面チェックより前の失効が優先される。
             (10.0, Some(10.4), 11.0, 0.4),
-            // An expiry after the screen check waits for the check first.
+            // 画面チェックより後の失効は、先に画面チェックを待つ。
             (10.0, Some(14.0), 11.0, 1.0),
-            // Something already due: do not sleep.
+            // すでに期限が来ているものがあれば sleep しない。
             (10.0, Some(9.0), 11.0, 0.0),
             (12.0, None, 11.0, 0.0),
-            // Never longer than one screen check, even with a far check.
+            // 画面チェックが遠くても、画面チェック1回分より長くはならない。
             (0.0, None, 1e9, SCREEN_CHECK_SECONDS),
-            // Bad clock values never produce a negative or NaN wait.
+            // 不正な時刻の値でも、負の待ち時間や NaN の待ち時間にはならない。
             (f64::NAN, None, 11.0, 0.0),
             (0.0, Some(f64::NAN), 0.5, 0.5),
             (0.0, None, f64::INFINITY, SCREEN_CHECK_SECONDS),

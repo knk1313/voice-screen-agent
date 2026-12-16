@@ -1,21 +1,18 @@
-//! Microphone through AVAudioEngine: an input-node tap delivers float
-//! buffers on an audio thread; they are mixed to mono, resampled and sent
-//! as PCM16 chunks. The engine lives on its own thread and stops when the
-//! stream is dropped.
+//! AVAudioEngine によるマイク。input node の tap が、オーディオスレッドで float の
+//! バッファを届け、それをモノラルにミックスし、リサンプルして、PCM16 のチャンクとして
+//! 送る。エンジンは専用のスレッドで動き、ストリームが drop されると止まる。
 //!
-//! When the audio hardware changes (headphones plugged in, a Bluetooth
-//! headset switching profile right after the engine starts) the engine
-//! stops itself and posts a configuration-change notification. The tap is
-//! then installed again with the new format and the engine restarted; the
-//! stream ends only after three failed restarts within 10 s (see
-//! `crate::restart`).
+//! オーディオハードウェアが変わると(ヘッドホンを挿した、Bluetooth のヘッドセットが
+//! エンジンの起動直後にプロファイルを切り替えた)、エンジンは自分で止まり、
+//! 構成変更の通知を post する。そのため tap を新しいフォーマットで入れ直し、エンジンを
+//! 再起動する。ストリームが終わるのは、10秒以内に再起動が3回失敗した後だけである
+//! (`crate::restart` を参照)。
 //!
-//! AVAudioEngine raises Objective-C exceptions (which would end the
-//! process) for a tap format that does not match the hardware, and on some
-//! systems with no input device. The tap is installed with no format of its
-//! own (the bus's current format), after checking that the input has a
-//! usable rate and channel count; every engine call that can raise runs
-//! inside `objc2::exception::catch`.
+//! AVAudioEngine は、ハードウェアに合わないフォーマットの tap や、一部のシステムで
+//! 入力デバイスがない場合に、Objective-C の例外を投げる(プロセスが終了してしまう)。
+//! tap は自前のフォーマットを指定せず(bus の現在のフォーマットを使う)、入力が使える
+//! サンプルレートとチャンネル数を持つことを確認した後に入れる。例外を投げうる
+//! エンジンの呼び出しはすべて、`objc2::exception::catch` の内側で実行する。
 
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -42,41 +39,41 @@ use vsa_types::audio::{AudioChunk, AudioError, AudioSource, AudioStream};
 use crate::dsp::{Resampler, mix_interleaved, mix_planar};
 use crate::restart::RestartPolicy;
 
-/// Default output rate: what speech-to-text wants.
+/// 出力サンプルレートの既定値。speech-to-text が求めるもの。
 pub const DEFAULT_RATE: u32 = 16_000;
-/// Frames per tap buffer (a request; the engine may choose another size).
+/// tap バッファ1つあたりのフレーム数(要求値で、エンジンは別のサイズを選ぶことがある)。
 const TAP_FRAMES: u32 = 4096;
-/// Chunks buffered for a slow consumer before new ones are dropped.
+/// 遅い消費側のためにバッファするチャンク数。これを超えると新しいものを捨てる。
 const QUEUE_CHUNKS: usize = 256;
 const MAX_CHANNELS: usize = 16;
-/// How long [`AudioSource::start`] waits for the user to answer the
-/// first-run microphone prompt.
+/// [`AudioSource::start`] が、初回起動時のマイクのプロンプトにユーザーが答えるのを
+/// 待つ時間。
 const PROMPT_WAIT: Duration = Duration::from_secs(60);
-/// How long it waits for the engine to start.
+/// エンジンの起動を待つ時間。
 const START_WAIT: Duration = Duration::from_secs(5);
-/// How often the engine thread checks for a stop or a hardware change (and
-/// retries a failed restart).
+/// エンジンのスレッドが、停止やハードウェアの変更を確認する間隔(失敗した再起動の
+/// リトライも含む)。
 const ENGINE_POLL: Duration = Duration::from_millis(200);
-/// How long after a failed restart the next one is tried, seconds. Three
-/// failures (the restart policy's limit) then take about 6 s: a Bluetooth
-/// headset switching profiles can take longer than 3 s to become usable.
+/// 再起動の失敗の後、次を試すまでの時間(秒)。失敗が3回(再起動ポリシーの上限)で
+/// 約6秒になる。Bluetooth のヘッドセットはプロファイルの切り替えに、使えるように
+/// なるまで3秒より長くかかることがある。
 const RETRY_AFTER_S: f64 = 3.0;
 
 const PERMISSION_HELP: &str = "grant Microphone access to this app (System Settings > Privacy & \
      Security > Microphone)";
 
-/// [`AudioSource`] for the default input device: mono PCM16 at 16 kHz (or
-/// the rate given to [`MicSource::with_rate`]; 0 keeps the device rate).
+/// デフォルトの入力デバイス用の [`AudioSource`]。16 kHz のモノラル PCM16
+/// ([`MicSource::with_rate`] で指定したレートでもよい。0 ならデバイスのレートのまま)。
 ///
-/// [`AudioSource::start`] blocks: up to a minute on a first run while the
-/// system's microphone prompt is open, otherwise up to a few seconds while
-/// the engine starts. Call it from `spawn_blocking` (or a plain thread),
-/// never directly on an async runtime.
+/// [`AudioSource::start`] はブロックする。初回起動では、システムのマイクのプロンプトが
+/// 開いている間、最大1分。それ以外では、エンジンの起動中に最大数秒。
+/// `spawn_blocking`(または普通のスレッド)から呼ぶこと。非同期ランタイム上で直接
+/// 呼んではならない。
 ///
-/// The prompt names the responsible app (the terminal when run from one).
-/// A binary started any other way needs an embedded Info.plist with
-/// `NSMicrophoneUsageDescription`, or macOS ends it at the first microphone
-/// use.
+/// プロンプトには、責任を持つアプリの名前が出る(ターミナルから実行した場合は
+/// ターミナル)。それ以外の方法で起動したバイナリには、`NSMicrophoneUsageDescription`
+/// を持つ Info.plist の埋め込みが必要で、なければ macOS は最初のマイク使用時に
+/// それを終了させる。
 #[derive(Debug)]
 pub struct MicSource {
     rate: u32,
@@ -98,10 +95,10 @@ impl MicSource {
     }
 }
 
-/// Ask on a first run and wait for the answer; fail unless granted.
+/// 初回起動では尋ねて答えを待つ。許可されなければ失敗する。
 fn ensure_permission() -> Result<(), AudioError> {
     if super::apps::microphone_status().is_none() {
-        // The check itself is unavailable: let the engine try.
+        // チェック自体が使えない。エンジンに試させる。
         return Ok(());
     }
     match super::apps::request_microphone(PROMPT_WAIT) {
@@ -113,7 +110,7 @@ fn ensure_permission() -> Result<(), AudioError> {
     }
 }
 
-/// The chunk stream; dropping it stops the engine thread.
+/// チャンクのストリーム。drop するとエンジンのスレッドが止まる。
 struct MicStream {
     rx: fmpsc::Receiver<AudioChunk>,
     _stop: mpsc::Sender<()>,
@@ -152,22 +149,21 @@ impl AudioSource for MicSource {
     }
 }
 
-/// Per-tap state, touched only from the audio thread (behind a mutex
-/// because the block is `Fn`).
+/// tap ごとの状態。オーディオスレッドからだけ触る(ブロックが `Fn` なので
+/// mutex の後ろに置く)。
 struct TapState {
     tx: fmpsc::Sender<AudioChunk>,
     resampler: Resampler,
-    /// The input rate the resampler was built for; a buffer at another
-    /// rate (the hardware changed under us) rebuilds the resampler.
+    /// リサンプラーを作ったときの入力レート。別のレートのバッファが来たら(ハードウェアが
+    /// 途中で変わった)、リサンプラーを作り直す。
     device_rate: f64,
 }
 
 impl TapState {
     fn handle(&mut self, buf: &AVAudioPCMBuffer) {
-        // SAFETY: property reads on the buffer the engine passed us and on
-        // its format.
+        // SAFETY: エンジンが渡したバッファと、そのフォーマットに対する、プロパティの読み取り。
         let (frames, format) = unsafe { (buf.frameLength() as usize, buf.format()) };
-        // SAFETY: plain property reads on a live format.
+        // SAFETY: 生きたフォーマットに対する、単なるプロパティの読み取り。
         let (rate, channels, interleaved) = unsafe {
             (
                 format.sampleRate(),
@@ -179,28 +175,28 @@ impl TapState {
             return;
         }
         if (rate - self.device_rate).abs() > 0.5 {
-            // The device changed rate (built-in 48 kHz to a headset's
-            // 24 kHz): follow it instead of dropping every buffer.
+            // デバイスのレートが変わった(内蔵の 48 kHz から、ヘッドセットの 24 kHz へ)。
+            // すべてのバッファを捨てずに、それに追従する。
             self.resampler = Resampler::new(rate.round() as u32, self.resampler.output_rate());
             self.device_rate = rate;
         }
-        // SAFETY: as above; null when the format is not float.
+        // SAFETY: 上と同じ。フォーマットが float でなければ null になる。
         let data = unsafe { buf.floatChannelData() };
         if frames == 0 || data.is_null() {
             return;
         }
         let mono = if interleaved {
-            // SAFETY: interleaved float data is one buffer of
-            // frames * channels samples, valid during the tap callback.
+            // SAFETY: インターリーブされた float のデータは、frames * channels 個の
+            // サンプルを持つ1つのバッファで、tap のコールバックの間有効である。
             let first = unsafe { *data };
             let all = unsafe { std::slice::from_raw_parts(first.as_ptr(), frames * channels) };
             mix_interleaved(all, channels)
         } else {
             let planes: Vec<&[f32]> = (0..channels)
                 .map(|c| {
-                    // SAFETY: non-interleaved data has one pointer per channel
-                    // (`channels` of them), each to `frames` samples, valid
-                    // during the tap callback.
+                    // SAFETY: インターリーブされていないデータは、チャンネルごとに1つの
+                    // ポインタ(`channels` 個)を持ち、それぞれが `frames` 個のサンプルを指す。
+                    // tap のコールバックの間有効である。
                     let p = unsafe { *data.add(c) };
                     unsafe { std::slice::from_raw_parts(p.as_ptr(), frames) }
                 })
@@ -211,7 +207,7 @@ impl TapState {
         if pcm.is_empty() {
             return;
         }
-        // A full queue drops this chunk rather than blocking the audio thread.
+        // キューが一杯なら、オーディオスレッドをブロックせずに、このチャンクを捨てる。
         let _ = self.tx.try_send(AudioChunk {
             pcm,
             rate: self.resampler.output_rate(),
@@ -223,31 +219,29 @@ type TapBlock = RcBlock<dyn Fn(NonNull<AVAudioPCMBuffer>, NonNull<AVAudioTime>)>
 
 const ENGINE_EXCEPTION: &str = "the audio engine raised an exception";
 
-/// A started engine with our tap installed. The block must live until the
-/// tap is removed; dropping it drops its copy of the chunk sender.
+/// tap を入れて開始したエンジン。ブロックは tap が外されるまで生きていなければ
+/// ならない。drop すると、そのチャンク送信側のコピーも drop される。
 struct Running {
     input: Retained<AVAudioInputNode>,
     _block: TapBlock,
 }
 
-/// Read the input format, install the tap and start the engine. The
-/// AVAudioEngine calls here can raise Objective-C exceptions (no input
-/// device, the format changing between the read and the install): the
-/// caller runs this inside `catch`.
+/// 入力フォーマットを読み、tap を入れて、エンジンを開始する。ここでの AVAudioEngine の
+/// 呼び出しは、Objective-C の例外を投げうる(入力デバイスがない、読んでから入れるまでの
+/// 間にフォーマットが変わる)ので、呼び出し側が `catch` の内側で実行する。
 fn start_tap_inner(
     engine: &AVAudioEngine,
     rate: u32,
     tx: &fmpsc::Sender<AudioChunk>,
 ) -> Result<Running, AudioError> {
-    // SAFETY (this block): plain AVAudioEngine reads; exceptions are caught
-    // by the caller.
+    // SAFETY (this block): 単なる AVAudioEngine の読み取り。例外は呼び出し側が捕まえる。
     let input = unsafe { engine.inputNode() };
     let format = unsafe { input.outputFormatForBus(0) };
     let device_rate = unsafe { format.sampleRate() };
     let channels = unsafe { format.channelCount() } as usize;
     if !(device_rate.is_finite() && device_rate >= 1.0) || channels == 0 || channels > MAX_CHANNELS
     {
-        // A zero format is also what a missing grant looks like.
+        // 許可がない状態も、ゼロのフォーマットに見える。
         return Err(match super::apps::microphone_status() {
             Some(AVAuthorizationStatus::Authorized) => {
                 AudioError::NoDevice("no usable audio input device".to_owned())
@@ -268,24 +262,23 @@ fn start_tap_inner(
     let block: TapBlock = RcBlock::new(
         move |buf: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| {
             autoreleasepool(|_| {
-                // SAFETY: the engine passes a valid buffer for the duration
-                // of the call.
+                // SAFETY: エンジンは、呼び出しの間、有効なバッファを渡す。
                 let buf = unsafe { buf.as_ref() };
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 s.handle(buf);
             });
         },
     );
-    // SAFETY: bus 0 exists on the input node; with no format the tap uses
-    // the bus's own current format; the rate and channel count were checked
-    // above. The block matches AVAudioNodeTapBlock and is retained by the
-    // engine until the tap is removed (and by `Running` until then).
+    // SAFETY: bus 0 は input node に存在する。フォーマットを指定しなければ、tap は
+    // bus 自身の現在のフォーマットを使う。サンプルレートとチャンネル数は上で確認済み。
+    // ブロックは AVAudioNodeTapBlock に合い、tap が外されるまで(そして、それまで
+    // `Running` も)エンジンが retain する。
     unsafe {
         input.installTapOnBus_bufferSize_format_block(0, TAP_FRAMES, None, RcBlock::as_ptr(&block));
     }
-    // SAFETY: starting a configured engine; errors come back as NSError.
+    // SAFETY: 設定済みのエンジンを開始する。エラーは NSError で返る。
     if let Err(e) = unsafe { engine.startAndReturnError() } {
-        // SAFETY: removing the tap installed above.
+        // SAFETY: 上で入れた tap を外す。
         unsafe { input.removeTapOnBus(0) };
         return Err(AudioError::Failed(format!(
             "cannot start the microphone: {}",
@@ -298,8 +291,8 @@ fn start_tap_inner(
     })
 }
 
-/// [`start_tap_inner`] with Objective-C exceptions turned into an error. After an exception the tap is removed if it got
-/// installed.
+/// [`start_tap_inner`] に、Objective-C の例外をエラーにする処理を加えたもの。例外の
+/// 後、tap が入っていれば外す。
 fn start_tap(
     engine: &AVAudioEngine,
     rate: u32,
@@ -308,8 +301,8 @@ fn start_tap(
     match catch(AssertUnwindSafe(|| start_tap_inner(engine, rate, tx))) {
         Ok(started) => started,
         Err(_) => {
-            // SAFETY: removing a tap that may or may not be installed is
-            // allowed; a second exception is caught too.
+            // SAFETY: 入っているかどうか分からない tap を外すことは許されている。
+            // 2回目の例外も捕まえる。
             let _ = catch(AssertUnwindSafe(|| unsafe {
                 engine.stop();
                 engine.inputNode().removeTapOnBus(0);
@@ -319,10 +312,10 @@ fn start_tap(
     }
 }
 
-/// Stop the engine and remove our tap; exceptions are swallowed (the
-/// engine is being torn down anyway).
+/// エンジンを止め、自分たちの tap を外す。例外は握りつぶす(エンジンはどのみち
+/// 破棄する途中だから)。
 fn stop_tap(engine: &AVAudioEngine, running: Running) {
-    // SAFETY: stopping the engine we started and removing our own tap.
+    // SAFETY: 自分たちが開始したエンジンを止め、自分たちの tap を外す。
     let _ = catch(AssertUnwindSafe(|| unsafe {
         engine.stop();
         running.input.removeTapOnBus(0);
@@ -330,8 +323,8 @@ fn stop_tap(engine: &AVAudioEngine, running: Running) {
     drop(running);
 }
 
-/// Watch the engine's configuration-change notification; the flag is set
-/// from whatever queue the notification arrives on.
+/// エンジンの構成変更の通知を監視する。フラグは、通知が届いたキューから
+/// 立てられる。
 struct ChangeWatch {
     changed: Arc<AtomicBool>,
     center: Retained<NSNotificationCenter>,
@@ -347,9 +340,9 @@ impl ChangeWatch {
         });
         let center = NSNotificationCenter::defaultCenter();
         let engine_obj: &AnyObject = engine;
-        // SAFETY: the notification name is a constant NSString from
-        // AVFAudio; the object filter is our live engine; the block only
-        // sets a flag and may run on any queue (the center copies it).
+        // SAFETY: 通知名は AVFAudio の定数の NSString で、オブジェクトのフィルタは
+        // 生きているエンジンである。ブロックはフラグを立てるだけで、どのキューでも
+        // 実行されうる(center がコピーする)。
         let token = unsafe {
             center.addObserverForName_object_queue_usingBlock(
                 Some(AVAudioEngineConfigurationChangeNotification),
@@ -365,7 +358,7 @@ impl ChangeWatch {
         }
     }
 
-    /// True once after each change.
+    /// 変更のたびに、1回だけ true になる。
     fn take(&self) -> bool {
         self.changed.swap(false, Ordering::AcqRel)
     }
@@ -373,7 +366,7 @@ impl ChangeWatch {
 
 impl Drop for ChangeWatch {
     fn drop(&mut self) {
-        // SAFETY: removing the observer token this watch registered.
+        // SAFETY: この watch が登録した observer のトークンを外す。
         unsafe { self.center.removeObserver((*self.token).as_ref()) };
     }
 }
@@ -384,7 +377,7 @@ fn run_engine(
     ready: &mpsc::Sender<Result<(), AudioError>>,
     stop: &mpsc::Receiver<()>,
 ) {
-    // SAFETY: plain construction; it raises nothing.
+    // SAFETY: 単なる構築で、何も例外を投げない。
     let mut engine = unsafe { AVAudioEngine::new() };
     let mut watch = ChangeWatch::new(&engine);
     let mut running = match start_tap(&engine, rate, &tx) {
@@ -396,15 +389,15 @@ fn run_engine(
     };
     let _ = ready.send(Ok(()));
     let mut policy = RestartPolicy::default();
-    // Until the stream (holding the stop sender) is dropped, or restarting
-    // after audio configuration changes keeps failing.
-    // After a failed restart: when to try again without a new change.
+    // ストリーム(stop の送信側を持つ)が drop されるか、オーディオ構成の変更後の再起動が
+    // 失敗し続けるまで続ける。
+    // 再起動の失敗の後。新しい変更がなくても、いつ再試行するか。
     let mut retry_at: Option<f64> = None;
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(ENGINE_POLL) {
-        // A change (the engine stopped itself), or a restart that failed
-        // earlier: start again with the device's current format. A device
-        // that just went away may need a moment before the next one is
-        // the default input, so a failed restart waits before retrying.
+        // 変更(エンジンが自分で止まった)、または前に失敗した再起動。デバイスの現在の
+        // フォーマットで、もう一度開始する。消えたばかりのデバイスは、次のデバイスが
+        // デフォルトの入力になるまで少し時間がかかることがあるので、再起動に失敗したら、
+        // 再試行する前に待つ。
         let changed = watch.take();
         let retry_due = retry_at.is_some_and(|t| super::mono_now() >= t);
         if !changed && !retry_due {
@@ -413,10 +406,10 @@ fn run_engine(
         if let Some(r) = running.take() {
             stop_tap(&engine, r);
         }
-        // A fresh engine: the old one may keep reporting the input format
-        // from before the change, which the tap then cannot use.
+        // 新しいエンジンにする。古いものは、変更前の入力フォーマットを報告し続けることがあり、
+        // その場合、tap は使えない。
         drop(watch);
-        // SAFETY: plain construction; it raises nothing.
+        // SAFETY: 単なる構築で、何も例外を投げない。
         engine = unsafe { AVAudioEngine::new() };
         watch = ChangeWatch::new(&engine);
         running = start_tap(&engine, rate, &tx).ok();
@@ -430,5 +423,5 @@ fn run_engine(
         stop_tap(&engine, r);
     }
     drop(watch);
-    // `tx` is dropped here, after the last tap block: the stream ends.
+    // `tx` はここで、最後の tap ブロックの後に drop される。ストリームが終わる。
 }

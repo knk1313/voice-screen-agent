@@ -1,5 +1,5 @@
-//! Change gate: keep a frame when it differs enough from the last kept
-//! frame, or when the heartbeat is due.
+//! 変化ゲート。直近に残したフレームと十分に差があるとき、またはハートビートの時刻に
+//! なったときにフレームを残す。
 
 use std::time::Duration;
 
@@ -10,10 +10,10 @@ use crate::scale::is_valid;
 const TW: usize = 96;
 const TH: usize = 60;
 const CELLS: usize = TW * TH;
-/// A thumbnail cell counts as changed when its luma moves by more than this.
+/// サムネイルのセルは、輝度の変化がこの値を超えたときに変化したとみなす。
 const CELL_THRESHOLD: u8 = 6;
 
-/// Luma of an RGBA pixel, 0..=255 (weights sum to 256).
+/// RGBA ピクセルの輝度(0..=255。重みの合計は256)。
 fn luma(px: &[u8]) -> u32 {
     match px {
         [r, g, b, ..] => (77 * u32::from(*r) + 150 * u32::from(*g) + 29 * u32::from(*b)) >> 8,
@@ -21,9 +21,9 @@ fn luma(px: &[u8]) -> u32 {
     }
 }
 
-/// Box-average grayscale thumbnail (96x60) straight from RGBA, integer math.
-/// Every pixel contributes to exactly one cell (at least one pixel per cell
-/// for images smaller than the grid). A malformed image gives all zeros.
+/// RGBA から直接作る箱平均のグレースケールサムネイル(96x60)。整数演算で計算する。
+/// すべてのピクセルがちょうど1つのセルに寄与する(グリッドより小さい画像では、
+/// セルあたり少なくとも1ピクセルになる)。不正な画像はすべてゼロになる。
 fn thumbnail_into(img: &RawImage, out: &mut [u8]) {
     out.fill(0);
     if !is_valid(img) {
@@ -57,18 +57,17 @@ fn thumbnail_into(img: &RawImage, out: &mut [u8]) {
     }
 }
 
-/// What the gate decided about one grab.
+/// 1回の grab についてゲートが下した判定。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GateDecision {
-    /// Push this frame to the ring.
+    /// このフレームをリングに push する。
     pub keep: bool,
-    /// The score reached the threshold (false for a heartbeat-only keep).
+    /// スコアが閾値に達した(ハートビートだけで残した場合は false)。
     pub changed: bool,
-    /// Mean absolute luma difference to the last kept frame, 0..=255.
+    /// 直近に残したフレームとの輝度差の絶対値の平均(0..=255)。
     pub score: f32,
-    /// Bounding box (frame pixels) of the thumbnail cells that changed by
-    /// more than 6 luma. `None` on the first frame or when nothing moved that
-    /// much.
+    /// 輝度が6を超えて変化したサムネイルのセルの外接矩形(フレームのピクセル単位)。
+    /// 最初のフレームの場合や、それほど動いたセルがない場合は `None`。
     pub changed_rect: Option<Rect>,
 }
 
@@ -79,8 +78,8 @@ struct Last {
     height: u32,
 }
 
-/// Compares each grab to the last *kept* frame, so slow drift accumulates
-/// until it crosses the threshold instead of vanishing frame by frame.
+/// 各 grab を直近に*残した*フレームと比較する。そのため、ゆっくりした変化は
+/// フレームごとに消えず、蓄積して閾値を超えた時点で検出される。
 pub struct ChangeGate {
     threshold: f32,
     heartbeat: f64,
@@ -89,8 +88,8 @@ pub struct ChangeGate {
 }
 
 impl ChangeGate {
-    /// `threshold`: minimum score to count as changed (default 1.5).
-    /// `heartbeat`: keep at least this often even if nothing changed.
+    /// `threshold`: 変化とみなす最小スコア(既定は 1.5)。
+    /// `heartbeat`: 何も変化がなくても、少なくともこの間隔で1枚は残す。
     pub fn new(threshold: f32, heartbeat: Duration) -> Self {
         Self {
             threshold,
@@ -100,7 +99,7 @@ impl ChangeGate {
         }
     }
 
-    /// Judge `img` captured at session time `t`.
+    /// セッション時刻 `t` に取得した `img` を判定する。
     pub fn check(&mut self, img: &RawImage, t: f64) -> GateDecision {
         thumbnail_into(img, &mut self.scratch);
         let (score, changed_rect, heartbeat_due) = match &self.last {
@@ -144,7 +143,7 @@ impl ChangeGate {
     }
 }
 
-/// Mean absolute difference and the changed-cell bounding box.
+/// 差の絶対値の平均と、変化したセルの外接矩形。
 fn compare(prev: &[u8], cur: &[u8], width: u32, height: u32) -> (f32, Option<Rect>) {
     let mut total = 0u64;
     let (mut min_c, mut min_r, mut max_c, mut max_r) = (usize::MAX, usize::MAX, 0usize, 0usize);
@@ -194,7 +193,7 @@ mod tests {
         }
     }
 
-    /// Paint a pixel rectangle with gray `v`.
+    /// 矩形のピクセル範囲をグレー `v` で塗る。
     fn paint(img: &mut RawImage, x: u32, y: u32, w: u32, h: u32, v: u8) {
         for yy in y..y + h {
             for xx in x..x + w {
@@ -262,7 +261,7 @@ mod tests {
         let mut g = gate();
         g.check(&gray(50), 0.0);
         let mut img = gray(50);
-        // Cells are 10x10 px; this covers cells x 20..30, y 10..15.
+        // セルは 10x10 px。ここはセルの x 20..30、y 10..15 にあたる。
         paint(&mut img, 200, 100, 100, 50, 255);
         let d = g.check(&img, 0.1);
         assert!(d.keep && d.changed);
@@ -337,7 +336,7 @@ mod tests {
     #[test]
     fn thumbnail_averages_cells() {
         let mut img = gray(0);
-        paint(&mut img, 0, 0, 5, 10, 200); // half of cell (0,0)
+        paint(&mut img, 0, 0, 5, 10, 200); // セル (0,0) の半分
         let mut out = vec![0u8; CELLS];
         thumbnail_into(&img, &mut out);
         assert_eq!(out[0], 100);

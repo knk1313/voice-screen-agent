@@ -1,10 +1,9 @@
-//! Turning commands into OS input events, and running those events.
+//! コマンドを OS の入力イベントに変換し、そのイベントを実行する。
 //!
-//! * [`plan_events`] is pure: a [`vsa_types::Command`] becomes a list of
-//!   [`vsa_types::OsEvent`]s, so dry-run shows exactly what a live run posts.
-//! * [`RecordingBackend`] is an input backend that only remembers what it was
-//!   asked to post.
-//! * [`EventExecutor`] is the command sink for dry-run and Drive modes.
+//! * [`plan_events`] は純粋関数。[`vsa_types::Command`] を [`vsa_types::OsEvent`]
+//!   の列に変える。そのため dry-run は、実際の実行が送出するものと同じイベントを見せる。
+//! * [`RecordingBackend`] は、投稿を頼まれたものを覚えるだけの入力バックエンド。
+//! * [`EventExecutor`] は dry-run と Drive モードのコマンドシンク。
 
 mod executor;
 mod plan;

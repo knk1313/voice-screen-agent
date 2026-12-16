@@ -1,4 +1,4 @@
-//! Keyboard lines: press, hold and release.
+//! キーボードの行。press、hold、release。
 
 use vsa_types::{Command, HoldTarget, Key, MouseButton, ReleaseTarget};
 
@@ -25,8 +25,8 @@ pub(super) fn press_line(capital: bool, rest: &str) -> Out {
     }
 }
 
-/// `return` or `cmd q`: one key, or modifiers followed by one key. Anything
-/// else (`return to send`) is not a key press.
+/// `return` や `cmd q`。キー 1 つ、または修飾キーのあとにキー 1 つ。
+/// それ以外（`return to send`）はキーの press ではない。
 fn spaced_combo(rest: &str) -> Option<Vec<Key>> {
     let keys: Option<Vec<Key>> = rest.split_whitespace().map(normalize_key).collect();
     let keys = keys?;

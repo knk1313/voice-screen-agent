@@ -1,17 +1,17 @@
-//! The planner's system prompt and the per-turn user message.
+//! プランナーのシステムプロンプトと、ターンごとのユーザーメッセージ。
 //!
-//! There is no chat history: every turn rebuilds one system prompt and one
-//! user message ("context") from the brain's state. Wording follows Freefall
-//! (MIT, see NOTICE), macOS only.
+//! チャット履歴はない。ターンごとに、brain の状態から、システムプロンプト 1 つと
+//! ユーザーメッセージ 1 つ（「コンテキスト」）を組み直す。macOS 専用。
+//! Wording follows Freefall (MIT, see NOTICE).
 
 use vsa_grammar::quote;
 use vsa_types::{CoordinateSpace, ElementTable, Frame, Mode, Point};
 
 use crate::util::{cut, element_name, one_line, role_name};
 
-/// Most element lines a context carries (as many as a table holds).
+/// コンテキストに載せる要素行の最大数（テーブルが持つ分だけ）。
 pub const MAX_ELEMENT_LINES: usize = vsa_types::limits::MAX_TABLE_ELEMENTS;
-/// Longest element name or value in a prompt line.
+/// プロンプトの行にある、要素の名前または値の最大長。
 pub const PROMPT_VALUE_CHARS: usize = 60;
 
 const PIXEL_NOTE: &str = "coordinates are pixels in the attached screenshot, origin top-left";
@@ -94,10 +94,10 @@ Element ids (this turn lists the app's accessibility elements as #N):
 point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
 "#;
 
-/// The planner prompt in the coordinate space the model writes.
+/// モデルが書く座標系で表した、プランナーのプロンプト。
 ///
-/// `elements`: add the element commands (only when this turn has a table).
-/// `guide`: the teaching prompt (Guide mode): say, point and ink only.
+/// `elements`: 要素コマンドを加える（このターンにテーブルがあるときだけ）。
+/// `guide`: 教えるためのプロンプト（Guide モード）。say、point、ink だけ。
 pub fn system_prompt(space: CoordinateSpace, elements: bool, guide: bool) -> String {
     let mut prompt = if guide { GUIDE_PROMPT } else { ACT_PROMPT }.to_owned();
     if space == CoordinateSpace::Norm1000 {
@@ -116,28 +116,28 @@ pub fn system_prompt(space: CoordinateSpace, elements: bool, guide: bool) -> Str
     prompt
 }
 
-/// Everything one turn's user message is built from.
+/// 1 ターン分のユーザーメッセージを組み立てる材料のすべて。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContextInput<'a> {
     pub task: &'a str,
     pub mode: Mode,
-    /// False: commands are recorded, not executed.
+    /// false: コマンドは記録するだけで、実行しない。
     pub live: bool,
     pub space: CoordinateSpace,
     pub frame: &'a Frame,
     pub turn: u32,
     pub max_turns: u32,
-    /// `HeldState::describe()`: "cmd, shift" or "none".
+    /// `HeldState::describe()`: "cmd, shift"、または "none"。
     pub held: &'a str,
-    /// Commands that ran (or were refused), with their results.
+    /// 実行した（または拒否した）コマンドと、その結果。
     pub confirmed: &'a [String],
     pub feedback: &'a [String],
-    /// `TaskStore::summary()`.
+    /// `TaskStore::summary()`。
     pub tasks_summary: &'a str,
     pub notes: &'a [String],
-    /// Final transcripts, oldest first.
+    /// final の書き起こし。古い順。
     pub transcript: &'a [String],
-    /// The pointer, in frame pixels.
+    /// ポインタ。フレームのピクセルで表す。
     pub cursor: Option<Point>,
     pub elements: Option<&'a ElementTable>,
 }
@@ -146,9 +146,8 @@ fn to_grid(v: i32, size: u32) -> i64 {
     (f64::from(v) * 1000.0 / f64::from(size.max(1))).round() as i64
 }
 
-/// Prompt lines for an element table: `#2 button "Search" @734,144`. The
-/// point is the element's centre in the space the model writes. At most
-/// [`MAX_ELEMENT_LINES`].
+/// 要素テーブルのプロンプト行。`#2 button "Search" @734,144`。
+/// 点は、モデルが書く座標系での要素の中心。最大 [`MAX_ELEMENT_LINES`] 行。
 pub(crate) fn element_lines(table: &ElementTable, space: CoordinateSpace) -> Vec<String> {
     table
         .elements
@@ -186,12 +185,12 @@ fn last<T>(items: &[T], n: usize) -> &[T] {
     items.get(items.len().saturating_sub(n)..).unwrap_or(&[])
 }
 
-/// Longest transcript or note quoted into a context.
+/// コンテキストに引用する、書き起こしまたはメモの最大長。
 pub const PROMPT_TEXT_CHARS: usize = 300;
 
-/// Each item quoted (escapes keep it on one line), joined with ` | `: text
-/// from speech or written by the model stays inside its quotes and cannot
-/// start a new context line.
+/// 各項目を引用符で囲み（エスケープして 1 行に収める）、` | ` でつなぐ。
+/// 音声やモデルが書いたテキストは、引用符の中にとどまり、
+/// コンテキストの新しい行を始められない。
 fn quoted_list(items: &[String]) -> String {
     items
         .iter()
@@ -200,7 +199,7 @@ fn quoted_list(items: &[String]) -> String {
         .join(" | ")
 }
 
-/// The user message for one turn.
+/// 1 ターン分のユーザーメッセージ。
 pub(crate) fn build_context(c: &ContextInput<'_>) -> String {
     let guide = c.mode == Mode::Guide;
     let grid = c.space == CoordinateSpace::Norm1000;

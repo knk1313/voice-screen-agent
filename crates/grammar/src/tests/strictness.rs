@@ -1,5 +1,5 @@
-//! Strictness: lines that look like commands but are not quite one, limits
-//! shared with `vsa-types`, and characters that must never get through.
+//! 厳密さ。コマンドに見えるが、正しくない行、`vsa-types` と共有する上限、
+//! そして絶対に通してはならない文字。
 
 use vsa_types::limits::{MAX_LABEL_CHARS as SHARED_LABEL, SCROLL_PX_PER_LINE};
 use vsa_types::{Command, HoldTarget, Key, MouseButton, Parsed, Point, ReleaseTarget, TaskOp, key};
@@ -40,7 +40,7 @@ fn quote_and_format_command_are_the_shared_ones() {
 fn limits_come_from_vsa_types() {
     assert_eq!(crate::MAX_LABEL_CHARS, SHARED_LABEL);
     assert_eq!(crate::MAX_TYPE_CHARS, vsa_types::limits::MAX_TYPE_CHARS);
-    // A repeat is never smaller than one scroll line.
+    // 繰り返しは、スクロール 1 行より小さくならない。
     let tiny = Intent::Repeat {
         dx: 0,
         dy: 1,
@@ -179,7 +179,7 @@ fn control_characters_in_type_are_rejected() {
         let line = format!("type \"ok{c}\"");
         assert!(reason(&line).contains("control character"), "{c:?}");
     }
-    // Line breaks and tabs stay allowed: the gate asks about them.
+    // 改行とタブは許可のままにする。gate が尋ねるため。
     assert!(matches!(
         cmd("type \"a\\nb\\tc\""),
         Command::Type { text } if text == "a\nb\tc"
@@ -284,7 +284,7 @@ fn every_key_round_trips_in_press() {
         };
         let line = original.to_string();
         assert_eq!(cmd(&line), original, "{line:?}");
-        // With a modifier in front.
+        // 前に修飾キーが付く場合。
         let combo = Command::Press {
             keys: vec![Key::canonical("cmd").unwrap(), key.clone()],
         };
@@ -317,16 +317,16 @@ fn backtick_survives_decoration() {
     };
     assert_eq!(cmd("press cmd+`"), combo);
     assert_eq!(cmd("`press cmd+``"), combo);
-    // Ordinary fenced commands still lose their closing backtick.
+    // フェンスで囲んだ通常のコマンドは、これまでどおり閉じのバッククォートを失う。
     assert_eq!(cmd("`click 1 2`"), cmd("click 1 2"));
     assert_eq!(cmd("click 1 2`"), cmd("click 1 2"));
 }
 
 #[test]
 fn held_modifier_sequences_parse_as_separate_commands() {
-    // The gate (vsa-safety) judges `hold cmd` + `press q` as cmd+q; the
-    // grammar's part is that the lines stay separate and `hold` of a plain
-    // key cannot smuggle a press in.
+    // gate（vsa-safety）は `hold cmd` + `press q` を cmd+q として判定する。
+    // grammar の役目は、行が別々のままであること、そして通常のキーの `hold` に
+    // press を紛れ込ませられないことである。
     let out = crate::parse_all("hold cmd\npress q\nhold delete\nrelease cmd", &px());
     let kinds: Vec<&str> = out
         .iter()
@@ -357,8 +357,8 @@ fn control_characters_are_rejected_in_say_note_done_and_task_add() {
         reason("task add \"\u{1b}[2J\""),
         "task add text has a control character; write plain text"
     );
-    // Line breaks and tabs are what the sinks expect; format characters
-    // (emoji joiners, bidi marks) pass and are escaped where shown.
+    // 改行とタブは、シンクが想定しているもの。書式文字
+    // （絵文字の結合子、bidi のマーク）は通し、表示する場所でエスケープする。
     assert_eq!(
         cmd("say \"a\\nb\\tc\""),
         Command::Say {

@@ -1,67 +1,66 @@
-//! When typed text must bypass the active input method.
+//! 入力したテキストが、アクティブな入力メソッドを迂回すべきとき。
 //!
-//! Text is posted as key events carrying a Unicode string. With a composing
-//! input method active (Japanese, Chinese, Korean...) the app hands those
-//! events to the input method, which can turn "hello" into kana or leave it
-//! in an uncommitted composition. Before typing, the CGEvent backend selects
-//! the current ASCII-capable input source and restores the user's source
-//! afterwards. This module holds the platform-free decision.
+//! テキストは、Unicode 文字列を持つキーイベントとして post する。入力メソッドが
+//! 変換中の状態(日本語、中国語、韓国語など)でアクティブだと、アプリはそのイベントを
+//! 入力メソッドに渡し、入力メソッドは "hello" を仮名に変えたり、未確定の変換のまま
+//! 残したりすることがある。そのため入力する前に、CGEvent バックエンドは、現在の
+//! ASCII 入力可能な入力ソースを選び、入力後にユーザーの入力ソースを戻す。このモジュールは
+//! プラットフォーム非依存の判断を持つ。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Set when selecting the user's input source again failed.
+/// ユーザーの入力ソースを選び直すことに失敗したときに立てる。
 static RESTORE_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Record that giving the user's input source back failed (the backend
-/// cannot print; the CLI reads this with [`take_restore_failure`]).
+/// ユーザーの入力ソースを返すのに失敗したことを記録する(バックエンドは出力できない
+/// ので、CLI が [`take_restore_failure`] でこれを読む)。
 pub(crate) fn note_restore_failure() {
     RESTORE_FAILED.store(true, Ordering::SeqCst);
 }
 
-/// Whether giving the user's input source back after typed text failed
-/// since the last call (their keyboard may still be on an ASCII layout).
+/// 前回の呼び出し以降に、入力したテキストの後でユーザーの入力ソースを返すのに失敗
+/// したか(キーボードが ASCII レイアウトのままかもしれない)。
 pub fn take_restore_failure() -> bool {
     RESTORE_FAILED.swap(false, Ordering::SeqCst)
 }
 
-/// `kTISTypeKeyboardLayout`: a plain keyboard layout (no input method).
+/// `kTISTypeKeyboardLayout`: 普通のキーボードレイアウト(入力メソッドではない)。
 pub const KEYBOARD_LAYOUT_TYPE: &str = "TISTypeKeyboardLayout";
 
-/// The parts of a text input source the decision needs.
+/// 判断に必要な、テキスト入力ソースの部分。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceInfo {
-    /// `kTISPropertyInputSourceID`.
+    /// `kTISPropertyInputSourceID`。
     pub id: String,
-    /// `kTISPropertyInputSourceType`.
+    /// `kTISPropertyInputSourceType`。
     pub kind: String,
-    /// `kTISPropertyInputSourceIsASCIICapable`.
+    /// `kTISPropertyInputSourceIsASCIICapable`。
     pub ascii_capable: bool,
 }
 
-/// True when `current` may compose typed text and `ascii` is a different
-/// source to switch to. Any input method or input mode counts (even an
-/// ASCII-capable one such as a full-width or romaji mode). A plain keyboard
-/// layout passes text through unchanged whatever its letters (Russian,
-/// Greek, Hebrew...): the posted events carry their own Unicode string, and
-/// a layout has no input method that could take them.
+/// `current` が入力したテキストを変換しうる状態で、`ascii` が切り替え先の別の
+/// ソースであれば true。入力メソッドや入力モードはすべて対象になる(全角やローマ字
+/// モードのような ASCII 入力可能なものでも)。普通のキーボードレイアウトは、その文字が
+/// 何であれ(ロシア語、ギリシャ語、ヘブライ語など)、テキストをそのまま通す。post する
+/// イベントは自前の Unicode 文字列を持ち、レイアウトにはそれを受け取る入力メソッドが
+/// ないため。
 pub fn needs_ascii_switch(current: &SourceInfo, ascii: &SourceInfo) -> bool {
     let plain = current.kind == KEYBOARD_LAYOUT_TYPE;
     !plain && current.id != ascii.id
 }
 
-/// The user's input source while typed text goes through an ASCII one,
-/// and when to give it back. Generic over the saved source so the rules
-/// are tested without TIS.
+/// テキストが ASCII の入力ソースを通っている間の、ユーザーの入力ソースと、それを返す
+/// タイミング。保存するソースについてジェネリックなので、TIS なしでルールをテストできる。
 ///
-/// The switch must not outlive a command. The backend
-/// gives the source back before its next non-text event, when a command
-/// ends (`settle`), when it is dropped, and, as a backstop that needs no
-/// caller, when nothing was typed for a short idle time.
+/// 切り替えは、コマンドより長く続いてはならない。バックエンドは、次のテキスト以外の
+/// イベントの前、コマンドの終了時(`settle`)、drop されるとき、そして呼び出し側が
+/// 要らないバックストップとして、短いアイドル時間の間何も入力されなかったときに、
+/// ソースを返す。
 #[derive(Debug)]
 pub struct SwitchSlot<S> {
     saved: Option<S>,
-    /// Bumped on every text event; an idle restore only runs when it has
-    /// not changed since the restore was scheduled.
+    /// テキストイベントのたびに加算する。アイドル時の復元は、その復元が予約されて
+    /// から変化していない場合にだけ実行する。
     generation: u64,
 }
 
@@ -75,30 +74,29 @@ impl<S> Default for SwitchSlot<S> {
 }
 
 impl<S> SwitchSlot<S> {
-    /// True while an ASCII source is selected on our behalf.
+    /// こちらの都合で ASCII のソースが選ばれている間は true。
     pub fn is_switched(&self) -> bool {
         self.saved.is_some()
     }
 
-    /// Remember the source to select again (after a switch happened).
+    /// 選び直すソースを覚えておく(切り替えが起きた後)。
     pub fn switched(&mut self, saved: S) {
         self.saved = Some(saved);
     }
 
-    /// A text event was posted; returns the generation an idle restore
-    /// must still see to run.
+    /// テキストイベントを post した。アイドル時の復元が実行されるために、まだ見える
+    /// 必要がある世代を返す。
     pub fn typed(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
 
-    /// Give the source back now (once).
+    /// ソースを今すぐ(1回だけ)返す。
     pub fn take(&mut self) -> Option<S> {
         self.saved.take()
     }
 
-    /// Give the source back only when nothing was typed since `generation`
-    /// was handed out.
+    /// `generation` を渡した後に何も入力されていない場合にだけ、ソースを返す。
     pub fn take_if_idle(&mut self, generation: u64) -> Option<S> {
         if self.generation == generation {
             self.saved.take()
@@ -127,7 +125,7 @@ mod tests {
         slot.switched("kotoeri");
         let first = slot.typed();
         let second = slot.typed();
-        // The restore scheduled after the first event finds more typing.
+        // 最初のイベントの後に予約された復元は、さらに入力が続いているのを見つける。
         assert_eq!(slot.take_if_idle(first), None);
         assert!(slot.is_switched());
         assert_eq!(slot.take_if_idle(second), Some("kotoeri"));
@@ -168,9 +166,9 @@ mod tests {
         let russian = src("com.apple.keylayout.Russian", KEYBOARD_LAYOUT_TYPE, false);
         assert!(needs_ascii_switch(&hiragana, &abc));
         assert!(needs_ascii_switch(&romaji, &abc));
-        // A plain layout that is not ASCII-capable composes nothing.
+        // ASCII 入力可能でない普通のレイアウトは、何も変換しない。
         assert!(!needs_ascii_switch(&russian, &abc));
-        // Already plain, or nothing else to switch to.
+        // すでに普通のものであるか、切り替える先が他にない。
         assert!(!needs_ascii_switch(&abc, &abc));
         assert!(!needs_ascii_switch(
             &src("com.apple.keylayout.French", KEYBOARD_LAYOUT_TYPE, true),

@@ -1,4 +1,4 @@
-//! Bounded history of kept frames with async waiting.
+//! 残したフレームの上限つき履歴。非同期で待機できる。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,17 +16,17 @@ struct State {
     last_error: Option<String>,
 }
 
-/// The newest kept frames, shared between the capture thread (writer) and the
-/// planner (reader). Waiters sleep on a `watch` channel carrying the last
-/// sequence number: a waiter subscribes *before* checking the frames, so a
-/// push between its check and its sleep still wakes it.
+/// 最新の残したフレーム群。キャプチャスレッド(書き込み側)とプランナー(読み取り側)で
+/// 共有する。待機側は最後のシーケンス番号を流す `watch` チャネルで眠る。待機側は
+/// フレームを確認する*前*に購読するので、確認してから眠るまでの間に push があっても
+/// 起こされる。
 pub struct FrameRing {
     state: Mutex<State>,
     pushed: watch::Sender<u64>,
 }
 
 impl FrameRing {
-    /// A ring holding at most `size` frames (at least one).
+    /// 最大 `size` 枚(最低1枚)を保持するリング。
     pub fn new(size: usize) -> Self {
         let capacity = size.max(1);
         Self {
@@ -45,14 +45,14 @@ impl FrameRing {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Store a frame, assigning the next sequence number (1, 2, ...), evicting
-    /// the oldest when full. The frame's own `seq` is overwritten.
+    /// フレームを保存し、次のシーケンス番号(1, 2, ...)を割り当てる。満杯のときは
+    /// 最古のものを捨てる。フレーム自身の `seq` は上書きされる。
     pub fn push(&self, mut frame: Frame) -> SharedFrame {
         let shared = {
             let mut st = self.lock();
             st.last_seq += 1;
             frame.seq = st.last_seq;
-            // A fresh frame is also proof the screen looked like this at `t`.
+            // 新しいフレームは、`t` の時点で画面がこの見た目だったことの証拠でもある。
             st.verified_t = Some(st.verified_t.map_or(frame.t, |v| v.max(frame.t)));
             let shared = Arc::new(frame);
             if st.frames.len() >= st.capacity {
@@ -65,9 +65,8 @@ impl FrameRing {
         shared
     }
 
-    /// Record that at session time `t` the screen still matched the newest
-    /// frame (the gate dropped a grab). Ignored while the ring is empty and
-    /// never moves the time backwards.
+    /// セッション時刻 `t` でも画面が最新フレームと一致していた(ゲートが grab を
+    /// 捨てた)ことを記録する。リングが空のときは無視し、時刻を巻き戻すこともしない。
     pub fn mark_verified(&self, t: f64) {
         let mut st = self.lock();
         if st.frames.is_empty() {
@@ -76,8 +75,8 @@ impl FrameRing {
         st.verified_t = Some(st.verified_t.map_or(t, |v| v.max(t)));
     }
 
-    /// Record that capture is failing (`Some`) or working again (`None`).
-    /// Surfaces through [`FrameFeed::last_error`].
+    /// キャプチャが失敗している(`Some`)、または復帰した(`None`)ことを記録する。
+    /// [`FrameFeed::last_error`] 経由で見える。
     pub fn set_error(&self, error: Option<String>) {
         self.lock().last_error = error;
     }
@@ -128,8 +127,8 @@ impl FrameFeed for FrameRing {
         self.lock().verified_t
     }
 
-    /// Returns the *newest* frame once any exists: a caller starting up wants
-    /// the current screen, not the oldest one the ring still holds.
+    /// フレームが1枚でもあれば*最新*のものを返す。起動直後の呼び出し側が欲しいのは
+    /// 現在の画面であり、リングがまだ持っている最古のフレームではない。
     async fn wait_first(&self, timeout: Duration) -> Option<SharedFrame> {
         let mut rx = self.pushed.subscribe();
         let wait = async {

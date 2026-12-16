@@ -1,18 +1,17 @@
-//! Which app would receive the agent's input, compared with the terminal
-//! that runs vsa.
+//! どのアプリがエージェントの入力を受け取ることになるかを、vsa を動かしている端末
+//! と比べる。
 //!
-//! Apps are identified by pid and bundle identifier
-//! (`vsa_macos::AppInfo::same_app`), never by display name: names are
-//! translated (Apple's Terminal is "ターミナル" on a Japanese system). The
-//! host terminal comes from `vsa_macos::host_terminal()` (the parent
-//! process chain, then `__CFBundleIdentifier`, then `TERM_PROGRAM`) and,
-//! for a live run, from the app that was in front when the start-up "yes"
-//! was typed. "Cannot tell" always counts as "the terminal is in front".
+//! アプリは、pid と bundle identifier で識別する(`vsa_macos::AppInfo::same_app`)。
+//! 表示名では決して識別しない。名前は翻訳されるためである(Apple の Terminal は、
+//! 日本語のシステムでは「ターミナル」になる)。ホスト端末は
+//! `vsa_macos::host_terminal()`(親プロセスの連鎖、次に `__CFBundleIdentifier`、
+//! 次に `TERM_PROGRAM`)から、live の実行ではさらに、開始時の "yes" を入力したとき
+//! に最前面にあったアプリから求める。「判別できない」は、常に「端末が最前面にある」
+//! と同じに扱う。
 //!
-//! The safety gate applies the same terminal rule to every command
-//! (`GateConfig::own_terminal` and `BrainDeps::receiver`); the checks here
-//! are for the start of a run, the background target and the return to the
-//! app after a confirmation.
+//! 安全ゲートは、同じ端末のルールをすべてのコマンドに適用する
+//! (`GateConfig::own_terminal` と `BrainDeps::receiver`)。ここでの検査は、実行の
+//! 開始時、background の対象、確認後にアプリへ戻るときのためのものである。
 
 use vsa_macos::AppInfo;
 use vsa_safety::is_terminal_app;
@@ -20,29 +19,29 @@ use vsa_types::AppRef;
 
 use crate::term::shown;
 
-/// What is known about the terminal that runs vsa.
+/// vsa を動かしている端末について分かっていること。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostTerminal {
-    /// The terminal app, when it could be found.
+    /// 端末のアプリ。見つかった場合のみ。
     pub app: Option<AppInfo>,
-    /// The pid of the app that was in front when the start-up "yes" was
-    /// typed (the terminal the user answered in), when that is known.
+    /// 開始時の "yes" を入力したときに最前面にあったアプリ(ユーザーが回答した端末)の
+    /// pid。分かっている場合のみ。
     pub answered_in: Option<i32>,
 }
 
-/// Whether the agent's input would land in the terminal that runs vsa.
+/// エージェントの入力が、vsa を動かしている端末に入るかどうか。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Focus {
-    /// Another app, and not a terminal of unknown identity.
+    /// 別のアプリで、正体不明の端末ではない。
     Clear,
-    /// The terminal that runs vsa (by its display name).
+    /// vsa を動かしている端末(表示名で示す)。
     Terminal(String),
-    /// Cannot tell; the reason. Treated like `Terminal`.
+    /// 判別できない。その理由。`Terminal` と同じに扱う。
     Unknown(String),
 }
 
 impl HostTerminal {
-    /// The host terminal of this process (no "yes" yet).
+    /// このプロセスのホスト端末(まだ "yes" はない)。
     pub fn detect() -> Self {
         Self {
             app: vsa_macos::host_terminal(),
@@ -50,18 +49,17 @@ impl HostTerminal {
         }
     }
 
-    /// Record the app in front when the start-up "yes" arrived. Ignored
-    /// over ssh: the user answered in a terminal on another machine.
+    /// 開始時の "yes" が来たときに最前面にあったアプリを記録する。ssh 越しでは無視する。
+    /// ユーザーは別のマシンの端末で答えているため。
     pub fn answered(&mut self, front: Option<&AppInfo>, over_ssh: bool) {
         if !over_ssh {
             self.answered_in = front.map(|a| a.pid);
         }
     }
 
-    /// The pids the gate must never send input to (`GateConfig::own_terminal`):
-    /// the host terminal and the app the "yes" was typed in (with tmux
-    /// attached from another terminal the two differ). Empty with
-    /// `--allow-terminal-focus`.
+    /// ゲートが決して入力を送ってはならない pid(`GateConfig::own_terminal`): ホスト端末と、
+    /// "yes" を入力したアプリ(tmux を別の端末からアタッチしているときは、両者が異なる)。
+    /// `--allow-terminal-focus` のときは空。
     pub fn own_pids(&self, allow_terminal_focus: bool) -> Vec<i32> {
         if allow_terminal_focus {
             return Vec::new();
@@ -79,8 +77,7 @@ impl HostTerminal {
         self.answered_in == Some(app.pid) || self.app.as_ref().is_some_and(|h| h.same_app(app))
     }
 
-    /// Compare `front` (the app that would receive input) with the host
-    /// terminal.
+    /// `front`(入力を受け取るアプリ)を、ホスト端末と比べる。
     pub fn focus(&self, front: Option<&AppInfo>) -> Focus {
         let Some(front) = front else {
             return Focus::Unknown("the frontmost app is unknown".to_owned());
@@ -99,9 +96,9 @@ impl HostTerminal {
     }
 }
 
-/// The start of a live drive run, after the countdown: refuse when the
-/// terminal (or an app that cannot be told apart from it) is in front,
-/// unless `--allow-terminal-focus`, which turns the refusal into a warning.
+/// live の drive の実行の開始時(カウントダウンのあと): 端末(または、端末と区別
+/// できないアプリ)が最前面にあるなら拒否する。`--allow-terminal-focus` があれば、
+/// 拒否は警告に変わる。
 pub fn start_check(focus: Focus, allow_terminal_focus: bool) -> Result<Option<String>, String> {
     let why = match focus {
         Focus::Clear => return Ok(None),
@@ -122,8 +119,8 @@ pub fn start_check(focus: Focus, allow_terminal_focus: bool) -> Result<Option<St
     }
 }
 
-/// A live background run's target: never the terminal that runs vsa
-/// (unless `--allow-terminal-focus`).
+/// live の background の実行の対象: vsa を動かしている端末は決して対象にしない
+/// (`--allow-terminal-focus` を除く)。
 pub fn check_target(
     target: &AppInfo,
     host: &HostTerminal,
@@ -143,10 +140,9 @@ pub fn check_target(
     }
 }
 
-/// After a confirmation was approved in a live drive run: the app to bring
-/// back to the front (the one that was in front when the prompt was
-/// printed). `Err` when that was the terminal or is unknown: then the
-/// command does not run.
+/// live の drive の実行で確認が承認されたあと: 最前面に戻すアプリ(プロンプトを
+/// 表示したときに最前面にあったもの)。それが端末だった、または不明なときは `Err`
+/// になり、コマンドは実行しない。
 pub fn return_target(before: Option<AppInfo>, host: &HostTerminal) -> Result<AppInfo, String> {
     match host.focus(before.as_ref()) {
         Focus::Clear => before.ok_or_else(|| "the app before the prompt is unknown".to_owned()),
@@ -158,8 +154,7 @@ pub fn return_target(before: Option<AppInfo>, host: &HostTerminal) -> Result<App
     }
 }
 
-/// True when `SSH_CONNECTION` is set: the user's terminal is on another
-/// machine.
+/// `SSH_CONNECTION` が設定されているとき true。ユーザーの端末は別のマシンにある。
 pub fn over_ssh() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
 }
@@ -177,7 +172,7 @@ mod tests {
     }
 
     fn terminal() -> AppInfo {
-        // A Japanese system: the display name is translated.
+        // 日本語のシステム: 表示名が翻訳されている。
         app(300, "ターミナル", "com.apple.Terminal")
     }
 
@@ -199,13 +194,13 @@ mod tests {
             host.focus(Some(&terminal())),
             Focus::Terminal("ターミナル".into())
         );
-        // Another window of the same app (another pid, same bundle).
+        // 同じアプリの別のウィンドウ(pid は別で、bundle は同じ)。
         let other_window = app(301, "Terminal", "com.apple.Terminal");
         assert!(matches!(
             host.focus(Some(&other_window)),
             Focus::Terminal(_)
         ));
-        // Same display name, different app.
+        // 表示名は同じで、別のアプリ。
         let impostor = app(500, "ターミナル", "com.example.notes");
         assert_eq!(host.focus(Some(&impostor)), Focus::Clear);
         assert_eq!(host.focus(Some(&textedit())), Focus::Clear);
@@ -215,13 +210,13 @@ mod tests {
     fn cannot_tell_counts_as_the_terminal() {
         let unknown_host = HostTerminal::default();
         assert!(matches!(unknown_host.focus(None), Focus::Unknown(_)));
-        // The host is unknown (tmux, ssh) and a terminal is in front.
+        // ホストが不明(tmux、ssh)で、端末が最前面にある。
         let kitty = app(600, "kitty", "net.kovidgoyal.kitty");
         assert!(matches!(
             unknown_host.focus(Some(&kitty)),
             Focus::Unknown(_)
         ));
-        // A plain app is fine.
+        // 普通のアプリなら問題ない。
         assert_eq!(unknown_host.focus(Some(&textedit())), Focus::Clear);
         assert!(start_check(Focus::Unknown("x".into()), false).is_err());
     }
@@ -234,7 +229,7 @@ mod tests {
         assert_eq!(host.answered_in, Some(600));
         assert_eq!(host.own_pids(false), vec![600]);
         assert_eq!(host.focus(Some(&kitty)), Focus::Terminal("kitty".into()));
-        // Over ssh the local front app says nothing about the user's terminal.
+        // ssh 越しでは、手元の最前面のアプリは、ユーザーの端末について何も示さない。
         let mut remote = HostTerminal::default();
         remote.answered(Some(&kitty), true);
         assert!(remote.own_pids(false).is_empty());
@@ -242,13 +237,13 @@ mod tests {
 
     #[test]
     fn own_pids_hold_the_host_and_where_the_yes_was_typed() {
-        // tmux attached from another terminal: the environment names one
-        // app, the "yes" was typed in another. Both are guarded.
+        // tmux を別の端末からアタッチした場合: 環境変数が示すアプリと、"yes" を入力した
+        // アプリが異なる。両方を保護する。
         let mut host = known_host();
         host.answered(Some(&app(600, "kitty", "net.kovidgoyal.kitty")), false);
         assert_eq!(host.own_pids(false), vec![300, 600]);
         assert!(host.own_pids(true).is_empty());
-        // The same app is listed once.
+        // 同じアプリは1回だけ載せる。
         let mut host = known_host();
         host.answered(Some(&terminal()), false);
         assert_eq!(host.own_pids(false), vec![300]);
@@ -274,7 +269,7 @@ mod tests {
         assert!(err.contains("--target-app"), "{err}");
         assert!(check_target(&terminal(), &host, true).is_ok());
         assert!(check_target(&textedit(), &host, false).is_ok());
-        // Unknown host, a terminal as target: name the app.
+        // ホストが不明で、対象が端末: そのアプリの名前を示す。
         let kitty = app(600, "kitty", "net.kovidgoyal.kitty");
         assert!(check_target(&kitty, &HostTerminal::default(), false).is_err());
     }

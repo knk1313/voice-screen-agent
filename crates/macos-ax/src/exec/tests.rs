@@ -11,20 +11,20 @@ use crate::fake::{FakeNode, FakeTree, NodeSpec};
 use crate::node::AxNode;
 use crate::table::{SourceCore, WalkLimits};
 
-/// What the recording fallback was asked to do.
+/// 記録用の fallback が求められたこと。
 #[derive(Default)]
 struct Log {
     executed: Vec<(ParsedCommand, Option<u64>)>,
     releases: usize,
 }
 
-/// The fallback sink: records every command (with the frame's seq), holds
-/// what it is told to, and answers with `outcome`.
+/// fallback の sink。すべてのコマンドを(フレームの seq とともに)記録し、指示された
+/// ものを保持して、`outcome` で応答する。
 #[derive(Clone, Default)]
 struct Sink {
     log: Arc<Mutex<Log>>,
     held: Arc<Mutex<HeldState>>,
-    /// Fail commands whose verb is this.
+    /// この verb のコマンドを失敗させる。
     fail_verb: Option<&'static str>,
 }
 
@@ -54,7 +54,7 @@ impl Sink {
     }
 }
 
-/// One marker event per delegated command, so concatenation is visible.
+/// 委譲したコマンド1つにつきマーカーイベントを1つ。連結の様子が見えるようにする。
 fn marker(cmd: &ParsedCommand) -> OsEvent {
     OsEvent::Unicode {
         text: cmd.line.clone(),
@@ -156,8 +156,8 @@ struct Ids {
     off: usize,
 }
 
-/// A window with a pressable button, an editable field, a password field,
-/// a button without AXPress and a disabled button.
+/// press できるボタン、編集できるフィールド、パスワードフィールド、AXPress のない
+/// ボタン、無効なボタンを持つウィンドウ。
 fn world() -> (FakeTree, Ids) {
     let tree = FakeTree::new();
     let app = tree.add(NodeSpec::new("AXApplication"));
@@ -258,7 +258,7 @@ fn rig() -> Rig {
     rig_with(Sink::default())
 }
 
-/// The delegated outcome, as the recording sink returns it.
+/// 委譲した結果。記録用の sink が返すとおりのもの。
 fn assert_delegated(out: &ExecOutcome, cmd: &ParsedCommand) {
     assert_eq!(out.error, None);
     assert_eq!(out.via, Via::PidEvents);
@@ -428,7 +428,7 @@ async fn return_confirms_through_ax_when_supported() {
     assert_eq!(out.via, Via::AxPress);
     assert_eq!(r.tree.performed(), vec![(field, "AXConfirm".to_owned())]);
     assert!(r.sink.executed().is_empty());
-    // Escape without AXCancel: delegated.
+    // AXCancel のない Escape は委譲される。
     let esc = pc(Command::Press {
         keys: vec![key("escape")],
     });
@@ -517,7 +517,7 @@ async fn element_commands_act_through_ax_after_a_recheck() {
         .await;
     assert_eq!(out.via, Via::AxFocus);
     assert!(r.sink.executed().is_empty());
-    // The secure field was never listed or read.
+    // secure なフィールドは、列挙も読み取りもされなかった。
     assert!(!r.tree.value_requested(r.ids.pw));
 }
 
@@ -594,7 +594,7 @@ async fn an_element_without_its_ax_action_is_clicked_at_its_centre() {
         .exec
         .execute(&pc(Command::PressElement { id: custom }), Some(&f))
         .await;
-    // Centre of 500,100 100x40 (frame pixels == points here).
+    // 500,100 の 100x40 の中心(ここではフレームのピクセルとポイントが同じ)。
     let want = ParsedCommand {
         command: Command::Click {
             at: Point::new(550, 120),
@@ -612,7 +612,7 @@ async fn an_element_without_its_ax_action_is_clicked_at_its_centre() {
     let _ = r.ids.plain;
 }
 
-/// Adds a text field that can neither take focus nor AX writes.
+/// フォーカスも AX の書き込みも受け付けないテキストフィールドを追加する。
 fn add_stiff_field(r: &Rig) -> usize {
     let stiff = r.tree.add(
         NodeSpec::new("AXTextField")
@@ -670,7 +670,7 @@ async fn type_element_falls_back_to_a_click_then_type() {
     assert_eq!(out.error, None);
     assert_eq!(out.via, Via::PidEvents);
     assert!(out.injected);
-    // Both delegated outcomes' events, in order.
+    // 2つの委譲した結果のイベントを、順番どおりに。
     let events: Vec<OsEvent> = executed.iter().map(marker).collect();
     assert_eq!(out.events, events);
 }
@@ -785,7 +785,7 @@ fn fallback_lines_are_canonical() {
 async fn not_live_decides_ax_routes_without_performing_them() {
     let mut r = rig_live(Sink::default(), false);
     let f = frame();
-    // A button under the pointer: the AX press is the route, not taken.
+    // ポインタの下にボタンがある。AX の press が経路になるが、実行はされない。
     let out = r.exec.execute(&click(120, 110), Some(&f)).await;
     assert_eq!((out.via, out.error.clone()), (Via::DryRun, None));
     assert!(!out.injected);
@@ -812,7 +812,7 @@ async fn not_live_decides_ax_routes_without_performing_them() {
     assert_eq!(r.tree.string(r.ids.field, "AXValue"), value_before);
     assert!(r.sink.executed().is_empty());
 
-    // Checks still run: a disabled element is refused as it would be live.
+    // チェックは実行される。無効な要素は、live の場合と同じように拒否される。
     let archive = element_id(&r, "Archive");
     let out = r
         .exec
@@ -868,7 +868,7 @@ async fn not_live_hands_commands_without_an_ax_route_to_the_fallback() {
 #[tokio::test]
 async fn posted_t_is_stamped_after_the_ax_call_returned() {
     let r = rig();
-    // The button answers slowly: the stamp must come after that.
+    // ボタンの応答が遅い。時刻のスタンプは、それより後でなければならない。
     r.tree
         .set_delay(r.ids.send, std::time::Duration::from_millis(40));
     let clock = SessionClock::new();
@@ -887,7 +887,7 @@ async fn posted_t_is_stamped_after_the_ax_call_returned() {
     assert_eq!(out.via, Via::AxPress);
     let t = out.posted_t.unwrap_or(f64::NAN);
     assert!(t >= before + 0.04 && t <= after, "{before} {t} {after}");
-    // Not live: stamped after the decision.
+    // live でない場合は、判断の後にスタンプが付く。
     let mut dry = ExecCore::new(
         Arc::clone(&r.source),
         Box::new(r.sink.clone()),
@@ -900,7 +900,7 @@ async fn posted_t_is_stamped_after_the_ax_call_returned() {
     let out = dry.execute(&click(120, 110), Some(&f)).await;
     assert_eq!(out.via, Via::DryRun);
     assert!(out.posted_t.unwrap_or(f64::NAN) >= before + 0.04);
-    // A refused command has no stamp.
+    // 拒否されたコマンドにはスタンプがない。
     let out = exec.execute(&pc(Command::Clear), None).await;
     assert_eq!(out.posted_t, None);
 }
@@ -908,7 +908,7 @@ async fn posted_t_is_stamped_after_the_ax_call_returned() {
 #[tokio::test]
 async fn stop_is_checked_right_before_the_ax_action() {
     let mut r = rig();
-    // The hit test is slow; the stop arrives while it runs.
+    // ヒットテストが遅い。それが動いている間に停止が届く。
     r.tree
         .set_delay(r.ids.send, std::time::Duration::from_millis(30));
     let stop = r.stop.clone();
@@ -943,8 +943,8 @@ async fn dry_never_performs_any_ax_action_or_write() {
         }),
     ] {
         let out = r.exec.execute(&cmd, Some(&f)).await;
-        // Either an AX route reported as not taken, or handed to the
-        // fallback (which is itself not live in a real dry run).
+        // 実行されなかったものとして報告された AX の経路か、fallback に渡されたもの
+        // (本物の dry run では、fallback 自身も live でない)のどちらか。
         assert!(
             out.via == Via::DryRun || r.sink.executed().last() == Some(&cmd),
             "{cmd:?}"
@@ -956,8 +956,8 @@ async fn dry_never_performs_any_ax_action_or_write() {
 
 #[tokio::test]
 async fn pixel_pointer_presses_need_the_target_app_in_front() {
-    // The frame shows whatever app is in front at X Y; a pixel press would
-    // land on what the hidden target app has there, which nobody judged.
+    // フレームに写るのは、X Y で最前面にあるアプリである。ピクセルの press は、
+    // 隠れている対象アプリのその位置にあるものに届くが、それは誰も判断していない。
     let front = Arc::new(Mutex::new(Some(99)));
     let reads = Arc::clone(&front);
     let mut r = rig();
@@ -987,7 +987,7 @@ async fn pixel_pointer_presses_need_the_target_app_in_front() {
             cmd.line
         );
     }
-    // Cannot tell which app is in front: the same.
+    // どのアプリが最前面か分からない場合も同じ。
     if let Ok(mut g) = front.lock() {
         *g = None;
     }
@@ -995,7 +995,7 @@ async fn pixel_pointer_presses_need_the_target_app_in_front() {
     assert!(out.error.is_some());
     assert!(r.sink.executed().is_empty());
     assert!(r.tree.performed().is_empty());
-    // Commands that do not press at a point, and element commands, still run.
+    // ある点を press しないコマンドと、要素コマンドは、引き続き実行される。
     let others = [
         pc(Command::Move {
             at: Point::new(120, 110),
@@ -1020,7 +1020,7 @@ async fn pixel_pointer_presses_need_the_target_app_in_front() {
         .execute(&pc(Command::PressElement { id: custom }), Some(&f))
         .await;
     assert_eq!(out.error, None);
-    // With the target app in front, pixel presses run.
+    // 対象アプリが最前面にあれば、ピクセルの press は実行される。
     if let Ok(mut g) = front.lock() {
         *g = Some(42);
     }

@@ -1,5 +1,5 @@
-//! A grabber that replays image files: for tests, demos and systems without
-//! a native capture backend.
+//! 画像ファイルをリプレイする grabber。テスト、デモ、ネイティブのキャプチャ
+//! バックエンドがないシステム向け。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -8,9 +8,9 @@ use vsa_types::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
 use crate::scale::resize_into;
 
-/// Cycles through PNG/JPEG files, advancing to the next one every `period`.
-/// With a single file (or a zero period) the screen never changes. Files are
-/// decoded on demand and the current one is cached.
+/// PNG/JPEG ファイルを順に巡回し、`period` ごとに次のファイルへ進む。
+/// ファイルが1つだけの場合(または period がゼロの場合)は画面が変化しない。ファイルは
+/// 必要になったときにデコードし、現在のものをキャッシュする。
 pub struct ReplayGrabber {
     paths: Vec<PathBuf>,
     period: Duration,
@@ -20,8 +20,8 @@ pub struct ReplayGrabber {
 }
 
 impl ReplayGrabber {
-    /// Fails when `paths` is empty or the first file cannot be decoded; the
-    /// first image's size defines the reported display (scale 1).
+    /// `paths` が空の場合、または最初のファイルをデコードできない場合は失敗する。
+    /// 最初の画像のサイズが、報告するディスプレイのサイズ(scale 1)になる。
     pub fn new(paths: Vec<PathBuf>, period: Duration) -> Result<Self, CaptureError> {
         let first = paths
             .first()
@@ -44,7 +44,7 @@ impl ReplayGrabber {
         })
     }
 
-    /// Which file is on screen after `elapsed`.
+    /// `elapsed` 経過後に画面に出ているファイル。
     fn index_at(&self, elapsed: Duration) -> usize {
         if self.period.is_zero() || self.paths.is_empty() {
             return 0;

@@ -1,4 +1,4 @@
-//! Pointer lines: move, double, click, drag, scroll, inspect, and wait.
+//! ポインタの行。move、double、click、drag、scroll、inspect、wait。
 
 use vsa_types::{Command, MouseButton, Point, Rect};
 
@@ -122,7 +122,7 @@ pub(super) fn wait_line(capital: bool, rest: &str) -> Out {
     let Some((value, glued)) = take_num(first) else {
         return reject_or_prose(capital, USAGE);
     };
-    // The unit is glued to the number (`2s`) or the next word (`2 s`).
+    // 単位は数値に続く（`2s`）か、次の語になる（`2 s`）。
     let (unit, extra) = if glued.is_empty() {
         (words.next().unwrap_or(""), words.next())
     } else {

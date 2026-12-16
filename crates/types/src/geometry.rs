@@ -1,11 +1,11 @@
-//! Screenshot pixels, global screen points, and the mapping between them.
+//! スクリーンショットのピクセル、グローバルな画面のポイント、そして両者の対応づけ。
 
 use crate::frame::{DisplayGeometry, Frame};
 
-/// The size of an image scaled so its long edge is at most `max_edge`,
-/// keeping the aspect ratio (rounded to whole pixels). Never upscales;
-/// `max_edge == 0` means no limit. Edges are at least 1, so a degenerate
-/// size (a zero edge) becomes 1 rather than an empty image.
+/// 長辺が `max_edge` 以下になるように縮小した画像のサイズ。縦横比は保ち、
+/// 整数ピクセルに丸める。拡大はしない。`max_edge == 0` は制限なしを表す。
+/// 辺は最低でも 1 にするので、退化したサイズ（辺が 0）は、空の画像では
+/// なく 1 になる。
 pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     let (w, h) = (width.max(1), height.max(1));
     let long = w.max(h);
@@ -17,7 +17,7 @@ pub fn fit_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     (fit(w), fit(h))
 }
 
-/// A point in screenshot pixels (the space the model writes), origin top-left.
+/// スクリーンショットのピクセルでの点（モデルが書く座標系）。原点は左上。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Point {
     pub x: i32,
@@ -30,7 +30,7 @@ impl Point {
     }
 }
 
-/// A rectangle in screenshot pixels.
+/// スクリーンショットのピクセルでの矩形。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub x: i32,
@@ -57,8 +57,8 @@ impl Rect {
     }
 }
 
-/// A point in global screen space: origin at the main display's top-left, Y
-/// down, in points (not backing pixels). This is the space OS input uses.
+/// グローバルな画面座標での点。原点はメインディスプレイの左上、Y は
+/// 下向きで、単位はポイント（バッキングピクセルではない）。OS の入力が使う座標系。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlobalPoint {
     pub x: f64,
@@ -71,11 +71,12 @@ impl GlobalPoint {
     }
 }
 
-/// Screenshot pixels <-> global points for one frame. Pure math.
+/// 1 つのフレームについての、スクリーンショットのピクセルとグローバルなポイントの
+/// 相互変換。純粋な計算。
 ///
-/// The model sees a downscaled screenshot (`shot_w` x `shot_h` pixels) of an
-/// area that covers `width_pt` x `height_pt` points starting at `origin`.
-/// Retina is handled by mapping to points, never backing pixels.
+/// モデルが見るのは、縮小したスクリーンショット（`shot_w` x `shot_h` ピクセル）で、
+/// `origin` から始まる `width_pt` x `height_pt` ポイントの領域に対応する。
+/// Retina はポイントに対応づけて扱い、バッキングピクセルは使わない。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mapping {
     pub shot_w: u32,
@@ -87,7 +88,7 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    /// The mapping for a frame. A frame without display geometry maps 1:1.
+    /// フレームに対する対応づけ。ディスプレイの幾何情報がないフレームは、1:1 に対応づける。
     pub fn for_frame(frame: &Frame) -> Self {
         match &frame.display {
             Some(d) => Self::new(frame.width, frame.height, d),
@@ -113,8 +114,8 @@ impl Mapping {
         }
     }
 
-    /// Screenshot pixel -> global point at the pixel's centre. Out-of-range
-    /// input is clamped to the frame. Rounded to 0.1 pt.
+    /// スクリーンショットのピクセルを、そのピクセルの中心にあたるグローバルな
+    /// ポイントに変える。範囲外の入力はフレーム内に丸める。0.1 pt に丸める。
     pub fn to_global(&self, p: Point) -> GlobalPoint {
         let w = f64::from(self.shot_w.max(1));
         let h = f64::from(self.shot_h.max(1));
@@ -125,7 +126,7 @@ impl Mapping {
         GlobalPoint::new((gx * 10.0).round() / 10.0, (gy * 10.0).round() / 10.0)
     }
 
-    /// Global point -> screenshot pixel, or `None` when outside this frame.
+    /// グローバルなポイントをスクリーンショットのピクセルに変える。このフレームの外なら `None`。
     pub fn to_shot(&self, g: GlobalPoint) -> Option<Point> {
         let lx = g.x - self.origin_x;
         let ly = g.y - self.origin_y;
@@ -138,7 +139,7 @@ impl Mapping {
         ))
     }
 
-    /// A length in screenshot pixels -> points (x and y scales).
+    /// スクリーンショットのピクセルでの長さを、ポイントに変える（x と y のスケール）。
     pub fn scale_delta(&self, dx: f64, dy: f64) -> (f64, f64) {
         (
             dx * self.width_pt / f64::from(self.shot_w.max(1)),
@@ -152,7 +153,7 @@ mod tests {
     use super::*;
 
     fn retina_secondary() -> Mapping {
-        // 1280x800 screenshot of a 1440x900 pt display placed left of main.
+        // メインの左に置いた 1440x900 pt のディスプレイの、1280x800 のスクリーンショット。
         Mapping {
             shot_w: 1280,
             shot_h: 800,

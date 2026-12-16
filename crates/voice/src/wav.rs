@@ -1,18 +1,19 @@
-//! A WAV file as an audio source.
+//! 音声ソースとしての WAV ファイル。
 
 use std::path::{Path, PathBuf};
 
 use futures_util::stream;
 use vsa_types::{AudioChunk, AudioError, AudioSource, AudioStream};
 
-/// Length of each chunk the source yields.
+/// ソースが返す1チャンクの長さ。
 const CHUNK_MS: u32 = 20;
 
-/// Plays a 16-bit PCM WAV file (mono or multi-channel) as 20 ms mono chunks,
-/// as fast as the consumer pulls them. Channels are averaged into one.
+/// 16 ビット PCM の WAV ファイル(モノラルまたはマルチチャンネル)を、20 ms の
+/// モノラルのチャンクとして再生する。利用側が引き取れる限りの速さで流す。
+/// チャンネルは平均して1つにする。
 ///
-/// The file is read and checked in `start`, so a bad file is an error there
-/// and not a silent empty stream.
+/// ファイルは `start` で読み込んで検査する。そのため、不正なファイルは、黙って
+/// 空のストリームになるのではなく、そこでエラーになる。
 #[derive(Clone, Debug)]
 pub struct WavFileSource {
     path: PathBuf,
@@ -105,7 +106,7 @@ struct Format {
     rate: u32,
 }
 
-/// Parse a RIFF/WAVE file into mono PCM16 and its sample rate.
+/// RIFF/WAVE ファイルを、モノラルの PCM16 とそのサンプルレートにパースする。
 fn decode_wav(b: &[u8]) -> Result<(Vec<i16>, u32), AudioError> {
     if b.get(..4) != Some(b"RIFF") || b.get(8..12) != Some(b"WAVE") {
         return Err(bad("not a WAV file (missing RIFF/WAVE header)"));
@@ -122,8 +123,8 @@ fn decode_wav(b: &[u8]) -> Result<(Vec<i16>, u32), AudioError> {
                 return Err(bad("malformed WAV: data chunk before fmt chunk"));
             };
             let avail = b.len().saturating_sub(body);
-            // 0xFFFFFFFF is what streaming writers leave when the length is
-            // unknown: take everything that is there.
+            // 0xFFFFFFFF は、長さが不明なときにストリーミングの書き込み側が残す値である。
+            // そこにあるものをすべて取る。
             let len = if size == u32::MAX {
                 avail
             } else if size_us > avail {
@@ -151,7 +152,7 @@ fn parse_fmt(b: &[u8], at: usize, size: usize) -> Result<Format, AudioError> {
     let rate = le_u32(b, at + 4).ok_or_else(short)?;
     let bits = le_u16(b, at + 14).ok_or_else(short)?;
     if tag == 0xFFFE && size >= 26 {
-        // WAVE_FORMAT_EXTENSIBLE: the real format tag leads the sub-format GUID.
+        // WAVE_FORMAT_EXTENSIBLE: 本物のフォーマットタグは、sub-format GUID の先頭にある。
         tag = le_u16(b, at + 24).ok_or_else(short)?;
     }
     if tag != 1 || bits != 16 {
@@ -168,8 +169,8 @@ fn parse_fmt(b: &[u8], at: usize, size: usize) -> Result<Format, AudioError> {
     })
 }
 
-/// Average the channels of interleaved PCM16 little-endian bytes. A trailing
-/// partial frame is dropped.
+/// インターリーブされた PCM16 リトルエンディアンのバイト列の、チャンネルを平均する。
+/// 末尾の中途半端なフレームは捨てる。
 fn mixdown(data: &[u8], channels: usize) -> Vec<i16> {
     let frame = channels * 2;
     data.chunks_exact(frame)
@@ -236,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn mono_is_cut_into_20ms_chunks() {
-        // 16 kHz: 320 samples per chunk. 800 samples = 320 + 320 + 160.
+        // 16 kHz: 1チャンクあたり 320 サンプル。800 サンプル = 320 + 320 + 160。
         let samples: Vec<i16> = (0..800).map(|i| i as i16).collect();
         let f = TempFile::new(
             "mono.wav",
@@ -327,7 +328,7 @@ mod tests {
         b.extend(b"WAVE");
         b.extend(b"LIST");
         b.extend(3u32.to_le_bytes());
-        b.extend([1, 2, 3, 0]); // 3 bytes plus a pad byte
+        b.extend([1, 2, 3, 0]); // 3バイトとパディング1バイト
         b.extend(b"fmt ");
         b.extend(16u32.to_le_bytes());
         b.extend(1u16.to_le_bytes());
@@ -346,7 +347,7 @@ mod tests {
     #[test]
     fn unknown_data_length_takes_the_rest() {
         let mut b = wav_bytes(1, 1, 16_000, 16, &pcm_bytes(&[1, 2, 3]));
-        // Overwrite the data chunk length (bytes 40..44) with the "unknown" marker.
+        // data チャンクの長さ(バイト 40..44)を、「不明」を表す値で上書きする。
         b[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
         let (pcm, _) = decode_wav(&b).expect("decode");
         assert_eq!(pcm, vec![1, 2, 3]);

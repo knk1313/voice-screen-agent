@@ -1,6 +1,6 @@
-//! `vsa`: the command line of the voice and screen agent. Wiring only: every
-//! piece of agent behaviour lives in the library crates. See `threads.rs`
-//! for the threading model and `session.rs` for a run.
+//! `vsa`: 音声・画面エージェントのコマンドライン。つなぎ込みだけを行い、エージェント
+//! の動作は、すべてライブラリの crate にある。スレッドのモデルは `threads.rs` を、
+//! 1回の実行は `session.rs` を参照。
 
 mod args;
 mod capture_cmd;

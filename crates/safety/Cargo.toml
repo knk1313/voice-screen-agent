@@ -11,9 +11,9 @@ workspace = true
 [dependencies]
 vsa-types.workspace = true
 async-trait.workspace = true
-# ASCII-only patterns (all compiled with `(?-u)`), so no Unicode tables.
+# パターンはすべて ASCII で、`(?-u)` でコンパイルする。そのため Unicode テーブルは持たない。
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
-# Only timeouts; the crate spawns nothing and needs no runtime of its own.
+# 使うのはタイムアウトだけ。この crate は何も spawn せず、独自のランタイムも必要としない。
 tokio = { version = "1", default-features = false, features = ["time"] }
 
 [dev-dependencies]

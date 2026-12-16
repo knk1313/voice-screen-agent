@@ -1,9 +1,8 @@
-// Shared by `build.rs` (through `include!`) and the tests of the `vsa`
-// binary, so the rule is tested.
+// `build.rs`(`include!` 経由)と、`vsa` バイナリのテストが共有する。そのため、
+// ルールがテストされる。
 
-/// The linker arguments that put `plist` into `__TEXT,__info_plist`, one
-/// word each, each after `-Xlinker`: `-Wl,` would split a path at every
-/// comma.
+/// `plist` を `__TEXT,__info_plist` に入れるリンカの引数。1語ずつ、それぞれ
+/// `-Xlinker` の後に置く。`-Wl,` だと、パスがカンマのたびに分割される。
 pub fn sectcreate_args(plist: &str) -> Vec<String> {
     ["-sectcreate", "__TEXT", "__info_plist", plist]
         .iter()

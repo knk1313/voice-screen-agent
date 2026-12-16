@@ -1,23 +1,23 @@
-//! Which privacy grants a run still lacks, all at once (otherwise a first
-//! live run fails at the first missing grant, then at the next, each time
-//! after a terminal restart). Platform-free.
+//! 実行にまだ足りないプライバシーの許可を、一度にまとめて挙げる(そうしないと、最初の
+//! live 実行は最初に足りない許可で失敗し、次の許可でまた失敗し、そのたびに
+//! ターミナルの再起動が要る)。プラットフォーム非依存。
 
 use crate::Permissions;
 
-/// What a run is going to use.
+/// 実行が使おうとするもの。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PermissionNeeds {
-    /// ScreenCaptureKit or `screencapture` frames.
+    /// ScreenCaptureKit または `screencapture` のフレーム。
     pub screen_recording: bool,
-    /// Posting input, reading other apps' accessibility trees.
+    /// 入力の post と、他のアプリの accessibility ツリーの読み取り。
     pub accessibility: bool,
-    /// The listen-only tap behind the kill switch.
+    /// キルスイッチの裏にある listen-only の tap。
     pub input_monitoring: bool,
-    /// Voice input.
+    /// 音声入力。
     pub microphone: bool,
 }
 
-/// The privacy grants vsa uses.
+/// vsa が使うプライバシーの許可。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PermissionKind {
     ScreenRecording,
@@ -26,16 +26,16 @@ pub enum PermissionKind {
     Microphone,
 }
 
-/// One grant that is missing, in words for the terminal.
+/// 不足している許可1つ。ターミナル向けの言葉で表す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingPermission {
     pub kind: PermissionKind,
-    /// "Screen Recording", "Accessibility", ...
+    /// "Screen Recording"、"Accessibility" など。
     pub name: &'static str,
-    /// Where to grant it.
+    /// 許可する場所。
     pub settings_pane: &'static str,
-    /// The grant only takes effect after the terminal (or this app) is
-    /// quit and reopened.
+    /// この許可は、ターミナル(またはこのアプリ)を終了して開き直した後でないと
+    /// 有効にならない。
     pub needs_restart: bool,
 }
 
@@ -64,10 +64,10 @@ const MICROPHONE: MissingPermission = MissingPermission {
     needs_restart: false,
 };
 
-/// Every grant in `needs` that `have` lacks, in a fixed order. The
-/// microphone counts as missing only when it was refused: an undecided
-/// microphone is asked for when the voice input starts (and waits for the
-/// answer). An unknown Input Monitoring state counts as missing.
+/// `needs` のうち `have` に足りない許可すべてを、固定の順序で返す。マイクは、
+/// 拒否されたときだけ不足として数える。未決定のマイクは、音声入力が始まるときに
+/// 要求される(そして答えを待つ)。Input Monitoring の状態が不明な場合は、不足として
+/// 数える。
 pub fn missing_permissions(have: &Permissions, needs: &PermissionNeeds) -> Vec<MissingPermission> {
     let mut out = Vec::new();
     if needs.screen_recording && !have.screen_recording {
@@ -102,7 +102,7 @@ mod tests {
             .iter()
             .map(|m| m.name)
             .collect();
-        // An undecided microphone is asked for later, not listed.
+        // 未決定のマイクは後で要求するので、挙げない。
         assert_eq!(
             names,
             vec!["Screen Recording", "Accessibility", "Input Monitoring"]

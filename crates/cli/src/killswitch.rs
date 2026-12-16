@@ -1,16 +1,14 @@
-//! Everything that stops the agent from outside the run: signals, a panic,
-//! a lost input tap, and Secure Input.
+//! 実行の外からエージェントを止めるものすべて: シグナル、panic、入力 tap の消失、
+//! Secure Input。
 //!
-//! Ctrl-C, SIGTERM and SIGHUP trigger the [`StopFlag`] and give the run
-//! [`GRACE`] to unwind (it releases held input itself). If it has not
-//! finished by then, or on a second signal, the shared input handle posts
-//! the releases and the process exits with code 3. SIGQUIT and Ctrl-Z
-//! (SIGTSTP) stop the run and release held input at once, then take their
-//! default action (quit, suspend): the process never quits or sleeps with
-//! keys or a button down.
+//! Ctrl-C、SIGTERM、SIGHUP は [`StopFlag`] を立て、実行に巻き戻すための猶予
+//! [`GRACE`] を与える(押さえている入力は、実行自身が離す)。それまでに終わらない
+//! 場合、または2回目のシグナルが来た場合は、共有の入力ハンドルが release を送り、
+//! プロセスはコード 3 で終了する。SIGQUIT と Ctrl-Z(SIGTSTP)は、実行を止めて、
+//! 押さえている入力をすぐに離したうえで、デフォルトの動作(終了、一時停止)をとる。
+//! プロセスは、キーやボタンを押したままで終了したり眠ったりすることはない。
 //!
-//! The input tap, the Secure Input rule and the health watch live in
-//! `vsa_runtime::killswitch`.
+//! 入力 tap、Secure Input のルール、ヘルスウォッチは、`vsa_runtime::killswitch` にある。
 
 use std::time::Duration;
 
@@ -20,14 +18,14 @@ use tokio::task::JoinHandle;
 use vsa_overlay::OverlayHandle;
 use vsa_runtime::{SharedInput, StopHandle};
 
-/// How long a signalled run may take to release its input and end.
+/// シグナルを受けた実行が、入力を離して終わるまでにかかってよい時間。
 pub const GRACE: Duration = Duration::from_secs(2);
-/// How long the releases may wait for the backend to be free before they
-/// go out through a fresh one. Covers one wait for the main thread (an
-/// input-source switch waits up to 500 ms).
+/// release が、バックエンドが空くまで待てる時間。それを過ぎたら、新しい
+/// バックエンド経由で送る。メインスレッドを1回待つ分(入力ソースの切り替えは
+/// 最大 500 ms 待つ)を見込む。
 const RELEASE_WAIT: Duration = Duration::from_millis(800);
 
-/// The signals the kill switch handles.
+/// kill switch が扱うシグナル。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sig {
     Interrupt,
@@ -48,14 +46,13 @@ impl Sig {
         }
     }
 
-    /// Release at once and then take the signal's default action, instead
-    /// of giving the run its grace period.
+    /// 実行に猶予を与えず、すぐに release して、そのシグナルのデフォルトの動作をとる。
     pub fn acts_at_once(self) -> bool {
         matches!(self, Self::Quit | Self::Suspend)
     }
 }
 
-/// Wait for the next handled signal.
+/// 次に扱うシグナルを待つ。
 #[cfg(unix)]
 struct Signals {
     term: Option<tokio::signal::unix::Signal>,
@@ -115,9 +112,8 @@ impl Signals {
     }
 }
 
-/// Take the default action of `sig` now (quit for SIGQUIT, suspend for
-/// SIGTSTP). Returns when the default action returns (after a suspend,
-/// when the process is continued).
+/// `sig` のデフォルトの動作をすぐにとる(SIGQUIT なら終了、SIGTSTP なら一時停止)。
+/// デフォルトの動作が戻ってきたら返る(一時停止のあとは、プロセスが再開されたとき)。
 #[cfg(unix)]
 fn default_action(sig: Sig) {
     let raw = match sig {
@@ -125,10 +121,10 @@ fn default_action(sig: Sig) {
         Sig::Suspend => libc::SIGTSTP,
         _ => return,
     };
-    // SAFETY: `signal` and `raise` only take integers. Resetting the
-    // disposition to SIG_DFL replaces tokio's handler for this one signal,
-    // which the process does not need any more (the run is stopped and the
-    // input released); `raise` then delivers it to this thread.
+    // SAFETY: `signal` と `raise` は整数しか受け取らない。disposition を SIG_DFL に
+    // 戻すと、このシグナル1つについて tokio のハンドラが置き換わるが、プロセスは
+    // もうそれを必要としない(実行は止まり、入力は離してある)。そのあと `raise` が、
+    // このスレッドにシグナルを配送する。
     unsafe {
         libc::signal(raw, libc::SIG_DFL);
         libc::raise(raw);
@@ -138,12 +134,12 @@ fn default_action(sig: Sig) {
 #[cfg(not(unix))]
 fn default_action(_sig: Sig) {}
 
-/// How long the overlay gets to close its windows before Ctrl-Z suspends
-/// the process (a suspended process cannot take them down).
+/// Ctrl-Z でプロセスが一時停止するまでに、overlay がウィンドウを閉じるのを待つ時間
+/// (一時停止したプロセスは、ウィンドウを閉じられない)。
 const OVERLAY_CLOSE: Duration = Duration::from_millis(150);
 
-/// Watch for signals until the returned task is aborted (when the run has
-/// ended normally). `overlay`, when shown, is closed before a suspend.
+/// 返されたタスクが abort されるまで(実行が正常に終わったとき)、シグナルを監視する。
+/// `overlay` は、表示されていれば、一時停止の前に閉じる。
 pub fn watch_signals(
     stop: StopHandle,
     input: SharedInput,
@@ -156,8 +152,8 @@ pub fn watch_signals(
         stop.stop(first.name());
         if first.acts_at_once() {
             match first {
-                // Quitting: drop the backend, which also gives the keyboard
-                // input source back (a `type` may have switched it).
+                // 終了: バックエンドを drop する。これはキーボードの入力ソースも元に戻す
+                // (`type` が切り替えていることがある)。
                 Sig::Quit => input.shutdown(RELEASE_WAIT),
                 _ => {
                     input.release_all(RELEASE_WAIT);
@@ -168,7 +164,7 @@ pub fn watch_signals(
                 first.name()
             ));
             if let (Sig::Suspend, Some(o)) = (first, &overlay) {
-                // A suspended overlay stays on screen, frozen.
+                // 一時停止した overlay は、凍ったまま画面に残る。
                 o.quit();
                 tokio::time::sleep(OVERLAY_CLOSE).await;
             }
@@ -189,13 +185,11 @@ pub fn watch_signals(
     })
 }
 
-/// Printed when the keyboard input source could not be given back after
-/// typed text.
+/// typed テキストのあとで、キーボードの入力ソースを元に戻せなかったときに出す行。
 pub const RESTORE_FAILED_LINE: &str = "could not give your input source back after typing: \
      check the input menu (it may still be on ABC)";
 
-/// Print [`RESTORE_FAILED_LINE`] the first time a restore failed (once per
-/// process).
+/// 復元に失敗した最初のとき(プロセスごとに1回)、[`RESTORE_FAILED_LINE`] を出す。
 pub fn report_restore_failure(printer: &Printer) {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if vsa_macos::take_restore_failure()
@@ -205,8 +199,8 @@ pub fn report_restore_failure(printer: &Printer) {
     }
 }
 
-/// On a panic anywhere: trigger the stop flag and release held input, then
-/// print the panic as usual.
+/// どこかで panic したとき: 停止フラグを立て、押さえている入力を離してから、
+/// panic を通常どおり表示する。
 pub fn install_panic_hook(stop: StopHandle, input: SharedInput) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

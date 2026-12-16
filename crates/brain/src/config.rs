@@ -1,4 +1,4 @@
-//! Configuration and dependencies of a [`crate::Brain`].
+//! [`crate::Brain`] の設定と依存。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,79 +9,78 @@ use vsa_types::{
     SafetyGate, SessionClock, StopFlag,
 };
 
-/// Where the pointer is now, in global points (`None`: unknown).
+/// ポインタのいまの位置。グローバルなポイントで表す（`None` は不明）。
 pub type CursorFn = Arc<dyn Fn() -> Option<GlobalPoint> + Send + Sync>;
-/// The frontmost app's name (`None`: unknown).
+/// 最前面のアプリの名前（`None` は不明）。
 pub type FrontmostAppFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-/// The app input would reach right now: the frontmost app in Drive, the
-/// target app in Background (`None`: unknown).
+/// いま入力が届くアプリ。Drive では最前面のアプリ、Background では
+/// 対象アプリ（`None` は不明）。
 pub type ReceiverFn = Arc<dyn Fn() -> Option<AppRef> + Send + Sync>;
-/// Whether the agent may post input right now; `Err` says why not (e.g.
-/// "Secure Input hides keys from the kill switch").
+/// エージェントがいま入力を投稿してよいか。だめなときは `Err` が理由を
+/// 伝える（例: "Secure Input hides keys from the kill switch"）。
 pub type CanActFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-/// Limits and behaviour of the planner loop.
+/// プランナーのループの上限と振る舞い。
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
-    /// Planner turns per run.
+    /// 1 回の実行あたりのプランナーのターン数。
     pub max_turns: u32,
-    /// Wall-clock budget of one run, in seconds.
+    /// 1 回の実行に使える実時間の予算（秒）。
     pub max_seconds: f64,
-    /// Output token cap per planner reply.
+    /// プランナーの返信 1 回あたりの出力トークンの上限。
     pub max_tokens: u32,
-    /// How long to wait for the screen to react after an action.
+    /// 操作のあと、画面が反応するのを待つ時間。
     pub app_response_timeout: Duration,
     pub mode: Mode,
-    /// Whether commands reach the OS. Off by default: the run plans, judges
-    /// and records exactly what the mode would do, and posts nothing.
+    /// コマンドが OS に届くかどうか。既定ではオフ。実行は、そのモードが行うはずの
+    /// ことを、計画し、判定し、記録するだけで、何も投稿しない。
     pub live: bool,
-    /// Ask the decider `step_done` when the model writes `done`.
+    /// モデルが `done` と書いたとき、decider に `step_done` を尋ねる。
     pub verify_done: bool,
-    /// `step_done` below this: keep going, or report unverified.
+    /// `step_done` がこれを下回れば、続けるか、未検証として報告する。
     pub done_threshold: f64,
-    /// After a turn that acted, ask `step_done` about the whole task while
-    /// the next planner turn starts; at or above this the run ends verified
-    /// and that turn's commands never run. `None` disables it.
+    /// 操作したターンのあと、次のプランナーのターンが始まるのと並行して、
+    /// タスク全体について `step_done` を尋ねる。これ以上なら、実行は検証済みで
+    /// 終わり、そのターンのコマンドは実行されない。`None` で無効にする。
     pub early_done_threshold: Option<f64>,
-    /// Mid-stream stale-plan check. `None`: on only when the run acts with
-    /// `Autonomy::Ask`.
+    /// ストリームの途中での、計画が古くなっていないかの検査。`None` は、
+    /// `Autonomy::Ask` で操作する実行のときだけオンにする。
     pub replan_check: Option<bool>,
-    /// Screen changes smaller than this share of the frame never ask
-    /// `needs_replan`.
+    /// フレームのこの割合より小さい画面の変化は、`needs_replan` に
+    /// 尋ねない。
     pub replan_min_area: f64,
-    /// How the planner writes X Y. `None`: the provider's convention.
+    /// プランナーが X Y をどう書くか。`None` は、プロバイダの慣例に従う。
     pub coordinate_space: Option<CoordinateSpace>,
-    /// Bounded wait for the element table of a turn's frame.
+    /// ターンのフレームの要素テーブルを、時間を区切って待つ。
     pub element_wait: Duration,
-    /// After an interrupt, how long the user must leave input alone before
-    /// the loop re-plans.
+    /// 割り込みのあと、ループが再計画するまでに、ユーザーが入力に触れずに
+    /// いなければならない時間。
     pub idle_before_resume: Duration,
-    /// Bound on one decider call (`step_done`, `needs_replan`).
+    /// decider の 1 回の呼び出し（`step_done`、`needs_replan`）の上限時間。
     pub decision_timeout: Duration,
-    /// How long a run waits for the first frame.
+    /// 実行が最初のフレームを待つ時間。
     pub first_frame_timeout: Duration,
-    /// Command lines that run per planner reply; later lines are ignored
-    /// with feedback (a runaway reply cannot act blind for long).
+    /// プランナーの返信 1 回で実行するコマンド行の数。それ以降の行は
+    /// フィードバック付きで無視する（暴走した返信が、長く盲目的に操作することはない）。
     pub max_commands_per_turn: u32,
-    /// A live run refuses to plan when the newest frame (or its last
-    /// verification) is older than this, whether or not capture reported an
-    /// error.
+    /// 最新のフレーム（またはその最後の検証）がこれより古いとき、
+    /// live の実行は計画を拒む。キャプチャがエラーを報告したかどうかは問わない。
     pub stale_frame_limit: Duration,
-    /// `needs_replan` at or above this interrupts the streaming turn.
+    /// `needs_replan` がこれ以上なら、ストリーム中のターンを中断する。
     pub replan_threshold: f64,
-    /// Screen changes this soon after our own mutating dispatch are the
-    /// app reacting to us, not a stale plan.
+    /// 自分の変更を伴うディスパッチの直後にこの程度の画面変化があっても、
+    /// それはアプリが私たちに反応しているのであって、古い計画ではない。
     pub own_dispatch_window: Duration,
-    /// `Ask` (the default here): every check of decision 2 in DESIGN.md
-    /// (commands judged on the screen are judged again on a frame after
-    /// the reply's last action, and run only while that screen holds), the
-    /// early `step_done` and the replan watch. `Auto`: none of them; lines
-    /// dispatch the moment they parse and `done` is verified once.
+    /// `Ask`（ここでの既定）: DESIGN.md の決定 2 のすべての検査（画面で判定する
+    /// コマンドは、返信の最後の操作のあとのフレームで判定し直し、その画面が
+    /// 保たれている間だけ実行する）、早期の `step_done`、再計画の監視。
+    /// `Auto`: そのどれも行わない。行はパースした瞬間にディスパッチし、
+    /// `done` は 1 度だけ検証する。
     pub autonomy: Autonomy,
-    /// `Autonomy::Auto`, in a run that acts: how long to wait before a
-    /// command a fixed rule would have asked about (`Assessment::pause`),
-    /// shown through `Presenter::pausing`. A stop or a takeover during the
-    /// wait skips the command. Zero runs it at once.
+    /// `Autonomy::Auto` で操作する実行のとき、固定のルールなら尋ねるはずの
+    /// コマンド（`Assessment::pause`）の前に、`Presenter::pausing` で表示して待つ時間。
+    /// 待っている間に stop や操作の引き継ぎがあれば、コマンドは飛ばす。
+    /// 0 なら、すぐに実行する。
     pub auto_pause: Duration,
 }
 
@@ -115,30 +114,30 @@ impl Default for BrainConfig {
 }
 
 impl BrainConfig {
-    /// True when commands can reach the OS: live, and not Guide mode.
+    /// コマンドが OS に届きうるなら true。live で、かつ Guide モードでない。
     pub fn acts(&self) -> bool {
         self.live && self.mode != Mode::Guide
     }
 
-    /// Whether the mid-stream stale-plan check runs (never in Guide mode;
-    /// by default only when the run acts with `Autonomy::Ask`).
+    /// ストリームの途中での、計画が古くなっていないかの検査を行うか
+    /// （Guide モードでは行わない。既定では、`Autonomy::Ask` で操作する実行のときだけ）。
     pub fn replan_enabled(&self) -> bool {
         self.mode != Mode::Guide && self.replan_check.unwrap_or(self.acts() && self.asks())
     }
 
-    /// `Autonomy::Ask`: the screen checks, the early `step_done` and the
-    /// replan watch are on.
+    /// `Autonomy::Ask`: 画面の検査、早期の `step_done`、再計画の監視が
+    /// オンになる。
     pub fn asks(&self) -> bool {
         self.autonomy == Autonomy::Ask
     }
 }
 
-/// Everything the brain talks to.
+/// brain がやり取りする相手のすべて。
 pub struct BrainDeps {
     pub provider: Arc<dyn Provider>,
     pub decider: Option<Arc<dyn Decider>>,
     pub feed: Arc<dyn FrameFeed>,
-    /// Owned: one dispatcher runs commands, in order.
+    /// 所有する。1 つのディスパッチャが、コマンドを順に実行する。
     pub sink: Box<dyn CommandSink>,
     pub gate: Arc<dyn SafetyGate>,
     pub clock: SessionClock,
@@ -146,24 +145,24 @@ pub struct BrainDeps {
     pub interrupt: InterruptFlag,
     pub presenter: Arc<dyn Presenter>,
     pub log: Arc<dyn EventLog>,
-    /// Accessibility element tables (background mode).
+    /// アクセシビリティの要素テーブル（background モード）。
     pub elements: Option<Arc<dyn ElementSource>>,
-    /// How long the user has been idle (for resuming after an interrupt).
+    /// ユーザーが操作していない時間（割り込みのあとで再開するため）。
     pub activity: Option<Arc<dyn Activity>>,
     pub cursor: Option<CursorFn>,
     pub frontmost_app: Option<FrontmostAppFn>,
-    /// Read right before every command is finalised, so the gate can refuse
-    /// input that would reach the terminal running the agent.
+    /// コマンドを確定する直前ごとに読む。gate が、エージェントを動かしている
+    /// ターミナルに届いてしまう入力を、拒否できるようにするため。
     pub receiver: Option<ReceiverFn>,
-    /// Checked right before a command that posts input runs (not before
-    /// `say`, `note`, show commands...). On `Err` held input is released,
-    /// the command is skipped with that reason and the turn ends.
+    /// 入力を投稿するコマンドを実行する直前に検査する（`say`、`note`、
+    /// show コマンドなどの前では検査しない）。`Err` のときは、押されている入力を離し、
+    /// その理由でコマンドを飛ばして、ターンを終わらせる。
     pub can_act: Option<CanActFn>,
 }
 
 impl BrainDeps {
-    /// The required parts; everything else starts empty (no decider, a new
-    /// clock and flags, no presenter output, no log).
+    /// 必須の部品。それ以外はすべて空で始まる（decider なし、新しい
+    /// 時計とフラグ、presenter の出力なし、ログなし）。
     pub fn new(
         provider: Arc<dyn Provider>,
         feed: Arc<dyn FrameFeed>,

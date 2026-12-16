@@ -1,10 +1,10 @@
-//! Speech-to-text backends.
+//! speech-to-text のバックエンド。
 //!
-//! - [`HttpStt`]: OpenAI-style `audio/transcriptions` (OpenAI, Groq, any
-//!   compatible server), uploading an in-memory WAV as multipart.
-//! - [`CommandStt`]: runs a local program (for example a whisper binary) on a
-//!   temporary WAV file and reads the transcript from its stdout.
-//! - [`FakeStt`]: a fixed transcript, for tests and demos.
+//! - [`HttpStt`]: OpenAI 形式の `audio/transcriptions`(OpenAI、Groq、互換サーバー)。
+//!   メモリ上の WAV を multipart でアップロードする。
+//! - [`CommandStt`]: ローカルのプログラム(whisper のバイナリなど)を一時的な WAV
+//!   ファイルに対して実行し、stdout から文字起こしを読む。
+//! - [`FakeStt`] は、固定の文字起こしを返す。テストとデモ用。
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -21,7 +21,7 @@ use crate::http::{MAX_JSON_BODY, check_status, map_error, read_capped};
 use crate::redact::{error_text, truncate_chars};
 use crate::wav::encode_wav;
 
-/// Multipart transcription over HTTP.
+/// HTTP による multipart の文字起こし。
 #[derive(Debug)]
 pub(crate) struct HttpStt {
     name: String,
@@ -36,7 +36,7 @@ pub(crate) struct HttpStt {
 }
 
 impl HttpStt {
-    /// `vendor` is `openai`, `groq` or `openai-compatible`.
+    /// `vendor` は `openai`、`groq`、`openai-compatible` のいずれか。
     pub(crate) fn new(vendor: &str, model: &str, cfg: &ModelConfig) -> Result<Self, ModelError> {
         let base = cfg.base_url(vendor).ok_or_else(|| {
             ModelError::Unsupported(format!(
@@ -108,8 +108,8 @@ impl Stt for HttpStt {
     }
 }
 
-/// Split a command line into words. Understands single quotes, double quotes
-/// and backslash escapes; there is no variable or glob expansion.
+/// コマンドラインを語に分割する。シングルクォート、ダブルクォート、バックスラッシュの
+/// エスケープを解釈する。変数展開と glob 展開はない。
 pub(crate) fn split_command(line: &str) -> Result<Vec<String>, ModelError> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -174,14 +174,13 @@ fn unterminated() -> ModelError {
     ModelError::Unsupported("unterminated quote in command: spec".into())
 }
 
-/// Most stdout bytes kept from a transcription program (the transcript is cut
-/// to 4000 characters anyway).
+/// 文字起こしプログラムの stdout から保持する最大バイト数(文字起こしはどのみち
+/// 4000文字で切る)。
 const MAX_STDOUT_BYTES: usize = 64 * 1024;
-/// Most stderr bytes kept, for the failure message.
+/// 失敗メッセージ用に保持する stderr の最大バイト数。
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
-/// Read a child's pipe to the end, keeping the first `cap` bytes and
-/// discarding the rest.
+/// 子プロセスのパイプを終端まで読む。先頭の `cap` バイトだけを保持し、残りは捨てる。
 async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let Some(mut pipe) = pipe else {
@@ -200,10 +199,10 @@ async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, cap: usize)
     }
 }
 
-/// Runs a local program on a temporary WAV file.
+/// ローカルのプログラムを、一時的な WAV ファイルに対して実行する。
 ///
-/// The program gets the WAV path as its last argument and prints the
-/// transcript on stdout. A non-zero exit is an error.
+/// プログラムは、WAV のパスを最後の引数として受け取り、文字起こしを stdout に
+/// 出力する。終了コードが 0 でなければエラーになる。
 #[derive(Debug, Clone)]
 pub(crate) struct CommandStt {
     name: String,
@@ -213,7 +212,7 @@ pub(crate) struct CommandStt {
 }
 
 impl CommandStt {
-    /// `command_line` is the program and its arguments, e.g. `whisper-cli -m model.bin -nt -f`.
+    /// `command_line` はプログラムとその引数。例: `whisper-cli -m model.bin -nt -f`。
     pub(crate) fn new(command_line: &str, timeout: Duration) -> Result<Self, ModelError> {
         let mut words = split_command(command_line)?.into_iter();
         let program = words
@@ -228,8 +227,8 @@ impl CommandStt {
     }
 }
 
-/// A temp file that is removed when dropped, including when the future that
-/// owns it is cancelled.
+/// drop されたときに削除される一時ファイル。所有する future がキャンセルされたとき
+/// も削除される。
 struct TempWav(PathBuf);
 
 impl Drop for TempWav {
@@ -288,8 +287,8 @@ impl Stt for CommandStt {
             .map_err(|e| ModelError::Protocol(format!("cannot run '{}': {e}", self.program)))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        // Read both pipes while waiting, keeping only a bounded prefix, so a
-        // chatty program neither fills memory nor blocks on a full pipe.
+        // 待っている間、両方のパイプを読む。先頭の一定量だけを保持するので、出力の多い
+        // プログラムがメモリを埋めることも、パイプが満杯になってブロックすることもない。
         let run = async {
             let (status, out, err) = futures_util::future::join3(
                 child.wait(),
@@ -321,9 +320,9 @@ impl Stt for CommandStt {
     }
 }
 
-/// Returns a fixed transcript that grows with the audio length, like a real
-/// recognizer producing partials: about three words per second, at least one
-/// word, at most all of them. Empty audio gives an empty transcript.
+/// 音声の長さに応じて伸びる固定の文字起こしを返す。本物の認識器が途中結果を出す
+/// ように、1秒あたり約3語で、最低1語、最大で全語まで。空の音声には空の文字起こし
+/// を返す。
 #[derive(Debug, Clone)]
 pub struct FakeStt {
     name: String,
@@ -340,7 +339,7 @@ impl FakeStt {
         }
     }
 
-    /// How many times [`Stt::transcribe`] was called.
+    /// [`Stt::transcribe`] が呼ばれた回数。
     pub fn call_count(&self) -> usize {
         self.calls.load(Ordering::Relaxed)
     }

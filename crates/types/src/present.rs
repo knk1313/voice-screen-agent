@@ -1,7 +1,7 @@
-//! Presentation: what the user sees and hears while the agent works.
+//! 表示。エージェントの作業中に、ユーザーが見聞きするもの。
 //!
-//! The terminal printer, the on-screen overlay and speech are all
-//! [`Presenter`]s. Calls must return quickly and never fail the run.
+//! ターミナルへの出力、画面上のオーバーレイ、音声読み上げは、いずれも
+//! [`Presenter`] である。呼び出しはすぐに返り、実行を失敗させてはならない。
 
 use crate::command::ParsedCommand;
 use crate::event::OsEvent;
@@ -15,13 +15,13 @@ pub enum AgentState {
     Listening,
     Thinking,
     Working,
-    /// Waiting for the user (interrupted, or a confirmation is pending).
+    /// ユーザーを待っている（割り込まれた、または確認が保留中）。
     Paused,
     Error,
     Done,
 }
 
-/// Drawings in global points.
+/// グローバルポイントでの描画。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ink {
     Circle {
@@ -40,36 +40,35 @@ pub enum Ink {
 }
 
 pub trait Presenter: Send + Sync {
-    /// The agent's state changed; `detail` is a short line for people.
+    /// エージェントの状態が変わった。`detail` は、人に見せる短い 1 行。
     fn state(&self, _state: AgentState, _detail: &str) {}
-    /// A reply for the user (`say "..."`).
+    /// ユーザーへの返信（`say "..."`）。
     fn say(&self, _text: &str) {}
-    /// Where the agent is about to act, or is pointing (guide mode).
+    /// エージェントがこれから操作する場所、または指している場所（guide モード）。
     fn target(&self, _at: GlobalPoint, _label: &str) {}
     fn ink(&self, _ink: Ink) {}
-    /// Erase ink and the target marker.
+    /// 描いたインクとターゲットのマーカーを消す。
     fn clear(&self) {}
-    /// A planner turn started on the frame with sequence number `frame_seq`.
+    /// 連番 `frame_seq` のフレームで、プランナーのターンが始まった。
     fn turn(&self, _turn: u32, _frame_seq: u64) {}
-    /// A command was judged and handed to the executor (or not, when the
-    /// final verdict was not `Allow`): the line, the verdict and what
-    /// happened. `outcome.events` includes `Sleep`s; presenters filter them
-    /// for display.
+    /// コマンドを判定し、executor に渡した（最終判定が `Allow` でなければ
+    /// 渡していない）。行、判定、何が起きたかを持つ。`outcome.events` には
+    /// `Sleep` も含まれる。表示するとき、presenter はそれを除く。
     fn command(&self, _cmd: &ParsedCommand, _verdict: &Assessment, _outcome: &ExecOutcome) {}
-    /// A line was not run before reaching the gate (rejected by the parser,
-    /// refused by the mode, skipped after an interrupt); `reason` says why.
+    /// gate に届く前に実行されなかった行（パーサーが拒否した、モードが
+    /// 断った、割り込みのあとに飛ばした）。理由は `reason` に書く。
     fn refused(&self, _line: &str, _reason: &str) {}
-    /// Held input was released in a live run (stop, interrupt, end of run);
-    /// `events` are the releases that were posted, never empty.
+    /// live の実行で、押されていた入力を離した（stop、割り込み、実行の終わり）。
+    /// `events` は投稿した release で、空になることはない。
     fn released(&self, _events: &[OsEvent]) {}
-    /// `Autonomy::Auto`: a command a fixed rule would ask about (the
-    /// cmd+delete family, text that presses Return...) runs after a pause
-    /// of `seconds`, unless the user stops or takes over meanwhile.
-    /// `reason` is the rule's reason. Shown once, before the pause.
+    /// `Autonomy::Auto`: 固定ルールなら尋ねるはずのコマンド（cmd+delete 系、
+    /// Return を押すテキストなど）が、`seconds` 秒の一時停止のあとに実行される。
+    /// その間にユーザーが止めるか、操作を取り戻したときは実行されない。
+    /// `reason` はそのルールの理由。一時停止の前に、一度だけ表示する。
     fn pausing(&self, _cmd: &ParsedCommand, _reason: &str, _seconds: f64) {}
 }
 
-/// Shows nothing.
+/// 何も表示しない。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NullPresenter;
 

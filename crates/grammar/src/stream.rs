@@ -1,15 +1,15 @@
-//! Streaming: complete lines out of chunks of model text.
+//! ストリーミング。モデルのテキストの断片から、完結した行を取り出す。
 
 use vsa_types::{CoordinateSpace, Parsed};
 
 use crate::GrammarError;
 use crate::parse::{ParserConfig, VERBS, parse_line};
 
-/// Feed streamed text, get each command as soon as its newline arrives.
+/// ストリームのテキストを受け取り、改行が届いたらすぐに各コマンドを返す。
 ///
-/// Lines that are not commands are kept in [`prose`](Self::prose). Code
-/// fences are skipped (a language tag after the opening fence is ignored),
-/// and a fence that wraps a command on one line still yields the command.
+/// コマンドでない行は [`prose`](Self::prose) に残す。コードフェンスは
+/// 読み飛ばす（開きフェンスの言語タグは無視する）。1 行のコマンドを
+/// 囲んでいるフェンスからも、コマンドは取り出す。
 #[derive(Debug)]
 pub struct LineParser {
     cfg: ParserConfig,
@@ -19,7 +19,7 @@ pub struct LineParser {
 }
 
 impl LineParser {
-    /// Fails when the config asks for `Norm1000` without a frame size.
+    /// 設定が `Norm1000` を求めているのにフレームサイズがないと失敗する。
     pub fn new(cfg: ParserConfig) -> Result<Self, GrammarError> {
         if cfg.space == CoordinateSpace::Norm1000 && cfg.frame_size().is_none() {
             return Err(GrammarError::Norm1000NeedsSize);
@@ -27,7 +27,7 @@ impl LineParser {
         Ok(Self::unchecked(cfg))
     }
 
-    /// Without the size check: a bad config rejects the lines that need it.
+    /// サイズの検査をしない場合。不正な設定は、サイズが必要な行を却下する。
     fn unchecked(cfg: ParserConfig) -> Self {
         Self {
             cfg,
@@ -37,7 +37,7 @@ impl LineParser {
         }
     }
 
-    /// Add text; returns the commands completed by newlines in it.
+    /// テキストを追加する。その中の改行で完結したコマンドを返す。
     pub fn feed(&mut self, chunk: &str) -> Vec<Parsed> {
         self.buffer.push_str(chunk);
         let text = std::mem::take(&mut self.buffer);
@@ -53,7 +53,7 @@ impl LineParser {
         out
     }
 
-    /// Parse the unterminated tail as a line (the stream ended).
+    /// 終わっていない末尾を 1 行としてパースする（ストリームが終わった）。
     pub fn flush(&mut self) -> Vec<Parsed> {
         let tail = std::mem::take(&mut self.buffer);
         let mut out = Vec::new();
@@ -63,12 +63,12 @@ impl LineParser {
         out
     }
 
-    /// Text after the last newline: not a line yet.
+    /// 最後の改行より後のテキスト。まだ行になっていない。
     pub fn pending(&self) -> &str {
         &self.buffer
     }
 
-    /// Non-command lines seen so far, trimmed, in order.
+    /// ここまでに見たコマンドでない行。前後の空白は除き、順番どおり。
     pub fn prose(&self) -> &[String] {
         &self.prose
     }
@@ -96,14 +96,14 @@ impl LineParser {
     }
 }
 
-/// `text`, `bash`, `rust-ignore`: a fence's language, not a command.
+/// `text`、`bash`、`rust-ignore`。フェンスの言語であって、コマンドではない。
 fn is_language_tag(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && !VERBS.contains(&s.to_ascii_lowercase().as_str())
 }
 
-/// Parse a whole reply at once (tests feed whole replies).
+/// 返信全体を一度にパースする（テストは返信全体を渡す）。
 #[cfg(test)]
 pub(crate) fn parse_all(text: &str, cfg: &ParserConfig) -> Vec<Parsed> {
     let mut parser = LineParser::unchecked(cfg.clone());

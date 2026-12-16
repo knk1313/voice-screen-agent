@@ -1,15 +1,15 @@
-//! Canonical key names, modifiers and mouse buttons.
+//! 正規化したキー名、修飾キー、マウスボタン。
 //!
-//! A [`Key`] is a canonical lower-case name. The grammar crate normalises what
-//! models write ("Enter", "ctrl", "⌘") into these names; platform crates map
-//! them to key codes. Both use [`NAMED_KEYS`] so they cannot drift apart.
+//! [`Key`] は、小文字の正規名である。モデルが書く表記（"Enter"、"ctrl"、"⌘"）は
+//! grammar クレートがこの名前に正規化し、プラットフォーム側のクレートが
+//! キーコードに対応づける。どちらも [`NAMED_KEYS`] を使うので、食い違わない。
 
 use std::fmt;
 
 use bitflags::bitflags;
 
 bitflags! {
-    /// Modifier flags carried by OS events.
+    /// OS イベントが持つ修飾キーのフラグ。
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
     pub struct Modifiers: u8 {
         const CMD = 1;
@@ -20,7 +20,7 @@ bitflags! {
     }
 }
 
-/// Modifier key names. The `right*` variants are distinct keys with the same flag.
+/// 修飾キーの名前。`right*` の変種は別のキーだが、同じフラグを持つ。
 pub const MODIFIER_KEYS: &[(&str, Modifiers)] = &[
     ("cmd", Modifiers::CMD),
     ("shift", Modifiers::SHIFT),
@@ -33,8 +33,8 @@ pub const MODIFIER_KEYS: &[(&str, Modifiers)] = &[
     ("rightcontrol", Modifiers::CONTROL),
 ];
 
-/// Non-character, non-modifier keys. `delete` is Backspace; `forwarddelete`
-/// is the key that removes the next character.
+/// 文字キーでも修飾キーでもないキー。`delete` は Backspace。
+/// `forwarddelete` は、次の文字を消すキー。
 pub const NAMED_KEYS: &[&str] = &[
     "return",
     "tab",
@@ -64,33 +64,33 @@ pub const NAMED_KEYS: &[&str] = &[
     "f12",
 ];
 
-/// Keys that cannot activate, submit or delete anything, so a plain `press`
-/// of them is neither risk-checked nor judged on the screen:
+/// 何かを起動したり、送信したり、削除したりできないキー。そのため、単独の
+/// `press` ではリスク判定も画面に基づく判定もしない。
 ///
-/// - arrows, `pageup`, `pagedown`, `home`, `end`: move the caret, the
-///   selection or the scroll position. At most they change the value of a
-///   focused list or slider, which another arrow undoes.
-/// - `tab`: moves focus to the next control. It does not activate it; the
-///   key that would (`space`, `return`) is checked.
-/// - `escape`: by convention Cancel, the non-destructive choice of a dialog
-///   (macOS binds Escape to Cancel, never to "Don't Save" or Delete). It can
-///   close a sheet with typed input, but sends, deletes and buys nothing.
+/// - 矢印、`pageup`、`pagedown`、`home`、`end`: キャレット、選択範囲、
+///   スクロール位置を動かす。せいぜい、フォーカス中のリストやスライダーの値を
+///   変えるだけで、それは反対向きの矢印で戻せる。
+/// - `tab`: フォーカスを次のコントロールに移す。起動はしない。起動するキー
+///   （`space`、`return`）のほうを検査する。
+/// - `escape`: 慣例ではキャンセルで、ダイアログでは破壊的でない側の選択になる
+///   （macOS は Escape をキャンセルに割り当てていて、「保存しない」や削除には
+///   割り当てない）。入力済みのシートを閉じることはあるが、送信も削除も購入もしない。
 ///
-/// Never here: `space` (activates the focused button or checkbox, toggles
-/// playback, opens Quick Look), `return` (activates the default button,
-/// submits forms, sends messages), `delete`/`forwarddelete`, function keys.
+/// ここに入れないもの: `space`（フォーカス中のボタンやチェックボックスを起動し、
+/// 再生を切り替え、Quick Look を開く）、`return`（既定のボタンを起動し、
+/// フォームを送信し、メッセージを送る）、`delete`/`forwarddelete`、ファンクションキー。
 pub const SAFE_KEYS: &[&str] = &[
     "up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end",
 ];
 
-/// Navigation, view and clipboard combos that are neither risk-checked nor
-/// judged on the screen (matched as exact key sets with
-/// [`crate::Command::is_combo`]). Left out on purpose: `cmd+a` (select all,
-/// after which one ordinary `type` replaces a whole document), `cmd+v`
-/// (paste: into a terminal it runs as shell), `cmd+r` (Run in Xcode and
-/// other IDEs, reload discards form input) and `cmd+tab`/`cmd+shift+tab`
-/// (switch apps: they can bring the terminal that runs the agent to the
-/// front).
+/// ナビゲーション、表示、クリップボードのキーの組み合わせ。リスク判定も
+/// 画面に基づく判定もしない（[`crate::Command::is_combo`] で、キーの集合が
+/// 完全に一致するものだけを対象にする）。意図して除外したもの: `cmd+a`
+/// （全選択。そのあと普通の `type` 1 回でドキュメント全体が置き換わる）、
+/// `cmd+v`（ペースト。ターミナルではシェルとして実行される）、`cmd+r`
+/// （Xcode などの IDE では Run、リロードではフォームの入力が失われる）、
+/// `cmd+tab`/`cmd+shift+tab`（アプリの切り替え。エージェントを動かしている
+/// ターミナルが前面に出てくることがある）。
 pub const SAFE_COMBOS: &[&[&str]] = &[
     &["cmd", "l"],
     &["cmd", "t"],
@@ -109,15 +109,14 @@ pub const SAFE_COMBOS: &[&[&str]] = &[
     &["control", "shift", "tab"],
 ];
 
-/// A canonical key: a modifier name, a [`NAMED_KEYS`] entry, or one printable
-/// lower-case character ("a", "1", "/", "=").
+/// 正規化したキー。修飾キーの名前、[`NAMED_KEYS`] の要素、または
+/// 表示できる小文字 1 文字（"a"、"1"、"/"、"="）のどれか。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(String);
 
 impl Key {
-    /// Build a key from an already canonical name. Returns `None` for
-    /// anything that is not canonical; use the grammar crate to normalise
-    /// free-form input.
+    /// すでに正規化された名前からキーを作る。正規でないものは `None` を
+    /// 返す。自由形式の入力を正規化するには、grammar クレートを使う。
     pub fn canonical(name: &str) -> Option<Self> {
         let is_char = {
             let mut it = name.chars();
@@ -132,7 +131,7 @@ impl Key {
         &self.0
     }
 
-    /// The flag this key sets while held, when it is a modifier.
+    /// 修飾キーであれば、押している間に立つフラグ。
     pub fn modifier(&self) -> Option<Modifiers> {
         MODIFIER_KEYS
             .iter()
@@ -144,8 +143,8 @@ impl Key {
         self.modifier().is_some()
     }
 
-    /// The same key without the `right` prefix ("rightcmd" -> "cmd").
-    /// Rules that match shortcuts compare on this.
+    /// `right` 接頭辞を除いた同じキー（"rightcmd" -> "cmd"）。
+    /// ショートカットを照合するルールは、この名前で比べる。
     pub fn base_name(&self) -> &str {
         match self.0.strip_prefix("right") {
             Some(rest) if !rest.is_empty() => rest,
@@ -153,7 +152,7 @@ impl Key {
         }
     }
 
-    /// The single character this key types, when it is a character key.
+    /// 文字キーであれば、このキーが入力する 1 文字。
     pub fn character(&self) -> Option<char> {
         let mut it = self.0.chars();
         match (it.next(), it.next()) {

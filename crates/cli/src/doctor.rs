@@ -1,5 +1,5 @@
-//! `vsa doctor`: plain-language status and what to fix. Key variables are
-//! reported by name only; values are never read beyond "is it set".
+//! `vsa doctor`: 分かりやすい言葉で、状態と直すべき点を示す。キーの変数は名前だけを
+//! 報告し、「設定されているか」を超えて値を読むことはない。
 
 use std::time::Duration;
 
@@ -9,19 +9,19 @@ use vsa_models::{ModelConfig, key_envs};
 use crate::args::{self, DoctorArgs};
 use crate::term::{errln, outln};
 
-/// How long `--request` waits for the microphone prompt to be answered:
-/// the prompt goes away when the process that asked has exited.
+/// `--request` が、マイクのダイアログへの回答を待つ時間。ダイアログは、要求した
+/// プロセスが終了すると消える。
 const MIC_WAIT: Duration = Duration::from_secs(60);
 
-/// What doctor found, gathered first so the advice is a pure function.
+/// doctor が調べた結果。先に集めておくことで、アドバイスを純粋な関数にする。
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
     pub macos: bool,
     pub perms: Permissions,
-    /// Accessibility as the AX crate sees it.
+    /// AX crate から見たアクセシビリティ。
     pub ax_trusted: bool,
     pub displays: usize,
-    /// (vendor, variable name, set?)
+    /// (vendor, 変数名, 設定されているか)
     pub keys: Vec<(String, String, bool)>,
     pub provider: String,
     pub provider_missing: Option<String>,
@@ -33,7 +33,7 @@ pub struct Findings {
 
 const SETTINGS: &str = "System Settings > Privacy & Security";
 
-/// Plain-word fixes. Empty means nothing to fix.
+/// 分かりやすい言葉での修正点。空なら、直すものはない。
 pub fn fixes(f: &Findings) -> Vec<String> {
     let mut out = Vec::new();
     if !f.macos {
@@ -91,7 +91,7 @@ pub fn fixes(f: &Findings) -> Vec<String> {
     out
 }
 
-/// Things that work but could be better.
+/// 動いてはいるが、改善できる点。
 pub fn notes(f: &Findings) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(env) = &f.decider_missing {
@@ -110,8 +110,8 @@ pub fn notes(f: &Findings) -> Vec<String> {
     out
 }
 
-/// `--request`: ask macOS for each permission so this terminal is listed
-/// in System Settings. Prompts appear at most once per app.
+/// `--request`: 権限ごとに macOS に許可を求め、この端末が System Settings に
+/// 表示されるようにする。ダイアログは、アプリごとに多くても一度だけ出る。
 fn request_permissions() {
     if !cfg!(target_os = "macos") {
         outln!(
@@ -140,7 +140,7 @@ fn request_permissions() {
         "  Input Monitoring   {}",
         said(vsa_macos::request_input_monitoring())
     );
-    // Last, and waited for: the prompt is withdrawn when this process ends.
+    // 最後に行い、回答を待つ。プロセスが終わると、ダイアログは取り下げられるため。
     outln!(
         "  Microphone         answer the microphone prompt if one appears (waiting up to {} s)",
         MIC_WAIT.as_secs()
@@ -151,7 +151,7 @@ fn request_permissions() {
     );
 }
 
-/// The microphone line after `--request` waited for the answer.
+/// `--request` が回答を待ったあとの、マイクの行。
 pub fn mic_answer(answer: Option<bool>) -> &'static str {
     match answer {
         Some(true) => "granted",
@@ -204,7 +204,7 @@ fn gather(args: &DoctorArgs, cfg: &ModelConfig) -> Findings {
     }
 }
 
-/// The model config with every `--key-env` and `--base-url` applied.
+/// `--key-env` と `--base-url` をすべて適用したモデル設定。
 pub fn model_config(m: &crate::args::ModelArgs) -> Result<ModelConfig, String> {
     let key_envs = m
         .key_env

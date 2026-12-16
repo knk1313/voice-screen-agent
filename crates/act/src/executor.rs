@@ -1,10 +1,10 @@
-//! The event executor: runs commands as OS input (Drive) or only plans them
-//! (not live). Implements [`CommandSink`].
+//! イベント executor。コマンドを OS の入力として実行する（Drive）か、
+//! 計画するだけにする（live でないとき）。[`CommandSink`] を実装する。
 //!
-//! Invariants:
-//! * `held` always equals what was actually posted (dry-run: planned).
-//! * A stop, an interrupt or a posting error releases everything held.
-//! * Waiting never polls: sleeps are raced against the flags.
+//! 不変条件:
+//! * `held` は、実際に投稿したもの（dry-run では計画したもの）と常に一致する。
+//! * stop、割り込み、投稿エラーのいずれでも、押されているものをすべて離す。
+//! * 待機はポーリングしない。sleep はフラグと競わせる。
 
 use std::future::pending;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use vsa_types::{
 
 use crate::plan::{PlanError, plan_events, release_all_events};
 
-/// Plans commands into OS events and, when `live`, posts them to a backend.
+/// コマンドを OS イベントに計画し、`live` のときはそれをバックエンドに投稿する。
 pub struct EventExecutor {
     backend: Box<dyn InputBackend>,
     target: PostTarget,
@@ -31,7 +31,7 @@ pub struct EventExecutor {
 }
 
 impl EventExecutor {
-    /// `live == false` is dry-run: nothing is posted and nothing sleeps.
+    /// `live == false` は dry-run。何も投稿せず、sleep もしない。
     pub fn new(
         backend: Box<dyn InputBackend>,
         target: PostTarget,
@@ -51,15 +51,15 @@ impl EventExecutor {
         }
     }
 
-    /// How `open "name"` is carried out.
+    /// `open "name"` の実行方法。
     pub fn with_opener(mut self, opener: Arc<dyn AppOpener>) -> Self {
         self.opener = Some(opener);
         self
     }
 
-    /// Treat the user taking over like a stop for the command that is
-    /// running: it ends at once (sleeps are cut short) and everything held
-    /// is released. The command fails with `ExecError::Interrupted`.
+    /// ユーザーが操作を取り戻したことを、実行中のコマンドへの stop と同じに扱う。
+    /// コマンドはすぐに終わり（sleep は途中で切り上げる）、押されているものは
+    /// すべて離す。コマンドは `ExecError::Interrupted` で失敗する。
     pub fn with_interrupt(mut self, interrupt: InterruptFlag) -> Self {
         self.interrupt = Some(interrupt);
         self
@@ -72,8 +72,8 @@ impl EventExecutor {
         }
     }
 
-    /// `posted_t` is stamped here, after the last event returned, and is
-    /// `None` when there were no events (a no-op).
+    /// `posted_t` は、最後のイベントが返ったあとにここで記録する。
+    /// イベントが 1 つもないとき（no-op）は `None` になる。
     fn outcome(
         &self,
         events: Vec<OsEvent>,
@@ -91,14 +91,14 @@ impl EventExecutor {
         }
     }
 
-    /// Keep `held` in step with an event that was posted (or, in dry-run,
-    /// planned): the one shared rule, [`HeldState::apply`].
+    /// 投稿したイベント（dry-run では計画したイベント）に合わせて `held` を更新する。
+    /// 共通の規則は [`HeldState::apply`] 1 つだけ。
     fn track(&mut self, event: &OsEvent) {
         self.held.apply(event);
     }
 
-    /// Why the command must not go on, if it must not: the kill switch
-    /// first, then a user take-over.
+    /// コマンドを続けてはならない場合に、その理由を返す。
+    /// 優先は kill switch、次にユーザーの引き継ぎ。
     fn halted(&self) -> Option<ExecError> {
         if self.stop.is_stopped() {
             Some(ExecError::Stopped)
@@ -109,11 +109,11 @@ impl EventExecutor {
         }
     }
 
-    /// Sleep `ms`, ending at once when stop or interrupt fires. `Some` is
-    /// the reason it ended early.
+    /// `ms` ミリ秒 sleep する。stop か割り込みが発火したら、すぐに終わる。
+    /// `Some` は、途中で終わった理由。
     ///
-    /// Takes the flags, not `&self`: the backend is `Send` but not `Sync`,
-    /// and a borrow of the executor must not live across the await.
+    /// `&self` ではなくフラグを受け取る。バックエンドは `Send` だが `Sync` ではなく、
+    /// executor への借用を await をまたいで保持してはいけないため。
     async fn sleep_or_halt(
         stop: &StopFlag,
         interrupt: Option<&InterruptFlag>,
@@ -139,8 +139,8 @@ impl EventExecutor {
         }
     }
 
-    /// Release everything held, as the failure outcome of a command that
-    /// never started.
+    /// 押されているものをすべて離す。開始すらしなかったコマンドが
+    /// 失敗として終わるときの処理。
     fn halted_outcome(&mut self, error: ExecError) -> ExecOutcome {
         let events = self.release_all();
         let injected = events.iter().any(|e| !e.is_sleep());
@@ -167,7 +167,7 @@ impl EventExecutor {
             .unwrap_or_else(|_| Err("open failed".to_owned()));
         match (self.live, result) {
             (_, Err(why)) => ExecOutcome::failed(ExecError::Failed(why)),
-            // Nothing is posted in a dry run: no events, so no `posted_t`.
+            // dry-run では何も投稿しない。イベントがないので `posted_t` もない。
             (false, Ok(())) => self.outcome(Vec::new(), Via::DryRun, false, None),
             (true, Ok(())) => ExecOutcome {
                 events: Vec::new(),
@@ -205,7 +205,7 @@ impl EventExecutor {
             done.push(event);
         }
         if error.is_some() {
-            // Releases, then settles the backend.
+            // release してから、バックエンドを settle する。
             done.extend(self.release_all());
         } else {
             self.backend.settle();
@@ -236,7 +236,7 @@ impl CommandSink for EventExecutor {
         }
 
         let mapping = frame.map(Mapping::for_frame);
-        // Plan against a copy: `held` follows what is actually posted.
+        // コピーに対して計画する。`held` は実際に投稿したものに合わせて動く。
         let mut planned_held = self.held.clone();
         let events = match plan_events(command, mapping.as_ref(), &mut planned_held) {
             Ok(events) => events,
@@ -262,10 +262,10 @@ impl CommandSink for EventExecutor {
         self.held.clone()
     }
 
-    /// Release everything held. Live, each release is posted and only a
-    /// posted one leaves `held`: a failed post keeps the key listed so the
-    /// state never claims more than what went out; then the backend is
-    /// settled. Returns the events that were posted (dry-run: planned).
+    /// 押されているものをすべて離す。live のときは release を 1 つずつ投稿し、
+    /// 投稿できたものだけを `held` から外す。投稿に失敗したキーは残すので、
+    /// 実際に送出した内容より多くを離したと状態が主張することはない。
+    /// そのあとバックエンドを settle する。投稿したイベント（dry-run では計画したイベント）を返す。
     fn release_all(&mut self) -> Vec<OsEvent> {
         let events = release_all_events(&mut self.held.clone());
         if !self.live {
@@ -274,14 +274,14 @@ impl CommandSink for EventExecutor {
         }
         let mut posted = Vec::with_capacity(events.len());
         for event in events {
-            // Best effort: nothing more can be done about a failure here.
+            // ベストエフォート。ここでの失敗に対して、これ以上できることはない。
             if self.backend.post(&event, self.target).is_ok() {
                 self.track(&event);
                 posted.push(event);
             }
         }
-        // The end of a command (or of a stop): the backend restores what it
-        // changed, e.g. the input source.
+        // コマンド（または stop）の終わり。バックエンドが、変更したもの
+        // （たとえば入力ソース）を元に戻す。
         self.backend.settle();
         posted
     }
@@ -354,8 +354,8 @@ mod tests {
         }
     }
 
-    /// Posts through a recording backend and raises the stop flag once `n`
-    /// events have been posted.
+    /// 記録用バックエンドを通して投稿し、`n` 個のイベントを投稿し終えたところで
+    /// stop フラグを立てる。
     struct StopAfter {
         inner: RecordingBackend,
         stop: StopFlag,
@@ -396,7 +396,7 @@ mod tests {
         }
     }
 
-    // ---- settling the backend ----
+    // ---- バックエンドの settle ----
 
     #[tokio::test(start_paused = true)]
     async fn the_backend_is_settled_after_each_live_command_and_after_a_stop() {
@@ -408,7 +408,7 @@ mod tests {
         stop.trigger("test");
         let out = run(&mut ex, click(1, 1)).await;
         assert!(matches!(out.error, Some(ExecError::Stopped)));
-        // The stop released shift, then settled.
+        // stop で shift が離され、そのあと settle された。
         assert!(matches!(
             backend.posted().last(),
             Some(OsEvent::KeyUp { .. })
@@ -467,7 +467,7 @@ mod tests {
         .await;
         let wait = run(&mut ex, Command::Wait { ms: 10_000 }).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
-        // The sleeps are still part of the returned plan.
+        // sleep も、返される計画の一部のままである。
         assert!(drag.events.iter().any(OsEvent::is_sleep));
         assert_eq!(wait.events, vec![OsEvent::Sleep { ms: 10_000 }]);
         assert!(backend.posted().is_empty());
@@ -479,7 +479,7 @@ mod tests {
         run(&mut ex, Command::Hold(HoldTarget::Key(k("shift")))).await;
         run(&mut ex, Command::Hold(HoldTarget::Mouse(MouseButton::Left))).await;
         assert_eq!(ex.held().describe(), "shift, mouse:left");
-        // A move now is a drag, with shift's flag.
+        // 今度の move は drag になり、shift の flag が付く。
         let out = run(
             &mut ex,
             Command::Move {
@@ -564,7 +564,7 @@ mod tests {
         assert!(out.ok());
         assert_eq!(out.via, Via::HidEvents);
         assert!(out.injected);
-        // Backends never see sleeps; the outcome keeps them.
+        // バックエンドには sleep が届かない。結果（outcome）には残る。
         let posted: Vec<OsEvent> = out
             .events
             .iter()
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(out.events[1], OsEvent::Sleep { ms: 15 });
         assert!(matches!(out.events[2], OsEvent::MouseDown { .. }));
         assert!(matches!(out.events[3], OsEvent::MouseUp { .. }));
-        // The hover pause between move and press.
+        // move と press の間のホバーの間隔。
         assert_eq!(start.elapsed(), Duration::from_millis(15));
     }
 
@@ -617,9 +617,9 @@ mod tests {
         )
         .await;
         assert!(out.ok());
-        // 15 hover + 50 settle + 8 * 12.
+        // ホバー 15 + settle 50 + 8 * 12。
         assert_eq!(start.elapsed(), Duration::from_millis(161));
-        // Backends never see sleeps.
+        // バックエンドには sleep が届かない。
         assert!(backend.posted().iter().all(|e| !e.is_sleep()));
         assert_eq!(backend.posted().len(), 11);
         assert!(ex.held().is_empty());
@@ -668,7 +668,7 @@ mod tests {
                 flags: Modifiers::empty()
             })
         );
-        // A press of cmd+shift+t leaves the user's hold on cmd alone.
+        // cmd+shift+t を press しても、ユーザーが押している cmd はそのまま残る。
         run(
             &mut ex,
             Command::Press {
@@ -698,7 +698,7 @@ mod tests {
     async fn stop_flag_mid_sequence_releases_held_keys() {
         let stop = StopFlag::new();
         let inner = RecordingBackend::new();
-        // Posts: shift down (1), then the first two text chunks (3).
+        // 投稿は、shift の down（1 件）、続いて最初の 2 つのテキストチャンク（3 件）。
         let mut ex = EventExecutor::new(
             Box::new(StopAfter {
                 inner: inner.clone(),
@@ -723,7 +723,7 @@ mod tests {
         assert!(ex.held().is_empty());
 
         let posted = inner.posted();
-        // shift down, two chunks, then shift up from the release.
+        // shift の down、2 チャンク、そして release による shift の up。
         assert_eq!(posted.len(), 4);
         assert!(matches!(&posted[1], OsEvent::Unicode { .. }));
         assert!(matches!(&posted[2], OsEvent::Unicode { .. }));
@@ -734,7 +734,7 @@ mod tests {
                 flags: Modifiers::empty()
             }
         );
-        // The outcome shows the release too.
+        // 結果には release も現れる。
         assert_eq!(out.events.last(), posted.last());
     }
 
@@ -765,7 +765,7 @@ mod tests {
     async fn stop_during_a_drag_lifts_the_button() {
         let stop = StopFlag::new();
         let inner = RecordingBackend::new();
-        // move, down, then stop after the first interpolated drag.
+        // move、down、そして最初の補間 drag のあとで stop する。
         let mut ex = EventExecutor::new(
             Box::new(StopAfter {
                 inner: inner.clone(),
@@ -813,7 +813,7 @@ mod tests {
             },
         )
         .await;
-        // posted: shift down, move, down; the first MouseDrag fails.
+        // 投稿は shift の down、move、down。最初の MouseDrag が失敗する。
         let err = out.error.expect("error").to_string();
         assert!(err.contains("tap died"), "{err}");
         assert!(out.injected);
@@ -885,7 +885,7 @@ mod tests {
         );
     }
 
-    // ---- rejected and no-op commands (both modes) ----
+    // ---- 拒否されるコマンドと no-op のコマンド（両モード）----
 
     #[tokio::test(start_paused = true)]
     async fn element_commands_are_rejected() {
@@ -967,7 +967,7 @@ mod tests {
             assert_eq!(out.error, Some(ExecError::NoMapping));
             assert!(!out.injected);
             assert!(backend.posted().is_empty());
-            // Keyboard commands need no frame.
+            // キーボードコマンドにフレームは要らない。
             let out = ex
                 .execute(&pc(Command::Type { text: "a".into() }), None)
                 .await;
@@ -1003,10 +1003,10 @@ mod tests {
         }
     }
 
-    // ---- edge cases ----
+    // ---- 境界ケース ----
 
-    /// Sleeps in the real world for each post, so `posted_t` can be told
-    /// from a stamp taken before posting.
+    /// 投稿のたびに実時間で sleep する。これで `posted_t` を、投稿前に
+    /// 取った時刻と区別できる。
     struct SlowBackend(Duration);
 
     impl InputBackend for SlowBackend {
@@ -1019,7 +1019,7 @@ mod tests {
         }
     }
 
-    /// Raises the interrupt flag once `n` events have been posted.
+    /// `n` 個のイベントを投稿し終えたところで、割り込みフラグを立てる。
     struct InterruptAfter {
         inner: RecordingBackend,
         interrupt: InterruptFlag,
@@ -1052,7 +1052,7 @@ mod tests {
         )
     }
 
-    /// Every way a command can fail carries a typed `ExecError`.
+    /// コマンドが失敗するどの場合も、型付きの `ExecError` を持つ。
     #[tokio::test(start_paused = true)]
     async fn failures_are_typed() {
         let (mut ex, _, stop) = exec(true);
@@ -1085,8 +1085,8 @@ mod tests {
         );
     }
 
-    /// A stop ends a wait at the instant it fires, not at the next
-    /// polling slice.
+    /// stop は、次のポーリング間隔ではなく、発火した瞬間に
+    /// 待機を終わらせる。
     #[tokio::test(start_paused = true)]
     async fn stop_ends_a_wait_at_once() {
         let (mut ex, _, stop) = exec(true);
@@ -1098,11 +1098,11 @@ mod tests {
         let (out, ()) = tokio::join!(run(&mut ex, Command::Wait { ms: 10_000 }), stopper);
         assert_eq!(out.error, Some(ExecError::Stopped));
         assert_eq!(start.elapsed(), Duration::from_millis(123));
-        // The sleep that was cut short is not reported as done.
+        // 途中で切り上げた sleep は、完了したものとして報告しない。
         assert!(out.events.is_empty());
     }
 
-    /// The same for the hover pause inside a click.
+    /// click の中のホバーの間隔も同じ。
     #[tokio::test(start_paused = true)]
     async fn stop_during_the_hover_pause_posts_no_press() {
         let (mut ex, backend, stop) = exec(true);
@@ -1117,8 +1117,8 @@ mod tests {
         assert!(matches!(posted[0], OsEvent::MouseMove { .. }));
     }
 
-    /// Dry run and live show the same events, `Sleep` and the hover
-    /// pause included.
+    /// dry-run と live は同じイベントを見せる。`Sleep` も
+    /// ホバーの間隔も含む。
     #[tokio::test(start_paused = true)]
     async fn dry_run_and_live_report_the_same_events() {
         for command in [
@@ -1144,7 +1144,7 @@ mod tests {
         assert_eq!(out.events[1], OsEvent::Sleep { ms: 15 });
     }
 
-    /// `posted_t` is stamped after the last event returned.
+    /// `posted_t` は、最後のイベントが返ったあとに記録される。
     #[tokio::test(start_paused = true)]
     async fn posted_t_is_stamped_after_posting() {
         let clock = SessionClock::new();
@@ -1161,9 +1161,9 @@ mod tests {
         assert!(posted_t >= before + 0.03, "{before} -> {posted_t}");
     }
 
-    /// No-ops have no `posted_t`: commands with nothing to do, a hold
-    /// that is already held, a dry-run `open`, and commands that failed
-    /// before posting anything.
+    /// no-op には `posted_t` がない。対象は、やることがないコマンド、
+    /// すでに hold 済みの hold、dry-run の `open`、何も投稿する前に
+    /// 失敗したコマンド。
     #[tokio::test(start_paused = true)]
     async fn noops_have_no_posted_t() {
         let (mut ex, _, stop) = exec(true);
@@ -1193,7 +1193,7 @@ mod tests {
         let stopped = run(&mut idle, click(1, 1)).await;
         assert_eq!(stopped.posted_t, None);
 
-        // Anything that did run is stamped, a wait and a live open included.
+        // 実際に動いたものには記録される。待機も、live の open も含む。
         let (mut ex, _, _) = exec(true);
         assert!(
             run(&mut ex, Command::Wait { ms: 3 })
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(open.posted_t.is_some());
     }
 
-    /// A stop during a wait releases what is held at that instant.
+    /// 待機中の stop は、その瞬間に押されているものを離す。
     #[tokio::test(start_paused = true)]
     async fn stop_during_a_wait_releases_held_keys_at_once() {
         let (mut ex, backend, stop) = exec(true);
@@ -1235,8 +1235,8 @@ mod tests {
         assert_eq!(out.events.len(), 2);
     }
 
-    /// A command that arrives after the stop still lets go of what an
-    /// earlier command left held.
+    /// stop のあとに届いたコマンドも、先行のコマンドが
+    /// 押したままにしたものを離す。
     #[tokio::test(start_paused = true)]
     async fn command_after_a_stop_releases_what_is_held() {
         let (mut ex, backend, stop) = exec(true);
@@ -1252,8 +1252,8 @@ mod tests {
         ));
     }
 
-    /// `hold mouse right` then `click ... left` is refused and the
-    /// executor still knows the right button is down.
+    /// `hold mouse right` のあとの `click ... left` は拒否され、
+    /// executor は右ボタンが押されたままであることを引き続き把握している。
     #[tokio::test(start_paused = true)]
     async fn click_while_a_button_is_held_is_refused_and_tracked() {
         for live in [false, true] {
@@ -1287,7 +1287,7 @@ mod tests {
         }
     }
 
-    /// A mouse-up of another button never clears the held one.
+    /// 別のボタンの mouse-up では、押されているボタンは解除されない。
     #[tokio::test(start_paused = true)]
     async fn track_clears_the_button_only_when_it_matches() {
         let (mut ex, _, _) = exec(true);
@@ -1313,8 +1313,8 @@ mod tests {
         assert!(ex.held().is_empty());
     }
 
-    /// A release that fails to
-    /// post stays held, and a later release retries it.
+    /// 投稿に失敗した release は
+    /// 押されたままになり、あとの release が再試行する。
     #[tokio::test(start_paused = true)]
     async fn a_failed_release_stays_held_until_it_goes_out() {
         let backend = RecordingBackend::new().fail_at(1, "tap died");
@@ -1333,8 +1333,8 @@ mod tests {
         assert_eq!(backend.posted().len(), 2);
     }
 
-    /// A move or scroll while a button is held is posted as a drag
-    /// with that button, and the held state stays right across commands.
+    /// ボタンが押されている間の move や scroll は、そのボタンでの drag として
+    /// 投稿され、`held` の状態はコマンドをまたいでも正しく保たれる。
     #[tokio::test(start_paused = true)]
     async fn scroll_while_held_is_a_drag_and_state_survives() {
         let (mut ex, backend, _) = exec(true);
@@ -1362,8 +1362,8 @@ mod tests {
         assert_eq!(ex.held().button, Some(MouseButton::Middle));
     }
 
-    /// The user taking over cuts a long wait short and releases what
-    /// is held.
+    /// ユーザーが操作を取り戻すと、長い待機が途中で終わり、
+    /// 押されているものが離される。
     #[tokio::test(start_paused = true)]
     async fn interrupt_ends_a_wait_and_releases_held_keys() {
         let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
@@ -1383,8 +1383,8 @@ mod tests {
         ));
     }
 
-    /// An interrupt between events stops the command there; the
-    /// button the command itself pressed is lifted.
+    /// イベントの合間の割り込みは、そこでコマンドを止める。
+    /// コマンド自身が押したボタンは上げる。
     #[tokio::test(start_paused = true)]
     async fn interrupt_between_events_stops_a_drag_and_lifts_the_button() {
         let interrupt = InterruptFlag::new();
@@ -1411,14 +1411,14 @@ mod tests {
         .await;
         assert_eq!(out.error, Some(ExecError::Interrupted));
         let posted = inner.posted();
-        // move, down, then the release; no drag step went out.
+        // move、down、そして release。drag のステップは送出されていない。
         assert_eq!(posted.len(), 3, "{posted:?}");
         assert!(matches!(posted[2], OsEvent::MouseUp { at: None, .. }));
         assert!(ex.held().is_empty());
     }
 
-    /// An interrupt that is already set keeps the next command from
-    /// posting anything; without one, commands run as before.
+    /// すでに立っている割り込みは、次のコマンドが何も投稿しないようにする。
+    /// 割り込みがなければ、コマンドはこれまでどおり動く。
     #[tokio::test(start_paused = true)]
     async fn interrupt_set_before_a_command_posts_nothing() {
         let (mut ex, backend, _, interrupt) = exec_with_interrupt(true);
@@ -1428,14 +1428,14 @@ mod tests {
         assert!(backend.posted().is_empty());
         interrupt.clear();
         assert!(run(&mut ex, click(1, 1)).await.ok());
-        // Dry-run ignores it: nothing reaches the OS anyway.
+        // dry-run は割り込みを無視する。どのみち OS には何も届かない。
         let (mut dry, _, _, interrupt) = exec_with_interrupt(false);
         interrupt.set();
         assert!(run(&mut dry, click(1, 1)).await.ok());
     }
 
-    /// Text typed while cmd is held is posted without
-    /// the cmd flag.
+    /// cmd が押されている間に入力したテキストは、
+    /// cmd の flag なしで投稿される。
     #[tokio::test(start_paused = true)]
     async fn typing_with_cmd_held_posts_plain_text() {
         let (mut ex, backend, _) = exec(true);
@@ -1447,7 +1447,7 @@ mod tests {
         ));
     }
 
-    /// A long text is posted in paced chunks.
+    /// 長いテキストは、間隔を置いたチャンクに分けて投稿する。
     #[tokio::test(start_paused = true)]
     async fn long_text_is_paced_between_chunks() {
         let (mut ex, backend, _) = exec(true);

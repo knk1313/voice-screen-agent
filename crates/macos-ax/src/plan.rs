@@ -1,5 +1,5 @@
-//! Deciding how the Background executor carries out a command, and the
-//! blocking accessibility steps it uses. All platform-free.
+//! Background executor が1つのコマンドをどう実行するかの判断と、そこで使う
+//! ブロッキングの accessibility ステップ。すべてプラットフォーム非依存。
 
 use std::time::{Duration, Instant};
 
@@ -10,19 +10,19 @@ use crate::node::{
 };
 use crate::table::app_windows;
 
-/// How one command is carried out.
+/// 1つのコマンドをどう実行するか。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Route {
-    /// Not an accessibility job: hand the command to the fallback sink as
-    /// it is (say, note, task, done, inspect, wait, and pointer or keyboard
-    /// commands without an AX equivalent).
+    /// accessibility の仕事ではない。コマンドをそのまま fallback の sink に渡す
+    /// (say、note、task、done、inspect、wait、および AX での代替がないポインタや
+    /// キーボードのコマンド)。
     Delegate,
     Open(String),
-    /// Guide-mode drawing: not this executor's.
+    /// Guide モードの描画。この executor の担当ではない。
     Guide,
     Element(ElementOp),
-    /// A pixel or keyboard command with an AX shortcut: try it first, else
-    /// hand the command to the fallback.
+    /// AX のショートカットがあるピクセルまたはキーボードのコマンド。まず試し、だめなら
+    /// コマンドを fallback に渡す。
     Pixel(AxAttempt),
 }
 
@@ -33,18 +33,18 @@ pub(crate) enum ElementOp {
     Type(u32, String),
 }
 
-/// An accessibility shortcut for a pixel command.
+/// ピクセルコマンドに対する accessibility のショートカット。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AxAttempt {
-    /// Left single click: press or focus the element under the point.
+    /// 左シングルクリック。その点の下にある要素を press または focus する。
     Click(Point),
-    /// Insert text into the focused field.
+    /// フォーカス中のフィールドにテキストを挿入する。
     Insert(String),
-    /// A single key with an AX equivalent on the focused element.
+    /// フォーカス中の要素に AX での代替がある、1つのキー。
     KeyAction(&'static str),
 }
 
-/// The AX action a single unmodified key maps to.
+/// 修飾キーなしの1つのキーが対応する AX アクション。
 pub(crate) fn key_action(key: &str) -> Option<&'static str> {
     match key {
         "return" => Some(attr::CONFIRM),
@@ -98,23 +98,22 @@ pub(crate) fn route(cmd: &Command, held: &HeldState) -> Route {
     }
 }
 
-/// What an AX click does to the element it found.
+/// AX のクリックが、見つけた要素に対して行うこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClickKind {
     Press,
     Focus,
 }
 
-/// The smallest element under a global point. The app's own hit test comes
-/// first; a hit that does not hold the point is ignored (inactive apps can
-/// answer with their menu bar), and a hit on a container is refined by
-/// walking down. Password fields may be found (their role and frame only
-/// are read) but are never descended into.
+/// グローバルポイントの下にある最小の要素。まずアプリ自身のヒットテストを使う。
+/// その点を含まないヒットは無視し(非アクティブなアプリはメニューバーを返すことが
+/// ある)、コンテナへのヒットは下へ降りて絞り込む。パスワードフィールドは見つかる
+/// ことがある(role と frame だけを読む)が、その中へは降りない。
 ///
-/// Bounded: at most `max_nodes` nodes, and no node is read
-/// after `deadline`; when a bound is hit the best node so far is returned.
-/// A node costs one call (role, subrole and frame together), plus one for
-/// its children when it holds the point.
+/// 上限あり。最大 `max_nodes` ノードまでで、`deadline` を過ぎたらどのノードも読まない。
+/// 上限に達したときは、そこまでで最良のノードを返す。
+/// ノード1つのコストは呼び出し1回(role、subrole、frame をまとめて読む)。その点を
+/// 含む場合は、子の取得にもう1回かかる。
 pub(crate) fn deepest_at<N: AxNode>(
     app: &N,
     x: f64,
@@ -172,8 +171,8 @@ pub(crate) fn deepest_at<N: AxNode>(
     best.map(|(n, _)| n)
 }
 
-/// Walk up from a hit (at most four levels) to something a left click can
-/// press or focus.
+/// ヒットした要素から(最大4階層)上へたどり、左クリックで press または focus できる
+/// ものまで行く。
 pub(crate) fn click_target<N: AxNode>(hit: &N) -> Option<(N, ClickKind)> {
     let mut node = Some(hit.clone());
     for _ in 0..4 {
@@ -190,7 +189,7 @@ pub(crate) fn click_target<N: AxNode>(hit: &N) -> Option<(N, ClickKind)> {
     None
 }
 
-/// Give keyboard focus to a node.
+/// ノードにキーボードフォーカスを与える。
 pub(crate) fn focus<N: AxNode>(n: &N) -> bool {
     n.set_bool(attr::FOCUSED, true)
 }
@@ -201,10 +200,10 @@ fn normalize(s: &str) -> String {
         .replace('\u{A0}', " ")
 }
 
-/// True when `after` shows `text` inserted into `before`, allowing editor
-/// normalisation (line endings, non-breaking spaces, a trailing newline from
-/// rich editors). With `require_more`, a field that already held the text
-/// must now hold it once more (a whole-value write can echo the old value).
+/// `after` が、`before` に `text` が挿入されたことを示していれば true。エディタによる
+/// 正規化(改行コード、non-breaking space、リッチエディタが付ける末尾の改行)は許容する。
+/// `require_more` の場合は、すでにそのテキストを持っていたフィールドが、もう1つ分
+/// 多く持っていなければならない(値全体の書き込みは、古い値をそのまま返すことがある)。
 pub(crate) fn did_insert(text: &str, before: &str, after: &str, require_more: bool) -> bool {
     let t = normalize(text);
     if t.is_empty() {
@@ -221,8 +220,8 @@ pub(crate) fn did_insert(text: &str, before: &str, after: &str, require_more: bo
     true
 }
 
-/// The whole value to write when the selection cannot be replaced. Rich
-/// editors report "\n" for an empty field; that sentinel is dropped.
+/// 選択範囲を置き換えられないときに書き込む、値全体。リッチエディタは空のフィールドに
+/// "\n" を報告するが、その番兵は取り除く。
 pub(crate) fn appended_value(before: &str, text: &str) -> String {
     if (before == "\n" || before == "\r\n") && !text.starts_with('\n') {
         text.to_owned()
@@ -231,22 +230,21 @@ pub(crate) fn appended_value(before: &str, text: &str) -> String {
     }
 }
 
-/// How an AX insert went.
+/// AX による挿入の結果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Insert {
-    /// The field's value shows the text.
+    /// フィールドの値にそのテキストが現れた。
     Verified,
-    /// No write was accepted: nothing changed, events may type instead.
+    /// どの書き込みも受け付けられなかった。何も変わっておらず、イベントで入力してよい。
     NotPossible,
-    /// A write was accepted but the value never showed the text. Typing
-    /// with events now could insert it twice, so the caller reports an
-    /// error instead.
+    /// 書き込みは受け付けられたが、値にテキストが現れなかった。ここでイベントで
+    /// 入力すると二重に入るかもしれないので、呼び出し側はエラーとして報告する。
     Unconfirmed,
-    /// The kill switch was set before a write; nothing more was written.
+    /// 書き込みの前にキルスイッチが立っていた。それ以上は書き込んでいない。
     Stopped,
 }
 
-/// Poll `field`'s value until it shows the insert or `settle` passes.
+/// 挿入が反映されるか `settle` が過ぎるまで、`field` の値をポーリングする。
 fn wait_insert<N: AxNode>(
     field: &N,
     text: &str,
@@ -267,10 +265,10 @@ fn wait_insert<N: AxNode>(
     }
 }
 
-/// Insert `text` into a text field through AX and confirm the value
-/// changed: first replace the selection (inserts at the caret, like
-/// typing), else write the whole value. Never used on a password field,
-/// whose value must not be read. `stop` is checked before each write.
+/// AX でテキストフィールドに `text` を挿入し、値が変わったことを確認する。まず
+/// 選択範囲を置き換え(キャレット位置に入る。入力と同じ)、だめなら値全体を書く。
+/// パスワードフィールドには決して使わない。その値は読んではならないため。`stop` は
+/// 書き込みのたびに事前に確認する。
 pub(crate) fn ax_insert<N: AxNode>(
     field: &N,
     text: &str,
@@ -291,7 +289,7 @@ pub(crate) fn ax_insert<N: AxNode>(
         if wait_insert(field, text, &before, false, settle) {
             return Insert::Verified;
         }
-        // The write may have landed after all; do not add it a second time.
+        // 書き込みが実は反映されていたかもしれない。二重に足してはならない。
         let now = field.string_attr(attr::VALUE).unwrap_or_default();
         if normalize(&now) != normalize(&before) {
             return Insert::Unconfirmed;
@@ -315,9 +313,9 @@ pub(crate) fn ax_insert<N: AxNode>(
     }
 }
 
-/// The text field typing should go to: the app's focused element, else the
-/// field we focused last. Password fields are excluded (their value cannot
-/// be verified without reading it); events type into them instead.
+/// 入力の行き先にすべきテキストフィールド。アプリのフォーカス中の要素で、なければ
+/// 最後にフォーカスしたフィールド。パスワードフィールドは除く(値を読まずに検証できない
+/// ため)。そちらにはイベントで入力する。
 pub(crate) fn typing_target<N: AxNode>(app: &N, last_focused: Option<&N>) -> Option<N> {
     let usable = |n: &N| is_text_role(&n.role()) && !n.secure();
     if let Some(f) = app.node_attr(attr::FOCUSED_ELEMENT) {
@@ -500,7 +498,7 @@ mod tests {
         assert!(did_insert("a b", "", "a\u{A0}b", false));
         assert!(did_insert("x\ny", "", "x\r\ny", false));
         assert!(did_insert("hi", "\n", "hi\n", false));
-        // Already present: a whole-value write must add one more.
+        // すでに入っている。値全体の書き込みは、もう1つ分足す必要がある。
         assert!(!did_insert("hi", "hi", "hi ", true));
         assert!(did_insert("hi", "hi", "hihi", true));
         assert!(did_insert("hi", "hi", "hi ", false));
@@ -540,7 +538,7 @@ mod tests {
 
     #[test]
     fn ax_insert_falls_back_to_the_whole_value() {
-        // Only the whole value is writable; an empty rich editor reports "\n".
+        // 書き込めるのは値全体だけ。空のリッチエディタは "\n" を報告する。
         let tree = FakeTree::new();
         let f = tree.add(NodeSpec::new("AXTextArea").value("\n").value_writable());
         assert_eq!(
@@ -554,7 +552,7 @@ mod tests {
     #[test]
     fn ax_insert_reports_unconfirmed_and_not_possible() {
         let tree = FakeTree::new();
-        // Accepts writes but nothing changes.
+        // 書き込みは受け付けるが、何も変わらない。
         let dead = tree.add(
             NodeSpec::new("AXTextField")
                 .value("v")
@@ -565,13 +563,13 @@ mod tests {
             ax_insert(&tree.node(dead), "x", settle(), &StopFlag::new()),
             Insert::Unconfirmed
         );
-        // Accepts nothing.
+        // 何も受け付けない。
         let ro = tree.add(NodeSpec::new("AXTextField").value("v"));
         assert_eq!(
             ax_insert(&tree.node(ro), "x", settle(), &StopFlag::new()),
             Insert::NotPossible
         );
-        // Not a text field.
+        // テキストフィールドではない。
         let b = tree.add(NodeSpec::new("AXButton").editable());
         assert_eq!(
             ax_insert(&tree.node(b), "x", settle(), &StopFlag::new()),
@@ -634,7 +632,7 @@ mod tests {
         tree.set_children(button, &[icon]);
         let appn = tree.node(app);
 
-        // No hit test answer: walk the windows for the smallest element.
+        // ヒットテストの答えがない。ウィンドウをたどって最小の要素を探す。
         let hit = deepest_at(&appn, 20.0, 20.0, 3000, far());
         assert_eq!(hit.as_ref().map(|n| n.id()), Some(icon));
         let target = hit.as_ref().and_then(click_target);
@@ -643,19 +641,19 @@ mod tests {
             Some((button, ClickKind::Press))
         );
 
-        // A hit on a container is refined.
+        // コンテナへのヒットは絞り込む。
         tree.set_hit(app, group);
         assert_eq!(
             deepest_at(&appn, 20.0, 20.0, 3000, far()).map(|n| n.id()),
             Some(icon)
         );
-        // A leaf hit is final.
+        // 葉へのヒットが最終結果になる。
         tree.set_hit(app, button);
         assert_eq!(
             deepest_at(&appn, 20.0, 20.0, 3000, far()).map(|n| n.id()),
             Some(button)
         );
-        // A hit that does not hold the point is ignored.
+        // その点を含まないヒットは無視する。
         assert_eq!(
             deepest_at(&appn, 300.0, 300.0, 3000, far()).map(|n| n.id()),
             Some(win)
@@ -671,10 +669,10 @@ mod tests {
             click_target(&tree.node(field)).map(|(n, k)| (n.id(), k)),
             Some((field, ClickKind::Focus))
         );
-        // A press role without AXPress is not pressed.
+        // press の role でも AXPress がなければ押さない。
         let b = tree.add(NodeSpec::new("AXButton"));
         assert!(click_target(&tree.node(b)).is_none());
-        // Five levels of groups above a pressable button: too far.
+        // pressable なボタンの上にグループが5階層ある。遠すぎる。
         let top = tree.add(NodeSpec::new("AXButton").action("AXPress"));
         let mut prev = top;
         for _ in 0..4 {
@@ -714,7 +712,7 @@ mod tests {
         let app = tree.add(NodeSpec::new("AXApplication"));
         let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 500.0, 500.0));
         tree.set_windows(app, &[win]);
-        // 60 nested groups, each a little smaller and slow to answer.
+        // 60段のネストしたグループ。それぞれ少しずつ小さく、応答も遅い。
         let mut parent = win;
         let mut chain = Vec::new();
         for i in 0..60 {
@@ -733,12 +731,12 @@ mod tests {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(40);
         let hit = deepest_at(&tree.node(app), 100.0, 100.0, 3000, deadline);
-        // 60 x 5 ms would be 300 ms; the bound answers with the best so far.
+        // 60 x 5 ms だと 300 ms かかる。上限があるので、そこまでで最良のものを返す。
         assert!(started.elapsed() < Duration::from_millis(200));
         let id = hit.map(|n| n.id());
         assert!(id.is_some());
         assert_ne!(id, chain.last().copied());
-        // Without a bound the deepest group wins.
+        // 上限がなければ、最も深いグループが選ばれる。
         let hit = deepest_at(&tree.node(app), 100.0, 100.0, 3000, far());
         assert_eq!(hit.map(|n| n.id()), chain.last().copied());
     }

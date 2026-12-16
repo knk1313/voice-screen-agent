@@ -1,5 +1,5 @@
-//! `vsa parse`: command lines on stdin -> parsed commands, rejection reasons
-//! and the OS events each command maps to on an assumed frame.
+//! `vsa parse`: stdin のコマンド行 -> パースしたコマンド、拒否の理由、想定した
+//! フレーム上で各コマンドが対応する OS イベント。
 
 use std::io::BufRead;
 
@@ -10,8 +10,8 @@ use vsa_types::{HeldState, Mapping, OsEvent, Parsed};
 use crate::args::ParseArgs;
 use crate::term::{errln, outln, shown};
 
-/// One planned event as shown: pauses in plain words, everything else as
-/// the event prints itself.
+/// 計画した1つのイベントの表示: 一時停止は分かりやすい言葉で、それ以外はイベントが
+/// 自分で出力する形で。
 pub fn event_text(e: &OsEvent) -> String {
     match e {
         OsEvent::Sleep { ms } => format!("(pause {ms} ms)"),
@@ -19,7 +19,7 @@ pub fn event_text(e: &OsEvent) -> String {
     }
 }
 
-/// A 1:1 mapping for a frame of this size at the screen origin.
+/// 画面の原点にある、このサイズのフレームに対する、1対1の対応付け。
 pub fn assumed_mapping(width: u32, height: u32) -> Mapping {
     Mapping {
         shot_w: width,
@@ -31,8 +31,8 @@ pub fn assumed_mapping(width: u32, height: u32) -> Mapping {
     }
 }
 
-/// The report for one input line. Hold and release carry over between lines
-/// through `held`, as they would in a run.
+/// 入力の1行についてのレポート。hold と release は、実行のときと同じように、
+/// `held` を通して行をまたいで引き継ぐ。
 pub fn describe_line(
     line: &str,
     index: usize,

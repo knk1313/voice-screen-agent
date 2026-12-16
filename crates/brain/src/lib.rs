@@ -1,24 +1,23 @@
-//! vsa-brain: the planner loop.
+//! vsa-brain: プランナーのループ。
 //!
-//! Per turn the brain takes the newest screen frame, rebuilds one system
-//! prompt and one user message from its own state (there is no chat
-//! history), streams the planner model, and turns every complete line into a
-//! command while the model is still writing. Each command gets a safety
-//! assessment at once (concurrently with the stream) and then runs strictly
-//! in order through one dispatcher. After a turn that acted, the brain waits
-//! for the screen to react and plans again; `done` is checked by a decision
-//! model before the run ends.
+//! ターンごとに、brain は最新の画面フレームを取り、自分の状態から
+//! システムプロンプト 1 つとユーザーメッセージ 1 つを組み直し（チャット履歴はない）、
+//! プランナーモデルをストリームし、モデルがまだ書いている間に、完結した
+//! 行をすべてコマンドにする。各コマンドは、すぐに（ストリームと並行して）
+//! 安全評価を受け、そのあと 1 つのディスパッチャを通って、厳密に順番どおり
+//! 実行される。操作したターンのあと、brain は画面が反応するのを待ち、
+//! もう一度計画する。実行が終わる前に、`done` は判定モデルが確かめる。
 //!
-//! Everything outside the planner (models, capture, execution, safety,
-//! presentation, logging) arrives as trait objects in [`BrainDeps`].
-//! See `docs/DESIGN.md` section 4.7.
+//! プランナーの外にあるもの（モデル、キャプチャ、実行、安全、表示、ログ）は、
+//! すべて [`BrainDeps`] のトレイトオブジェクトとして届く。
+//! `docs/DESIGN.md` の 4.7 節を参照。
 //!
-//! Front ends call [`Brain::run`] (a task for the planner),
-//! [`Brain::run_instant`] / [`Brain::run_request`] (instant commands such
-//! as "scroll down" without a model call) and [`run_voice`] (routes the
-//! voice pipeline's events with a [`VoiceRouter`]). Log events are named by
-//! [`log::kinds`]; [`RunSummary`] reads a run back from them;
-//! [`status_text`] is the one wording of a command's outcome.
+//! フロントエンドが呼ぶのは、[`Brain::run`]（プランナーへのタスク）、
+//! [`Brain::run_instant`] / [`Brain::run_request`]（"scroll down" のような
+//! 即時コマンドで、モデルは呼ばない）、[`run_voice`]（音声パイプラインの
+//! イベントを [`VoiceRouter`] で振り分ける）。ログのイベントは
+//! [`log::kinds`] で名づける。[`RunSummary`] は、それらから実行を読み戻す。
+//! [`status_text`] は、コマンドの結果を表す唯一の言い回し。
 
 mod brain;
 mod config;

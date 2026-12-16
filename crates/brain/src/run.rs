@@ -1,4 +1,4 @@
-//! State of one run (one task), owned by the run and lent to each turn.
+//! 1 回の実行（1 つのタスク）の状態。実行が所有し、ターンごとに貸し出す。
 
 use tokio::sync::watch;
 use vsa_types::{Frame, SharedFrame, Via, quote};
@@ -7,20 +7,20 @@ use crate::brain::Shared;
 use crate::timing::ActionTiming;
 use crate::util::{cut, one_line, push_capped};
 
-/// Bounds on the per-run lists (the prompt shows fewer; these only keep a
-/// steered or runaway run from growing them without end).
+/// 実行ごとのリストの上限（プロンプトに出すのはもっと少ない。これは、
+/// 誘導された実行や暴走した実行が、リストを際限なく増やすのを防ぐだけ）。
 pub(crate) const MAX_CONFIRMED: usize = 64;
 pub(crate) const MAX_FEEDBACK: usize = 24;
 pub(crate) const MAX_SAID: usize = 16;
 pub(crate) const MAX_EXTRA_IMAGES: usize = 4;
 
-/// What the producer (assessment context) and the replan watch may read
-/// while the dispatcher owns the run: published after every dispatch.
+/// ディスパッチャが実行を所有している間に、プロデューサー（評価のコンテキスト）と
+/// 再計画の監視が読んでよいもの。ディスパッチのたびに公開する。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct View {
-    /// The newest confirmed lines (at most 6), oldest first.
+    /// 確定した新しい行（最大 6 件）。古い順。
     pub recent: Vec<String>,
-    /// Session time of the last mutating dispatch.
+    /// 最後に状態を変えたディスパッチのセッション時刻。
     pub last_dispatch_t: Option<f64>,
 }
 
@@ -28,24 +28,24 @@ const VIEW_RECENT: usize = 6;
 
 pub(crate) struct Run {
     pub task: String,
-    /// The task came from a partial transcript: the first final one that
-    /// differs replaces it.
+    /// タスクは途中までの書き起こしから始まった。異なる最初の final の
+    /// 書き起こしが、それを置き換える。
     pub from_partial: bool,
-    /// Commands that ran (or were refused or skipped), with their results.
+    /// 実行した（または拒否した、飛ばした）コマンドと、その結果。
     pub confirmed: Vec<String>,
-    /// For the next turn's context; cleared when a turn reads it.
+    /// 次のターンのコンテキストのためのもの。ターンが読むとクリアされる。
     pub feedback: Vec<String>,
     pub timings: Vec<ActionTiming>,
-    /// Inspect crops for the next turn.
+    /// 次のターンのための inspect の切り抜き。
     pub extra_images: Vec<SharedFrame>,
-    /// `say` lines, in order.
+    /// `say` の行。順番どおり。
     pub said: Vec<String>,
-    /// Name of the last `open "..."` that ran.
+    /// 最後に実行した `open "..."` の名前。
     pub opened: Option<String>,
-    /// The last scroll that ran: session time, dx, dy.
+    /// 最後に実行したスクロール。セッション時刻、dx、dy。
     pub scrolled: Option<(f64, i32, i32)>,
     pub last_dispatch_t: Option<f64>,
-    /// The previous turn changed something (an early `step_done` is worth it).
+    /// 前のターンが何かを変えた（早期の `step_done` が意味を持つ）。
     pub turn_mutated: bool,
     pub view: watch::Sender<View>,
 }
@@ -68,23 +68,23 @@ impl Run {
         }
     }
 
-    /// Record a confirmed line and publish the view.
+    /// 確定した行を記録し、ビューを公開する。
     pub(crate) fn confirm(&mut self, line: String) {
         push_capped(&mut self.confirmed, one_line(&line), MAX_CONFIRMED);
         self.publish();
     }
 
-    /// Feedback for the next turn's context (one line each).
+    /// 次のターンのコンテキストへのフィードバック（1 件につき 1 行）。
     pub(crate) fn feedback(&mut self, text: impl AsRef<str>) {
         push_capped(&mut self.feedback, one_line(text.as_ref()), MAX_FEEDBACK);
     }
 
-    /// A `say` line that ran.
+    /// 実行した `say` の行。
     pub(crate) fn said(&mut self, text: &str) {
         push_capped(&mut self.said, text.to_owned(), MAX_SAID);
     }
 
-    /// An inspect crop for the next turn.
+    /// 次のターンのための inspect の切り抜き。
     pub(crate) fn attach(&mut self, image: SharedFrame) {
         push_capped(&mut self.extra_images, image, MAX_EXTRA_IMAGES);
     }
@@ -98,13 +98,13 @@ impl Run {
         });
     }
 
-    /// The newest `n` confirmed lines joined for a gate's context.
+    /// gate のコンテキストのために連結した、確定した行の新しい `n` 件。
     pub(crate) fn recent(view: &View, n: usize) -> String {
         let start = view.recent.len().saturating_sub(n);
         view.recent.get(start..).unwrap_or(&[]).join("; ")
     }
 
-    /// A final transcript arrived.
+    /// final の書き起こしが届いた。
     pub(crate) fn heard(&mut self, text: &str) {
         if self.from_partial {
             self.from_partial = false;
@@ -119,9 +119,10 @@ impl Run {
     }
 }
 
-/// Fill `app_response_t` from the frames still in the feed: the first
-/// changed frame after a real (not dry-run) mutating dispatch, within the
-/// app-response timeout. Pure lookup: no tasks outlive a turn for this.
+/// フィードにまだ残っているフレームから `app_response_t` を埋める。実際の
+/// （dry-run でない）状態を変えるディスパッチのあと、アプリの応答の
+/// タイムアウト以内で最初に変化したフレーム。単なる参照で、このために
+/// ターンより長く生きるタスクは作らない。
 pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
     let frames = sh.feed.latest(64);
     let limit = sh.cfg.app_response_timeout.as_secs_f64();
@@ -142,12 +143,12 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
     }
 }
 
-/// Wait (bounded) until the screen shows a reaction to the last action: a
-/// changed frame taken after it, or two later captures that confirmed the
-/// screen unchanged (an action with no visible effect does not cost the
-/// whole app-response timeout). Only when the run acts: otherwise the
-/// screen never changes. Callers race it against the stop and interrupt
-/// flags.
+/// 最後の操作への反応が画面に現れるまで、（時間を区切って）待つ。
+/// 操作のあとに撮った変化したフレーム、または画面が変わっていないことを
+/// 確認した、あとの 2 回のキャプチャ（目に見える効果のない操作で、
+/// アプリ応答のタイムアウトをまるごと使い切らないため）。操作する実行でだけ
+/// 行う。そうでなければ、画面は変わらない。呼び出し側は、これを stop と
+/// interrupt のフラグと競わせる。
 pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) else {
         return;
@@ -177,21 +178,21 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     }
 }
 
-/// Whether `frame` is known to show the screen after session time `t`:
-/// taken after it, or confirmed unchanged by the capture after it
-/// (`FrameFeed::verified_t`).
+/// `frame` が、セッション時刻 `t` のあとの画面を写していると分かっているか。
+/// `t` のあとに撮った、またはそのあとのキャプチャで変化がないと
+/// 確認された（`FrameFeed::verified_t`）。
 pub(crate) fn shows_screen_after(sh: &Shared, frame: &Frame, t: f64) -> bool {
     frame.t > t || sh.feed.verified_t().is_some_and(|v| v > t)
 }
 
-/// How often [`fresh_frame`] looks at the capture's verification time.
+/// [`fresh_frame`] が、キャプチャの検証時刻を見る間隔。
 const FRESH_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The newest frame once it is known to show the screen after session time
-/// `t`: a frame taken after `t`, or a newest frame the capture confirmed
-/// unchanged after `t` (`FrameFeed::verified_t`). Waits at most the
-/// app-response timeout; `None` when the capture confirmed nothing in that
-/// time. Callers race it against the stop and interrupt flags.
+/// セッション時刻 `t` のあとの画面を写していると分かった時点の、最新のフレーム。
+/// `t` のあとに撮ったフレーム、または `t` のあとにキャプチャが変化なしと
+/// 確認した最新のフレーム（`FrameFeed::verified_t`）。待つのは最大でアプリ応答の
+/// タイムアウトまで。その間にキャプチャが何も確認しなければ `None`。
+/// 呼び出し側は、これを stop と interrupt のフラグと競わせる。
 pub(crate) async fn fresh_frame(sh: &Shared, t: f64) -> Option<SharedFrame> {
     let deadline = tokio::time::Instant::now() + sh.cfg.app_response_timeout;
     loop {

@@ -1,9 +1,10 @@
-//! A local JSONL event log: one JSON object per line, never sent anywhere.
+//! ローカルの JSONL イベントログ。1 行に 1 つの JSON オブジェクトで、どこにも送らない。
 //!
-//! Each line carries `t` (session seconds), `type` and the event's fields.
-//! Typed text and the planner's context are logged, so log files and their
-//! folder are created owner-only. [`kinds`] names every event type the
-//! brain writes; [`RunSummary`] reads a run back without string literals.
+//! 各行は `t`（セッション秒）、`type`、そのイベントのフィールドを持つ。
+//! 入力したテキストとプランナーのコンテキストを記録するので、ログファイルと
+//! そのフォルダは、所有者だけが読める権限で作る。[`kinds`] は、brain が
+//! 書くすべてのイベントの type を名づける。[`RunSummary`] は、文字列リテラルなしで
+//! 実行を読み戻す。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -17,76 +18,76 @@ use vsa_types::{EventLog, SessionClock};
 use crate::result::RunStatus;
 use crate::timing::ActionTiming;
 
-/// The `type` of every event the brain logs.
+/// brain が記録するすべてのイベントの `type`。
 pub mod kinds {
-    /// A run started: `task`, `mode`, `live`, `provider`, `space`, and
-    /// `instant: true` with `lines` for commands that skip the model.
+    /// 実行が始まった。`task`、`mode`、`live`、`provider`、`space`。
+    /// モデルを使わないコマンドでは、`instant: true` と `lines`。
     pub const RUN_START: &str = "run_start";
-    /// A run ended: `status`, `summary`, `turns`, `commands`, `error`,
-    /// `verified_p`.
+    /// 実行が終わった。`status`、`summary`、`turns`、`commands`、`error`、
+    /// `verified_p`。
     pub const RUN_DONE: &str = "run_done";
-    /// A planner turn started: `turn`, `frame_seq`, `frame_t`, `request_t`,
-    /// `context`, `images`, `elements`.
+    /// プランナーのターンが始まった。`turn`、`frame_seq`、`frame_t`、`request_t`、
+    /// `context`、`images`、`elements`。
     pub const TURN: &str = "turn";
-    /// A planner turn ended: `turn`, `commands`, `text`, `prose`, `ttft_ms`,
-    /// `stopped`.
+    /// プランナーのターンが終わった。`turn`、`commands`、`text`、`prose`、`ttft_ms`、
+    /// `stopped`。
     pub const TURN_DONE: &str = "turn_done";
-    /// A complete command line was queued: `turn`, `index`, `line`, `written`.
+    /// 完結したコマンド行をキューに入れた。`turn`、`index`、`line`、`written`。
     pub const LINE: &str = "line";
-    /// The parser rejected a line: `turn`, `raw`, `reason`.
+    /// パーサーが行を却下した。`turn`、`raw`、`reason`。
     pub const REJECTED: &str = "rejected";
-    /// A line after `done` was ignored: `turn`, `raw`.
+    /// `done` のあとの行を無視した。`turn`、`raw`。
     pub const AFTER_DONE: &str = "after_done";
-    /// Lines past the per-turn command limit were ignored: `turn`, `limit`.
+    /// ターンごとのコマンド数の上限を超えた行を無視した。`turn`、`limit`。
     pub const OVER_LIMIT: &str = "over_limit";
-    /// The reply hit the token limit; its unfinished tail was dropped:
-    /// `turn`, `tail`.
+    /// 返信がトークン上限に達し、終わっていない末尾を捨てた。
+    /// `turn`、`tail`。
     pub const TRUNCATED: &str = "truncated";
-    /// The provider failed: `turn`, `error`.
+    /// プロバイダが失敗した。`turn`、`error`。
     pub const PROVIDER_ERROR: &str = "provider_error";
-    /// A command ran (or was simulated): `turn`, `index`, `line`, `written`,
-    /// `verdict`, `risk`, `status`, `via`, `injected`, `events`, `clocks`.
+    /// コマンドを実行した（またはシミュレートした）。`turn`、`index`、`line`、`written`、
+    /// `verdict`、`risk`、`status`、`via`、`injected`、`events`、`clocks`。
     pub const COMMAND: &str = "command";
-    /// The gate denied a command: `turn`, `line`, `reason`.
+    /// gate がコマンドを拒否した。`turn`、`line`、`reason`。
     pub const DENIED: &str = "denied";
-    /// Not live: a command the gate would have asked about: `turn`, `line`,
-    /// `reason`.
+    /// live でない実行で、gate が尋ねたはずのコマンド。`turn`、`line`、
+    /// `reason`。
     pub const WOULD_ASK: &str = "would_ask";
-    /// A command was not run or was cut short because the run stopped or
-    /// the user took over: `turn`, `line`, `reason`.
+    /// 実行が stop された、またはユーザーが操作を取り戻したため、コマンドが
+    /// 実行されなかった、または途中で打ち切られた。`turn`、`line`、`reason`。
     pub const SKIPPED: &str = "skipped";
-    /// Guide mode refused an acting line: `turn`, `line`.
+    /// Guide モードが、操作する行を拒否した。`turn`、`line`。
     pub const GUIDE_REFUSED: &str = "guide_refused";
-    /// Background mode refused a system shortcut: `turn`, `line`.
+    /// Background モードが、システムのショートカットを拒否した。`turn`、`line`。
     pub const BACKGROUND_REFUSED: &str = "background_refused";
-    /// Held keys and buttons were released: `events`.
+    /// 押されていたキーとボタンを離した。`events`。
     pub const RELEASED: &str = "released";
-    /// The user took over; the loop waits for them to finish.
+    /// ユーザーが操作を取り戻した。ループは、ユーザーが終えるのを待つ。
     pub const INTERRUPT: &str = "interrupt";
-    /// The run ended with a question for the user: `turn`, `said`.
+    /// 実行が、ユーザーへの質問で終わった。`turn`、`said`。
     pub const ASKED: &str = "asked";
-    /// `step_done` said not done yet: `turn`, `p`.
+    /// `step_done` が、まだ完了していないと答えた。`turn`、`p`。
     pub const NOT_DONE: &str = "not_done";
-    /// The pre-check of a `done` (frontmost app): `ok`, `reason`.
+    /// `done` の事前確認（最前面のアプリ）。`ok`、`reason`。
     pub const DONE_CHECK: &str = "done_check";
-    /// The overlapped `step_done` answered: `turn`, `p`.
+    /// 並行して走らせた `step_done` が答えた。`turn`、`p`。
     pub const EARLY_DONE_CHECK: &str = "early_done_check";
-    /// Autonomy auto paused before a command a rule would have asked
-    /// about: `turn`, `line`, `reason`, `seconds`.
+    /// Autonomy auto が、ルールなら尋ねるはずのコマンドの前で
+    /// 一時停止した。`turn`、`line`、`reason`、`seconds`。
     pub const AUTO_PAUSE: &str = "auto_pause";
-    /// The overlapped `step_done` ended the run: `turn`, `p`.
+    /// 並行して走らせた `step_done` が実行を終わらせた。`turn`、`p`。
     pub const EARLY_DONE: &str = "early_done";
-    /// A decider answered: `backend`, `questions`, `answers`.
+    /// decider が答えた。`backend`、`questions`、`answers`。
     pub const DECISION: &str = "decision";
-    /// A decider failed or timed out: `questions`, `error`.
+    /// decider が失敗した、またはタイムアウトした。`questions`、`error`。
     pub const DECISION_ERROR: &str = "decision_error";
-    /// The replan watch interrupted the turn: `p`.
+    /// 再計画の監視がターンを中断した。`p`。
     pub const NEEDS_REPLAN: &str = "needs_replan";
-    /// Capture is failing and the screen is too old to act on: `error`,
-    /// `age_s`.
+    /// キャプチャが失敗していて、画面が古すぎるため操作できない。`error`、
+    /// `age_s`。
     pub const STALE_SCREEN: &str = "stale_screen";
-    /// One command's clocks ([`crate::ActionTiming::to_json`]), written at
-    /// the end of a run.
+    /// コマンド 1 つ分の時計（[`crate::ActionTiming::to_json`]）。
+    /// 実行の終わりに書き出す。
     pub const TIMING: &str = "timing";
 }
 
@@ -98,7 +99,7 @@ pub struct JsonlLog {
 }
 
 impl JsonlLog {
-    /// Append to `path`, creating it (owner-only) when missing.
+    /// `path` に追記する。なければ作成する（所有者だけが読める権限で）。
     pub fn create(path: impl AsRef<Path>, clock: SessionClock) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut opts = OpenOptions::new();
@@ -116,15 +117,15 @@ impl JsonlLog {
         })
     }
 
-    /// A new log file in `dir` (created owner-only when missing), named
-    /// after the wall-clock time and the process id.
+    /// `dir` の中に新しいログファイルを作る（なければ、所有者だけが読める権限で
+    /// フォルダを作る）。名前は、実時間の時刻とプロセス id から付ける。
     pub fn in_dir(dir: impl AsRef<Path>, clock: SessionClock) -> io::Result<Self> {
         Self::in_dir_numbered(dir, clock, 0)
     }
 
-    /// Like [`JsonlLog::in_dir`], for the `n`-th task of a process that
-    /// runs several (`n > 0` adds `-n` to the name, so two tasks in the
-    /// same second get files of their own).
+    /// [`JsonlLog::in_dir`] と同じ。複数のタスクを実行するプロセスの、
+    /// `n` 番目のタスク用（`n > 0` なら名前に `-n` を足すので、同じ秒に始まる
+    /// 2 つのタスクが、それぞれ自分のファイルを持つ）。
     pub fn in_dir_numbered(dir: impl AsRef<Path>, clock: SessionClock, n: u32) -> io::Result<Self> {
         let dir = dir.as_ref();
         let mut builder = fs::DirBuilder::new();
@@ -175,13 +176,13 @@ impl EventLog for JsonlLog {
         let mut line = Value::Object(record).to_string();
         line.push('\n');
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        // A log must never fail the run: write errors are dropped.
+        // ログのせいで実行が失敗してはならない。書き込みのエラーは捨てる。
         let _ = file.write_all(line.as_bytes());
     }
 }
 
-/// Read a JSONL log back: one object per non-blank line. A torn last line
-/// (the process died mid-write) is skipped; any other bad line is an error.
+/// JSONL ログを読み戻す。空でない行ごとに 1 つのオブジェクト。最後の行が
+/// 途中で切れていれば（書き込みの途中でプロセスが死んだ）飛ばす。ほかの不正な行はエラー。
 pub fn read_log(path: impl AsRef<Path>) -> io::Result<Vec<Value>> {
     let reader = BufReader::new(File::open(path)?);
     let lines: Vec<String> = reader.lines().collect::<Result<_, _>>()?;
@@ -205,14 +206,14 @@ pub fn read_log(path: impl AsRef<Path>) -> io::Result<Vec<Value>> {
     Ok(out)
 }
 
-/// One run read back from its log events.
+/// ログのイベントから読み戻した、1 回の実行。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSummary {
-    /// The task, or the instant command's text.
+    /// タスク。即時コマンドならそのテキスト。
     pub task: String,
-    /// The run skipped the model (instant command or explicit commands).
+    /// 実行はモデルを使わなかった（即時コマンド、または明示的なコマンド）。
     pub instant: bool,
-    /// `None` when the log ends before the run did (the process died).
+    /// 実行が終わる前にログが終わっている（プロセスが死んだ）ときは `None`。
     pub status: Option<RunStatus>,
     pub summary: String,
     pub turns: u32,
@@ -237,9 +238,9 @@ fn kind(v: &Value) -> Option<&str> {
 }
 
 impl RunSummary {
-    /// The last run in a session's events (a log holds one session, which
-    /// may hold several runs): from the last [`kinds::RUN_START`] on.
-    /// `None` when no run started.
+    /// セッションのイベントのうち、最後の実行（ログには 1 つのセッションが入り、
+    /// その中に複数の実行があってよい）。最後の [`kinds::RUN_START`] から先。
+    /// 実行が 1 つも始まっていなければ `None`。
     pub fn from_events(events: &[Value]) -> Option<Self> {
         let start = events
             .iter()
@@ -274,7 +275,7 @@ impl RunSummary {
         Some(out)
     }
 
-    /// The [`kinds::TIMING`] rows among `events`.
+    /// `events` の中の [`kinds::TIMING`] の行。
     pub fn timings(events: &[Value]) -> Vec<ActionTiming> {
         events
             .iter()
@@ -283,8 +284,8 @@ impl RunSummary {
             .collect()
     }
 
-    /// `result: done after 2 turn(s), 3 command(s): summary`, or `None`
-    /// when the run did not finish.
+    /// `result: done after 2 turn(s), 3 command(s): summary`。実行が
+    /// 終わっていなければ `None`。
     pub fn outcome_line(&self) -> Option<String> {
         let status = self.status?;
         let mut line = format!(

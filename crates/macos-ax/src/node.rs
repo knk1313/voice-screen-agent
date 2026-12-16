@@ -1,10 +1,10 @@
-//! The platform-free view of one accessibility node.
+//! 1つの accessibility ノードを、プラットフォームに依存せず見るためのビュー。
 //!
-//! Everything that decides what to read, list or do is written against
-//! [`AxNode`], so it runs on Linux against an in-memory fake tree. The macOS
-//! module only adapts real `AXUIElement`s to this trait.
+//! 何を読み、列挙し、操作するかを決めるものはすべて [`AxNode`] に対して書かれており、
+//! Linux ではメモリ上の偽のツリーに対して動く。macOS のモジュールは、本物の
+//! `AXUIElement` をこの trait に合わせるだけである。
 
-/// Attribute and action names of the macOS Accessibility API.
+/// macOS の Accessibility API の属性名とアクション名。
 pub(crate) mod attr {
     pub const ROLE: &str = "AXRole";
     pub const SUBROLE: &str = "AXSubrole";
@@ -25,11 +25,10 @@ pub(crate) mod attr {
     pub const SELECTED_TEXT: &str = "AXSelectedText";
     pub const POSITION: &str = "AXPosition";
     pub const SIZE: &str = "AXSize";
-    /// The window an element belongs to.
+    /// 要素が属するウィンドウ。
     pub const WINDOW: &str = "AXWindow";
-    /// Electron's (and recent Chromium's) opt-in: when set to true on the
-    /// application element, the app builds its full accessibility tree
-    /// without VoiceOver running.
+    /// Electron(と最近の Chromium)のオプトイン。アプリケーション要素に true を設定すると、
+    /// VoiceOver が動いていなくても、アプリが完全な accessibility ツリーを構築する。
     pub const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
 
     pub const PRESS: &str = "AXPress";
@@ -37,8 +36,8 @@ pub(crate) mod attr {
     pub const CANCEL: &str = "AXCancel";
 }
 
-/// A rectangle in global screen points (origin top-left of the main display,
-/// Y down), as `AXPosition` + `AXSize` report it.
+/// グローバルな画面ポイントでの矩形(原点はメインディスプレイの左上、Y は下向き)。
+/// `AXPosition` と `AXSize` が報告する形式。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlobalRect {
     pub x: f64,
@@ -68,39 +67,38 @@ impl GlobalRect {
         self.w.max(0.0) * self.h.max(0.0)
     }
 
-    /// Finite with a positive width and height.
+    /// 有限で、幅と高さが正である。
     pub fn is_proper(&self) -> bool {
         self.is_finite() && self.w > 0.0 && self.h > 0.0
     }
 
-    /// The two rectangles overlap by more than an edge.
+    /// 2つの矩形が、辺だけでなく面で重なっている。
     pub fn intersects(&self, o: &GlobalRect) -> bool {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
     }
 }
 
-/// One attribute value from a batched read, decoded by its CF type.
+/// バッチ読み取りで得た1つの属性値。CF の型に従ってデコードしてある。
 #[derive(Clone, Debug)]
 pub(crate) enum AttrValue<N> {
-    /// No value: the attribute is unsupported, empty, or its slot held an
-    /// error placeholder.
+    /// 値なし。属性が未対応か、空か、そのスロットにエラーのプレースホルダが入っていた。
     Missing,
     Str(String),
     Bool(bool),
     Int(i64),
     Float(f64),
-    /// An `AXValue` holding a `CGPoint`.
+    /// `CGPoint` を持つ `AXValue`。
     Point(f64, f64),
-    /// An `AXValue` holding a `CGSize`.
+    /// `CGSize` を持つ `AXValue`。
     Size(f64, f64),
     Node(N),
     Nodes(Vec<N>),
-    /// Some other type (a range, a URL, ...): present but not used here.
+    /// それ以外の型(range、URL など)。存在はするが、ここでは使わない。
     Other,
 }
 
 impl<N> AttrValue<N> {
-    /// A string, or a number rendered as text (a checkbox's value is 0/1).
+    /// 文字列、または文字列にした数値(チェックボックスの値は 0/1)。
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Str(s) => Some(s.clone()),
@@ -133,7 +131,7 @@ impl<N> AttrValue<N> {
     }
 }
 
-/// `AXPosition` + `AXSize` values -> a finite rect in global points.
+/// `AXPosition` と `AXSize` の値から、グローバルポイントでの有限な rect を作る。
 pub(crate) fn frame_from<N>(pos: &AttrValue<N>, size: &AttrValue<N>) -> Option<GlobalRect> {
     match (pos, size) {
         (AttrValue::Point(x, y), AttrValue::Size(w, h)) => {
@@ -144,22 +142,22 @@ pub(crate) fn frame_from<N>(pos: &AttrValue<N>, size: &AttrValue<N>) -> Option<G
     }
 }
 
-/// Why a batched read returned nothing.
+/// バッチ読み取りが何も返さなかった理由。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
-    /// The app did not answer in time (`kAXErrorCannotComplete`). A few of
-    /// these mean the app is hung: the caller stops reading it.
+    /// アプリが時間内に応答しなかった(`kAXErrorCannotComplete`)。これが数回続くのは
+    /// アプリがハングしているということなので、呼び出し側はそのアプリの読み取りを止める。
     NotAnswering,
-    /// Any other failure (the element is gone, the attribute list is bad).
+    /// それ以外の失敗(要素が消えた、属性リストが不正など)。
     Failed,
 }
 
-/// Text input roles: clicking one focuses it, typing goes into it, and the
-/// walk does not descend into it.
+/// テキスト入力の role。クリックするとフォーカスされ、入力はそこに入り、ツリーの
+/// 走査はその中へは降りない。
 pub(crate) const TEXT_ROLES: &[&str] =
     &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
 
-/// Roles a left click presses (through `AXPress`).
+/// 左クリックで押す role(`AXPress` 経由)。
 pub(crate) const PRESS_ROLES: &[&str] = &[
     "AXButton",
     "AXCheckBox",
@@ -173,7 +171,7 @@ pub(crate) const PRESS_ROLES: &[&str] = &[
     "AXTab",
 ];
 
-/// Roles the model acts on directly; listed first in a table.
+/// モデルが直接操作する role。テーブルでは先頭に並べる。
 pub(crate) const ACTIONABLE: &[&str] = &[
     "AXButton",
     "AXCheckBox",
@@ -195,12 +193,12 @@ pub(crate) const ACTIONABLE: &[&str] = &[
     "AXColorWell",
 ];
 
-/// Roles listed only for context (after the actionable ones), and only when
-/// they carry some text.
+/// 文脈のためだけに載せる role(操作できるものの後に並べる)。しかも、何かテキストを
+/// 持っているときだけ。
 pub(crate) const CONTEXT_ROLES: &[&str] = &["AXStaticText", "AXImage"];
 
-/// Containers a coarse hit test may answer with; a hit on one is refined by
-/// walking down to the smallest element under the point.
+/// 粗いヒットテストが返しうるコンテナ。これに当たった場合は、その点の下にある最小の
+/// 要素まで降りて絞り込む。
 pub(crate) const CONTAINER_ROLES: &[&str] = &[
     "AXApplication",
     "AXWindow",
@@ -212,8 +210,8 @@ pub(crate) const CONTAINER_ROLES: &[&str] = &[
 
 const SECURE: &str = "AXSecureTextField";
 
-/// A password field. AppKit reports role `AXTextField` with subrole
-/// `AXSecureTextField`; some toolkits use the role itself.
+/// パスワードフィールド。AppKit は role `AXTextField`、subrole `AXSecureTextField` として
+/// 報告する。toolkit によっては role 自体がそうなる。
 pub(crate) fn is_secure(role: &str, subrole: &str) -> bool {
     role == SECURE || subrole == SECURE
 }
@@ -230,29 +228,29 @@ pub(crate) fn is_actionable(role: &str) -> bool {
     ACTIONABLE.contains(&role)
 }
 
-/// One accessibility node. Every call fails soft (`None`, empty, `false`)
-/// so callers can fall back to events.
+/// 1つの accessibility ノード。どの呼び出しも失敗してもエラーにせず(`None`、空、
+/// `false`)、呼び出し側がイベントにフォールバックできるようにする。
 ///
-/// Implementations must be cheap to clone (a retained handle) and usable
-/// from any thread: reads run on a blocking worker thread.
+/// 実装は clone が軽く(retain したハンドル)、どのスレッドからでも使える必要がある。
+/// 読み取りはブロッキングのワーカースレッドで走るため。
 pub(crate) trait AxNode: Clone + Send + Sync + 'static {
-    /// Read several attributes in one cross-process call
-    /// (`AXUIElementCopyMultipleAttributeValues`). On success the result
-    /// has exactly one entry per name, in order; a missing attribute is
-    /// [`AttrValue::Missing`]. Never ask for a value-bearing attribute of a
-    /// node before its role and subrole showed it is not a password field.
+    /// 複数の属性を1回のプロセス間呼び出しで読む
+    /// (`AXUIElementCopyMultipleAttributeValues`)。成功時の結果は、名前ごとにちょうど
+    /// 1エントリを順番どおりに持つ。存在しない属性は [`AttrValue::Missing`] になる。
+    /// ノードの role と subrole を読んでパスワードフィールドでないと確かめる前に、
+    /// 値を持つ属性を要求してはならない。
     fn read_attrs(&self, names: &[&str]) -> Result<Vec<AttrValue<Self>>, ReadError>;
-    /// A string attribute; numbers are rendered as text.
+    /// 文字列の属性。数値は文字列にして返す。
     fn string_attr(&self, name: &str) -> Option<String>;
-    /// An attribute holding one element.
+    /// 要素1つを持つ属性。
     fn node_attr(&self, name: &str) -> Option<Self>;
-    /// An attribute holding a list of elements.
+    /// 要素のリストを持つ属性。
     fn nodes_attr(&self, name: &str) -> Vec<Self>;
     fn actions(&self) -> Vec<String>;
-    /// Same underlying element.
+    /// 同じ要素を指しているか。
     fn same_as(&self, other: &Self) -> bool;
-    /// Hit test, asked of an application element (the app itself answers,
-    /// so this works when other windows cover the point).
+    /// ヒットテスト。アプリケーション要素に対して行う(アプリ自身が答えるので、
+    /// 他のウィンドウがその点を覆っていても動く)。
     fn element_at(&self, x: f64, y: f64) -> Option<Self>;
     fn perform(&self, action: &str) -> bool;
     fn is_settable(&self, name: &str) -> bool;
@@ -263,17 +261,17 @@ pub(crate) trait AxNode: Clone + Send + Sync + 'static {
         self.string_attr(attr::ROLE).unwrap_or_default()
     }
 
-    /// Role and subrole in one call (empty strings when missing). Safe to
-    /// call on any node: nothing else is asked.
+    /// role と subrole を1回の呼び出しで読む(ない場合は空文字列)。どのノードに対して
+    /// 呼んでも安全で、それ以外は何も要求しない。
     fn role_and_subrole(&self) -> Result<(String, String), ReadError> {
         let v = self.read_attrs(&[attr::ROLE, attr::SUBROLE])?;
         let get = |i: usize| v.get(i).and_then(AttrValue::text).unwrap_or_default();
         Ok((get(0), get(1)))
     }
 
-    /// Reads only role and subrole: safe to call on any node. Fails
-    /// closed: a node whose role cannot be read counts as secure, so a
-    /// transient failure never leads to reading a password field's value.
+    /// role と subrole だけを読むので、どのノードに対して呼んでも安全。fail closed に
+    /// する。role を読めなかったノードは secure とみなすので、一時的な失敗で
+    /// パスワードフィールドの値を読んでしまうことはない。
     fn secure(&self) -> bool {
         match self.role_and_subrole() {
             Ok((role, subrole)) => is_secure(&role, &subrole),

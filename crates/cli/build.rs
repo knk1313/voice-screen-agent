@@ -1,14 +1,13 @@
-//! Embeds `Info.plist` (bundle identifier, microphone usage text) into the
-//! `vsa` binary on macOS, so the system can show the microphone prompt even
-//! when no terminal app is the responsible process.
+//! macOS で、`Info.plist`(bundle identifier、マイクの使用目的の文言)を `vsa` の
+//! バイナリに埋め込む。これにより、責任のあるプロセスが端末アプリでなくても、
+//! システムがマイクの許可ダイアログを表示できる。
 //!
-//! The linker argument is passed as separate words (`-Xlinker` before
-//! each): `-Wl,` would split the path at every comma. `-Xlinker` is a
-//! compiler-driver flag, so this needs the default linker (`cc`, which is
-//! clang on macOS); with `-C linker=ld` or `rust-lld` the link fails on an
-//! unknown argument. Nothing is
-//! weak-linked: ScreenCaptureKit is linked normally, so the binary needs
-//! macOS 14 or later (see `vsa-macos`).
+//! リンカの引数は、各語の前に `-Xlinker` を付けて別々の語として渡す。`-Wl,` だと、
+//! パスがカンマのたびに分割されてしまう。`-Xlinker` はコンパイラドライバのフラグ
+//! なので、デフォルトのリンカ(`cc`。macOS では clang)が必要である。`-C linker=ld`
+//! や `rust-lld` では、未知の引数でリンクに失敗する。weak link は一切しない。
+//! ScreenCaptureKit は通常どおりリンクするので、このバイナリには macOS 14 以降が
+//! 必要になる(`vsa-macos` を参照)。
 
 include!("src/link_args.rs");
 

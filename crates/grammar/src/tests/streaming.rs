@@ -124,7 +124,7 @@ fn code_fences() {
     let mut p = LineParser::new(px()).unwrap();
     let mut got = lines(&p.feed(text));
     got.extend(lines(&p.flush()));
-    // A fence tag that is a verb is a (malformed) command, not a tag.
+    // 動詞のフェンスタグは、タグではなく、（形の崩れた）コマンドとして扱う。
     assert_eq!(
         got,
         [

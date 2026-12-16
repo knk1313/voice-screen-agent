@@ -1,8 +1,9 @@
-//! The planner-model contract.
+//! プランナーモデルの契約。
 //!
-//! A provider streams plain text. The planner parses complete command lines
-//! out of that text while the model is still writing, so adapters must yield
-//! deltas as they arrive and never buffer the whole reply.
+//! プロバイダは、プレーンなテキストをストリームで返す。プランナーは、モデルが
+//! まだ書いている途中で、そのテキストから完結したコマンド行を取り出す。
+//! そのためアダプタは、デルタを届いたそばから渡し、返信全体を
+//! バッファしてはならない。
 
 use std::pin::Pin;
 
@@ -11,9 +12,9 @@ use futures_core::Stream;
 
 use crate::frame::SharedFrame;
 
-/// One request: a system prompt, one user message, and images that belong to
-/// the user message. Turns do not accumulate history; the planner rebuilds
-/// the context every turn.
+/// 1 回のリクエスト。システムプロンプト、ユーザーメッセージ 1 つ、そして
+/// そのユーザーメッセージに属する画像。ターンをまたいで履歴は積まない。
+/// プランナーが、ターンごとにコンテキストを組み直す。
 #[derive(Clone, Debug)]
 pub struct ChatRequest {
     pub system: String,
@@ -22,19 +23,19 @@ pub struct ChatRequest {
     pub max_tokens: u32,
 }
 
-/// How a model writes X and Y.
+/// モデルが X と Y をどう書くか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CoordinateSpace {
-    /// Screenshot pixels (the grammar's native space).
+    /// スクリーンショットのピクセル（grammar 本来の座標系）。
     #[default]
     Pixels,
-    /// A 0-1000 grid over the screenshot (some model families insist on it).
+    /// スクリーンショット上の 0-1000 のグリッド（これを必須とするモデルファミリーがある）。
     Norm1000,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ModelError {
-    /// The key is looked up at call time; the value never appears in errors.
+    /// キーは呼び出し時に参照する。値がエラーに現れることはない。
     #[error("no API key for {vendor}: set {env}")]
     MissingKey { vendor: String, env: String },
     #[error("{vendor} returned HTTP {status}: {message}")]
@@ -51,9 +52,9 @@ pub enum ModelError {
     Timeout(u64),
     #[error("not supported: {0}")]
     Unsupported(String),
-    /// The reply hit the token limit. A provider yields it as the last
-    /// stream item; the caller must discard the unterminated tail rather
-    /// than run it (a cut `click 640 80` reads as `click 640 8`).
+    /// 返信がトークン上限に達した。プロバイダはこれをストリームの最後の
+    /// 要素として返す。呼び出し側は、終わっていない末尾を実行せずに捨てなければならない
+    /// （途中で切れた `click 640 80` が `click 640 8` と読めてしまう）。
     #[error("reply cut off at the token limit")]
     Truncated,
 }
@@ -62,13 +63,13 @@ pub type TextStream = Pin<Box<dyn Stream<Item = Result<String, ModelError>> + Se
 
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// The spec this provider was built from, e.g. "anthropic:claude-haiku-5-5".
+    /// このプロバイダを作ったときの spec。例: "anthropic:claude-haiku-5-5"。
     fn name(&self) -> &str;
     fn coordinate_space(&self) -> CoordinateSpace {
         CoordinateSpace::Pixels
     }
-    /// Start a streamed reply. Errors before the first byte come back here;
-    /// later ones arrive as stream items. Dropping the stream cancels the
-    /// request.
+    /// ストリーム形式の返信を始める。最初のバイトより前のエラーはここで返し、
+    /// それ以降のエラーはストリームの要素として届く。ストリームを drop すると、
+    /// リクエストがキャンセルされる。
     async fn stream(&self, request: ChatRequest) -> Result<TextStream, ModelError>;
 }

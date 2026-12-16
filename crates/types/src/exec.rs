@@ -1,4 +1,4 @@
-//! The executor contract: run one validated command, report what happened.
+//! executor の契約。検証済みの 1 つのコマンドを実行し、何が起きたかを報告する。
 
 use async_trait::async_trait;
 
@@ -6,26 +6,26 @@ use crate::command::ParsedCommand;
 use crate::event::{HeldState, OsEvent};
 use crate::frame::Frame;
 
-/// How a command took effect.
+/// コマンドがどのように作用したか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
-    /// Planned and recorded only; nothing was posted.
+    /// 計画と記録だけを行い、何も投稿していない。
     DryRun,
-    /// Events on the system stream (real pointer and keyboard).
+    /// システムのストリームへのイベント（実際のポインタとキーボード）。
     HidEvents,
-    /// Events delivered to one process.
+    /// 1 つのプロセスに届けるイベント。
     PidEvents,
-    /// Accessibility: pressed a control.
+    /// アクセシビリティ: コントロールを押した。
     AxPress,
-    /// Accessibility: moved keyboard focus.
+    /// アクセシビリティ: キーボードのフォーカスを移した。
     AxFocus,
-    /// Accessibility: inserted text into a field.
+    /// アクセシビリティ: フィールドにテキストを挿入した。
     AxInsert,
-    /// A helper process (`open`).
+    /// 補助プロセス（`open`）。
     Subprocess,
-    /// Shown on the overlay (guide mode).
+    /// オーバーレイに表示した（guide モード）。
     Overlay,
-    /// Nothing to do on the OS (say, note, done...).
+    /// OS に対してやることがない（say、note、done など）。
     Noop,
 }
 
@@ -45,59 +45,59 @@ impl Via {
     }
 }
 
-/// Why a command did not run (or did not finish). The `Display` text is
-/// what the planner model gets back as feedback, so it is short and names
-/// what to do differently.
+/// コマンドが実行されなかった（または最後まで終わらなかった）理由。`Display` の
+/// テキストは、プランナーモデルへのフィードバックとしてそのまま返る。そのため
+/// 短くし、何を変えるべきかを書く。
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum ExecError {
-    /// The kill switch was triggered before or while the command ran.
+    /// コマンドの実行前または実行中に、kill switch が作動した。
     #[error("stopped")]
     Stopped,
-    /// The user took over (or the plan went stale) while the command ran.
+    /// コマンドの実行中に、ユーザーが操作を取り戻した（または計画が古くなった）。
     #[error("interrupted")]
     Interrupted,
-    /// The element or app the command acted on is no longer what the frame
-    /// showed; the detail says what changed.
+    /// コマンドが操作する対象の要素やアプリが、フレームに写っていたものと
+    /// 変わっている。何が変わったかは detail に書く。
     #[error("stale_target: {0}")]
     StaleTarget(String),
-    /// `#N` is not in this turn's element table.
+    /// `#N` が、このターンの要素テーブルにない。
     #[error("unknown element #{0}")]
     UnknownElement(u32),
-    /// An element command arrived but no table was read this turn.
+    /// 要素コマンドが届いたが、このターンにテーブルを読んでいない。
     #[error("no element table this turn")]
     NoElementTable,
     #[error("element is disabled")]
     ElementDisabled,
-    /// A pointer command needs a frame to map its coordinates.
+    /// ポインタのコマンドは、座標を変換するためにフレームが要る。
     #[error("no frame to map coordinates")]
     NoMapping,
-    /// This executor does not run this family of commands; the payload
-    /// names it ("guide", "element").
+    /// この executor は、この系統のコマンドを実行しない。ペイロードが
+    /// その系統名（"guide"、"element"）を持つ。
     #[error("{0} commands need another executor")]
     WrongSink(&'static str),
-    /// The platform cannot do this here (e.g. not macOS).
+    /// このプラットフォームでは実行できない（例: macOS でない）。
     #[error("unsupported on this system")]
     Unsupported,
-    /// Anything else, with a short reason.
+    /// 上記以外のすべて。短い理由を付ける。
     #[error("{0}")]
     Failed(String),
 }
 
 #[derive(Clone, Debug)]
 pub struct ExecOutcome {
-    /// The OS events the command maps to (planned when not live, posted live).
+    /// コマンドが対応する OS イベント（live でなければ計画、live なら投稿したもの）。
     pub events: Vec<OsEvent>,
-    /// Session time the last event was posted (or planned, when not live).
+    /// 最後のイベントを投稿した（live でなければ計画した）セッション時刻。
     pub posted_t: Option<f64>,
-    /// True when something really reached the OS.
+    /// 実際に OS に届いたものがあれば true。
     pub injected: bool,
     pub via: Via,
-    /// `None` means the command ran.
+    /// `None` は、コマンドが実行されたことを表す。
     pub error: Option<ExecError>,
 }
 
 impl ExecOutcome {
-    /// Nothing to do on the OS (say, note, done...): `Via::Noop`, no events.
+    /// OS に対してやることがない（say、note、done など）。`Via::Noop` で、イベントなし。
     pub fn noop(posted_t: Option<f64>) -> Self {
         Self {
             events: Vec::new(),
@@ -108,7 +108,7 @@ impl ExecOutcome {
         }
     }
 
-    /// The command did not run.
+    /// コマンドは実行されなかった。
     pub fn failed(error: ExecError) -> Self {
         Self {
             error: Some(error),
@@ -121,27 +121,26 @@ impl ExecOutcome {
     }
 }
 
-/// Runs commands in order. One implementation per mode family: the event
-/// executor in `vsa-act` (drive) and the background executor in
-/// `vsa-macos-ax`. Both take a `live` switch: when it is off they plan and
-/// report (`Via::DryRun`) but post nothing. The planner loop only ever sees
-/// this trait.
+/// コマンドを順に実行する。モード系統ごとに 1 つ実装がある。`vsa-act` の
+/// イベント executor（drive）と、`vsa-macos-ax` の background executor。
+/// どちらも `live` スイッチを持ち、オフのときは計画と報告（`Via::DryRun`）だけを行い、
+/// 何も投稿しない。プランナーのループが見るのは、このトレイトだけ。
 #[async_trait]
 pub trait CommandSink: Send {
-    /// Run one command. `frame` is the screenshot the command's coordinates
-    /// refer to. Never panics on a bad command: report it in `error`.
+    /// コマンドを 1 つ実行する。`frame` は、コマンドの座標が指すスクリーンショット。
+    /// 不正なコマンドでも panic しない。`error` で報告する。
     async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome;
-    /// Keys and button currently held by the agent.
+    /// エージェントが現在押しているキーとボタン。
     fn held(&self) -> HeldState;
-    /// Release everything held. Called however a run ends.
+    /// 押されているものをすべて離す。実行がどう終わっても呼ばれる。
     fn release_all(&mut self) -> Vec<OsEvent>;
 }
 
-/// Opens or brings forward an app (or opens a folder) by the name a person
-/// would say. `activate: false` must not take focus from the frontmost app.
+/// 人が言うであろう名前で、アプリを開く、または前面に出す（フォルダを開く場合もある）。
+/// `activate: false` のときは、最前面のアプリからフォーカスを奪ってはならない。
 pub trait AppOpener: Send + Sync {
-    /// `Ok(())` when the name resolved and the open was requested.
-    /// `check_only` resolves the name without opening anything (not live).
+    /// 名前が解決でき、open を依頼できたときは `Ok(())`。
+    /// `check_only` は、何も開かずに名前の解決だけを行う（live でないとき）。
     fn open(&self, name: &str, activate: bool, check_only: bool) -> Result<(), String>;
 }
 

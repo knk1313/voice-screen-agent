@@ -1,8 +1,8 @@
-//! Pure audio helpers for the microphone: mixdown to mono, float -> PCM16,
-//! and a streaming linear resampler (good enough for speech).
+//! マイク向けの純粋な音声ヘルパー。モノラルへのミックスダウン、float から PCM16 への
+//! 変換、ストリーミングの線形リサンプラー(音声には十分な品質)。
 
-/// Average planar channels (one slice per channel) to mono. Channels of
-/// different lengths are cut to the shortest.
+/// プレーナーのチャンネル(チャンネルごとに1つの slice)を平均してモノラルにする。
+/// 長さの違うチャンネルは、最も短いものに合わせて切る。
 pub fn mix_planar(channels: &[&[f32]]) -> Vec<f32> {
     let Some(n) = channels.iter().map(|c| c.len()).min() else {
         return Vec::new();
@@ -16,8 +16,8 @@ pub fn mix_planar(channels: &[&[f32]]) -> Vec<f32> {
         .collect()
 }
 
-/// Average interleaved frames (`channels` samples each) to mono. A trailing
-/// partial frame is dropped.
+/// インターリーブされたフレーム(1フレームあたり `channels` 個のサンプル)を平均して
+/// モノラルにする。末尾の不完全なフレームは捨てる。
 pub fn mix_interleaved(data: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
         return data.to_vec();
@@ -28,7 +28,7 @@ pub fn mix_interleaved(data: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
-/// One float sample (-1..1, clipped) -> PCM16.
+/// float のサンプル1つ(-1..1、範囲外は丸める)から PCM16 へ。
 pub fn f32_to_i16(x: f32) -> i16 {
     if x.is_nan() {
         return 0;
@@ -36,14 +36,14 @@ pub fn f32_to_i16(x: f32) -> i16 {
     (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
-/// Linear resampler that keeps its phase across calls, so chunk boundaries
-/// do not click or drift.
+/// 呼び出しをまたいで位相を保つ線形リサンプラー。チャンク境界でクリックノイズや
+/// ずれが出ない。
 #[derive(Clone, Debug)]
 pub struct Resampler {
     from: u32,
     to: u32,
-    /// Next output position, in input samples relative to the next block's
-    /// first sample. In `[-1, 0)` it interpolates from `prev`.
+    /// 次の出力位置。次のブロックの最初のサンプルを基準にした、入力サンプル単位。
+    /// `[-1, 0)` の範囲では `prev` から補間する。
     pos: f64,
     prev: Option<f32>,
 }
@@ -62,7 +62,7 @@ impl Resampler {
         self.to
     }
 
-    /// Resample one block of mono float samples to PCM16.
+    /// モノラルの float サンプル1ブロックを、PCM16 にリサンプルする。
     pub fn process(&mut self, input: &[f32]) -> Vec<i16> {
         if self.from == self.to {
             return input.iter().copied().map(f32_to_i16).collect();
@@ -139,7 +139,7 @@ mod tests {
     fn downsamples_48k_to_16k_without_drift() {
         let mut r = Resampler::new(48_000, 16_000);
         let mut total = 0;
-        // 1 s of audio in odd-sized blocks.
+        // 1秒分の音声を、中途半端なサイズのブロックに分けて渡す。
         let mut fed = 0;
         for size in [1000usize, 333, 4096, 1, 7].iter().cycle() {
             if fed >= 48_000 {

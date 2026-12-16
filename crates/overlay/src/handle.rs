@@ -1,11 +1,9 @@
-//! The thread-safe side of the overlay: a bounded message queue and a
-//! wake-up.
+//! オーバーレイのスレッドセーフな側。上限つきのメッセージキューと起床通知を持つ。
 //!
-//! [`OverlayHandle`] pushes onto the queue and then wakes the main thread
-//! through a waker that the main thread installed (on macOS it posts an
-//! application-defined event to the app); it never touches AppKit state
-//! itself. Wake-ups are coalesced: after one wake, further pushes do not wake
-//! again until the main thread has drained the queue.
+//! [`OverlayHandle`] はキューに積んでから、メインスレッドが設定した waker を通じて
+//! メインスレッドを起こす(macOS ではアプリにアプリケーション定義イベントを post する)。
+//! 自身が AppKit の状態に触れることはない。起床は集約される。1回起こした後は、
+//! メインスレッドがキューを drain するまで、さらに push しても再度は起こさない。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,23 +13,23 @@ use vsa_types::{AgentState, GlobalPoint, Ink, Presenter};
 
 use crate::scene::{MAX_LABEL_CHARS, MAX_SAY_CHARS, MAX_STATE_CHARS, Message, clean_line};
 
-/// Most messages waiting at once. When full, the oldest is dropped: the
-/// scene only cares about the latest state, and a stalled main thread must
-/// not let the queue grow without bound.
+/// 同時に待たせるメッセージの上限。満杯のときは最古のものを捨てる。シーンが気にするのは
+/// 最新の状態だけであり、メインスレッドが止まってもキューが無制限に伸びてはならない
+/// ため。
 pub(crate) const QUEUE_CAP: usize = 512;
 
-/// Wakes the main thread. Called from whichever thread pushed a message.
+/// メインスレッドを起こす。メッセージを push したスレッドから呼ばれる。
 pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Shared {
     queue: Mutex<VecDeque<Message>>,
     quit: AtomicBool,
-    /// Set by the first push after the main thread last drained; only the
-    /// push that sets it calls the waker.
+    /// メインスレッドが前回 drain した後の最初の push が立てる。これを立てた push だけが
+    /// waker を呼ぶ。
     wake_pending: AtomicBool,
-    /// Installed by the main thread while its loop runs; `None` before and
-    /// after (pushes then only queue).
+    /// メインスレッドがループを回している間だけ設定される。その前後は `None`
+    /// (その場合、push はキューに積むだけ)。
     waker: Mutex<Option<Waker>>,
 }
 
@@ -47,8 +45,8 @@ impl std::fmt::Debug for Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, VecDeque<Message>> {
-        // A panic while holding this lock cannot leave the queue in a broken
-        // state (push/pop only), so a poisoned lock is still usable.
+        // このロックを保持したまま panic しても、キューが壊れた状態にはならない
+        // (操作は push/pop だけ)ので、poison されたロックもそのまま使える。
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -57,13 +55,13 @@ impl Shared {
     }
 }
 
-/// Sends updates to the overlay. Cheap to clone; callable from any thread.
+/// オーバーレイに更新を送る。clone は軽く、どのスレッドからでも呼べる。
 #[derive(Clone, Debug)]
 pub struct OverlayHandle {
     shared: Arc<Shared>,
 }
 
-/// The main-thread end of the queue.
+/// キューのメインスレッド側。
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Receiver {
@@ -82,8 +80,8 @@ pub(crate) fn channel() -> (OverlayHandle, Receiver) {
 }
 
 impl OverlayHandle {
-    /// Ask the overlay's event loop to close its windows and return from
-    /// `OverlayApp::run`.
+    /// オーバーレイのイベントループにウィンドウを閉じさせ、`OverlayApp::run` から
+    /// 戻らせる。
     pub fn quit(&self) {
         self.shared.quit.store(true, Ordering::SeqCst);
         self.push(Message::Quit);
@@ -100,9 +98,9 @@ impl OverlayHandle {
         self.wake();
     }
 
-    /// Wake the main thread unless a wake-up is already pending. Runs after
-    /// the message is queued and outside the queue lock, so the main thread
-    /// always finds the message when it wakes.
+    /// 起床がすでに保留中でなければ、メインスレッドを起こす。メッセージをキューに積んだ後、
+    /// かつキューのロックの外で実行するので、メインスレッドは起きたときに必ず
+    /// そのメッセージを見つける。
     fn wake(&self) {
         if self.shared.wake_pending.swap(true, Ordering::SeqCst) {
             return;
@@ -144,25 +142,25 @@ impl Presenter for OverlayHandle {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Receiver {
-    /// Take every waiting message, oldest first.
+    /// 待っているメッセージをすべて、古い順に取り出す。
     ///
-    /// Clears the pending wake-up first, so a push that lands after this
-    /// point wakes the main thread again; a push between the clear and the
-    /// drain costs at most one spare wake-up, never a lost message.
+    /// 最初に保留中の起床をクリアする。そのため、この時点より後に入った push は
+    /// メインスレッドをもう一度起こす。クリアと drain の間に入った push は、余分な起床を
+    /// 最大1回招くだけで、メッセージを失うことはない。
     pub(crate) fn drain(&self) -> Vec<Message> {
         self.shared.wake_pending.store(false, Ordering::SeqCst);
         self.shared.lock().drain(..).collect()
     }
 
-    /// Install (or with `None`, remove) the main thread's waker. Messages
-    /// queued before it was installed are found by the next [`drain`].
+    /// メインスレッドの waker を設定する(`None` なら取り外す)。設定する前にキューに
+    /// 積まれたメッセージは、次の [`drain`] で見つかる。
     ///
     /// [`drain`]: Receiver::drain
     pub(crate) fn set_waker(&self, waker: Option<Waker>) {
         *self.shared.waker() = waker;
     }
 
-    /// True once [`OverlayHandle::quit`] was called.
+    /// [`OverlayHandle::quit`] が呼ばれていれば true。
     pub(crate) fn quit_requested(&self) -> bool {
         self.shared.quit.load(Ordering::SeqCst)
     }
@@ -225,7 +223,7 @@ mod tests {
         );
     }
 
-    /// A waker that counts its calls.
+    /// 呼び出し回数を数える waker。
     fn counting_waker(rx: &Receiver) -> Arc<std::sync::atomic::AtomicUsize> {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c = Arc::clone(&count);
@@ -251,7 +249,7 @@ mod tests {
             "a push after a drain wakes"
         );
         assert_eq!(rx.drain().len(), 1);
-        // Draining an empty queue and pushing again still wakes.
+        // 空のキューを drain してから再度 push しても、起床は行われる。
         assert!(rx.drain().is_empty());
         h.quit();
         assert_eq!(wakes.load(Ordering::SeqCst), 3, "quit wakes too");
@@ -262,8 +260,8 @@ mod tests {
         let (h, rx) = channel();
         h.say("early");
         let wakes = counting_waker(&rx);
-        // The early push left a wake pending with no waker; the loop's first
-        // drain finds the message and re-arms waking.
+        // 先に入った push は、waker がない状態で起床を保留にしたままにした。ループの最初の
+        // drain がそのメッセージを見つけ、起床を再び有効にする。
         assert_eq!(rx.drain(), vec![Message::Say("early".into())]);
         h.say("later");
         assert_eq!(wakes.load(Ordering::SeqCst), 1);

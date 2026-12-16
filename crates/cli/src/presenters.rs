@@ -1,11 +1,11 @@
-//! What the user sees in the terminal, the fan-out that sends every
-//! presentation call to the terminal, the overlay and speech at once, and
-//! the speech wrapper that mutes the microphone while the agent talks.
+//! ユーザーが端末で見るもの。すべての表示の呼び出しを、端末、overlay、音声へ同時に
+//! 送る fan-out。そして、エージェントが話している間マイクをミュートする、音声の
+//! ラッパー。
 //!
-//! The brain reports progress through `Presenter::{turn, command, refused,
-//! released}`; nothing here reads log events. Every value that came from a
-//! model, an app, a transcript or a command goes through [`shown`]. The
-//! wording of an outcome is `vsa_brain::status_text`, shared with the log.
+//! brain は、`Presenter::{turn, command, refused, released}` を通して進捗を報告する。
+//! ここでログのイベントを読むものはない。モデル、アプリ、文字起こし、コマンドから
+//! 来た値は、すべて [`shown`] を通す。結果の文言は `vsa_brain::status_text` で、ログと
+//! 共有する。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +31,7 @@ fn state_name(s: AgentState) -> &'static str {
     }
 }
 
-/// The terminal line for a state change.
+/// 状態の変化を表す端末の行。
 pub fn state_line(state: AgentState, detail: &str) -> String {
     if detail.is_empty() {
         format!("state: {}", state_name(state))
@@ -68,10 +68,9 @@ pub fn ink_line(ink: &Ink) -> String {
     }
 }
 
-/// The terminal text for one command the brain judged and ran (or not):
-/// the canonical line, the verdict, what happened, and the input events
-/// it would post (dry run) or posted (live). Pauses (`Sleep`) are plan
-/// detail and not shown.
+/// brain が判定して実行した(または実行しなかった)コマンド1つを表す端末のテキスト:
+/// 正規化した行、判定、何が起きたか、そして送る予定の(ドライラン)または送った
+/// (live)入力イベント。一時停止(`Sleep`)は計画の詳細なので、表示しない。
 pub fn command_text(cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOutcome) -> String {
     let line = shown(&cmd.line);
     if verdict.verdict == Verdict::Deny {
@@ -97,8 +96,8 @@ pub fn command_text(cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOut
     out
 }
 
-/// The terminal line for held input that was released: `released: cmd,
-/// left button`. `None` when nothing was released.
+/// 離した入力を表す端末の行: `released: cmd, left button`。何も離していなければ
+/// `None`。
 pub fn released_line(events: &[OsEvent]) -> Option<String> {
     let names: Vec<String> = events
         .iter()
@@ -111,8 +110,8 @@ pub fn released_line(events: &[OsEvent]) -> Option<String> {
     (!names.is_empty()).then(|| format!("released: {}", shown(&names.join(", "))))
 }
 
-/// Prints progress, state changes and `say` lines. Pointing and ink are
-/// printed only when asked (guide mode, where they are the answer).
+/// 進捗、状態の変化、`say` の行を表示する。ポインティングとインクは、求められた
+/// ときだけ表示する(それが答えになる guide モード)。
 pub struct TerminalPresenter {
     printer: Printer,
     show_targets: bool,
@@ -179,7 +178,7 @@ impl Presenter for TerminalPresenter {
     }
 }
 
-/// The terminal line before an auto pause.
+/// auto の一時停止の前に出す端末の行。
 pub fn pausing_line(cmd: &ParsedCommand, reason: &str, seconds: f64) -> String {
     format!(
         "pausing {seconds:.1} s before {} ({}): stop or take over now to skip it",
@@ -188,7 +187,7 @@ pub fn pausing_line(cmd: &ParsedCommand, reason: &str, seconds: f64) -> String {
     )
 }
 
-/// Sends every call to each presenter in order.
+/// すべての呼び出しを、各 presenter に順番に送る。
 #[derive(Default)]
 pub struct Presenters {
     items: Vec<Arc<dyn Presenter>>,
@@ -251,14 +250,13 @@ impl Presenter for Presenters {
     }
 }
 
-/// How long the microphone stays muted after the agent stops speaking (the
-/// room still echoes, and `say` ends a little after its process).
+/// エージェントが話し終えたあと、マイクをミュートしておく時間(部屋にはまだ反響が
+/// あり、`say` はプロセスより少し遅れて終わる)。
 pub const MUTE_TAIL: Duration = Duration::from_millis(300);
 
-/// Speech output that mutes the voice pipeline before it speaks. A task
-/// started with [`SpokenWithMute::watch`] opens the gate again once speech
-/// has ended and the tail has passed (`MuteGate::unmute_after`, which
-/// sleeps while nothing is muted).
+/// 話す前に音声パイプラインをミュートする、音声出力。[`SpokenWithMute::watch`] で
+/// 始めたタスクは、音声が終わり、tail が過ぎたらゲートをふたたび開く
+/// (`MuteGate::unmute_after`。何もミュートされていない間は眠る)。
 pub struct SpokenWithMute {
     speech: Arc<vsa_macos::SpeechPresenter>,
     gate: MuteGate,
@@ -269,7 +267,7 @@ impl SpokenWithMute {
         Self { speech, gate }
     }
 
-    /// Unmute after each `say`. Abort the task when the session ends.
+    /// `say` のたびに、ミュートを解除する。セッションが終わったら、タスクを abort する。
     pub fn watch(&self) -> tokio::task::JoinHandle<()> {
         let speech = Arc::clone(&self.speech);
         let gate = self.gate.clone();
@@ -442,7 +440,7 @@ mod tests {
             &Assessment::confirm("risk 0.8"),
             &ExecOutcome::failed(ExecError::Interrupted),
         );
-        // The wording is the brain's (`status_text`), shared with the log.
+        // 文言は brain のもの(`status_text`)で、ログと共有する。
         let status = status_text(
             &Assessment::confirm("risk 0.8"),
             &ExecOutcome::failed(ExecError::Interrupted),

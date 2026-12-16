@@ -1,18 +1,18 @@
-//! Scrubbing of credentials from text that may be shown or logged.
+//! 表示やログに出しうるテキストから、認証情報を取り除く。
 //!
-//! Gateways sometimes echo a request back inside an error body: the key in a
-//! header, in a `?key=` query, or as a bare `sk-...` token. Everything that
-//! leaves this crate in an error message goes through [`scrub`].
+//! ゲートウェイは、エラーのボディの中にリクエストをそのまま返すことがある。ヘッダの
+//! キー、`?key=` クエリ、あるいは裸の `sk-...` トークンなどである。この crate から
+//! エラーメッセージとして出るものは、すべて [`scrub`] を通る。
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-/// What a removed secret is replaced with.
+/// 取り除いた秘密の代わりに入れる文字列。
 pub(crate) const MARK: &str = "[redacted]";
 
-/// Secrets shorter than this are not removed by value: they are not keys and
-/// would eat ordinary words.
+/// これより短い秘密は、値による除去の対象にしない。キーではなく、普通の語まで
+/// 消してしまうためである。
 const MIN_SECRET_LEN: usize = 4;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
@@ -39,16 +39,15 @@ fn patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
-/// `text` with every value in `secrets` and every common token shape replaced
-/// by [`MARK`].
+/// `secrets` の各値と、よくあるトークンの形をすべて [`MARK`] に置き換えた `text`。
 pub(crate) fn scrub(text: &str, secrets: &[&str]) -> String {
     let mut known: Vec<&str> = secrets
         .iter()
         .copied()
         .filter(|s| s.len() >= MIN_SECRET_LEN)
         .collect();
-    // Longest first, so a secret that is a prefix of another does not leave
-    // the longer one's tail visible.
+    // 長い順に処理する。ほかの秘密の接頭辞になっている秘密が、長い方の末尾を
+    // 見える状態で残さないようにするためである。
     known.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut out = text.to_owned();
     for secret in known {
@@ -60,11 +59,11 @@ pub(crate) fn scrub(text: &str, secrets: &[&str]) -> String {
     out
 }
 
-/// A short, scrubbed, single-line description of an HTTP error body.
+/// HTTP エラーのボディを短くスクラブして1行にした説明。
 ///
-/// Keeps the provider's error message (or type) and drops everything else
-/// (echoed request fields, account ids). Scrubbing happens before the cut so
-/// a key is never left half visible at the limit.
+/// provider のエラーメッセージ(または type)は残し、それ以外(エコーされた
+/// リクエストのフィールド、アカウント ID)は捨てる。スクラブは切り詰めの前に行う。
+/// これにより、上限の位置でキーが半分だけ見える状態になることはない。
 pub(crate) fn error_text(body: &[u8], secrets: &[&str], limit: usize) -> String {
     let raw = String::from_utf8_lossy(body);
     let mut text = raw.trim().to_owned();
@@ -83,7 +82,7 @@ pub(crate) fn error_text(body: &[u8], secrets: &[&str], limit: usize) -> String 
     truncate_chars(&scrubbed, limit)
 }
 
-/// At most `limit` characters of `text`, with an ellipsis when cut.
+/// `text` の先頭から最大 `limit` 文字。切り詰めたときは省略記号を付ける。
 pub(crate) fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();

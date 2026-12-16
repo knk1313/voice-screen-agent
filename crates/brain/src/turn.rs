@@ -1,17 +1,19 @@
-//! One planner turn: build the context, stream the model, and feed each
-//! complete line to the dispatcher while the model keeps writing.
+//! プランナーの 1 ターン。コンテキストを組み立て、モデルをストリームし、
+//! モデルが書き続けている間に、完結した行を 1 行ずつディスパッチャに渡す。
 //!
-//! Two futures run side by side inside the turn (no spawn, so they may
-//! borrow): the producer owns the model stream and the line parser, starts
-//! a safety assessment for each command the moment its line completes (up
-//! to the first command that acts; after it, commands judged on the screen
-//! are assessed by the dispatcher on a fresh frame), and queues it; the dispatcher (see `dispatch.rs`) owns the sink and the run
-//! state and runs queued commands strictly in order. Dropping the turn drops
-//! the stream (cancelling the request) and aborts pending assessments.
+//! ターンの中で 2 つの future が並んで動く（spawn はしないので、借用してよい）。
+//! プロデューサーは、モデルのストリームと行パーサーを持つ。行が完結した
+//! 瞬間に、そのコマンドの安全評価を始め（操作するコマンドが最初に来るまで。
+//! それ以降は、画面で判定するコマンドを、ディスパッチャが新しいフレームで
+//! 評価する）、キューに入れる。ディスパッチャ（`dispatch.rs` を参照）は、
+//! シンクと実行の状態を持ち、キューのコマンドを厳密に順番どおり実行する。
+//! ターンを drop するとストリームも drop され（リクエストがキャンセルされる）、
+//! 保留中の評価は中止される。
 //!
-//! The producer waits for the request and for every chunk against the stop
-//! and interrupt flags; the dispatcher does the same for its own waits, so
-//! a stop or takeover ends the turn (and releases held input) at once.
+//! プロデューサーは、リクエストと各チャンクを、stop と interrupt のフラグと
+//! 競わせて待つ。ディスパッチャも、自分の待機について同じことをする。
+//! そのため、stop や操作の引き継ぎがあれば、ターンはすぐに終わる
+//! （押されている入力も離される）。
 
 use std::future::pending;
 use std::sync::Arc;
@@ -39,47 +41,47 @@ use crate::util::{Abort, AbortOnDrop, cut, describe_element, global_shortcut, ha
 pub(crate) const NO_COMMANDS: &str =
     "Your last reply had no valid command lines. Reply with commands only.";
 pub(crate) const REPLAN: &str = "The screen changed unexpectedly; re-plan from the new screenshot.";
-/// A line longer than this (no newline yet) ends the reply: the parser's
-/// buffer must not grow with a stream that never sends a newline.
+/// これより長い行（改行がまだない）は、返信を終わらせる。改行を送ってこない
+/// ストリームのせいで、パーサーのバッファが増え続けてはならない。
 pub(crate) const MAX_PENDING_LINE: usize = 16 * 1024;
-/// The reply text kept for the log.
+/// ログのために保持する返信テキスト。
 const MAX_LOGGED_TEXT: usize = 64 * 1024;
-/// Notes shown in the context.
+/// コンテキストに表示するメモ。
 const CONTEXT_NOTES: usize = 5;
 
-/// One command on its way to the dispatcher.
+/// ディスパッチャへ向かう途中のコマンド 1 つ。
 pub(crate) struct Queued {
     pub cmd: ParsedCommand,
     pub timing: ActionTiming,
-    /// `None` for lines refused before the gate (guide, background).
+    /// gate の前で拒否された行（guide、background）は `None`。
     pub assess: Option<AbortOnDrop<Assessment>>,
 }
 
 pub(crate) enum Item {
     Command(Box<Queued>),
     Rejected(Rejected),
-    /// A line that is never run (after `done`, over the per-turn limit).
+    /// 実行されない行（`done` のあと、ターンごとの上限を超えたもの）。
     Ignored {
         line: String,
         reason: String,
     },
 }
 
-/// Per-turn state the dispatcher fills in.
+/// ディスパッチャが埋める、ターンごとの状態。
 pub(crate) struct Turn {
     pub n: u32,
     pub frame: SharedFrame,
     pub table: Option<Arc<ElementTable>>,
     pub mapping: Mapping,
-    /// Verbs this turn dispatched (refused and denied lines included).
+    /// このターンでディスパッチした動詞（拒否された行と deny された行を含む）。
     pub verbs: Vec<&'static str>,
     pub mutated: bool,
     pub inspected: bool,
-    /// A line that was not refused ran.
+    /// 拒否されなかった行が実行された。
     pub showed: bool,
-    /// Background: a global shortcut was refused; skip the rest.
+    /// Background: グローバルなショートカットが拒否された。残りは飛ばす。
     pub refused: bool,
-    /// `Working` was reported this turn.
+    /// このターンで `Working` を報告した。
     pub working: bool,
     pub done_summary: Option<String>,
 }
@@ -101,7 +103,7 @@ impl Turn {
         }
     }
 
-    /// Only `say` (plus note/task) lines: a question for the user.
+    /// `say`（と note/task）の行だけ。ユーザーへの質問。
     pub(crate) fn asked(&self) -> bool {
         self.verbs.contains(&"say")
             && self
@@ -111,30 +113,30 @@ impl Turn {
     }
 }
 
-/// How a turn ended.
+/// ターンがどう終わったか。
 #[derive(Debug)]
 pub(crate) struct TurnEnd {
     pub commands: u32,
-    /// Stopped early by the stop flag or an interrupt.
+    /// stop フラグか割り込みで、途中で止まった。
     pub stopped: bool,
     pub mutated: bool,
     pub showed: bool,
     pub inspected: bool,
     pub asked: bool,
     pub done_summary: Option<String>,
-    /// The replan watch interrupted the turn (not the user).
+    /// 再計画の監視がターンを中断した（ユーザーではない）。
     pub replanned: bool,
 }
 
 pub(crate) enum Step {
     Played(Result<TurnEnd, String>),
-    /// The overlapped `step_done` said the task is complete; the turn was
-    /// cancelled before any of its commands ran.
+    /// 並行して走らせた `step_done` が、タスクは完了したと答えた。
+    /// ターンは、コマンドが 1 つも実行される前にキャンセルされた。
     EarlyDone(f64),
 }
 
-/// The element table for `frame`, waiting at most `element_wait` (and
-/// not at all once the run is stopping: the turn then plans nothing).
+/// `frame` の要素テーブル。待つのは最大 `element_wait` まで
+/// （実行が止まりかけているときは待たない。そのターンは何も計画しない）。
 pub(crate) async fn read_table(sh: &Shared, frame: &SharedFrame) -> Option<Arc<ElementTable>> {
     let src = sh.elements.as_ref()?;
     let read = timeout(sh.cfg.element_wait, src.table_for(frame));
@@ -146,8 +148,8 @@ pub(crate) async fn read_table(sh: &Shared, frame: &SharedFrame) -> Option<Arc<E
     table.fits(frame).then_some(table)
 }
 
-/// The gate's context: the target element (as untrusted app text) for
-/// element commands, the task, and the last 4 confirmed commands.
+/// gate のコンテキスト。要素コマンドなら対象の要素（信頼しないアプリの
+/// テキストとして）、タスク、そして直近 4 つの確定済みコマンド。
 pub(crate) fn assess_context(
     cmd: &ParsedCommand,
     table: Option<&ElementTable>,
@@ -169,7 +171,7 @@ pub(crate) fn assess_context(
     ctx
 }
 
-/// Start the gate's assessment now; it runs while the model keeps writing.
+/// gate の評価を、いま始める。モデルが書き続けている間に進む。
 pub(crate) fn spawn_assess(
     sh: &Shared,
     cmd: &ParsedCommand,
@@ -182,7 +184,7 @@ pub(crate) fn spawn_assess(
     AbortOnDrop::spawn(async move { gate.assess(&cmd, Some(frame), &context).await })
 }
 
-/// Lines a mode refuses before the gate ever sees them.
+/// gate が見る前に、モードが拒否する行。
 pub(crate) fn refused_by_mode(mode: Mode, cmd: &Command) -> bool {
     match mode {
         Mode::Guide => !cmd.allowed_in_guide(),
@@ -191,7 +193,7 @@ pub(crate) fn refused_by_mode(mode: Mode, cmd: &Command) -> bool {
     }
 }
 
-/// What the producer saw of the reply.
+/// プロデューサーが返信について見たこと。
 struct Produced {
     commands: u32,
     stopped: bool,
@@ -199,15 +201,15 @@ struct Produced {
     text: String,
     prose: Vec<String>,
     first_token_t: Option<f64>,
-    /// The reply hit the token limit: the unfinished last line, dropped.
+    /// 返信がトークン上限に達した。終わっていない最後の行は捨てた。
     truncated: Option<String>,
-    /// Lines past the per-turn limit were ignored.
+    /// ターンごとの上限を超えた行は、無視した。
     over_limit: bool,
-    /// A line grew past [`MAX_PENDING_LINE`]; the rest was not read.
+    /// 行が [`MAX_PENDING_LINE`] を超えて伸びた。残りは読んでいない。
     overflow: bool,
 }
 
-/// The stream side of a turn.
+/// ターンのストリーム側。
 struct Producer<'a> {
     sh: &'a Shared,
     frame: SharedFrame,
@@ -224,15 +226,15 @@ struct Producer<'a> {
     done_queued: bool,
     over_limit: bool,
     first_token_t: Option<f64>,
-    /// A command that acts was queued this turn.
+    /// 操作するコマンドが、このターンでキューに入った。
     acted: bool,
 }
 
-/// How a provider error ends the producer.
+/// プロバイダのエラーで、プロデューサーがどう終わるか。
 enum StreamEnd {
-    /// The stream ended normally: flush the last line.
+    /// ストリームが正常に終わった。最後の行を確定させる。
     Finished,
-    /// The reply was cut off at the token limit: drop the unfinished tail.
+    /// 返信がトークン上限で切れた。終わっていない末尾は捨てる。
     Truncated,
 }
 
@@ -254,8 +256,8 @@ impl Producer<'_> {
         let mut truncated = None;
         let mut overflow = false;
         let sh = self.sh;
-        // The request itself (response headers can take long) is raced
-        // against the flags too.
+        // リクエスト自体（レスポンスヘッダーに時間がかかることがある）も、
+        // フラグと競わせて待つ。
         let started = tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => None,
@@ -279,7 +281,7 @@ impl Producer<'_> {
                     stopped = true;
                     break;
                 }
-                // Nothing more of this reply runs: stop reading it.
+                // この返信の残りは実行されない。読むのをやめる。
                 () = self.abort.wait() => break,
                 item = stream.next() => item,
             };
@@ -311,7 +313,7 @@ impl Producer<'_> {
                         line_start = (!self.parser.pending().trim().is_empty()).then_some(now);
                     }
                     if self.over_limit {
-                        // Nothing more of this reply runs: stop reading it.
+                        // この返信の残りは実行されない。読むのをやめる。
                         break;
                     }
                     if self.parser.pending().len() > MAX_PENDING_LINE {
@@ -328,8 +330,8 @@ impl Producer<'_> {
                     self.handle(parsed, now, line_start);
                 }
                 StreamEnd::Truncated => {
-                    // A cut `click 640 80` reads as `click 640 8`: the
-                    // unterminated tail never runs.
+                    // 途中で切れた `click 640 80` は `click 640 8` と読める。
+                    // 終わっていない末尾は、決して実行しない。
                     let tail = self.parser.pending().trim().to_owned();
                     sh.log(
                         kinds::TRUNCATED,
@@ -340,7 +342,7 @@ impl Producer<'_> {
             }
             break;
         }
-        // Dropping the stream cancels the request.
+        // ストリームを drop すると、リクエストがキャンセルされる。
         drop(stream);
         let prose = self.parser.prose();
         Produced {
@@ -359,7 +361,7 @@ impl Producer<'_> {
         }
     }
 
-    /// A line that will never run.
+    /// 実行されない行。
     fn ignore(&mut self, kind: &str, raw: String, reason: &str) {
         self.sh.log(kind, json!({ "turn": self.n, "raw": raw }));
         let _ = self.tx.send(Item::Ignored {
@@ -375,7 +377,7 @@ impl Producer<'_> {
                 Parsed::Rejected(r) => r.raw.clone(),
             };
             if self.done_queued {
-                // `done` ends the turn: lines written after it never run.
+                // `done` はターンを終わらせる。そのあとに書かれた行は実行されない。
                 let raw = raw();
                 self.ignore(kinds::AFTER_DONE, raw, "after done");
                 continue;
@@ -418,9 +420,9 @@ impl Producer<'_> {
             ..ActionTiming::at(self.n, self.commands, cmd.as_written(), self.request_t)
         };
         let refused = refused_by_mode(self.sh.cfg.mode, &cmd.command);
-        // Once a command that acts is queued, a command judged on the screen
-        // is assessed by the dispatcher on a frame taken after that action
-        // ran: starting it now, on the turn's frame, would be wasted.
+        // 操作するコマンドがキューに入ったあとは、画面で判定するコマンドは、
+        // その操作が実行されたあとに撮ったフレームで、ディスパッチャが評価する。
+        // いま、ターンのフレームで評価を始めても、無駄になる。
         let after_action = self.acted
             && self.sh.cfg.acts()
             && self.sh.cfg.asks()
@@ -451,15 +453,16 @@ impl Producer<'_> {
     }
 }
 
-/// The frame a turn plans on and its element table, read once per turn:
-/// the planner, the early `step_done` and every `#N` use the same pair.
+/// ターンが計画に使うフレームと、その要素テーブル。ターンごとに 1 度だけ読む。
+/// プランナー、早期の `step_done`、すべての `#N` が、同じ組を使う。
 pub(crate) struct Observed {
     pub frame: SharedFrame,
     pub table: Option<Arc<ElementTable>>,
 }
 
-/// Run one planner turn on `seen`. `hold` must become true before the first
-/// command is dispatched (an overlapped `step_done` may still end the task).
+/// `seen` に対してプランナーのターンを 1 回実行する。最初のコマンドがディスパッチされる
+/// 前に `hold` が true になっていなければならない（並行の `step_done` が、
+/// それでもタスクを終わらせることがある）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn play_turn(
     sh: &Shared,
@@ -641,9 +644,9 @@ pub(crate) async fn play_turn(
     })
 }
 
-/// One turn, raced against an early `step_done` when the previous turn
-/// acted: the planner starts on the same frame while the decider judges
-/// it, and the turn's commands wait for the answer.
+/// 前のターンが操作したときは、1 ターンを、早期の `step_done` と競わせる。
+/// プランナーは同じフレームで始まり、その間に decider がそれを判定する。
+/// ターンのコマンドは、その答えを待つ。
 pub(crate) async fn step_turn(
     sh: &Arc<Shared>,
     sink: &mut dyn CommandSink,
@@ -659,8 +662,8 @@ pub(crate) async fn step_turn(
     };
     sh.presenter.turn(n, frame.seq);
     let table = read_table(sh, &frame).await;
-    // A decider that cannot see the screen cannot say the task is done. In
-    // `Autonomy::Auto` there is no overlapped call: `done` is verified once.
+    // 画面を見られない decider は、タスクが完了したとは言えない。
+    // `Autonomy::Auto` では並行の呼び出しはなく、`done` を 1 度だけ検証する。
     let threshold = sh
         .cfg
         .early_done_threshold
@@ -684,8 +687,8 @@ pub(crate) async fn step_turn(
     let (hold_tx, hold_rx) = watch::channel(false);
     let played = play_turn(sh, sink, tasks, run, transcript, n, seen, hold_rx);
     tokio::pin!(early, played);
-    // Biased toward the turn: its request goes out at once, overlapping
-    // the decider, whatever order the two finish in.
+    // ターンを優先する。2 つがどの順で終わっても、ターンのリクエストは
+    // すぐに出て、decider と重なる。
     let first = tokio::select! {
         biased;
         end = &mut played => Err(end),
@@ -694,8 +697,8 @@ pub(crate) async fn step_turn(
     let (p, finished) = match first {
         Ok(p) => (p, None),
         Err(end) => {
-            // The turn ended without waiting (no commands, or a stop or
-            // takeover): a stop or takeover must not wait for the decider.
+            // ターンが待たずに終わった（コマンドがない、stop、
+            // または操作の引き継ぎ）。stop や引き継ぎは、decider を待ってはならない。
             let p = tokio::select! {
                 biased;
                 () = halted(&sh.stop, &sh.interrupt) => None,

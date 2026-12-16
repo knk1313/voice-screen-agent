@@ -1,8 +1,8 @@
-//! The command line: argument structs and the rules that tie flags together.
+//! コマンドライン: 引数の構造体と、フラグどうしの関係を決めるルール。
 //!
-//! Everything here is pure so the rules are unit-tested; the subcommands
-//! only read the validated values. Facts about the running process (is
-//! stdin a terminal, is this macOS) come in through [`Env`].
+//! ここにあるものはすべて純粋で、ルールをユニットテストできる。サブコマンドは、
+//! 検証済みの値を読むだけである。実行中のプロセスに関する事実(stdin が端末か、
+//! macOS か)は、[`Env`] を通して渡す。
 
 use std::path::PathBuf;
 
@@ -15,10 +15,10 @@ use vsa_types::{Autonomy, CoordinateSpace, Mode, StopKey};
 #[command(
     name = "vsa",
     version,
-    about = "A voice and screen agent for macOS (14 or later).",
-    long_about = "A voice and screen agent for macOS (14 or later).\n\n\
-        Nothing reaches your apps unless you pass --live: without it every mode is a \
-        dry run that plans, judges and shows the exact input it would post."
+    about = "macOS(14 以降)向けの、音声と画面のエージェント。",
+    long_about = "macOS(14 以降)向けの、音声と画面のエージェント。\n\n\
+        --live を付けない限り、アプリには何も届かない。付けない場合は、どの mode も\
+        ドライランになり、計画と判定を行い、送るはずの入力をそのまま表示する。"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -27,37 +27,36 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Run one task (typed or spoken) against the screen.
+    /// 画面に対して、タスク1つ(文字入力または音声)を実行する。
     Run(RunArgs),
-    /// Check permissions, displays, keys and models, and say what to fix.
+    /// 権限、ディスプレイ、キー、モデルを確認し、直すべき点を伝える。
     Doctor(DoctorArgs),
-    /// Parse command lines from stdin and show the OS events they map to.
+    /// stdin のコマンド行をパースして、対応する OS イベントを表示する。
     Parse(ParseArgs),
-    /// Capture the screen for a while and print the capture statistics.
+    /// しばらく画面をキャプチャして、キャプチャの統計を表示する。
     Capture(CaptureArgs),
-    /// Print the outcome and timing table of the newest run log in a folder.
+    /// フォルダ内の最新の実行ログについて、結果とタイミングの表を表示する。
     Replay(ReplayArgs),
-    /// Serve the local HTTP API of docs/API.md on 127.0.0.1 (for the menu bar
-    /// app and other local apps).
+    /// docs/API.md のローカル HTTP API を、127.0.0.1 で提供する(メニューバーアプリ向けなど)。
     Serve(ServeArgs),
 }
 
-/// How screenshots are taken on macOS.
+/// macOS でのスクリーンショットの撮り方。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum CaptureKind {
-    /// ScreenCaptureKit one-shot screenshots.
+    /// ScreenCaptureKit によるワンショットのスクリーンショット。
     #[default]
     Sck,
-    /// `/usr/sbin/screencapture` (slower fallback; cannot hide the overlay).
+    /// `/usr/sbin/screencapture`(遅いフォールバック。overlay は隠せない)。
     Cli,
 }
 
-/// How the planner writes X and Y (`--coords`).
+/// planner が X と Y をどう書くか(`--coords`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum CoordsArg {
-    /// Screenshot pixels.
+    /// スクリーンショットのピクセル。
     Pixels,
-    /// A 0-1000 grid over the screenshot.
+    /// スクリーンショットに重ねた 0-1000 のグリッド。
     Norm1000,
 }
 
@@ -79,188 +78,187 @@ impl CoordsArg {
     }
 }
 
-/// Model choices shared by `run` and `doctor`.
+/// `run` と `doctor` が共有するモデルの選択。
 #[derive(Clone, Debug, Args)]
 pub struct ModelArgs {
-    /// Planner model: one VENDOR:MODEL string (e.g. anthropic:claude-haiku-5-5,
-    /// openai:gpt-5-mini, ollama:qwen3-vl:8b, fake:demo).
+    /// planner のモデル。VENDOR:MODEL 形式の文字列を1つ指定する。
+    /// 例: anthropic:claude-haiku-5-5, openai:gpt-5-mini, ollama:qwen3-vl:8b, fake:demo
     #[arg(long, default_value = DEFAULT_PROVIDER)]
     pub provider: String,
-    /// Decision model for risk, "is it done" and "is this for me".
-    /// Default: the planner's model (structured:<provider>), `local` for fake planners.
+    /// リスク、「終わったか」、「自分宛てか」を判定するモデル。
+    /// デフォルトは planner のモデル(structured:<provider>)。fake の planner では `local`。
     #[arg(long)]
     pub decider: Option<String>,
-    /// Speech-to-text model, needed only for voice input.
+    /// speech-to-text のモデル。音声入力のときだけ必要。
     #[arg(long)]
     pub stt: Option<String>,
-    /// Read a vendor's key from another variable: VENDOR=ENV_NAME (repeatable).
+    /// ベンダーのキーを別の変数から読む: VENDOR=ENV_NAME(複数指定できる)。
     #[arg(long = "key-env", value_name = "VENDOR=ENV")]
     pub key_env: Vec<String>,
-    /// Send a vendor's requests to another endpoint: VENDOR=URL (repeatable),
-    /// e.g. ollama=http://gpu-box:11434/v1.
+    /// ベンダーのリクエストを別のエンドポイントに送る: VENDOR=URL(複数指定できる)。
+    /// 例: ollama=http://gpu-box:11434/v1
     #[arg(long = "base-url", value_name = "VENDOR=URL")]
     pub base_url: Vec<String>,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct RunArgs {
-    /// The task, typed.
+    /// タスクを文字で指定する。
     #[arg(long)]
     pub text: Option<String>,
-    /// Listen on the microphone.
+    /// マイクで音声を聞く。
     #[arg(long)]
     pub voice: bool,
-    /// Read speech from a WAV file instead of the microphone.
+    /// マイクの代わりに、WAV ファイルから音声を読む。
     #[arg(long, value_name = "WAV")]
     pub voice_file: Option<PathBuf>,
-    /// drive (default: the real pointer and keyboard), background (inside one
-    /// app, pointer untouched) or guide (only points and draws).
+    /// drive、background、guide のいずれか。
+    /// drive(デフォルト)は、実際のポインタとキーボードを使う。
+    /// background は、1つのアプリの中だけで動き、ポインタには触れない。
+    /// guide は、指し示すことと描くことだけを行う。
     #[arg(long, default_value = "drive", value_parser = parse_mode, value_name = "MODE")]
     pub mode: ModeArg,
-    /// Let input reach the OS. Without it every mode is a dry run.
+    /// 入力を OS に届ける。指定しないと、どの mode もドライランになる。
     #[arg(long)]
     pub live: bool,
     #[command(flatten)]
     pub models: ModelArgs,
-    /// How the planner writes coordinates (default: the model family's convention).
+    /// planner が座標をどう書くか(デフォルト: モデルファミリーの慣習に従う)。
     #[arg(long, value_enum)]
     pub coords: Option<CoordsArg>,
-    /// Background mode: the app to act in, by name or bundle id (default:
-    /// the app in front after the countdown, never this terminal).
+    /// background モード: 操作するアプリを名前または bundle id で指定する。
+    /// デフォルトは、カウントダウンのあとに最前面にあるアプリ(この端末は除く)。
     #[arg(long, value_name = "NAME")]
     pub target_app: Option<String>,
-    /// Replay these images instead of capturing the screen (dry runs only).
+    /// 画面をキャプチャする代わりに、これらの画像を再生する(ドライランのみ)。
     #[arg(long, num_args = 1.., value_name = "IMAGE")]
     pub frames: Vec<PathBuf>,
-    /// Screenshot backend on macOS.
+    /// macOS でのスクリーンショットの方式。
     #[arg(long, value_enum, default_value_t = CaptureKind::Sck)]
     pub capture: CaptureKind,
-    /// Show the on-screen overlay (macOS).
+    /// 画面上の overlay を表示する(macOS)。
     #[arg(long)]
     pub overlay: bool,
-    /// Speak `say` lines aloud (macOS). With voice input the microphone is
-    /// muted while the agent speaks.
+    /// `say` の行を声に出して読み上げる(macOS)。
+    /// 音声入力と併用すると、エージェントが話している間はマイクをミュートする。
     #[arg(long)]
     pub speak: bool,
-    /// auto (default): act without asking; only the hard deny rules, the
-    /// never-into-this-terminal rule and the kill switch hold. ask: judge
-    /// every risky command with the decider and ask y/N first.
+    /// auto(デフォルト): 確認せずに動作する。
+    /// 有効なのは、hard deny のルール、この端末には入力しないルール、kill switch だけ。
+    /// ask: リスクのあるコマンドをすべて decider で判定し、先に y/N で確認する。
     #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
     pub autonomy: Autonomy,
-    /// What stops a running task: esc-twice (default: Esc twice within 1 s)
-    /// or esc (one Esc).
+    /// 実行中のタスクを止める操作。esc-twice(デフォルト)は、1秒以内に Esc を2回押す。
+    /// esc は、Esc を1回押す。
     #[arg(long, default_value = "esc-twice", value_parser = parse_stop_key, value_name = "esc|esc-twice")]
     pub stop_key: StopKey,
-    /// Planner turns per task.
+    /// タスクごとの planner のターン数。
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_parser = clap::value_parser!(u32).range(1..=200), value_name = "N")]
     pub max_turns: u32,
-    /// Seconds per task.
+    /// タスクごとの秒数。
     #[arg(long, default_value_t = DEFAULT_MAX_SECONDS, value_parser = parse_seconds, value_name = "SECONDS")]
     pub max_seconds: f64,
-    /// With --autonomy auto: seconds to wait (and show) before the cmd+delete
-    /// family and text that presses Return; stop or take over to skip it.
-    /// 0 turns the pause off.
+    /// --autonomy auto のとき、cmd+delete 系と Return を押すテキストの前に待つ秒数。
+    /// 待つ間は表示し、stop か引き継ぎでスキップできる。0 にすると一時停止をなくす。
     #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
     pub auto_pause: f64,
-    /// Let a live run send input to the terminal that runs vsa (the agent's
-    /// keystrokes would land in your shell).
+    /// live の実行が、vsa を動かしている端末に入力を送ることを許す。
+    /// エージェントのキー入力が、シェルに入ってしまう。
     #[arg(long)]
     pub allow_terminal_focus: bool,
-    /// Folder for the JSONL run log (default: a per-user folder, see vsa
-    /// doctor). Logs hold what the agent typed and read.
+    /// JSONL の実行ログを置くフォルダ。デフォルトはユーザーごとのフォルダ(vsa doctor を参照)。
+    /// ログには、エージェントが入力したものと読んだものが入る。
     #[arg(long, value_name = "DIR")]
     pub log_dir: Option<PathBuf>,
-    /// Write every frame the planner could see into DIR as a JPEG file
-    /// (`frame-NNNNNN.jpg`, owner-only), to check what the model was shown.
+    /// planner が見るフレームをすべて、JPEG ファイル(`frame-NNNNNN.jpg`)で DIR に書き出す。
+    /// 所有者のみが読める。モデルに何を見せたかを確認するためのもの。
     #[arg(long, value_name = "DIR")]
     pub save_frames: Option<PathBuf>,
-    /// Let a live run use a scripted (`fake:`) planner or speech-to-text,
-    /// for testing the input path on a real machine. The scripted lines are
-    /// posted to the app in front like a model's would be.
+    /// live の実行で、台本どおりに動く(`fake:`)planner や speech-to-text を使えるようにする。
+    /// 実機での入力経路のテスト用。
+    /// 台本の行は、モデルが出したときと同じように、最前面のアプリに送られる。
     #[arg(long)]
     pub allow_fake_live: bool,
-    /// Test hook: planner replies for a `fake:` provider, one per turn.
+    /// テスト用のフック: `fake:` provider への planner の返信。1ターンにつき1つ。
     #[arg(long, hide = true, value_name = "TEXT")]
     pub fake_reply: Vec<String>,
 }
 
-/// `vsa serve`. Non-interactive: no typed "yes" and no countdown; `--live`
-/// is the switch.
+/// `vsa serve`。非対話で、入力する "yes" もカウントダウンもない。
+/// `--live` が切り替えスイッチになる。
 #[derive(Clone, Debug, Args)]
 pub struct ServeArgs {
-    /// Port on 127.0.0.1 (the only address it listens on). 0: any free port
-    /// (see server.json).
+    /// 127.0.0.1 のポート(待ち受けるアドレスはここだけ)。
+    /// 0 なら空いている任意のポート(server.json を参照)。
     #[arg(long, default_value_t = 47821, value_name = "PORT")]
     pub port: u16,
-    /// Let input reach the OS. Without it every task is a dry run.
+    /// 入力を OS に届ける。指定しないと、どのタスクもドライランになる。
     #[arg(long)]
     pub live: bool,
-    /// drive (default), background or guide.
+    /// drive(デフォルト)、background、guide のいずれか。
     #[arg(long, default_value = "drive", value_parser = parse_serve_mode, value_name = "MODE")]
     pub mode: Mode,
-    /// auto (default): act without asking. ask: commands that would ask are
-    /// refused, because a server has nobody to ask.
+    /// auto(デフォルト): 確認せずに動作する。
+    /// ask: 確認が必要になるコマンドは拒否する。サーバーには確認する相手がいないため。
     #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
     pub autonomy: Autonomy,
-    /// What stops a running task: esc (default for serve) or esc-twice.
+    /// 実行中のタスクを止める操作: esc(serve のデフォルト)または esc-twice。
     #[arg(long, default_value = "esc", value_parser = parse_stop_key, value_name = "esc|esc-twice")]
     pub stop_key: StopKey,
-    /// Planner model: one VENDOR:MODEL string.
+    /// planner のモデル。VENDOR:MODEL 形式の文字列を1つ指定する。
     #[arg(long, default_value = DEFAULT_PROVIDER, value_name = "SPEC")]
     pub provider: String,
-    /// Decision model (default: the planner's model, `local` for fake planners).
+    /// 判定用のモデル(デフォルト: planner のモデル。fake の planner では `local`)。
     #[arg(long, value_name = "SPEC")]
     pub decider: Option<String>,
-    /// Read a vendor's key from another variable: VENDOR=ENV_NAME (repeatable).
+    /// ベンダーのキーを別の変数から読む: VENDOR=ENV_NAME(複数指定できる)。
     #[arg(long = "key-env", value_name = "VENDOR=ENV")]
     pub key_env: Vec<String>,
-    /// Send a vendor's requests to another endpoint: VENDOR=URL (repeatable).
+    /// ベンダーのリクエストを別のエンドポイントに送る: VENDOR=URL(複数指定できる)。
     #[arg(long = "base-url", value_name = "VENDOR=URL")]
     pub base_url: Vec<String>,
-    /// Planner turns per task.
+    /// タスクごとの planner のターン数。
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_parser = clap::value_parser!(u32).range(1..=200), value_name = "N")]
     pub max_turns: u32,
-    /// Seconds per task.
+    /// タスクごとの秒数。
     #[arg(long, default_value_t = DEFAULT_MAX_SECONDS, value_parser = parse_seconds, value_name = "SECONDS")]
     pub max_seconds: f64,
-    /// Seconds to wait before the cmd+delete family and text that presses
-    /// Return (0: off).
+    /// cmd+delete 系と Return を押すテキストの前に待つ秒数(0: なし)。
     #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
     pub auto_pause: f64,
-    /// Background mode: the app to act in (default: the app in front when
-    /// a task starts).
+    /// background モード: 操作するアプリ(デフォルト: タスク開始時に最前面にあるアプリ)。
     #[arg(long, value_name = "NAME")]
     pub target_app: Option<String>,
-    /// A process the agent must never type into or read (repeatable; the
-    /// menu bar app passes its own pid). This server is always protected.
+    /// エージェントが入力も読み取りもしてはならないプロセス(複数指定できる)。
+    /// メニューバーアプリは自分の pid を渡す。このサーバー自身は、常に保護される。
     #[arg(long = "protect-pid", value_name = "PID")]
     pub protect_pid: Vec<i32>,
-    /// Read one line of JSON with API keys from stdin at start-up
-    /// ({"ANTHROPIC_API_KEY":"..."}), used before the environment. Then
-    /// stdin stays open: when it closes, the server stops the task,
-    /// releases input and exits.
+    /// 起動時に、API キーを入れた JSON を1行、stdin から読む({"ANTHROPIC_API_KEY":"..."})。
+    /// 環境変数より優先して使う。
+    /// そのあとも stdin は開いたままにする。
+    /// 閉じられたら、サーバーはタスクを止め、入力を離して終了する。
     #[arg(long)]
     pub keys_stdin: bool,
-    /// Make a new API token at start.
+    /// 起動時に、新しい API トークンを作る。
     #[arg(long)]
     pub rotate_token: bool,
-    /// Folder for api-token and server.json (default:
-    /// ~/Library/Application Support/voice-screen-agent on macOS).
+    /// api-token と server.json を置くフォルダ。
+    /// デフォルトは、macOS では ~/Library/Application Support/voice-screen-agent。
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Folder for the JSONL run logs (default: a per-user folder).
+    /// JSONL の実行ログを置くフォルダ(デフォルト: ユーザーごとのフォルダ)。
     #[arg(long, value_name = "DIR")]
     pub log_dir: Option<PathBuf>,
-    /// Replay these images instead of capturing the screen (dry runs only).
+    /// 画面をキャプチャする代わりに、これらの画像を再生する(ドライランのみ)。
     #[arg(long, num_args = 1.., value_name = "IMAGE")]
     pub frames: Vec<PathBuf>,
-    /// Screenshot backend on macOS.
+    /// macOS でのスクリーンショットの方式。
     #[arg(long, value_enum, default_value_t = CaptureKind::Sck)]
     pub capture: CaptureKind,
-    /// Let a live server use a scripted (`fake:`) planner.
+    /// live のサーバーで、台本どおりに動く(`fake:`)planner を使えるようにする。
     #[arg(long)]
     pub allow_fake_live: bool,
-    /// Test hook: planner replies for a `fake:` provider, one per turn.
+    /// テスト用のフック: `fake:` provider への planner の返信。1ターンにつき1つ。
     #[arg(long, hide = true, value_name = "TEXT")]
     pub fake_reply: Vec<String>,
 }
@@ -272,8 +270,8 @@ fn parse_serve_mode(s: &str) -> Result<Mode, String> {
         .map_err(|_| format!("unknown mode {s:?}: use drive, background or guide"))
 }
 
-/// Check that the `serve` flags make sense together. The message is for
-/// people.
+/// `serve` のフラグが、組み合わせとして成り立つかを検査する。メッセージは人が
+/// 読むためのもの。
 pub fn validate_serve(a: &ServeArgs, macos: bool) -> Result<(), String> {
     if a.live && a.mode == Mode::Guide {
         return Err("guide mode never acts (it only points and draws): leave out --live.".into());
@@ -316,50 +314,50 @@ pub fn validate_serve(a: &ServeArgs, macos: bool) -> Result<(), String> {
 pub struct DoctorArgs {
     #[command(flatten)]
     pub models: ModelArgs,
-    /// Ask macOS for each missing permission, so this terminal is listed in
-    /// System Settings (some prompts appear once).
+    /// 足りない権限ごとに macOS に許可を求め、この端末が System Settings に表示されるようにする。
+    /// ダイアログが出るのは一度だけのものもある。
     #[arg(long)]
     pub request: bool,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct ParseArgs {
-    /// Assumed frame width in pixels.
+    /// 想定するフレームの幅(ピクセル)。
     #[arg(long, default_value_t = 1280)]
     pub width: u32,
-    /// Assumed frame height in pixels.
+    /// 想定するフレームの高さ(ピクセル)。
     #[arg(long, default_value_t = 800)]
     pub height: u32,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct CaptureArgs {
-    /// How long to capture.
+    /// キャプチャする時間。
     #[arg(long, default_value_t = 5.0)]
     pub seconds: f64,
-    /// Replay these images instead of capturing the screen.
+    /// 画面をキャプチャする代わりに、これらの画像を再生する。
     #[arg(long, num_args = 1.., value_name = "IMAGE")]
     pub frames: Vec<PathBuf>,
-    /// Screenshot backend on macOS.
+    /// macOS でのスクリーンショットの方式。
     #[arg(long, value_enum, default_value_t = CaptureKind::Sck)]
     pub capture: CaptureKind,
-    /// Write every frame the change gate keeps into DIR as a JPEG file (what
-    /// the planner would see), for debugging.
+    /// change gate が残したすべてのフレームを、JPEG ファイルとして DIR に書き出す。
+    /// planner が見るものを確認する、デバッグ用。
     #[arg(long, value_name = "DIR")]
     pub save: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct ReplayArgs {
-    /// Folder that holds the run logs (`--log-dir` of `vsa run`; default:
-    /// the same per-user folder).
+    /// 実行ログを置くフォルダ(`vsa run` の `--log-dir`)。
+    /// デフォルトは同じユーザーごとのフォルダ。
     pub log_dir: Option<PathBuf>,
 }
 
 pub use vsa_runtime::log_dir;
 
-/// `--mode` as written. `dry-run` is a hidden, deprecated spelling of
-/// "drive without --live".
+/// 書かれたとおりの `--mode`。`dry-run` は、「--live なしの drive」を表す、非推奨で
+/// 隠した書き方である。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModeArg {
     pub mode: Mode,
@@ -383,7 +381,7 @@ fn parse_stop_key(s: &str) -> Result<StopKey, String> {
     s.parse()
 }
 
-/// Seconds per task: more than 0, at most an hour.
+/// タスクごとの秒数: 0 より大きく、1時間以内。
 fn parse_seconds(s: &str) -> Result<f64, String> {
     match s.trim().parse::<f64>() {
         Ok(v) if v.is_finite() && v > 0.0 && v <= 3600.0 => Ok(v),
@@ -393,7 +391,7 @@ fn parse_seconds(s: &str) -> Result<f64, String> {
     }
 }
 
-/// The auto pause: 0 (off) to 60 seconds.
+/// auto の一時停止: 0(なし)から 60 秒まで。
 fn parse_pause(s: &str) -> Result<f64, String> {
     match s.trim().parse::<f64>() {
         Ok(v) if v.is_finite() && (0.0..=60.0).contains(&v) => Ok(v),
@@ -414,11 +412,11 @@ fn parse_mode(s: &str) -> Result<ModeArg, String> {
     }
 }
 
-/// The one-line notice for `--mode dry-run`.
+/// `--mode dry-run` のときに出す1行の通知。
 pub const DRY_RUN_NOTICE: &str = "note: --mode dry-run is deprecated: a run is a dry run unless you \
      pass --live (this is --mode drive without --live).";
 
-/// Where the task comes from.
+/// タスクをどこから受け取るか。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputSource {
     Text(String),
@@ -426,12 +424,12 @@ pub enum InputSource {
     WavFile(PathBuf),
 }
 
-/// What `validate_run` needs to know about the process.
+/// `validate_run` が知る必要がある、プロセスに関する情報。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Env {
-    /// Standard input is a terminal (not a pipe or a file).
+    /// 標準入力が端末である(パイプやファイルではない)。
     pub stdin_tty: bool,
-    /// Standard output is a terminal (prompts are printed there).
+    /// 標準出力が端末である(プロンプトはそこに出力する)。
     pub stdout_tty: bool,
     pub macos: bool,
 }
@@ -446,8 +444,8 @@ impl Env {
     }
 }
 
-/// Check that the `run` flags make sense together and say where the task
-/// comes from. The message is for people.
+/// `run` のフラグが、組み合わせとして成り立つかを検査し、タスクの入力元を返す。
+/// メッセージは人が読むためのもの。
 pub fn validate_run(a: &RunArgs, env: Env) -> Result<InputSource, String> {
     let mode = a.mode.mode;
     if a.live && a.mode.deprecated_dry_run {
@@ -544,7 +542,7 @@ pub fn validate_run(a: &RunArgs, env: Env) -> Result<InputSource, String> {
     Ok(source)
 }
 
-/// One `VENDOR=VALUE` pair (`--key-env`, `--base-url`), vendor lowercased.
+/// `VENDOR=VALUE` のペア1つ(`--key-env`、`--base-url`)。vendor は小文字にする。
 fn pair<'a>(flag: &str, text: &'a str) -> Result<(String, &'a str), String> {
     let (vendor, value) = text
         .split_once('=')
@@ -556,7 +554,7 @@ fn pair<'a>(flag: &str, text: &'a str) -> Result<(String, &'a str), String> {
     Ok((vendor, value.trim()))
 }
 
-/// One `--key-env VENDOR=ENV` pair.
+/// `--key-env VENDOR=ENV` のペア1つ。
 pub fn parse_key_env(text: &str) -> Result<(String, String), String> {
     let (vendor, env) = pair("--key-env", text)?;
     let valid_env = !env.is_empty()
@@ -570,7 +568,7 @@ pub fn parse_key_env(text: &str) -> Result<(String, String), String> {
     Ok((vendor, env.to_owned()))
 }
 
-/// One `--base-url VENDOR=URL` pair: an http or https URL without spaces.
+/// `--base-url VENDOR=URL` のペア1つ: スペースを含まない http または https の URL。
 pub fn parse_base_url(text: &str) -> Result<(String, String), String> {
     let (vendor, url) = pair("--base-url", text)?;
     let lower = url.to_ascii_lowercase();
@@ -905,7 +903,7 @@ mod tests {
         let err = check_in(piped, &["--text", "x", "--live"]).unwrap_err();
         assert!(err.contains("interactive terminal"), "{err}");
         assert!(check_in(piped, &["--text", "x"]).is_ok());
-        // Frames with --live is refused for what it is, tty or not.
+        // --live と --frames の組み合わせは、端末かどうかにかかわらず、そのまま拒否される。
         let err = check_in(piped, &["--text", "x", "--live", "--frames", "a.png"]).unwrap_err();
         assert!(err.contains("--frames"), "{err}");
     }
@@ -928,7 +926,7 @@ mod tests {
             default_log_dir(true, Some(home), None),
             PathBuf::from("/Users/me/Library/Logs/vsa")
         );
-        // XDG_STATE_HOME is for other systems only.
+        // XDG_STATE_HOME は、macOS 以外のシステムでだけ使う。
         assert_eq!(
             default_log_dir(true, Some(home), Some(Path::new("/x/state"))),
             PathBuf::from("/Users/me/Library/Logs/vsa")
@@ -942,7 +940,7 @@ mod tests {
             default_log_dir(false, Some(home), None),
             PathBuf::from("/home/me/.local/state/vsa")
         );
-        // A relative XDG_STATE_HOME is invalid and ignored.
+        // 相対パスの XDG_STATE_HOME は無効なので、無視する。
         assert_eq!(
             default_log_dir(false, Some(home), Some(Path::new("rel"))),
             PathBuf::from("/home/me/.local/state/vsa")

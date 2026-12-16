@@ -1,6 +1,6 @@
-//! Speech through `/usr/bin/say`. The text goes in on stdin (never as an
-//! argument, so it cannot be read as an option), and a new utterance or
-//! [`SpeechPresenter::stop`] cuts the previous one off.
+//! `/usr/bin/say` による音声合成。テキストは stdin で渡し(引数にしないので、
+//! オプションと読まれることはない)、新しい発話または [`SpeechPresenter::stop`] が
+//! 前の発話を打ち切る。
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
@@ -11,13 +11,13 @@ use vsa_types::present::{AgentState, Presenter};
 use vsa_types::text::is_hidden_or_control;
 
 const SAY_BIN: &str = "/usr/bin/say";
-/// Longest utterance passed to `say`; also keeps the stdin write well
-/// under a pipe buffer so `say()` never blocks.
+/// `say` に渡す発話の最大長。stdin への書き込みがパイプのバッファより十分小さく
+/// 収まり、`say()` がブロックしないようにする意味もある。
 const MAX_SAY_CHARS: usize = 1000;
 
-/// Text as `say` should get it: printable, one line, capped. Control and
-/// invisible format characters (escape sequences, bidi overrides) become
-/// spaces: the text comes from the model and may be steered by the screen.
+/// `say` に渡すべき形のテキスト。表示可能な1行で、長さを制限する。制御文字と不可視の
+/// 書式文字(エスケープシーケンス、bidi override)は空白にする。テキストはモデルから来る
+/// ので、画面に誘導されうるため。
 pub fn speakable(text: &str) -> String {
     let cleaned: String = text
         .chars()
@@ -27,7 +27,7 @@ pub fn speakable(text: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Arguments for `say`: optional voice and rate, text from stdin.
+/// `say` の引数。声と速さは任意で、テキストは stdin から渡す。
 pub fn say_args(voice: Option<&str>, rate_wpm: Option<u32>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(v) = voice.filter(|v| !v.is_empty() && !v.starts_with('-')) {
@@ -43,9 +43,9 @@ pub fn say_args(voice: Option<&str>, rate_wpm: Option<u32>) -> Vec<String> {
     args
 }
 
-/// A [`Presenter`] that speaks `say` replies. Other calls are no-ops, except
-/// that `clear()` and entering `Listening` stop the current utterance (the
-/// user pressed Esc or started talking).
+/// `say` の返答を読み上げる [`Presenter`]。それ以外の呼び出しは何もしないが、
+/// `clear()` と `Listening` に入ったときは、現在の発話を止める(ユーザーが Esc を
+/// 押した、または話し始めた)。
 #[derive(Debug, Default)]
 pub struct SpeechPresenter {
     voice: Option<String>,
@@ -58,7 +58,7 @@ impl SpeechPresenter {
         Self::default()
     }
 
-    /// Use a specific `say -v` voice and/or rate in words per minute.
+    /// 特定の `say -v` の声や、1分あたりの語数での速さを使う。
     pub fn with_voice(voice: Option<String>, rate_wpm: Option<u32>) -> Self {
         Self {
             voice,
@@ -67,7 +67,7 @@ impl SpeechPresenter {
         }
     }
 
-    /// Stop speaking now.
+    /// 今すぐ読み上げを止める。
     pub fn stop(&self) {
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut child) = slot.take() {
@@ -76,7 +76,7 @@ impl SpeechPresenter {
         }
     }
 
-    /// True while an utterance is still playing.
+    /// 発話がまだ再生中の間は true。
     pub fn is_speaking(&self) -> bool {
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
         match slot.as_mut().map(|c| c.try_wait()) {
@@ -105,7 +105,7 @@ impl SpeechPresenter {
             return;
         };
         if let Some(mut stdin) = child.stdin.take() {
-            // Dropping stdin closes it, which tells `say` the text is complete.
+            // stdin を drop すると閉じられ、それが `say` にテキストの終わりを伝える。
             let _ = stdin.write_all(text.as_bytes());
         }
         let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn missing_binary_is_silent() {
-        // On Linux /usr/bin/say does not exist; on a Mac this would speak.
+        // Linux には /usr/bin/say がない。Mac では実際に読み上げる。
         if !std::path::Path::new(SAY_BIN).exists() {
             let s = SpeechPresenter::new();
             s.say("hello");

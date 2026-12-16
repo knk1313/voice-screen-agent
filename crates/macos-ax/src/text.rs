@@ -1,19 +1,17 @@
-//! Cleaning untrusted text from accessibility attributes.
+//! accessibility 属性から来る信頼できないテキストの整形。
 
 use vsa_types::text::is_hidden_or_control;
 
-/// Longest text kept from one attribute, in characters.
+/// 1つの属性から残すテキストの最大長(文字数)。
 pub(crate) const MAX_TEXT: usize = 200;
 
-/// Not a control character and not an invisible format character (the
-/// one list lives in `vsa_types::text`).
+/// 制御文字でも不可視の書式文字でもない(その一覧は `vsa_types::text` にある)。
 fn is_printable(c: char) -> bool {
     !is_hidden_or_control(c)
 }
 
-/// One line of printable text: non-printable characters become spaces,
-/// runs of whitespace collapse to one space, the ends are trimmed, and the
-/// result is capped at [`MAX_TEXT`] characters. `None` when nothing is left.
+/// 表示可能な1行のテキスト。表示できない文字は空白にし、連続する空白は1つにまとめ、
+/// 前後を trim し、結果は [`MAX_TEXT`] 文字までに切る。何も残らなければ `None`。
 pub(crate) fn clean_text(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut count = 0usize;
@@ -42,7 +40,7 @@ pub(crate) fn clean_text(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// [`clean_text`] over an optional value.
+/// [`clean_text`] を `Option` の値に適用したもの。
 pub(crate) fn clean_opt(raw: Option<String>) -> Option<String> {
     raw.as_deref().and_then(clean_text)
 }

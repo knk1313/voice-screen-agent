@@ -11,7 +11,7 @@ use super::{DriveExecCore, DriveSourceCore};
 use crate::fake::{FakeNode, FakeTree, NodeSpec};
 use crate::table::WalkLimits;
 
-/// The event executor stand-in: records what it is asked to run.
+/// イベント executor の代役。実行を求められたものを記録する。
 #[derive(Clone, Default)]
 struct Sink {
     executed: Arc<Mutex<Vec<String>>>,
@@ -67,8 +67,8 @@ fn pc(command: Command) -> ParsedCommand {
     ParsedCommand::canonical(command, 3)
 }
 
-/// Two apps: pid 10 (a browser-like page with a button, a link, a field,
-/// a checkbox) and pid 20 (one button). `front` says which is in front.
+/// 2つのアプリ。pid 10(ボタン、リンク、フィールド、チェックボックスがあるブラウザ風の
+/// ページ)と pid 20(ボタン1つ)。`front` がどちらが最前面かを決める。
 struct World {
     tree: FakeTree,
     front: Arc<AtomicI32>,
@@ -166,7 +166,7 @@ fn the_table_follows_the_app_in_front_and_never_the_host() {
     assert!(source.read(identity(), 2).is_some());
     assert_eq!(source.pid(), Some(20));
     assert_eq!(names(&source), ["OK"]);
-    // The host app (or nobody known) in front: no table at all.
+    // ホストアプリ(または誰か分からないもの)が最前面にある。テーブルはまったく出ない。
     w.front.store(0, Ordering::SeqCst);
     assert!(source.read(identity(), 3).is_none());
 }
@@ -211,7 +211,7 @@ async fn links_and_held_keys_get_a_real_pointer_click_at_the_centre() {
         .await;
     assert!(out.ok(), "{out:?}");
     assert_eq!(sink.lines(), ["click 350 210 left"]);
-    // With cmd held, even a plain button is clicked (cmd+click).
+    // cmd を押したままだと、普通のボタンでもクリックされる(cmd+クリック)。
     if let Ok(mut h) = sink.held.lock() {
         h.keys.push(Key::canonical("cmd").expect("cmd"));
     }

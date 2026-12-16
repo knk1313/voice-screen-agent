@@ -1,5 +1,5 @@
-//! `open "name"`: resolve a spoken app or folder name to something on this
-//! Mac and open it with `/usr/bin/open`, never through a shell.
+//! `open "name"`: 話されたアプリ名やフォルダ名をこの Mac 上のものに解決し、
+//! `/usr/bin/open` で開く。シェルは決して通さない。
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -10,20 +10,20 @@ use vsa_types::exec::AppOpener;
 
 use vsa_types::text::is_hidden_or_control;
 
-/// What a name resolved to.
+/// 名前が解決された先。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenTarget {
-    /// An application bundle (`.app`).
+    /// アプリケーション bundle(`.app`)。
     App(PathBuf),
-    /// A plain folder, shown in Finder.
+    /// 普通のフォルダ。Finder で表示する。
     Folder(PathBuf),
-    /// An http or https URL ([`vsa_types::url::check_web_url`]), opened in
-    /// the default browser.
+    /// http または https の URL([`vsa_types::url::check_web_url`])。既定のブラウザで
+    /// 開く。
     Url(String),
 }
 
-/// Spoken folder names -> path under the home folder ("" = home itself), or
-/// an absolute path.
+/// 話されたフォルダ名から、ホームフォルダ配下のパス("" はホームそのもの)、
+/// または絶対パスへの対応。
 const FOLDERS: &[(&str, &str)] = &[
     ("home", ""),
     ("home folder", ""),
@@ -37,10 +37,10 @@ const FOLDERS: &[(&str, &str)] = &[
     ("applications", "/Applications"),
 ];
 
-/// Longest name we try to resolve.
+/// 解決を試みる名前の最大長。
 const MAX_NAME_CHARS: usize = 200;
 
-/// Where installed apps are searched, in order.
+/// インストール済みのアプリを探す場所。順番に探す。
 pub fn app_directories(home: &Path) -> Vec<PathBuf> {
     vec![
         PathBuf::from("/Applications"),
@@ -51,7 +51,7 @@ pub fn app_directories(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Remove `.` and `..` components without touching the file system.
+/// ファイルシステムに触れずに `.` と `..` の要素を取り除く。
 pub fn normalize_path(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -66,11 +66,11 @@ pub fn normalize_path(p: &Path) -> PathBuf {
     out
 }
 
-/// Resolve `name` against well-known folders, absolute or `~` paths (plain
-/// folders only) and installed apps.
+/// `name` を、よく知られたフォルダ、絶対パスまたは `~` のパス(普通のフォルダだけ)、
+/// インストール済みのアプリに対して解決する。
 ///
-/// - `is_folder(path)`: an existing plain folder (not a package).
-/// - `list(dir)`: entry names of a directory (empty when unreadable).
+/// - `is_folder(path)`: 既存の普通のフォルダ(パッケージではない)。
+/// - `list(dir)`: ディレクトリのエントリ名(読めないときは空)。
 pub fn resolve(
     name: &str,
     home: &Path,
@@ -78,7 +78,7 @@ pub fn resolve(
     list: &dyn Fn(&Path) -> Vec<String>,
 ) -> Option<OpenTarget> {
     if vsa_types::url::looks_like_url(name) {
-        // Exactly as written: a URL with surrounding spaces is refused.
+        // 書かれたとおりに扱う。前後に空白がある URL は拒否される。
         return (vsa_types::url::check_web_url(name).is_ok() && !name.starts_with('-'))
             .then(|| OpenTarget::Url(name.to_owned()));
     }
@@ -127,8 +127,8 @@ pub fn resolve(
     None
 }
 
-/// Arguments for `/usr/bin/open`. `-g` keeps the frontmost app in front.
-/// Folders always open in Finder, never in the folder's default handler.
+/// `/usr/bin/open` への引数。`-g` は最前面のアプリを最前面に保つ。
+/// フォルダは常に Finder で開き、そのフォルダの既定のハンドラでは開かない。
 pub fn open_args(target: &OpenTarget, activate: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     if !activate {
@@ -144,8 +144,8 @@ pub fn open_args(target: &OpenTarget, activate: bool) -> Vec<OsString> {
             args.push("Finder".into());
             args.push(path.as_os_str().to_owned());
         }
-        // One argument, never through a shell; it starts with "http", so
-        // `open` cannot read it as an option.
+        // 引数は1つで、シェルは通さない。"http" で始まるので、`open` がオプションと
+        // 読むことはない。
         OpenTarget::Url(url) => args.push(url.into()),
     }
     args
@@ -154,8 +154,8 @@ pub fn open_args(target: &OpenTarget, activate: bool) -> Vec<OsString> {
 const OPEN_BIN: &str = "/usr/bin/open";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// [`AppOpener`] over `/usr/bin/open`. Names resolve against installed apps
-/// and home folders, then running apps (by name or bundle id).
+/// `/usr/bin/open` による [`AppOpener`]。名前は、インストール済みのアプリとホーム
+/// フォルダ、次に実行中のアプリ(名前または bundle id)の順に解決する。
 #[derive(Clone, Debug, Default)]
 pub struct MacOpener;
 
@@ -164,7 +164,7 @@ impl MacOpener {
         Self
     }
 
-    /// Resolve without opening anything.
+    /// 何も開かずに解決する。
     pub(crate) fn resolve(&self, name: &str) -> Option<OpenTarget> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -197,7 +197,7 @@ impl MacOpener {
     }
 }
 
-/// Folders that Finder shows as one item (apps, bundles) are not folders.
+/// Finder が1つの項目として表示するフォルダ(アプリ、bundle)は、フォルダではない。
 fn is_package(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
@@ -332,9 +332,9 @@ mod tests {
             r("/tmp/./y/../x"),
             Some(OpenTarget::Folder("/tmp/x".into()))
         );
-        // Missing well-known folder: no fallback to anything else.
+        // よく知られたフォルダが存在しない。他のものへのフォールバックはしない。
         assert_eq!(r("music"), None);
-        // Absolute paths must be folders.
+        // 絶対パスは、フォルダでなければならない。
         assert_eq!(r("/Applications/Safari.app"), None);
     }
 
@@ -413,8 +413,8 @@ mod tests {
         ] {
             assert_eq!(resolve(bad, &home, &is_folder, &list), None, "{bad}");
         }
-        // The real opener refuses them before any process starts, also
-        // when it only checks (a dry run).
+        // 本物の opener は、プロセスを起動する前に、これらを拒否する。確認だけを行う
+        // 場合(dry run)でも同じ。
         assert!(MacOpener::new().open("file:///tmp", true, true).is_err());
         assert!(MacOpener::new().open(url, true, true).is_ok());
     }

@@ -1,13 +1,13 @@
-//! Per-command timing: session-clock marks and the milliseconds between them.
+//! コマンドごとのタイミング。セッション時計の時刻と、その間のミリ秒。
 //!
-//! The marks for one command, in order:
+//! 1 つのコマンドの時刻は、順に次のとおり。
 //!
-//! - `frame_t`: the screen was last seen to match the frame the model got
-//! - `request_t`: the planner request was sent
-//! - `first_token_t`: the first text of that reply arrived
-//! - `line_start_t` / `line_done_t`: the command's line started / ended
-//! - `dispatched_t`: the command reached the OS (or was planned, in dry-run)
-//! - `app_response_t`: the first changed frame after it (the app reacted)
+//! - `frame_t`: 画面が、モデルに渡したフレームと一致していると最後に確認した時刻
+//! - `request_t`: プランナーへのリクエストを送った時刻
+//! - `first_token_t`: その返信の最初のテキストが届いた時刻
+//! - `line_start_t` / `line_done_t`: コマンドの行が始まった / 終わった時刻
+//! - `dispatched_t`: コマンドが OS に届いた（dry-run では計画した）時刻
+//! - `app_response_t`: そのあとで最初に変化したフレーム（アプリが反応した）
 
 use serde_json::{Value, json};
 use vsa_types::{Verdict, Via};
@@ -15,9 +15,9 @@ use vsa_types::{Verdict, Via};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionTiming {
     pub turn: u32,
-    /// 1-based position among this turn's commands.
+    /// このターンのコマンドの中での、1 始まりの位置。
     pub index: u32,
-    /// The line as the model wrote it.
+    /// モデルが書いたままの行。
     pub command: String,
     pub frame_t: f64,
     pub request_t: f64,
@@ -26,9 +26,9 @@ pub struct ActionTiming {
     pub line_done_t: f64,
     pub dispatched_t: Option<f64>,
     pub app_response_t: Option<f64>,
-    /// The frame that showed the app's response.
+    /// アプリの応答を写したフレーム。
     pub app_frame_seq: Option<u64>,
-    /// True when the command can change the outside world.
+    /// コマンドが外の世界を変えうるなら true。
     pub mutating: bool,
     pub verdict: Option<Verdict>,
     pub risk: Option<f64>,
@@ -38,30 +38,30 @@ pub struct ActionTiming {
     pub error: Option<String>,
 }
 
-/// Derived milliseconds for one command. `None` when a mark is missing.
+/// コマンド 1 つ分の、導出したミリ秒。時刻が欠けていれば `None`。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Clocks {
-    /// Frame seen -> request sent (age of what the model looked at).
+    /// フレームを見てからリクエストを送るまで（モデルが見たものの古さ）。
     pub observation: Option<f64>,
-    /// Request sent -> first text of the reply.
+    /// リクエストを送ってから、返信の最初のテキストまで。
     pub ttft: Option<f64>,
-    /// The model writing this line.
+    /// モデルがこの行を書いている時間。
     pub line: Option<f64>,
-    /// Line complete -> OS; includes the safety gate.
+    /// 行が完結してから OS に届くまで。安全 gate を含む。
     pub dispatch: Option<f64>,
-    /// OS -> the screen showed a reaction.
+    /// OS に届いてから、画面に反応が現れるまで。
     pub app_response: Option<f64>,
-    /// Frame seen -> OS.
+    /// フレームを見てから OS に届くまで。
     pub total: Option<f64>,
 }
 
-/// Milliseconds from `a` to `b` (session seconds), to 0.1 ms.
+/// `a` から `b`（セッション秒）までのミリ秒。0.1 ms に丸める。
 fn ms(a: f64, b: f64) -> f64 {
     ((b - a) * 10_000.0).round() / 10.0
 }
 
 impl ActionTiming {
-    /// A timing whose every mark is `t` (instant commands, tests).
+    /// すべての時刻が `t` のタイミング（即時コマンド、テスト用）。
     pub fn at(turn: u32, index: u32, command: impl Into<String>, t: f64) -> Self {
         Self {
             turn,
@@ -99,7 +99,7 @@ impl ActionTiming {
         }
     }
 
-    /// One line for people: `obs=12 ttft=340 line=20 disp=3 app=180 total=375 ms`.
+    /// 人向けの 1 行。`obs=12 ttft=340 line=20 disp=3 app=180 total=375 ms`。
     pub fn format(&self) -> String {
         let c = self.clocks();
         let f = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}"));
@@ -114,7 +114,7 @@ impl ActionTiming {
         )
     }
 
-    /// The marks, the derived clocks and the gate's verdict as a JSON object.
+    /// 時刻、導出した時計、gate の判定を、JSON オブジェクトにしたもの。
     pub fn to_json(&self) -> Value {
         let c = self.clocks();
         json!({
@@ -147,8 +147,8 @@ impl ActionTiming {
         })
     }
 
-    /// Read back what [`to_json`](Self::to_json) wrote (e.g. from a JSONL
-    /// `timing` event). Verdict and via names are kept only when known.
+    /// [`to_json`](Self::to_json) が書いたものを読み戻す（たとえば JSONL の
+    /// `timing` イベントから）。判定と via の名前は、分かっているときだけ残す。
     pub fn from_json(v: &Value) -> Option<Self> {
         let f = |k: &str| v.get(k).and_then(Value::as_f64);
         let u = |k: &str| {
@@ -201,9 +201,9 @@ impl ActionTiming {
     }
 }
 
-/// A fixed-width table of the derived clocks, one row per command.
-/// `text` cut (with "...") and padded to exactly `width` terminal columns,
-/// counting East Asian wide characters as two.
+/// 導出した時計の固定幅の表。コマンドごとに 1 行。
+/// `text` は（"..." を付けて）切り詰め、ターミナルでちょうど `width` 桁になるよう
+/// パディングする。東アジアの全角・半角幅の文字は 2 桁と数える。
 fn fit_columns(text: &str, width: usize) -> String {
     use vsa_types::text::{char_width, display_width};
     let mut out = String::new();

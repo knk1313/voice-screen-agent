@@ -1,4 +1,4 @@
-//! Pure planning: one command -> the OS events it stands for.
+//! 純粋な計画。1 つのコマンドを、それが表す OS イベントに変える。
 
 use vsa_types::{
     Command, GlobalPoint, HeldState, HoldTarget, Key, Mapping, Modifiers, MouseButton, OsEvent,
@@ -6,14 +6,14 @@ use vsa_types::{
 };
 
 pub use vsa_types::limits::SCROLL_PX_PER_LINE;
-/// Most UTF-16 units one `Unicode` event may carry (the OS limit).
+/// `Unicode` イベント 1 つが運べる UTF-16 ユニット数の上限（OS の制限）。
 pub(crate) const TYPE_CHUNK_UNITS: usize = 20;
 
-/// Pause between moving the pointer and pressing, so the target sees hover.
-/// Part of the plan so a dry run shows it.
+/// ポインタの移動から押下までの間隔。対象がホバーを認識できるようにする。
+/// dry-run にも見えるよう、計画の一部にしている。
 pub(crate) const HOVER_MS: u32 = 15;
-/// Pause between two `Unicode` chunks: some apps drop or reorder text that
-/// arrives at full speed.
+/// `Unicode` チャンク間の間隔。全速力で届くと、テキストを取りこぼしたり
+/// 順序を入れ替えたりするアプリがあるため。
 pub(crate) const TYPE_PACE_MS: u32 = 4;
 
 const DRAG_STEPS: u32 = 8;
@@ -24,22 +24,23 @@ const DRAG_STEP_MS: u32 = 12;
 pub enum PlanError {
     #[error("pointer command needs a frame to map screenshot pixels to the screen")]
     NoMapping,
-    /// A button is already down; a click, drag or second hold would press and
-    /// release it behind the agent's back.
+    /// ボタンがすでに押されている。click、drag、2 回目の hold を実行すると、
+    /// エージェントの知らないところでそのボタンを押し直したり離したりしてしまう。
     #[error("mouse button {0} is held: release mouse first")]
     ButtonHeld(MouseButton),
 }
 
-/// Translate one command into OS events. Mutates `held` only for
-/// `hold` / `release`; everything else reads it (held modifiers become the
-/// flags of every event, except on typed text: see [`type_events`]).
+/// 1 つのコマンドを OS イベントに変換する。`held` を書き換えるのは
+/// `hold` / `release` のときだけで、それ以外は読むだけ（押下中の修飾キーは
+/// すべてのイベントの flags になる。ただし入力テキストは除く。[`type_events`] を参照）。
 ///
-/// `click`, `double`, `drag` and `hold mouse` while a button is held are
-/// refused with [`PlanError::ButtonHeld`]: their own down/up would release
-/// the held button. `move` and `scroll` become drags while a button is held.
+/// ボタンが押されている間の `click`、`double`、`drag`、`hold mouse` は
+/// [`PlanError::ButtonHeld`] で拒否する。これらが自分で行う down/up が、
+/// 押されているボタンを離してしまうため。ボタンが押されている間の `move` と
+/// `scroll` は drag になる。
 ///
-/// Element, guide, `open` and non-input commands plan to nothing: other
-/// executors own them.
+/// 要素、guide、`open`、入力以外のコマンドは何も計画しない。それらは
+/// 別の executor の担当である。
 pub fn plan_events(
     cmd: &Command,
     mapping: Option<&Mapping>,
@@ -153,8 +154,8 @@ pub fn plan_events(
     }
 }
 
-/// Release everything held: the mouse button first, then keys in reverse
-/// press order. Leaves `held` empty.
+/// 押されているものをすべて離す。先にマウスボタン、次にキーを押した順の
+/// 逆で離す。最後に `held` は空になる。
 pub fn release_all_events(held: &mut HeldState) -> Vec<OsEvent> {
     let mut events = Vec::new();
     if let Some(button) = held.button.take() {
@@ -211,7 +212,7 @@ fn drag(from: GlobalPoint, to: GlobalPoint, flags: Modifiers) -> Vec<OsEvent> {
     ];
     for i in 1..=DRAG_STEPS {
         let t = f64::from(i) / f64::from(DRAG_STEPS);
-        // `a*(1-t) + b*t` lands exactly on `b` at t == 1.
+        // `a*(1-t) + b*t` は t == 1 のとき、ちょうど `b` になる。
         events.push(OsEvent::MouseDrag {
             at: GlobalPoint::new(from.x * (1.0 - t) + to.x * t, from.y * (1.0 - t) + to.y * t),
             button,
@@ -228,9 +229,9 @@ fn drag(from: GlobalPoint, to: GlobalPoint, flags: Modifiers) -> Vec<OsEvent> {
     events
 }
 
-/// Screenshot pixels -> OS scroll lines. The OS counts content moving down
-/// as positive, so "scroll down" (positive pixels) flips sign. A non-zero
-/// amount is never lost to rounding: it is at least one line.
+/// スクリーンショットのピクセルを OS のスクロール行数に変える。OS は内容が
+/// 下へ動く向きを正とするので、「下へスクロール」（正のピクセル）は符号を反転する。
+/// 0 でない量は丸めで消えない。最低でも 1 行は動く。
 fn scroll_lines(px: i32) -> i32 {
     if px == 0 {
         return 0;
@@ -245,13 +246,13 @@ fn scroll_lines(px: i32) -> i32 {
     }
 }
 
-/// Split text into `Unicode` events of at most [`TYPE_CHUNK_UNITS`] UTF-16
-/// units, with a short pause between chunks. Cuts fall between `char`s, so a
-/// surrogate pair never splits.
+/// テキストを、最大 [`TYPE_CHUNK_UNITS`] UTF-16 ユニットの `Unicode` イベントに
+/// 分け、チャンクの間に短い間隔を入れる。切れ目は `char` の境界に置くので、
+/// サロゲートペアが分断されることはない。
 ///
-/// Held command, control and option never become flags of typed text: the
-/// text is delivered as characters, and with those flags it would arrive as
-/// shortcuts (`type "q"` with cmd held would quit the app).
+/// 押下中の command、control、option は、入力テキストの flags にしない。
+/// テキストは文字として届けるものであり、これらの flags が付くとショートカットとして
+/// 届いてしまう（cmd を押したまま `type "q"` すると、アプリが終了する）。
 fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
     let flags = flags - (Modifiers::CMD | Modifiers::CONTROL | Modifiers::OPTION);
     let mut events = Vec::new();
@@ -276,10 +277,10 @@ fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
     events
 }
 
-/// Modifiers down in order, each main key down/up, modifiers up in reverse.
-/// Flags accumulate as modifiers go down and unwind as they come up.
-/// A modifier that is already held is not pressed or released again (that
-/// would drop the user's hold); its flag is simply part of every event.
+/// 修飾キーを順に押し、メインキーを down/up し、修飾キーを逆順に離す。
+/// flags は修飾キーを押すにつれて積み上がり、離すにつれて戻る。
+/// すでに押されている修飾キーは、押し直しも離しもしない（ユーザーの押下を
+/// 外してしまうため）。その flag は、すべてのイベントにそのまま含まれる。
 fn press(keys: &[Key], held: &HeldState) -> Vec<OsEvent> {
     let base = held.flags();
     let mods: Vec<(&Key, Modifiers)> = keys
@@ -287,7 +288,7 @@ fn press(keys: &[Key], held: &HeldState) -> Vec<OsEvent> {
         .filter_map(|k| k.modifier().map(|m| (k, m)))
         .filter(|(k, _)| !held.keys.contains(k))
         .fold(Vec::new(), |mut acc, (k, m)| {
-            // `cmd+cmd+x` presses cmd once.
+            // `cmd+cmd+x` は cmd を 1 回だけ押す。
             if !acc.iter().any(|(seen, _)| *seen == k) {
                 acc.push((k, m));
             }
@@ -343,7 +344,7 @@ mod tests {
         }
     }
 
-    /// Global point of the centre of pixel (x, y) under the 1:1 mapping.
+    /// 1:1 対応のもとで、ピクセル (x, y) の中心のグローバル座標。
     fn g(x: f64, y: f64) -> GlobalPoint {
         GlobalPoint::new(x + 0.5, y + 0.5)
     }
@@ -506,7 +507,7 @@ mod tests {
                 "{c:?}"
             );
         }
-        // Keyboard commands do not.
+        // キーボードコマンドは含まない。
         assert!(
             plan_events(
                 &Command::Type { text: "x".into() },
@@ -538,7 +539,7 @@ mod tests {
             }
         );
         assert_eq!(ev[3], OsEvent::Sleep { ms: 50 });
-        // 4 setup + 8 * (drag, sleep) + up.
+        // 準備 4 件 + 8 * (drag, sleep) + up。
         assert_eq!(ev.len(), 4 + 16 + 1);
         for i in 1..=8usize {
             let want = g(10.0 * i as f64, 20.0 * i as f64);
@@ -552,7 +553,7 @@ mod tests {
             }
             assert_eq!(ev[5 + (i - 1) * 2], OsEvent::Sleep { ms: 12 });
         }
-        // The last drag lands exactly on the end point, then the button lifts.
+        // 最後の drag は終点にちょうど着地し、そのあとボタンが上がる。
         assert_eq!(
             ev[18],
             OsEvent::MouseDrag {
@@ -588,12 +589,12 @@ mod tests {
         assert_eq!(scroll(0, -400), (0, 10));
         assert_eq!(scroll(120, 0), (-3, 0));
         assert_eq!(scroll(-80, 0), (2, 0));
-        // Small but non-zero amounts still move one line.
+        // 小さくても 0 でない量は、1 行は動く。
         assert_eq!(scroll(0, 5), (0, -1));
         assert_eq!(scroll(0, -5), (0, 1));
         assert_eq!(scroll(3, -3), (-1, 1));
         assert_eq!(scroll(0, 0), (0, 0));
-        // Rounding is to the nearest line, halves away from zero.
+        // 丸めは最も近い行へ。半端な値は 0 から遠い側へ丸める。
         assert_eq!(scroll(0, 60), (0, -2));
         assert_eq!(scroll(0, 59), (0, -1));
     }
@@ -647,7 +648,7 @@ mod tests {
 
     #[test]
     fn emoji_never_split_across_chunks() {
-        // 19 units, then a 2-unit emoji: it must start the next chunk.
+        // 19 ユニットのあとに 2 ユニットの絵文字が来る。絵文字は次のチャンクの先頭になる。
         let text = format!("{}😀tail", "a".repeat(19));
         let chunks = texts(&plan(&Command::Type { text: text.clone() }));
         assert_eq!(chunks[0], "a".repeat(19));
@@ -660,7 +661,7 @@ mod tests {
 
     #[test]
     fn emoji_run_fills_chunks_exactly() {
-        let text = "😀".repeat(25); // 50 units
+        let text = "😀".repeat(25); // 50 ユニット
         let chunks = texts(&plan(&Command::Type { text: text.clone() }));
         let sizes: Vec<usize> = chunks.iter().map(|c| c.encode_utf16().count()).collect();
         assert_eq!(sizes, [20, 20, 10]);
@@ -669,14 +670,14 @@ mod tests {
 
     #[test]
     fn japanese_text_chunks_by_utf16_units() {
-        // BMP kana/kanji are one unit each: 25 chars -> 20 + 5.
+        // BMP のかな・漢字は 1 文字 1 ユニット。25 文字 -> 20 + 5。
         let text = "こんにちは世界、今日はいい天気ですね。散歩に行きましょう";
         let n = text.chars().count();
         let chunks = texts(&plan(&Command::Type { text: text.into() }));
         assert_eq!(chunks.concat(), text);
         assert_eq!(chunks[0].chars().count(), 20);
         assert_eq!(chunks.iter().map(|c| c.chars().count()).sum::<usize>(), n);
-        // Supplementary-plane kanji (2 units each) mixed in.
+        // 補助面の漢字（各 2 ユニット）が混ざる場合。
         let mixed = "𠮷野家で𩸽を食べる、𠮟られた。";
         let chunks = texts(&plan(&Command::Type { text: mixed.into() }));
         assert_eq!(chunks.concat(), mixed);
@@ -778,7 +779,7 @@ mod tests {
                 up("shift", Modifiers::CMD),
             ]
         );
-        // The held key is untouched by planning.
+        // 押されているキーは、計画では変わらない。
         assert_eq!(held.keys, vec![k("cmd")]);
     }
 
@@ -817,7 +818,7 @@ mod tests {
         assert_eq!(held.keys, vec![k("shift")]);
         let ev = plan_held(&Command::Hold(HoldTarget::Key(k("cmd"))), &mut held);
         assert_eq!(ev, vec![down("cmd", Modifiers::SHIFT | Modifiers::CMD)]);
-        // Holding again is a no-op.
+        // もう一度 hold しても何も起きない。
         assert!(plan_held(&Command::Hold(HoldTarget::Key(k("cmd"))), &mut held).is_empty());
         assert_eq!(held.keys.len(), 2);
     }
@@ -838,7 +839,7 @@ mod tests {
         let ev = plan_held(&Command::Release(ReleaseTarget::Key(k("cmd"))), &mut held);
         assert_eq!(ev, vec![up("cmd", Modifiers::SHIFT)]);
         assert_eq!(held.keys, vec![k("shift")]);
-        // Releasing something not held does nothing.
+        // 押されていないものを release しても何も起きない。
         assert!(plan_held(&Command::Release(ReleaseTarget::Key(k("cmd"))), &mut held).is_empty());
     }
 
@@ -859,7 +860,7 @@ mod tests {
             }]
         );
         assert_eq!(held.button, Some(MouseButton::Middle));
-        // A second hold is refused and changes nothing.
+        // 2 回目の hold は拒否され、何も変わらない。
         assert_eq!(
             plan_events(
                 &Command::Hold(HoldTarget::Mouse(MouseButton::Left)),
@@ -977,7 +978,7 @@ mod tests {
             },
             &mut held,
         );
-        // A refused click leaves it alone too.
+        // 拒否された click も、同じく何も変えない。
         assert!(
             plan_events(
                 &Command::Click {
@@ -993,9 +994,9 @@ mod tests {
         assert_eq!(held, before);
     }
 
-    // ---- edge cases ----
+    // ---- 境界ケース ----
 
-    /// The hover pause is in the plan, between move and press.
+    /// ホバーの間隔は、move と press の間にあり、計画に含まれる。
     #[test]
     fn hover_pause_is_planned_before_mouse_down() {
         for cmd in [
@@ -1016,8 +1017,8 @@ mod tests {
             assert!(matches!(ev[0], OsEvent::MouseMove { .. }), "{cmd:?}");
             assert_eq!(ev[1], OsEvent::Sleep { ms: HOVER_MS }, "{cmd:?}");
             assert!(matches!(ev[2], OsEvent::MouseDown { .. }), "{cmd:?}");
-            // Only the first press waits: the pause is for hover, not for
-            // double-click timing.
+            // 待つのは最初の press だけ。この間隔はホバーのためのもので、
+            // ダブルクリックのタイミングのためではない。
             assert_eq!(ev.iter().filter(|e| e.is_sleep()).count(), {
                 if matches!(cmd, Command::Drag { .. }) {
                     1 + 1 + 8
@@ -1028,8 +1029,8 @@ mod tests {
         }
     }
 
-    /// A click, double, drag or second hold while a button is held
-    /// would press and release it behind the agent's back: refused.
+    /// ボタンが押されている間の click、double、drag、2 回目の hold は、
+    /// エージェントの知らないところでそのボタンを押し直したり離したりするので拒否する。
     #[test]
     fn pointer_commands_are_refused_while_a_button_is_held() {
         let at = Point::new(1, 1);
@@ -1058,8 +1059,8 @@ mod tests {
         assert!(msg.contains("release mouse first"), "{msg}");
     }
 
-    /// Scroll moves the pointer
-    /// first, and with a button held that move is a drag.
+    /// scroll は先にポインタを動かす。
+    /// ボタンが押されている間は、その移動が drag になる。
     #[test]
     fn scroll_while_a_button_is_held_drags_to_the_spot() {
         let mut held = HeldState {
@@ -1083,8 +1084,8 @@ mod tests {
         ));
     }
 
-    /// Held command, control and option never become
-    /// flags of typed text; shift still does.
+    /// 押下中の command、control、option は、入力テキストの
+    /// flags にならない。shift は引き続き flags になる。
     #[test]
     fn typed_text_never_carries_shortcut_modifiers() {
         let mut held = HeldState {
@@ -1101,7 +1102,7 @@ mod tests {
         );
     }
 
-    /// Long text is paced, with no pause after the last chunk.
+    /// 長いテキストは間隔を置いて送り、最後のチャンクのあとには間隔を入れない。
     #[test]
     fn text_chunks_are_paced() {
         let ev = plan(&Command::Type {
@@ -1113,12 +1114,12 @@ mod tests {
         }
         assert!(matches!(ev[4], OsEvent::Unicode { .. }));
         assert_eq!(ev[1], OsEvent::Sleep { ms: TYPE_PACE_MS });
-        // One chunk: no pause at all.
+        // チャンクが 1 つなら、間隔はまったくない。
         assert_eq!(plan(&Command::Type { text: "hi".into() }).len(), 1);
     }
 
-    /// A repeated modifier in one press is pressed and lifted once, so the
-    /// events agree with the held-state tracking.
+    /// 1 回の press で同じ修飾キーが繰り返されても、押して離すのは 1 回だけ。
+    /// これで、イベントが押下状態の追跡と一致する。
     #[test]
     fn repeated_modifier_in_a_press_is_pressed_once() {
         let ev = plan(&Command::Press {

@@ -1,4 +1,4 @@
-//! Non-macOS stand-ins: the same public API, doing nothing.
+//! macOS 以外の代替実装。公開 API は同じで、何もしない。
 
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use vsa_types::{
     OsEvent, ParsedCommand, SessionClock, StopFlag,
 };
 
-/// Reads nothing on this OS: every `table_for` is `None`.
+/// この OS では何も読まない。`table_for` は常に `None`。
 #[derive(Debug)]
 pub struct AxElementSource {
     pid: i32,
@@ -31,8 +31,8 @@ impl ElementSource for AxElementSource {
     }
 }
 
-/// Runs nothing on this OS: every command fails with `unsupported`. The
-/// fallback is kept so `held` and `release_all` still reach it.
+/// この OS では何も実行しない。どのコマンドも `unsupported` で失敗する。`held` と
+/// `release_all` がそこまで届くよう、fallback は保持しておく。
 pub struct BackgroundExecutor {
     pid: i32,
     fallback: Box<dyn CommandSink>,
@@ -51,7 +51,7 @@ impl BackgroundExecutor {
         Self { pid, fallback }
     }
 
-    /// Nothing runs on this OS, so there is nothing to check.
+    /// この OS では何も実行されないので、確認するものがない。
     pub fn with_front_check(self, _front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
         self
     }
@@ -76,7 +76,7 @@ impl CommandSink for BackgroundExecutor {
     }
 }
 
-/// Reads nothing on this OS.
+/// この OS では何も読まない。
 pub struct DriveElementSource;
 
 impl DriveElementSource {
@@ -96,8 +96,8 @@ impl ElementSource for DriveElementSource {
     }
 }
 
-/// Element commands fail (there is never a table on this OS); everything
-/// else goes to `fallback`, so a dry run plans pixel commands as usual.
+/// 要素コマンドは失敗する(この OS にはテーブルがない)。それ以外はすべて `fallback` に
+/// 渡すので、dry run はピクセルコマンドをいつもどおり計画する。
 pub struct DriveExecutor {
     fallback: Box<dyn CommandSink>,
 }
@@ -132,7 +132,7 @@ impl CommandSink for DriveExecutor {
     }
 }
 
-/// Accessibility is a macOS permission; elsewhere it is never granted.
+/// Accessibility は macOS の権限であり、それ以外では付与されない。
 pub fn is_trusted(_prompt: bool) -> bool {
     false
 }
@@ -142,7 +142,7 @@ mod tests {
     use super::*;
     use vsa_types::Command;
 
-    /// A fallback that would succeed: the stub must not call it.
+    /// 成功する fallback。スタブがこれを呼んではならない。
     struct NoSink;
     #[async_trait]
     impl CommandSink for NoSink {

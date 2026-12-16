@@ -1,30 +1,30 @@
-//! Everything that talks to a model: planner providers, decision backends and
-//! speech-to-text, built from `vendor:model` spec strings.
+//! モデルと通信するものすべて: planner の provider、判定用のバックエンド、
+//! speech-to-text。いずれも `vendor:model` という spec 文字列から作る。
 //!
-//! Swapping models is a one-string change, and nothing outside this crate
-//! knows a vendor name. Start with [`provider`], [`decider`] and [`stt`].
+//! モデルの切り替えは文字列1つの変更で済み、この crate の外にはベンダー名を
+//! 知っているものがない。入口は [`provider`]、[`decider`]、[`stt`]。
 //!
-//! The public surface is the three factories, [`ModelConfig`], the helpers
-//! [`required_key_env`], [`key_envs`], [`default_decider_for`] and
-//! [`is_fake_spec`] (all vendor knowledge stays here), the default planner, [`LocalDecider`] and the fakes.
+//! 公開するのは、3つのファクトリ、[`ModelConfig`]、ヘルパーの [`required_key_env`]、
+//! [`key_envs`]、[`default_decider_for`]、[`is_fake_spec`](ベンダーに関する知識は
+//! すべてここに置く)、デフォルトの planner、[`LocalDecider`]、そして fake 群である。
 //!
-//! Coordinate space: each provider reports its model family's default through
-//! `Provider::coordinate_space`. That is only a default: the caller may
-//! override it (the brain has `BrainConfig.coordinate_space`).
+//! 座標空間: 各 provider は、モデルファミリーのデフォルトを
+//! `Provider::coordinate_space` で報告する。これはあくまでデフォルトで、呼び出し側は
+//! 上書きできる(brain には `BrainConfig.coordinate_space` がある)。
 //!
-//! Safety properties:
-//! - API keys are read from the environment at call time, never stored in a
-//!   struct, never printed, and scrubbed (with every `sk-...` shaped token)
-//!   from error messages.
-//! - Streams yield text as it arrives; nothing buffers a whole reply.
-//! - One HTTP client per [`ModelConfig`] (clones share it), with redirects
-//!   disabled so a key never follows a redirect to another host.
-//! - Every buffer that grows with remote input is bounded: SSE lines, reply
-//!   size, error bodies, command output.
-//! - A reply that stopped for any reason other than a normal end (token
-//!   limit, content filter, refusal, ...) ends with `ModelError::Truncated`.
-//! - [`FakeProvider`], [`FakeDecider`] and [`FakeStt`] make every other crate
-//!   testable offline.
+//! 安全上の性質:
+//! - API キーは呼び出しの時点で環境から読み、構造体には保存せず、出力もせず、
+//!   エラーメッセージからは(`sk-...` 形式のトークンすべてとともに)スクラブする。
+//! - ストリームはテキストが届いたそばから返す。返信全体をバッファすることはない。
+//! - [`ModelConfig`] ごとに HTTP クライアントを1つ持ち(clone は共有する)、
+//!   リダイレクトは無効にする。これにより、キーがリダイレクトで別のホストへ
+//!   渡ることはない。
+//! - リモートの入力に応じて大きくなるバッファはすべて上限を設ける: SSE の行、
+//!   返信のサイズ、エラーのボディ、コマンドの出力。
+//! - 正常な終了以外の理由(トークン上限、コンテンツフィルタ、拒否など)で止まった
+//!   返信は、`ModelError::Truncated` で終わる。
+//! - [`FakeProvider`]、[`FakeDecider`]、[`FakeStt`] により、ほかのすべての crate を
+//!   オフラインでテストできる。
 
 mod anthropic;
 mod config;

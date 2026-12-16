@@ -1,4 +1,4 @@
-//! The capture thread: grab, gate, encode, push.
+//! キャプチャスレッド。grab、ゲート判定、エンコード、push を行う。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,26 +13,25 @@ use crate::gate::ChangeGate;
 use crate::ring::FrameRing;
 use crate::scale::{encode_jpeg_with, resize_into};
 
-/// Capture settings.
+/// キャプチャの設定。
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
-    /// Grabs per second while active (upper bound; slow grabs lower it).
+    /// アクティブ時の毎秒の grab 回数(上限値。grab が遅いと下がる)。
     pub fps: f64,
-    /// Grabs per second while idle (see [`Capturer::set_active`]); never
-    /// above `fps`.
+    /// アイドル時の毎秒の grab 回数([`Capturer::set_active`] を参照)。`fps` を
+    /// 超えることはない。
     pub idle_fps: f64,
-    /// Long edge of the frames the model sees.
+    /// モデルに見せるフレームの長辺。
     pub max_edge: u32,
     pub jpeg_quality: u8,
-    /// Change-gate threshold (mean luma difference, 0..255).
+    /// 変化ゲートの閾値(輝度差の平均、0..255)。
     pub threshold: f32,
-    /// Keep a frame at least this often even when nothing changed.
+    /// 何も変化がなくても、少なくともこの間隔でフレームを残す。
     pub heartbeat: Duration,
-    /// How long dropping a [`Capturer`] waits for a grab in progress before
-    /// it leaves the thread to finish on its own (a grab can hang).
+    /// [`Capturer`] を drop するとき、実行中の grab をどれだけ待つか。これを過ぎたら
+    /// スレッドは放置して勝手に終わらせる(grab がハングすることがあるため)。
     pub join_wait: Duration,
-    /// Pause after a permission error, so a denied grab does not hammer the
-    /// OS.
+    /// 権限エラーの後に置く待ち時間。拒否された grab で OS に負荷をかけ続けないようにする。
     pub permission_backoff: Duration,
 }
 
@@ -51,20 +50,20 @@ impl Default for CaptureConfig {
     }
 }
 
-/// Counters for `vsa capture` and diagnostics.
+/// `vsa capture` と診断向けのカウンタ。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CaptureStats {
-    /// Successful grabs.
+    /// 成功した grab の数。
     pub grabs: u64,
-    /// Frames pushed to the ring.
+    /// リングに push したフレームの数。
     pub kept: u64,
-    /// Grabs the gate dropped.
+    /// ゲートが捨てた grab の数。
     pub dropped: u64,
-    /// Failed grabs or encodes.
+    /// 失敗した grab またはエンコードの数。
     pub errors: u64,
     pub last_grab_ms: f64,
     pub last_encode_ms: f64,
-    /// Score of the most recent grab.
+    /// 直近の grab のスコア。
     pub last_score: f32,
 }
 
@@ -72,17 +71,17 @@ pub struct CaptureStats {
 struct Shared {
     stats: Mutex<CaptureStats>,
     last_error: Mutex<Option<String>>,
-    /// Stop request and wake-up flag, plus a condvar so a sleeping thread
-    /// wakes at once.
+    /// 停止要求と起床フラグ。あわせて condvar も持ち、眠っているスレッドをすぐ
+    /// 起こせるようにする。
     ctl: (Mutex<Ctl>, Condvar),
-    /// True while capture runs at `idle_fps`. Capture starts active.
+    /// `idle_fps` で動いている間は true。キャプチャは active の状態で始まる。
     idle: AtomicBool,
 }
 
 #[derive(Default)]
 struct Ctl {
     stop: bool,
-    /// Set when the capture rate went up: cut the current sleep short.
+    /// キャプチャのレートが上がったときに立てる。今の sleep を打ち切るためのもの。
     wake: bool,
 }
 
@@ -90,7 +89,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Runs the capture loop on its own thread; stops and joins on drop.
+/// 専用スレッドでキャプチャのループを動かす。drop すると停止して join する。
 pub struct Capturer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -98,8 +97,8 @@ pub struct Capturer {
 }
 
 impl Capturer {
-    /// Start capturing into `ring`. If the thread cannot be spawned the error
-    /// shows up in [`Capturer::last_failure`].
+    /// `ring` へのキャプチャを始める。スレッドを起動できなかった場合、そのエラーは
+    /// [`Capturer::last_failure`] に現れる。
     pub fn start(
         grabber: Box<dyn ScreenGrabber>,
         ring: Arc<FrameRing>,
@@ -130,9 +129,8 @@ impl Capturer {
         *lock(&self.shared.stats)
     }
 
-    /// Switch between the configured `fps` (`true`, the start-up state) and
-    /// `idle_fps` (`false`). Becoming active wakes the thread at once instead
-    /// of waiting out an idle period.
+    /// 設定済みの `fps`(`true`、起動時の状態)と `idle_fps`(`false`)を切り替える。
+    /// active になると、アイドル期間が明けるのを待たずにスレッドをすぐ起こす。
     pub fn set_active(&self, active: bool) {
         let was_idle = self.shared.idle.swap(!active, Ordering::SeqCst);
         if active && was_idle {
@@ -141,11 +139,10 @@ impl Capturer {
         }
     }
 
-    /// The most recent capture failure of the session, for its summary
-    /// (sticky: it is not cleared when grabs recover, unlike
-    /// [`vsa_types::FrameFeed::last_error`], which says whether capture is
-    /// failing right now). A permission error is stored once, with the fix
-    /// spelled out.
+    /// セッション中で最新のキャプチャ失敗。セッションのサマリー向け
+    /// (sticky で、grab が回復しても消えない。今まさに失敗しているかどうかを示す
+    /// [`vsa_types::FrameFeed::last_error`] とは違う)。権限エラーは、対処法を
+    /// 明記した形で1回だけ保存する。
     pub fn last_failure(&self) -> Option<String> {
         lock(&self.shared.last_error).clone()
     }
@@ -158,22 +155,22 @@ impl Drop for Capturer {
             self.shared.ctl.1.notify_all();
         }
         if let Some(h) = self.thread.take() {
-            // A grab can hang (a stuck system capture call): never block
-            // shutdown on it. The thread stops after that grab returns.
+            // grab はハングすることがある(システムのキャプチャ呼び出しが固まる)。
+            // そのためシャットダウンは決してそれを待たない。スレッドはその grab が戻った後に止まる。
             let end = Instant::now() + self.join_wait;
             while !h.is_finished() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if h.is_finished() {
-                // A panic inside the thread is already contained in `run`.
+                // スレッド内の panic は `run` ですでに封じ込めてある。
                 let _ = h.join();
             }
         }
     }
 }
 
-/// Sleep up to `d`, returning true early if a stop was requested. A wake-up
-/// (capture became active) ends the sleep early but is not a stop.
+/// 最長 `d` だけ sleep し、停止が要求されたら早めに true を返す。起床(キャプチャが
+/// active になった)は sleep を早く終えるが、停止ではない。
 fn sleep_or_stop(shared: &Shared, d: Duration) -> bool {
     let deadline = Instant::now() + d;
     let mut ctl = lock(&shared.ctl.0);
@@ -197,20 +194,20 @@ fn is_stopped(shared: &Shared) -> bool {
     lock(&shared.ctl.0).stop
 }
 
-/// Everything one grab-gate-push step needs.
+/// 1回の grab、ゲート判定、push のステップに必要なものすべて。
 struct Pipeline<'a> {
     ring: &'a FrameRing,
     clock: SessionClock,
     cfg: &'a CaptureConfig,
     gate: ChangeGate,
     display: DisplayGeometry,
-    /// The one grab buffer, reused for every grab of the session.
+    /// 1つの grab バッファ。セッション中のすべての grab で再利用する。
     buf: RawImage,
-    /// Downscale target for grabbers that ignore `max_edge`; reused.
+    /// `max_edge` を無視する grabber 向けの縮小先。再利用する。
     scaled: RawImage,
-    /// RGB scratch for the JPEG encoder; reused.
+    /// JPEG エンコーダ用の RGB 作業バッファ。再利用する。
     rgb: Vec<u8>,
-    /// The last encoded frame's JPEG and size, shared by unchanged heartbeats.
+    /// 直近にエンコードしたフレームの JPEG とサイズ。変化のないハートビートで共有する。
     prev_jpeg: Option<(Bytes, u32, u32)>,
 }
 
@@ -223,11 +220,11 @@ impl Pipeline<'_> {
         let t = self.clock.now();
         let started = Instant::now();
         grabber.grab_into(self.cfg.max_edge, &mut self.buf)?;
-        // The grabber may have followed a resolution or arrangement change:
-        // frames carry the geometry of the grab they came from.
+        // grabber は解像度や配置の変更に追従していることがある。
+        // フレームには、取得元の grab のジオメトリを持たせる。
         self.display = grabber.display();
         let grab_ms = started.elapsed().as_secs_f64() * 1000.0;
-        // Normally `None`: grabbers already scale to `max_edge`.
+        // 通常は `None`。grabber がすでに `max_edge` に合わせて縮小しているため。
         let img = if resize_into(&self.buf, self.cfg.max_edge, &mut self.scaled) {
             &self.scaled
         } else {
@@ -244,13 +241,13 @@ impl Pipeline<'_> {
             }
         }
         if !d.keep {
-            // Still matches the newest kept frame: lets observers tell "quiet
-            // screen" from "stale capture".
+            // 残した最新フレームとまだ一致している。これにより、観測側は「静かな画面」と
+            // 「止まったキャプチャ」を区別できる。
             self.ring.mark_verified(t);
             return Ok(());
         }
-        // A heartbeat of an unchanged screen of the same size is the same
-        // picture: share the previous JPEG instead of encoding again.
+        // 同じサイズの画面が変化していないときのハートビートは、同じ絵である。
+        // 再エンコードせず、前の JPEG を共有する。
         let reused = self
             .prev_jpeg
             .as_ref()
@@ -338,7 +335,7 @@ fn run(
         if let Some(e) = err {
             lock(&shared.stats).errors += 1;
             if matches!(e, CaptureError::Permission(_)) {
-                // Report once, and do not hammer the OS while it is denied.
+                // 1回だけ報告し、拒否されている間は OS に負荷をかけない。
                 let msg = format!(
                     "{e}. Allow screen recording for this app in System Settings > Privacy & Security > Screen Recording, then restart."
                 );
@@ -381,7 +378,7 @@ mod tests {
 
     type Script = Arc<Mutex<Vec<Result<RawImage, CaptureError>>>>;
 
-    /// Plays the script in order, then repeats `fallback`.
+    /// スクリプトを順に再生し、その後は `fallback` を繰り返す。
     struct FakeGrabber {
         script: Script,
         fallback: u8,
@@ -416,8 +413,8 @@ mod tests {
         }
     }
 
-    /// Fills the caller's buffer in place and records where it lives; fails
-    /// while `fail` is set.
+    /// 呼び出し側のバッファをその場で埋め、その場所を記録する。`fail` が立っている間は
+    /// 失敗する。
     struct ReuseGrabber {
         ptrs: Arc<Mutex<Vec<usize>>>,
         fail: Arc<AtomicBool>,
@@ -472,7 +469,7 @@ mod tests {
         )
     }
 
-    /// Test-side handles onto a [`ReuseGrabber`].
+    /// [`ReuseGrabber`] を操作するテスト側のハンドル。
     struct ReuseGrabber2 {
         ptrs: Arc<Mutex<Vec<usize>>>,
         fail: Arc<AtomicBool>,
@@ -583,7 +580,7 @@ mod tests {
             ..fast_cfg()
         };
         let (cap, ring) = start(script, cfg, false);
-        // Backoff after a permission error is `permission_backoff`.
+        // 権限エラーの後のバックオフは `permission_backoff` である。
         assert!(wait_until(
             || ring.newest().is_some() || cap.stats().errors >= 2
         ));
@@ -615,8 +612,8 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
-    /// Reports a display that changes after the first grab; the second
-    /// grab blocks until released when `block` is set.
+    /// 最初の grab の後でディスプレイが変わったことを報告する。`block` が立っている
+    /// 場合、2回目の grab は解放されるまでブロックする。
     struct MovingGrabber {
         grabs: Arc<AtomicUsize>,
         block: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -698,7 +695,7 @@ mod tests {
             took >= Duration::from_millis(50) && took < Duration::from_secs(1),
             "{took:?}"
         );
-        // Let the detached thread finish.
+        // 切り離したスレッドが終わるのを待つ。
         *lock(&gate.0) = true;
         gate.1.notify_all();
     }
@@ -778,9 +775,9 @@ mod tests {
 
     #[test]
     fn set_active_switches_rate_and_wakes_at_once() {
-        // The slowest idle rate (0.1 per second, a 10 s period): idle grabs
-        // are rare whatever the load, and only an immediate wake can deliver
-        // more grabs within the 5 s `wait_until` bound.
+        // 最も遅いアイドルレート(毎秒0.1回、10秒周期)では、アイドル時の grab は
+        // 負荷にかかわらず稀で、5秒の `wait_until` の上限内でさらに grab を
+        // 増やせるのは、すぐに起こした場合だけである。
         let cfg = CaptureConfig {
             idle_fps: 0.1,
             ..fast_cfg()
@@ -791,7 +788,7 @@ mod tests {
         let idle_grabs = probe.grabs.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(50));
         let after = probe.grabs.load(Ordering::SeqCst);
-        // At most the grab that was under way when the switch came.
+        // 切り替わった時点で進行中だった grab までに収まる。
         assert!(after <= idle_grabs + 1, "idle: {idle_grabs} -> {after}");
         cap.set_active(true);
         assert!(wait_until(

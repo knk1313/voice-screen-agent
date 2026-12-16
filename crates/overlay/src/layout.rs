@@ -1,68 +1,67 @@
-//! Turn a [`Scene`] into simple drawing operations for one screen.
+//! [`Scene`] を、1つの画面向けの単純な描画操作に変換する。
 //!
-//! Platform-free: the AppKit view only strokes, fills and draws text where
-//! these operations say. Ink is drawn on every screen it overlaps (so an
-//! arrow can cross a display edge); the marker's text pills and the state
-//! line appear on one screen only and are kept inside it.
+//! プラットフォームに依存しない。AppKit のビューは、この操作が指示する場所で線を引き、
+//! 塗り、テキストを描くだけである。インクはそれが重なるすべての画面に描く(矢印が
+//! ディスプレイの境界をまたげるようにするため)。マーカーのテキストの pill と状態行は
+//! 1つの画面だけに出し、その画面の内側に収める。
 
 use vsa_types::{AgentState, GlobalPoint, Ink};
 
 use crate::scene::Scene;
 use crate::screens::{LocalPoint, ScreenGeom, screen_index_for};
 
-/// Font size for all overlay text, in points.
+/// オーバーレイのすべてのテキストのフォントサイズ(ポイント)。
 pub const FONT_SIZE: f64 = 12.0;
-/// Horizontal / vertical padding inside a text pill.
+/// テキスト pill 内の水平/垂直のパディング。
 pub const PILL_PAD_X: f64 = 9.0;
 pub const PILL_PAD_Y: f64 = 4.0;
-/// Gap between stacked pills.
+/// 積み重ねた pill の間隔。
 pub const PILL_GAP: f64 = 6.0;
-/// Keep pills this far from screen edges.
+/// pill を画面の端からこの距離だけ離す。
 pub const EDGE_MARGIN: f64 = 8.0;
-/// Pills start this far right of and below the marker.
+/// pill はマーカーの右と下から、この距離だけ離して始める。
 pub const MARKER_OFFSET: f64 = 16.0;
-/// Without a marker, the state stack sits this far below the top of the
-/// main screen (clear of the menu bar).
+/// マーカーがない場合、状態の積み重ねは、メイン画面の上端からこの距離だけ下に置く
+/// (メニューバーを避ける)。
 pub const TOP_INSET: f64 = 44.0;
-/// Marker ring radius.
+/// マーカーのリングの半径。
 pub const MARKER_RADIUS: f64 = 9.0;
-/// Arrow head length.
+/// 矢印の頭の長さ。
 pub const ARROW_HEAD: f64 = 14.0;
-/// Extra room around ink when deciding whether it touches a screen.
+/// インクが画面に触れているかを判定するときの、周囲の余白。
 const CULL_MARGIN: f64 = 24.0;
 
-/// What a text pill is for; the renderer picks colours from it.
+/// テキスト pill の用途。レンダラはこれから色を選ぶ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PillKind {
-    /// The marker's label.
+    /// マーカーのラベル。
     Label,
-    /// The state line.
+    /// 状態行。
     State(AgentState),
-    /// The last `say` text.
+    /// 直近の `say` テキスト。
     Say,
 }
 
-/// One drawing operation in a screen's local, flipped coordinates.
+/// 1つの画面のローカルな flipped 座標での、1回の描画操作。
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawOp {
-    /// Stroked circle (ink).
+    /// 線で描いた円(インク)。
     Circle { center: LocalPoint, radius: f64 },
-    /// Translucent, outlined rounded rectangle (ink).
+    /// 半透明で輪郭つきの角丸矩形(インク)。
     Highlight {
         origin: LocalPoint,
         width: f64,
         height: f64,
     },
-    /// A line from `from` to `shaft_end` and a filled triangle `head`.
+    /// `from` から `shaft_end` までの線と、塗りつぶした三角形 `head`。
     Arrow {
         from: LocalPoint,
         shaft_end: LocalPoint,
         head: [LocalPoint; 3],
     },
-    /// The target marker (ring with a dot) centred on `center`.
+    /// `center` を中心とするターゲットマーカー(点つきのリング)。
     Marker { center: LocalPoint },
-    /// A rounded pill with one line of text; `text_origin` is the top-left
-    /// of the text.
+    /// テキスト1行を載せた角丸の pill。`text_origin` はテキストの左上。
     Pill {
         origin: LocalPoint,
         width: f64,
@@ -73,9 +72,8 @@ pub enum DrawOp {
     },
 }
 
-/// Lay out `scene` for screen `index` of `screens` (index 0 is the main
-/// display). `measure` returns the width and height of one line of text at
-/// [`FONT_SIZE`].
+/// `screens` の画面 `index`(index 0 がメインディスプレイ)向けに `scene` をレイアウトする。
+/// `measure` は、[`FONT_SIZE`] でのテキスト1行の幅と高さを返す。
 pub fn layout(
     scene: &Scene,
     screens: &[ScreenGeom],
@@ -93,7 +91,7 @@ pub fn layout(
         }
     }
 
-    // Which screen hosts the marker and the text stack.
+    // マーカーとテキストの積み重ねを載せる画面。
     let marker = scene.marker();
     let marker_screen = marker.and_then(|m| screen_index_for(screens, m.at));
     if let Some(m) = marker
@@ -120,7 +118,7 @@ pub fn layout(
         return ops;
     }
 
-    // The stack goes next to a visible marker, else on the main screen.
+    // 積み重ねは、見えているマーカーの隣に置く。なければメイン画面に置く。
     let anchor = match (marker, marker_screen) {
         (Some(m), Some(i)) if i == index => Some(Anchor::Marker(screen.to_local(m.at))),
         (Some(_), Some(_)) => None,
@@ -204,8 +202,8 @@ enum Anchor {
     TopCenter,
 }
 
-/// True when the box spanned by `a` and `b`, grown by `pad`, overlaps the
-/// screen (with a small margin).
+/// `a` と `b` が張る矩形を `pad` だけ広げたものが、画面(少し余白を含む)と
+/// 重なるときに true。
 fn touches(screen: &ScreenGeom, a: GlobalPoint, b: GlobalPoint, pad: f64) -> bool {
     let min_x = a.x.min(b.x) - pad - CULL_MARGIN;
     let max_x = a.x.max(b.x) + pad + CULL_MARGIN;
@@ -374,7 +372,7 @@ mod tests {
         let ops = layout(&s, &scr, 0, &measure);
         let ps = pills(&ops);
         assert_eq!(ps.len(), 2);
-        // Left of and above the marker.
+        // マーカーの左上。
         assert!(ps[0].0.x + ps[0].1 <= 1435.0);
         assert!(ps[1].0.y + ps[1].2 <= 895.0);
         assert_inside(&scr[0], &ops);
@@ -448,7 +446,7 @@ mod tests {
             }),
             0.0,
         );
-        // Crosses from the left display onto the main one.
+        // 左のディスプレイからメインへまたがる。
         s.apply(
             Message::Ink(Ink::Arrow {
                 from: p(-200.0, 300.0),

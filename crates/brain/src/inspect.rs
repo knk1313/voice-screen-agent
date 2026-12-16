@@ -1,6 +1,6 @@
-//! `inspect X Y W H`: a zoomed crop of the frame for the next turn; and the
-//! frame comparisons the dispatcher uses to tell whether the screen a
-//! command was judged on is still the screen.
+//! `inspect X Y W H`。次のターンのための、フレームの拡大した切り抜き。
+//! それと、ディスパッチャが使うフレームの比較。コマンドを判定した画面が
+//! いまも同じ画面かどうかを判断するためのもの。
 
 use std::io::Cursor;
 
@@ -10,15 +10,15 @@ use image::imageops::FilterType;
 use image::{ImageFormat, load_from_memory_with_format};
 use vsa_types::{Frame, Point, Rect};
 
-/// Longest edge the crop is scaled toward.
+/// 切り抜きを拡大縮小して近づける、長辺の長さ。
 const TARGET_EDGE: f64 = 640.0;
-/// Never upscale more than this.
+/// これ以上は拡大しない。
 const MAX_SCALE: f64 = 4.0;
 const QUALITY: u8 = 80;
 
-/// Crop `rect` out of `frame` (clamped to it), upscale up to 4x toward a
-/// 640 px long edge, and encode it as a new JPEG frame. Blocking (decode and
-/// encode): call it off the async runtime.
+/// `frame` から `rect` を切り抜き（範囲内に丸める）、長辺 640 px に向けて
+/// 最大 4 倍まで拡大し、新しい JPEG フレームとしてエンコードする。ブロックする
+/// （デコードとエンコード）。async ランタイムの外から呼ぶこと。
 pub(crate) fn crop(frame: &Frame, rect: Rect) -> Result<Frame, String> {
     let img = load_from_memory_with_format(&frame.jpeg, ImageFormat::Jpeg)
         .map_err(|e| format!("cannot decode the screenshot: {e}"))?;
@@ -61,19 +61,19 @@ pub(crate) fn crop(frame: &Frame, rect: Rect) -> Result<Frame, String> {
     })
 }
 
-/// Side of the square compared around a target point, and of the tiles
-/// [`changed_area`] compares.
+/// 対象の点の周りで比べる正方形の一辺。[`changed_area`] が比べるタイルの
+/// 一辺でもある。
 pub(crate) const COMPARE_BOX: i32 = 96;
-/// Mean absolute luma difference (0..=255) above which a box counts as
-/// changed. JPEG noise between two encodings of the same screen and a
-/// blinking caret stay well below it; a new button, dialog or page does not.
+/// 輝度の差の平均絶対値（0..=255）。これを超えると、その領域が変化したと
+/// 数える。同じ画面を 2 回エンコードしたときの JPEG ノイズや、点滅する
+/// キャレットは、これを十分に下回る。新しいボタン、ダイアログ、ページは超える。
 const CHANGED_LUMA: f64 = 4.0;
 
 type Luma = image::ImageBuffer<image::Luma<u8>, Vec<u8>>;
 
-/// Both frames decoded to grayscale, or `None` when they cannot be
-/// compared pixel for pixel (another size, a JPEG that does not decode):
-/// callers count that as changed.
+/// 両方のフレームをグレースケールにデコードしたもの。ピクセル単位で比べられないとき
+/// （サイズが違う、JPEG がデコードできない）は `None`。
+/// 呼び出し側は、それを変化したものと数える。
 fn decode_pair(before: &Frame, after: &Frame) -> Option<(Luma, Luma)> {
     if (before.width, before.height) != (after.width, after.height) {
         return None;
@@ -87,8 +87,8 @@ fn decode_pair(before: &Frame, after: &Frame) -> Option<(Luma, Luma)> {
     (a.dimensions() == b.dimensions()).then_some((a, b))
 }
 
-/// Whether the box `x0..x1` x `y0..y1` differs by more than
-/// [`CHANGED_LUMA`] on average. An empty box counts as changed.
+/// 領域 `x0..x1` x `y0..y1` の輝度が、平均で [`CHANGED_LUMA`] より大きく
+/// 違うか。空の領域は、変化したものと数える。
 fn box_changed(a: &Luma, b: &Luma, (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> bool {
     let mut sum = 0.0;
     let mut n = 0.0;
@@ -103,15 +103,15 @@ fn box_changed(a: &Luma, b: &Luma, (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -
     n == 0.0 || sum / n > CHANGED_LUMA
 }
 
-/// The same frame: nothing to decode.
+/// 同じフレーム。デコードするものはない。
 fn same_frame(before: &Frame, after: &Frame) -> bool {
     before.seq == after.seq && before.jpeg == after.jpeg
 }
 
-/// Whether the screen around any of `points` differs between `before` and
-/// `after` (a [`COMPARE_BOX`] square around each, clamped to the frame).
-/// Frames of different sizes, and frames that cannot be decoded, count as
-/// changed. Blocking (decodes JPEGs): call it off the async runtime.
+/// `points` のどれかの周りの画面が、`before` と `after` で違うか
+/// （各点の周りの [`COMPARE_BOX`] の正方形で、フレーム内に丸める）。
+/// サイズが違うフレームと、デコードできないフレームは、変化したものと数える。
+/// ブロックする（JPEG をデコードする）。async ランタイムの外から呼ぶこと。
 pub(crate) fn region_changed(before: &Frame, after: &Frame, points: &[Point]) -> bool {
     if same_frame(before, after) {
         return false;
@@ -129,10 +129,10 @@ pub(crate) fn region_changed(before: &Frame, after: &Frame, points: &[Point]) ->
     })
 }
 
-/// The share (0..=1) of the frame's [`COMPARE_BOX`] tiles whose mean luma
-/// differs between `before` and `after` by more than the noise threshold.
-/// 1.0 for frames of different sizes and frames that cannot be decoded.
-/// Blocking (decodes JPEGs): call it off the async runtime.
+/// フレームの [`COMPARE_BOX`] タイルのうち、輝度の平均が `before` と `after` で
+/// ノイズのしきい値より大きく違うものの割合（0..=1）。
+/// サイズが違うフレームと、デコードできないフレームは 1.0。
+/// ブロックする（JPEG をデコードする）。async ランタイムの外から呼ぶこと。
 pub(crate) fn changed_area(before: &Frame, after: &Frame) -> f64 {
     if same_frame(before, after) {
         return 0.0;
@@ -177,7 +177,7 @@ mod tests {
             ..jpeg_frame(400, 300, 3)
         };
         assert!(region_changed(&before, &other, &p));
-        // Points at the edge are clamped; every point counts.
+        // 端の点は範囲内に丸める。どの点も数える。
         assert!(region_changed(&before, &other, &[Point::new(0, 0)]));
         assert!(region_changed(&before, &jpeg_frame(200, 150, 4), &p));
         let broken = Frame {
@@ -203,7 +203,7 @@ mod tests {
             ..jpeg_frame(400, 300, 5)
         };
         assert_eq!(changed_area(&before, &broken), 1.0);
-        // One changed corner tile out of 5 x 4.
+        // 5 x 4 のうち、角のタイル 1 つだけが変化した。
         let corner = Frame {
             jpeg: corner_jpeg(400, 300),
             ..jpeg_frame(400, 300, 6)
