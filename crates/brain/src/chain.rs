@@ -77,10 +77,28 @@ pub(crate) fn keys_after_open(
     }
     let name = front.or_else(|| receiver.map(|r| r.name.as_str()));
     match name {
+        // Finder を前面とみなしてよいのは、フォルダーやファイルを開いたときだけ。
+        // アプリの起動に失敗して Finder が前に残った場合に、キーを Finder へ送らない。
+        Some(f)
+            if f.trim().eq_ignore_ascii_case("finder")
+                && !opened
+                    .trim()
+                    .trim_end_matches(".app")
+                    .eq_ignore_ascii_case("finder")
+                && !looks_like_path(opened) =>
+        {
+            Err("the opened app is not the frontmost app".into())
+        }
         Some(f) if crate::util::same_app(opened, f) => Ok(()),
         Some(_) => Err("the opened app is not the frontmost app".into()),
         None => Err("the frontmost app is unknown".into()),
     }
+}
+
+/// フォルダーやファイルのパスらしいか（`/`・`~` で始まる、または `/` を含む）。
+fn looks_like_path(opened: &str) -> bool {
+    let t = opened.trim();
+    t.starts_with('/') || t.starts_with('~') || t.contains('/')
 }
 
 /// 続きに置かれたキー入力か（`press`、`type`）。
@@ -134,6 +152,13 @@ pub(crate) fn open_needs_look(prev: &Command, drive: bool, acts: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn finder_in_front_after_an_app_open_is_not_the_opened_app() {
+        assert!(super::keys_after_open("Slack", true, Some("Finder"), None).is_err());
+        assert!(super::keys_after_open("~/Downloads", true, Some("Finder"), None).is_ok());
+        assert!(super::keys_after_open("Finder", true, Some("Finder"), None).is_ok());
+    }
     use super::*;
     use vsa_types::{Point, Rect};
 
