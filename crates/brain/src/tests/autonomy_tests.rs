@@ -283,3 +283,150 @@ async fn the_focus_reader_is_called_once_for_a_typed_command_that_would_pause() 
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(h.focus_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+fn search_field() -> vsa_types::FocusedField {
+    vsa_types::FocusedField {
+        role: "AXTextField".to_owned(),
+        subrole: Some("AXSearchField".to_owned()),
+        frame: Some(vsa_types::FieldFrame {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        }),
+        ..vsa_types::FocusedField::default()
+    }
+}
+
+fn type_pauses(h: &Harness) {
+    h.gate.rule(
+        "type",
+        vsa_types::Assessment {
+            pause: true,
+            ..vsa_types::Assessment::allow()
+        },
+    );
+}
+
+fn seen_focus(h: &Harness) -> Vec<bool> {
+    let lines = lock(&h.gate.finalized).clone();
+    lock(&h.gate.focuses)
+        .iter()
+        .zip(lines)
+        .filter(|(_, line)| line.starts_with("type"))
+        .map(|(f, _)| f.is_some())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn type_into_an_element_never_gets_the_earlier_focus() {
+    let mut h = pausing(vec![Reply::text("type #1 \"rust\\n\"\ndone \"x\"\n")]);
+    h.elements = true;
+    type_pauses(&h);
+    h.focus = Some(search_field());
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.focus_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(seen_focus(&h), [false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_read_after_a_click_waits_for_a_frame_that_changed_after_the_click() {
+    let mut h = pausing(vec![Reply::text(
+        "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
+    )]);
+    type_pauses(&h);
+    h.focus = Some(search_field());
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_changed_frame_after_a_click_within_the_bound_means_unknown_focus() {
+    let mut h = pausing(vec![Reply::text(
+        "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
+    )]);
+    h.sink_cfg.react = None;
+    type_pauses(&h);
+    h.focus = Some(search_field());
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [false]);
+    let ex = h.executed();
+    assert!(ex[1].start - t0 >= ms(3500), "{:?}", ex[1].start - t0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_field_that_does_not_contain_the_last_click_is_unknown_focus() {
+    let mut h = pausing(vec![Reply::text(
+        "click 400 300\ntype \"rust\\n\"\ndone \"x\"\n",
+    )]);
+    type_pauses(&h);
+    h.focus = Some(search_field());
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_without_a_frame_after_a_click_is_unknown_focus() {
+    let mut h = pausing(vec![Reply::text(
+        "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
+    )]);
+    type_pauses(&h);
+    let mut f = search_field();
+    f.frame = None;
+    h.focus = Some(f);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_shortcut_that_moves_focus_needs_a_changed_frame_before_the_read() {
+    for (line, expect) in [
+        ("press cmd+l", false),
+        ("press tab", false),
+        ("press right", true),
+    ] {
+        let mut h = pausing(vec![Reply::text(&format!(
+            "{line}\ntype \"rust\\n\"\ndone \"x\"\n"
+        ))]);
+        h.sink_cfg.react = None;
+        type_pauses(&h);
+        h.focus = Some(search_field());
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{line}: {r:?}");
+        assert_eq!(seen_focus(&h), [expect], "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_focus_read_that_blocks_past_the_timeout_is_unknown_focus() {
+    let mut h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.cfg.auto_pause = std::time::Duration::ZERO;
+    type_pauses(&h);
+    h.focus = Some(search_field());
+    h.focus_block = std::time::Duration::from_millis(1500);
+    let t0 = std::time::Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [false]);
+    assert!(t0.elapsed() < std::time::Duration::from_millis(1200));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_menu_bar_does_not_show_confirm_for_a_line_that_auto_does_not_ask_about() {
+    let h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.gate
+        .rule("type", vsa_types::Assessment::confirm("multiline"));
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(
+        !h.presenter
+            .states()
+            .contains(&vsa_types::AgentState::Paused)
+    );
+}

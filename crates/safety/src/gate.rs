@@ -146,7 +146,7 @@ impl RuleGate {
             && a.verdict == Verdict::Confirm
             && a.reason == MULTILINE_REASON
             && now.held.is_empty()
-            && cmd.typed_text().is_some_and(is_one_line_then_return)
+            && matches!(cmd, Command::Type { text } if is_one_line_then_return(text))
             && now
                 .focus
                 .is_some_and(|f| is_search_or_address_bar(f, now.receiver))

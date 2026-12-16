@@ -59,4 +59,6 @@ pub use model::{
     ChatRequest, CoordinateSpace, ModelError, ModelUsage, Provider, TextStream, UsageSlot,
 };
 pub use present::{AgentState, Ink, NullPresenter, Presenter};
-pub use safety::{AppRef, Assessment, Confirmer, FocusedField, SafetyGate, Situation, Verdict};
+pub use safety::{
+    AppRef, Assessment, Confirmer, FieldFrame, FocusedField, SafetyGate, Situation, Verdict,
+};

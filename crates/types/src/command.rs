@@ -173,6 +173,27 @@ impl Command {
         )
     }
 
+    /// キーボードの焦点を別の欄へ動かしうるコマンド。ポインターの押下、要素のコマンド、
+    /// `open`、`tab`・`return`・`escape` を含むキー、cmd・control・option を使うショートカット。
+    pub fn may_move_focus(&self) -> bool {
+        match self {
+            Self::Click { .. }
+            | Self::Double { .. }
+            | Self::Drag { .. }
+            | Self::Open { .. }
+            | Self::PressElement { .. }
+            | Self::TypeElement { .. }
+            | Self::FocusElement { .. } => true,
+            Self::Press { keys } => keys.iter().any(|k| {
+                matches!(
+                    k.base_name(),
+                    "tab" | "return" | "escape" | "cmd" | "control" | "option"
+                )
+            }),
+            _ => false,
+        }
+    }
+
     /// オーバーレイに描くだけのコマンド。
     pub fn is_show(&self) -> bool {
         matches!(
