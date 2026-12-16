@@ -36,7 +36,7 @@ curl -sS -N http://127.0.0.1:47821/v1/events -H "Authorization: Bearer $TOKEN"
 
 ## Swift(音声入力アプリから呼ぶ)
 
-`server.json` の `pid` のプロセスが動いていることを確かめてからトークンを送る。強制終了のあとに残った `server.json` のポートを、別のプログラムが使っていることがあるため。
+`server.json` の `pid` のプロセスが `vsa` であることを確かめてからトークンを送る。強制終了のあとに残った `server.json` のポートやプロセスIDを、別のプログラムが使っていることがあるため(`kill(pid, 0)` では、プロセスが動いていることしかわからない)。
 
 ```swift
 import Foundation
@@ -58,7 +58,7 @@ struct AgentClient {
         guard
             let infoData = try? Data(contentsOf: dir.appendingPathComponent("server.json")),
             let info = try? JSONDecoder().decode(Info.self, from: infoData),
-            kill(info.pid, 0) == 0,  // そのプロセスが動いている
+            isAgent(info.pid),
             let token = try? String(contentsOf: dir.appendingPathComponent("api-token"), encoding: .utf8),
             let url = URL(string: "http://127.0.0.1:\(info.port)/v1/tasks")
         else { return nil }
@@ -70,18 +70,25 @@ struct AgentClient {
         // if_busy は付けない(既定の follow に任せる)。
         request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "request_id": requestID])
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: request)
-        } catch {
-            // 通信の失敗だけ、同じ request_id で1回送り直す(重複にはならない)。
-            (data, response) = try await URLSession.shared.data(for: request)
+        // 通信の失敗と 408(最初の指示は起動を待つ)だけ、同じ request_id で1回送り直す
+        // (同じ指示が duplicate で返り、2回は実行されない)。
+        var result = try? await URLSession.shared.data(for: request)
+        if result == nil || (result?.1 as? HTTPURLResponse)?.statusCode == 408 {
+            result = try await URLSession.shared.data(for: request)
         }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let result, let http = result.1 as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
             return nil  // 401、409、422、503 など。本文の error.message を見せる
         }
-        return try JSONDecoder().decode(Accepted.self, from: data)
+        return try JSONDecoder().decode(Accepted.self, from: result.0)
+    }
+
+    /// `pid` の実行ファイルの名前が `vsa` か。
+    private func isAgent(_ pid: Int32) -> Bool {
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+        let path = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return URL(fileURLWithPath: path).lastPathComponent == "vsa"
     }
 }
 ```

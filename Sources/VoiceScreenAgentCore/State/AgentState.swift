@@ -27,6 +27,9 @@ public struct AgentState: Equatable, Sendable {
     public var taskID: String?
     /// 指示を受けられない理由
     public var problems: [Problem] = []
+    /// 停止を押した（停止の言葉を含む）。止めたあとに届く `replaced_by` 付きの結果では、次の指示を追わない。
+    /// 利用者が止めると、サーバーは順番待ちの指示も始めずに終えるため
+    public var stopPending = false
 
     public init() {}
 
@@ -79,12 +82,14 @@ public enum AgentReducer {
             s.statusLine = Text.serverStarting
             s.taskID = nil
             s.problems = []
+            s.stopPending = false
 
         case let .serverFailed(message):
             s.phase = .serverDown
             s.statusLine = cap(message)
             s.taskID = nil
             s.problems = []
+            s.stopPending = false
 
         case let .statusLoaded(status):
             s = applyStatus(s, status)
@@ -93,6 +98,7 @@ public enum AgentReducer {
             // 前の指示のIDは捨てる。返事が来るまで、前の指示の動きと結果では表示を変えない
             s.phase = .starting
             s.taskID = nil
+            s.stopPending = false
             s.statusLine = cap("始めています：\(text)")
 
         case let .taskAccepted(response):
@@ -104,11 +110,13 @@ public enum AgentReducer {
 
         case .taskCancelled:
             s.phase = s.problems.isEmpty ? .idle : .notReady
+            s.stopPending = false
             s.statusLine = Text.cancelled
 
         case .stopRequested:
             if s.isBusy {
                 s.statusLine = Text.stopping
+                s.stopPending = true
             }
 
         case let .event(event):
@@ -198,7 +206,14 @@ public enum AgentReducer {
                 s.taskID = id
                 switch response.state ?? "" {
                 case "queued": s.phase = .queued
-                case "finished": s.phase = .finished
+                case "finished":
+                    s.phase = .finished
+                    // 当たった指示が終わっていれば（`200`）、その結末を出す
+                    if response.status != nil {
+                        let result = TaskResult(id: id, status: response.status, summary: response.summary,
+                                                error: response.error)
+                        s.statusLine = line(for: result)
+                    }
                 default: s.phase = .running
                 }
             } else {
@@ -211,6 +226,8 @@ public enum AgentReducer {
                 s.phase = .finished
                 s.taskID = response.id
                 s.statusLine = Text.stopped
+                // 止めた指示の結果に replaced_by が付いていても、順番待ちの指示は始まらない
+                s.stopPending = true
             } else {
                 s.phase = s.problems.isEmpty ? .idle : .notReady
                 s.taskID = nil
@@ -321,10 +338,13 @@ public enum AgentReducer {
                 s.taskID = newer
                 s.statusLine = Text.dropped
             } else {
-                s.phase = s.problems.isEmpty ? .idle : .notReady
-                s.taskID = nil
-                s.statusLine = Text.dropped
+                // 置き換えた指示がない。利用者が止めたので、始まらずに終わった
+                s = stoppedBeforeStart(s, id: id)
             }
+
+        case .stopped:
+            guard id == mine else { return s }
+            s = stoppedBeforeStart(s, id: id)
 
         case .unknown:
             return s
@@ -332,15 +352,31 @@ public enum AgentReducer {
         return s
     }
 
+    /// 順番待ちの指示を、利用者が止めた。結果の行（停止しました）で終える
+    private static func stoppedBeforeStart(_ state: AgentState, id: String) -> AgentState {
+        var s = state
+        s.phase = .finished
+        s.taskID = id
+        s.statusLine = Text.stopped
+        s.stopPending = false
+        return s
+    }
+
     private static func applyResult(_ state: AgentState, _ result: TaskResult) -> AgentState {
         var s = state
-        if let next = result.replacedBy {
+        // 利用者が止めたときは、replaced_by が付いていても次の指示は始まらない（順番待ちも止まる）
+        let userStopped = result.stoppedByUser || (s.stopPending && isStopped(result.status))
+        if let next = result.replacedBy, !userStopped {
             // 置き換えられた指示の結果。追っていた指示なら、次の指示を追う
             if result.id == s.taskID && s.phase != .starting {
                 s.phase = .queued
                 s.taskID = next
                 s.statusLine = Text.handedOver
             }
+            return s
+        }
+        // 利用者が止めた、置き換えられていた指示の結果。追っている指示のものでなければ、表示を変えない
+        if result.replacedBy != nil && (result.id != s.taskID || s.phase == .starting) {
             return s
         }
         // 実行中や順番待ちの間に届いた、ほかの指示の結果は無視する
@@ -350,7 +386,13 @@ public enum AgentReducer {
         s.phase = .finished
         s.taskID = result.id
         s.statusLine = line(for: result)
+        s.stopPending = false
         return s
+    }
+
+    /// 止めて終わった結末か
+    private static func isStopped(_ status: String?) -> Bool {
+        status == "stopped" || status == "cancelled"
     }
 
     /// イベントの1行の表示。表示しないイベントは nil
@@ -410,7 +452,7 @@ public enum AgentReducer {
             text = "ターン数の上限で止まりました"
         case "timeout":
             text = "制限時間で止まりました"
-        case "stopped":
+        case "stopped", "cancelled":
             text = Text.stopped
         case "error":
             let detail = result.error ?? summary

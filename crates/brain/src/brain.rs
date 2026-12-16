@@ -21,7 +21,7 @@ use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
 use crate::prompt::{Earlier, earlier_lines, follow_up_of};
 use crate::result::{RunResult, RunStatus};
-use crate::run::{Run, fill_app_responses, settle};
+use crate::run::{Run, fill_app_responses, settle, settle_after_input};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Queued, Step, Turn, TurnEnd, read_table, step_turn};
@@ -131,6 +131,9 @@ pub struct Brain {
     last_scroll: Option<LastScroll>,
     /// 次の実行のコンテキストに入れる前の指示([`Brain::set_earlier`])。
     earlier: Vec<Earlier>,
+    /// 最後に画面を変える入力を送ったセッション時刻(前の実行のものも含む。
+    /// [`Brain::set_after_input`])。次の実行の最初の画面は、この入力が落ち着いたあとのものにする。
+    after_input: Option<f64>,
 }
 
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
@@ -207,7 +210,21 @@ impl Brain {
             inbox_rx,
             last_scroll: None,
             earlier: Vec::new(),
+            after_input: None,
         }
+    }
+
+    /// 前の実行(別の brain のものも含む)が最後に画面を変える入力を送ったセッション時刻。
+    /// 次の実行は、最初のターンの前に、この入力のあとで落ち着いた画面を待つ(上限は
+    /// アプリの応答の時間切れまで。ずっと前の入力なら待たない)。
+    pub fn set_after_input(&mut self, t: Option<f64>) {
+        self.after_input = t;
+    }
+
+    /// このセッションで最後に画面を変える入力を送ったセッション時刻(なければ
+    /// [`Brain::set_after_input`] で渡した値)。
+    pub fn last_input_t(&self) -> Option<f64> {
+        self.after_input
     }
 
     /// 次の実行に渡す、同じ利用者の前の指示。次の実行が使い、そのあとは残らない。
@@ -321,6 +338,7 @@ impl Brain {
             inbox_rx,
             last_scroll,
             earlier,
+            after_input,
             ..
         } = self;
         let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
@@ -352,6 +370,13 @@ impl Brain {
         let mut turn = 0;
         if first.is_none() {
             result.fail(RunStatus::Error, NO_FRAMES);
+        } else if let Some(t) = *after_input {
+            // 直前の実行の最後の入力の結果が写る前の画面で、最初のターンを計画しない。
+            let _ = unless_stopped(
+                &sh,
+                until_deadline(&sh.pauses, deadline, settle_after_input(&sh, t)),
+            )
+            .await;
         }
         // 最後の割り込みは、ユーザーではなく、再計画の監視によるもの。
         let mut replanned = false;
@@ -439,7 +464,11 @@ impl Brain {
             }
             match conclude(&sh, &mut run, &mut result, end, turn, deadline).await {
                 Next::Finish => break,
-                Next::Continue => continue,
+                Next::Continue => {
+                    // 確認が「まだ」と答えた。書いた `done` は、もう結末ではない。
+                    result.claimed_done = None;
+                    continue;
+                }
                 Next::Halted => {
                     sink.release();
                     continue;
@@ -466,6 +495,9 @@ impl Brain {
         sink.release();
         stopped_wins(&sh, &mut result);
         remember_scroll(last_scroll, &run);
+        if run.last_dispatch_t.is_some() {
+            *after_input = run.last_dispatch_t;
+        }
         finish(&sh, run, result, turn)
     }
 
@@ -490,6 +522,10 @@ impl Brain {
             Batch::Intent(_) => None,
         };
         log_start(&sh, label, Some(lines.unwrap_or_default()));
+        if let Some(t) = self.after_input {
+            // 直前の入力の結果が写る前の画面で、コマンドを組み立てない。
+            let _ = unless_stopped(&sh, settle_after_input(&sh, t)).await;
+        }
         let frame = match sh.feed.newest() {
             Some(f) => Some(f),
             None => unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
@@ -549,7 +585,11 @@ impl Brain {
                 t.error.as_ref().map(|e| format!("{}: {e}", t.command))
             }
         });
-        if let Some(problem) = problem {
+        if run.superseded {
+            // 次の指示が来て、始めなかったコマンドがある。済んだとは言えない。
+            result.set(RunStatus::Stopped, SUPERSEDED);
+            result.error = None;
+        } else if let Some(problem) = problem {
             result.fail(RunStatus::Error, problem);
         } else if sh.interrupt.is_set() {
             result.fail(RunStatus::Error, "interrupted");
@@ -559,6 +599,9 @@ impl Brain {
         sink.release();
         stopped_wins(&sh, &mut result);
         remember_scroll(last_scroll, &run);
+        if run.last_dispatch_t.is_some() {
+            self.after_input = run.last_dispatch_t;
+        }
         finish(&sh, run, result, 0)
     }
 }

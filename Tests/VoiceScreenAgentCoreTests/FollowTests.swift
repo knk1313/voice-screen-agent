@@ -116,6 +116,8 @@ struct FollowTests {
             == .task(id: "t_5", phase: .dropped, replaces: "t_6"))
         #expect(event("task", #"{ "task": "t_5", "phase": "merged", "added": true }"#)
             == .task(id: "t_5", phase: .unknown("merged"), replaces: nil))
+        #expect(event("task", #"{ "task": "t_5", "phase": "stopped" }"#)
+            == .task(id: "t_5", phase: .stopped, replaces: nil))
         #expect(event("task", "not json") == nil)
         #expect(AgentReducer.line(for: .task(id: "t_5", phase: .queued, replaces: nil)) == nil)
     }
@@ -197,6 +199,79 @@ struct FollowTests {
         #expect(s.phase == .queued)
         #expect(s.taskID == "t_6")
         #expect(s.statusLine == "新しい指示に置き換えました")
+    }
+
+    @Test func 停止で順番待ちの指示が止まったら停止しましたと出す() throws {
+        // Round 6 指摘2、5：利用者の停止では、順番待ちの指示も始まらずに終わる
+        let queued = run([.taskRequested("x"), try accepted(#"{ "id": "t_5", "state": "queued", "disposition": "queued", "replaces": "t_4" }"#)])
+
+        // 置き換えた指示のない dropped
+        var s = AgentReducer.reduce(queued, .stopRequested)
+        #expect(s.statusLine == "止めています")
+        s = AgentReducer.reduce(s, .event(.task(id: "t_5", phase: .dropped, replaces: nil)))
+        #expect(s.phase == .finished)
+        #expect(s.taskID == "t_5")
+        #expect(s.statusLine == "停止しました")
+        #expect(!s.isBusy)
+
+        // 結果だけが届く（今のサーバー）。そのあと前の指示の結果に replaced_by が残っていても、引き継がない
+        var r = AgentReducer.reduce(queued, .stopRequested)
+        r = AgentReducer.reduce(r, .event(.result(TaskResult(id: "t_5", status: "stopped", error: "始まる前に止めた"))))
+        #expect(r.phase == .finished)
+        #expect(r.statusLine == "停止しました")
+        r = AgentReducer.reduce(r, .event(.result(TaskResult(id: "t_4", status: "stopped", replacedBy: "t_5"))))
+        #expect(r.phase == .finished)
+        #expect(r.statusLine == "停止しました")
+        #expect(!r.isBusy)
+
+        // 新しい phase の値
+        let stopped = AgentReducer.reduce(queued, .event(.task(id: "t_5", phase: .stopped, replaces: nil)))
+        #expect(stopped.phase == .finished)
+        #expect(stopped.statusLine == "停止しました")
+    }
+
+    @Test func 利用者が止めた結果ではreplaced_byを追わない() throws {
+        // 前の指示を追っている間に停止を押した。順番待ちの指示（t_5）は始まらない
+        var s = try runningT4()
+        s = AgentReducer.reduce(s, .stopRequested)
+        s = AgentReducer.reduce(s, .event(.result(TaskResult(id: "t_4", status: "stopped", replacedBy: "t_5"))))
+        #expect(s.phase == .finished)
+        #expect(s.taskID == "t_4")
+        #expect(s.statusLine == "停止しました")
+
+        // 停止を押していなくても、サーバーが利用者の停止と知らせたら引き継がない
+        let told = try decode(TaskResult.self, #"{ "id": "t_4", "state": "finished", "status": "stopped", "replaced_by": "t_5", "stop_cause": "user" }"#)
+        #expect(told.stoppedByUser)
+        let t = AgentReducer.reduce(try runningT4(), .event(.result(told)))
+        #expect(t.phase == .finished)
+        #expect(t.statusLine == "停止しました")
+
+        // 置き換え（停止ではない）なら、これまでどおり次の指示を追う
+        let next = try decode(TaskResult.self, #"{ "id": "t_4", "status": "stopped", "replaced_by": "t_5", "stop_cause": "next" }"#)
+        let n = AgentReducer.reduce(try runningT4(), .event(.result(next)))
+        #expect(n.phase == .queued)
+        #expect(n.taskID == "t_5")
+    }
+
+    @Test func 結果の新しい項目は形が違っても読める() throws {
+        let by = try decode(TaskResult.self, #"{ "id": "t_5", "status": "stopped", "stopped_by": "user" }"#)
+        #expect(by.stoppedByUser)
+        let odd = try decode(TaskResult.self, #"{ "id": "t_5", "status": "stopped", "stop_cause": { "kind": "user" } }"#)
+        #expect(odd.stopCause == nil)
+        #expect(!odd.stoppedByUser)
+        let none = try decode(TaskResult.self, #"{ "id": "t_5", "status": "done", "summary": "済み" }"#)
+        #expect(none.stopCause == nil)
+        #expect(none.summary == "済み")
+    }
+
+    @Test func 終わった指示の重複は結末を出す() throws {
+        // Round 6 指摘11：`200` の結果の形
+        let s = run([.taskRequested("x"), try accepted(
+            #"{ "id": "t_2", "state": "finished", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "replaces": null, "replaced_by": null, "disposition": "duplicate" }"#
+        )])
+        #expect(s.phase == .finished)
+        #expect(s.taskID == "t_2")
+        #expect(s.statusLine == "完了：予定を登録しました")
     }
 
     @Test func 同じ指示なら送り直さないと出す() throws {

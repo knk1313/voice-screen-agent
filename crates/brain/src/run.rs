@@ -52,6 +52,8 @@ pub(crate) struct Run {
     pub earlier: Vec<String>,
     /// 判定の `Task:` に足す、前の指示の文。
     pub follow_up: Option<String>,
+    /// 次の指示が来たので、始めなかったコマンドがある。
+    pub superseded: bool,
 }
 
 impl Run {
@@ -71,6 +73,7 @@ impl Run {
             view: watch::Sender::new(View::default()),
             earlier: Vec::new(),
             follow_up: None,
+            superseded: false,
         }
     }
 
@@ -164,7 +167,51 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
     let (true, Some(t)) = (sh.cfg.acts(), last_dispatch_t) else {
         return;
     };
-    let deadline = tokio::time::Instant::now() + sh.cfg.app_response_timeout;
+    settle_until(
+        sh,
+        t,
+        tokio::time::Instant::now() + sh.cfg.app_response_timeout,
+    )
+    .await;
+}
+
+/// 実行の最初のターンの前に、前の実行(別のタスク)がセッション時刻 `t` に送った入力への
+/// 反応を待つ([`settle`] と同じ判断)。待つのは `t` からアプリの応答の時間切れまでで、
+/// それより前の入力なら待たない。待ったあとは、`t` のあとの画面を写すフレームを
+/// (同じ上限まで)待つ。操作する実行でだけ行う。呼び出し側は、これを stop と競わせる。
+pub(crate) async fn settle_after_input(sh: &Shared, t: f64) {
+    if !sh.cfg.acts() {
+        return;
+    }
+    let limit = sh.cfg.app_response_timeout;
+    let since = (sh.clock.now() - t).max(0.0);
+    let Some(left) = std::time::Duration::try_from_secs_f64(since)
+        .ok()
+        .and_then(|since| limit.checked_sub(since))
+        .filter(|left| !left.is_zero())
+    else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + left;
+    settle_until(sh, t, deadline).await;
+    loop {
+        if sh
+            .feed
+            .newest()
+            .is_some_and(|f| shows_screen_after(sh, &f, t))
+        {
+            return;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let _ = sh.feed.wait_change_after(t, left.min(FRESH_POLL)).await;
+    }
+}
+
+/// [`settle`] の本体。`deadline` まで待つ。
+async fn settle_until(sh: &Shared, t: f64, deadline: tokio::time::Instant) {
     let mut first_verified: Option<f64> = None;
     loop {
         if let Some(v) = sh.feed.verified_t().filter(|v| *v > t) {

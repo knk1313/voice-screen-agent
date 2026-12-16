@@ -103,7 +103,7 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 
 状態や `if_busy` より先に、次を調べる。
 
-- **重複**: `request_id` が覚えている20件のどれかと同じ、文が実行中か順番待ちの指示と同じ、文が最後に受けた指示と同じで1.5秒以内。新しい指示を作らず、当たった指示を返す(文は前後と続く空白をそろえて比べる)
+- **重複**: `request_id` が覚えている20件のどれかと同じ、文が実行中か順番待ちの指示と同じ(止めている指示は除く)、`request_id` のないリクエストで文が最後に受けた指示と同じで1.5秒以内(停止の前に受けた文は除く)。新しい指示を作らず、当たった指示を返す(文は前後と続く空白をそろえて比べる)
 - **停止の言葉**: `止めて`、`とめて`、`やめて`、`ストップ`、`停止`、`中止`、`キャンセル`、`stop`、`cancel`(末尾の句点、ピリオド、感嘆符と英字の大小は問わない)。指示にせず `POST /v1/stop` と同じことをする
 
 応答の `disposition`:
@@ -115,31 +115,23 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | `duplicate` | `202`、当たった指示が終わっていれば `200` | 新しい指示は作っていない。`id` は当たった指示。`200` のときは結果の形 |
 | `stopped` | `200` | 停止の言葉だった。`{ "id": 止めた指示か null, "stopped": true/false, "disposition" }` |
 
-`wait: true` は、返す `id` の指示が終わるまで待ち、結果の形に `disposition` を足して `200` で返す。
+`wait: true` は、返す `id` の指示が終わるまで待ち、結果の形に `disposition` を足して `200` で返す。記録から消えた指示なら、待たずに結果の項目が `null` の形(`state` は `finished`)を返す。
 
 ランタイムを起動する前に指示を記録し、起動は切り離して進める。起動中の停止も効き、リクエストが時間切れになっても起動と指示は続く。
-
-## クライアントを作る人へ
-
-- 送るのは `text` と `request_id` だけにする。`if_busy` は付けない(既定の `follow` に任せる)
-- `request_id` はキーの1回の押下(音声なら1回の発話)ごとに1つ作る(UUIDなど)。通信に失敗したときだけ、同じ値で送り直す。`4xx` と `503` では送り直さない
-- 応答は `disposition` で読む。`started` と `queued` は受け付けた、`duplicate` は前に送ったものと同じ、`stopped` は停止の言葉だった。`queued` の間は「前の指示を終えています」などと出し、停止ボタンを残す
-- `id` は `null` のことがある(`stopped`)
-- 自分が待っている指示と違う `id` の `result` は、表示を止める理由にしない。`replaced_by` が付いた結果は、次の指示に引き継いだことを表す
 
 ### `GET /v1/tasks/{id}`
 
 指示の状態か結果を返す。直近の20件まで覚えている。知らないIDは `404`。
 
 ```json
-{ "id": "t_4", "state": "finished", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "replaces": "t_3", "replaced_by": null }
+{ "id": "t_4", "state": "finished", "status": "done", "summary": "予定を登録しました", "error": null, "turns": 4, "commands": 9, "replaces": "t_3", "replaced_by": null, "stopped_by": null }
 ```
 
-`state` は `queued`、`running`、`finished`。終わるまで `status`、`summary`、`error`、`turns`、`commands` は `null`。`status` は `done`(完了を確認)、`asked`(質問を返して終了)、`unverified`(完了を確認できず)、`max_turns`、`timeout`、`stopped`、`error` のどれか。始まる前に終わった指示は `stopped`(`error` に理由)。`replaces` は引き継いだ指示、`replaced_by` は引き継いだ次の指示。
+`state` は `queued`、`running`、`finished`。終わるまで `status`、`summary`、`error`、`turns`、`commands` は `null`。`status` は `done`(完了を確認)、`asked`(質問を返して終了)、`unverified`(完了を確認できず)、`max_turns`、`timeout`、`stopped`、`error` のどれか。始まる前に終わった指示は `stopped`(`error` に理由)。`replaces` は引き継いだ指示、`replaced_by` は引き継いだ次の指示(停止で落とした指示は指さない)。`stopped_by` は `stopped` で終わった指示を止めたもので、`user`(停止キー、`POST /v1/stop`、停止の言葉)か `next`(次の指示)。ほかは `null`。
 
 ### `POST /v1/stop`
 
-実行中の指示を止め、順番待ちの指示を始めずに終える。押したままのキーやボタンは離される。
+実行中の指示を止め、順番待ちの指示を始めずに終える。押したままのキーやボタンは離される。停止キー(Esc)で止めたときも、順番待ちの指示は始まらない。
 
 ```json
 { "stopped": true }
@@ -165,6 +157,15 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 
 `task` は指示のID(指示と指示の間なら `null`)。画面やアプリやモデルから来た文字は、制御文字と見えない文字を `\u{1b}` の形に置き換えてから流す。
 
+## クライアントを作る人へ
+
+- 送るのは `text` と `request_id` だけにする。`if_busy` は付けない(既定の `follow` に任せる)
+- `request_id` はキーの1回の押下(音声なら1回の発話)ごとに1つ作る(UUIDなど)。通信に失敗したときと `408` のときだけ、同じ値で送り直す。ほかの `4xx` と `503` では送り直さない
+- 最初の指示は、エージェントの起動を待つので、応答まで30秒近くかかることがある。30秒を超えると `408` が返るが、指示は続いている。同じ `request_id` で送り直すと、その指示が `duplicate` で返る
+- 応答は `disposition` で読む。`started` と `queued` は受け付けた、`duplicate` は前に送ったものと同じ、`stopped` は停止の言葉だった。`queued` の間は「前の指示を終えています」などと出し、停止ボタンを残す
+- `id` は `null` のことがある(`stopped`)
+- 自分が待っている指示と違う `id` の `result` は、表示を止める理由にしない。`replaced_by` が付いた結果は、次の指示に引き継いだことを表す。ただし `stopped_by` が `user` の結果は、利用者が止めたもので、順番待ちの指示も始まらずに終わっている
+
 ## エラーの形
 
 ```json
@@ -176,7 +177,7 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | 401 | `unauthorized` | トークンがないか、違う |
 | 403 | `forbidden` | `Host` が違う、ブラウザーからの呼び出し、`OPTIONS` |
 | 404 | `not_found` | 知らないパスかID |
-| 408 | `timeout` | 30秒以内にリクエストを読み終えられない |
+| 408 | `timeout` | 30秒以内に答えられない(本文を読む時間と、最初の指示の起動を待つ時間を含む) |
 | 409 | `busy` | ほかの指示を実行中(`if_busy: "reject"` のとき) |
 | 413 | `too_large` | 本文が大きすぎる |
 | 415 | `unsupported_media_type` | `Content-Type` が `application/json` ではない |

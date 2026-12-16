@@ -635,6 +635,7 @@ impl<'a> Dispatcher<'a> {
     /// 次の指示が来たので始めなかったコマンド。返信の残りも実行しない。
     fn not_run_superseded(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
         self.abort.set();
+        self.run.superseded = true;
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
         self.run.confirm(format!("{written} (not run: superseded)"));
         self.sh.log(

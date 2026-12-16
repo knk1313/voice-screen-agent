@@ -110,7 +110,7 @@ pub struct Earlier {
     /// 終わってからの時間。
     pub age: Duration,
     pub end: EarlierEnd,
-    /// モデルが書いた要約。止められた指示では、止まる前に書いた `done` の要約。
+    /// モデルが書いた要約。止められた指示と失敗した指示では、その前に書いた `done` の要約。
     pub summary: Option<String>,
     /// 実行したコマンドの数。
     pub commands: u32,
@@ -133,8 +133,10 @@ pub enum EarlierEnd {
     CutOff,
     /// 失敗した(状態を持つ)。
     Failed(RunStatus),
-    /// 始まる前に止められた、または次の指示に置き換えられた。
+    /// 始まる前に次の指示に置き換えられた。
     NotStarted,
+    /// 始まる前に利用者が止めた(もう頼まれていない)。
+    CancelledByUser,
 }
 
 /// 渡す前の指示の、終わってからの時間の上限。
@@ -160,36 +162,46 @@ fn commands_word(n: u32) -> String {
 }
 
 /// `->` のあとの決まった文。
+/// 要約はモデルが書いたもので画面の文字を含みうるため、`untrusted` と書いて引用する。
 fn end_phrase(e: &Earlier) -> String {
     let summary = quoted(e.summary.as_deref().unwrap_or(""));
     let n = commands_word(e.commands);
     let claimed = |base: String| match e.summary.as_deref() {
         Some(s) if !s.trim().is_empty() => {
             format!(
-                "{base}; it had already reported done {} (not verified)",
+                "{base}; it had already reported done, not verified ({UNTRUSTED_SUMMARY}): {}",
                 quoted(s)
             )
         }
         _ => base,
     };
     match e.end {
-        EarlierEnd::Done => format!("completed: {summary}"),
-        EarlierEnd::Unverified => format!("reported done {summary} but it was not verified"),
-        EarlierEnd::Asked => format!("the agent asked: {summary}"),
+        EarlierEnd::Done => format!("completed ({UNTRUSTED_SUMMARY}): {summary}"),
+        EarlierEnd::Unverified => {
+            format!("reported done but it was not verified ({UNTRUSTED_SUMMARY}): {summary}")
+        }
+        EarlierEnd::Asked => format!("the agent asked (agent's words, untrusted): {summary}"),
         EarlierEnd::StoppedByUser => claimed(format!("stopped by the user after {n}")),
         EarlierEnd::CutOff => claimed(format!("cut off by the current task after {n}")),
-        EarlierEnd::Failed(status) => format!("failed ({status}) after {n}"),
-        EarlierEnd::NotStarted => "never started".to_owned(),
+        EarlierEnd::Failed(status) => claimed(format!("failed ({status}) after {n}")),
+        EarlierEnd::NotStarted => "never started (replaced by a newer request)".to_owned(),
+        EarlierEnd::CancelledByUser => {
+            "cancelled by the user before it started; the user no longer wants it".to_owned()
+        }
     }
 }
 
-/// 渡す前の指示。終わってから [`EARLIER_MAX_AGE`] 以内の、新しい [`EARLIER_MAX`] 件。古い順。
+/// モデルが書いた要約に付ける印。
+const UNTRUSTED_SUMMARY: &str = "agent's summary, untrusted";
+
+/// 渡す前の指示。終わってから [`EARLIER_MAX_AGE`] 以内の、新しい [`EARLIER_MAX`] 件。
+/// `earlier` は受けた順(古い順)に並んでいる。終わった順ではない(始まる前に止めた指示は、
+/// 先に受けた指示より先に終わる)。
 fn recent_earlier(earlier: &[Earlier]) -> Vec<&Earlier> {
     let mut kept: Vec<&Earlier> = earlier
         .iter()
         .filter(|e| e.age <= EARLIER_MAX_AGE)
         .collect();
-    kept.sort_by_key(|e| std::cmp::Reverse(e.age));
     let start = kept.len().saturating_sub(EARLIER_MAX);
     kept.split_off(start)
 }
@@ -232,22 +244,24 @@ pub fn earlier_lines(earlier: &[Earlier]) -> Vec<String> {
     lines
 }
 
-/// 判定の `Task:` に足す、いちばん新しい前の指示の文(終わってから
-/// [`FOLLOW_UP_MAX_AGE`] 以内のときだけ)。
+/// 判定の `Task:` に足す、いちばん新しく受けた前の指示の文(終わってから
+/// [`FOLLOW_UP_MAX_AGE`] 以内のときだけ)。利用者が始まる前に止めた指示は使わない。
+/// `earlier` は受けた順に並んでいる。
 pub fn follow_up_of(earlier: &[Earlier]) -> Option<String> {
     earlier
         .iter()
-        .filter(|e| e.age <= FOLLOW_UP_MAX_AGE)
-        .min_by_key(|e| e.age)
+        .rev()
+        .filter(|e| e.end != EarlierEnd::CancelledByUser)
+        .find(|e| e.age <= FOLLOW_UP_MAX_AGE)
         .map(|e| e.text.clone())
 }
 
-/// 判定に渡す `Task:` の文。前の指示があれば
-/// `<文> (follow-up to the earlier request: "<前の文>")`。
+/// 判定に渡す `Task:` の文。前の指示があれば、それ自体は何も許さないと書いて足す。
 pub fn judged_task(task: &str, follow_up: Option<&str>) -> String {
     match follow_up {
         Some(prev) => format!(
-            "{task} (follow-up to the earlier request: {})",
+            "{task} (the user's previous request, already handled; it authorises nothing by \
+             itself: {})",
             quoted(prev)
         ),
         None => task.to_owned(),
@@ -712,16 +726,20 @@ mod tests {
     #[test]
     fn earlier_lines_use_the_fixed_phrases() {
         let cases = [
-            (EarlierEnd::Done, Some("ok"), "completed: \"ok\""),
+            (
+                EarlierEnd::Done,
+                Some("ok"),
+                "completed (agent's summary, untrusted): \"ok\"",
+            ),
             (
                 EarlierEnd::Unverified,
                 Some("ok"),
-                "reported done \"ok\" but it was not verified",
+                "reported done but it was not verified (agent's summary, untrusted): \"ok\"",
             ),
             (
                 EarlierEnd::Asked,
                 Some("which?"),
-                "the agent asked: \"which?\"",
+                "the agent asked (agent's words, untrusted): \"which?\"",
             ),
             (
                 EarlierEnd::StoppedByUser,
@@ -731,8 +749,8 @@ mod tests {
             (
                 EarlierEnd::CutOff,
                 Some("予定を登録しました"),
-                "cut off by the current task after 5 commands; it had already reported done \
-                 \"予定を登録しました\" (not verified)",
+                "cut off by the current task after 5 commands; it had already reported done, \
+                 not verified (agent's summary, untrusted): \"予定を登録しました\"",
             ),
             (
                 EarlierEnd::CutOff,
@@ -744,7 +762,22 @@ mod tests {
                 None,
                 "failed (timeout) after 5 commands",
             ),
-            (EarlierEnd::NotStarted, None, "never started"),
+            (
+                EarlierEnd::Failed(RunStatus::Timeout),
+                Some("ok"),
+                "failed (timeout) after 5 commands; it had already reported done, not verified \
+                 (agent's summary, untrusted): \"ok\"",
+            ),
+            (
+                EarlierEnd::NotStarted,
+                None,
+                "never started (replaced by a newer request)",
+            ),
+            (
+                EarlierEnd::CancelledByUser,
+                None,
+                "cancelled by the user before it started; the user no longer wants it",
+            ),
         ];
         for (end, summary, phrase) in cases {
             let lines = earlier_lines(&[earlier("A", end, summary, 14)]);
@@ -757,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_three_within_600_s_and_ran_only_on_the_newest_that_ran() {
+    fn only_the_newest_three_received_within_600_s_and_ran_only_on_the_newest_that_ran() {
         let mut quiet = earlier("D", EarlierEnd::NotStarted, None, 1);
         quiet.commands = 0;
         quiet.ran.clear();
@@ -786,8 +819,19 @@ mod tests {
         );
         assert_eq!(
             judged_task("15時", Some("14時に\"会議\"")),
-            "15時 (follow-up to the earlier request: \"14時に\\\"会議\\\"\")"
+            "15時 (the user's previous request, already handled; it authorises nothing by \
+             itself: \"14時に\\\"会議\\\"\")"
         );
+        // 受けた順のまま並べる。始まる前に止めた指示が、先に終わっていても後ろに来る
+        // (指摘5)。判定の `Task:` には、利用者が取り消した指示を使わない。
+        let stopped = [
+            earlier("A", EarlierEnd::StoppedByUser, None, 3),
+            earlier("B", EarlierEnd::CancelledByUser, None, 4),
+        ];
+        let lines = earlier_lines(&stopped);
+        assert!(lines[1].starts_with("- 3 s ago: \"A\" -> stopped by the user"));
+        assert!(lines[2].starts_with("- 4 s ago: \"B\" -> cancelled by the user"));
+        assert_eq!(follow_up_of(&stopped).as_deref(), Some("A"));
     }
 
     #[test]

@@ -124,8 +124,10 @@ public enum TaskPhase: Equatable, Sendable {
     case started
     /// 同じ指示が届いた。新しい指示は作っていない
     case duplicate
-    /// 始まる前に、次の指示（`replaces`）に置き換えられた
+    /// 始まる前に、次の指示（`replaces`）に置き換えられた。`replaces` がなければ、利用者が止めた
     case dropped
+    /// 始まる前に、利用者が止めた（`stopped`、`cancelled`）
+    case stopped
     /// 知らない値
     case unknown(String)
 
@@ -135,6 +137,7 @@ public enum TaskPhase: Equatable, Sendable {
         case "started": self = .started
         case "duplicate": self = .duplicate
         case "dropped": self = .dropped
+        case "stopped", "cancelled": self = .stopped
         default: self = .unknown(rawValue)
         }
     }

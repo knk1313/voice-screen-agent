@@ -1,11 +1,9 @@
 # First hour on a Mac
 
-Phase 1 has run on a real Mac (capture, the input tap, clicking and typing in
-TextEdit with Claude Haiku, the `done` check: README.md, 現在の状態). Phase 2
-is only type-checked and unit-tested; the menu bar app has not run. This is the ordered plan for a
-first hour on a real machine. It merges the checks of the macOS reviews
-in `docs/review/` (rounds 1 to 3). Each step names the finding it
-confirms in brackets. Stop at the first step that fails badly.
+The ordered plan for a first hour on a real Mac. Phase 1 has run on one
+(README.md, 現在の状態); Phase 2 and the menu bar app are only type-checked
+and unit-tested. Each step names, in brackets, the review finding
+(`docs/review/`) it confirms. Stop at the first step that fails badly.
 
 Set-up:
 
@@ -19,13 +17,11 @@ Set-up:
   one pass, with the Japanese input method (Kotoeri, hiragana mode)
   installed. Have TextEdit open with an empty document.
 - Live runs in sections 1 to 8 use the scripted planner `fake:demo` with
-  `--fake-reply`, so they need `--allow-fake-live` (a live run refuses a
-  scripted planner without it), and they check the confirmations, so they
-  run with `--autonomy ask` (the default is `auto`, which never asks). The
-  scripted planner gets the offline `local` decider, which cannot see the
-  screen: in `--autonomy ask` every click, drag and key press other than
-  arrows, Tab, Escape and a few safe shortcuts is unjudged and asks `[y/N]`
-  in the terminal. Steps say when they use `--autonomy auto` instead.
+  `--fake-reply` (hence `--allow-fake-live`) and `--autonomy ask` to check
+  the confirmations (the default `auto` never asks). Its offline `local`
+  decider cannot see the screen, so every click, drag and key press other
+  than arrows, Tab, Escape and a few safe shortcuts asks `[y/N]` in the
+  terminal. Steps say when they use `--autonomy auto`.
   `L="$V run --live --allow-fake-live --autonomy ask --provider fake:demo --text t"`
   saves typing. Section 9 checks `--autonomy auto` with a real model.
 
@@ -373,6 +369,10 @@ near Esc. `A="$V run --live"` saves typing.
 6. Limits: `$A --max-turns 3 --max-seconds 20 --text "In TextEdit, write a long story"`.
    Expect it to end with `max_turns` or `timeout` (exit code 1) and the
    held keys released.
+
+## 10. メニューバーのパネルと打鍵(5 min)
+
+1. アプリをライブで起動し、TextEdit を前面にして「TextEditに hello と入力して改行して」を送る。実行中にパネルを開き、「続けて指示する」を押して入力欄に焦点を置いたまま待つ。期待: `type` と `press return` が断られ(状態の1行と実行のログの `denied` に `which runs the agent`)、TextEdit にもパネルにも入らない。断られずに入力欄が空のままなら、`AXFocusedApplication` がアプリを返さず、パネルの印による選別だけが効いている。どちらだったかを報告する。[round 6: 10]
 
 ## What to report
 

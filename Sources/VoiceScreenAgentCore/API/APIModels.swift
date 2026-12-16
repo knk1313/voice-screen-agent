@@ -50,10 +50,14 @@ public struct TaskResult: Decodable, Equatable, Sendable {
     public let finishedAt: String?
     /// 次の指示に置き換えられたとき、その指示のID
     public let replacedBy: String?
+    /// 止めたのは誰か（`user` か `next`）。サーバーが送らなければ nil。
+    ///
+    /// 新しい項目なので、`stop_cause` と `stopped_by` のどちらでも読み、形が違えばないものとみなす
+    public let stopCause: String?
 
     public init(id: String, state: String? = "finished", status: String?, summary: String? = nil,
                 error: String? = nil, turns: Int? = nil, commands: Int? = nil, finishedAt: String? = nil,
-                replacedBy: String? = nil) {
+                replacedBy: String? = nil, stopCause: String? = nil) {
         self.id = id
         self.state = state
         self.status = status
@@ -63,6 +67,13 @@ public struct TaskResult: Decodable, Equatable, Sendable {
         self.commands = commands
         self.finishedAt = finishedAt
         self.replacedBy = replacedBy
+        self.stopCause = stopCause
+    }
+
+    /// 利用者が止めた（停止ボタン、Esc、停止の言葉）とサーバーが知らせた
+    public var stoppedByUser: Bool {
+        guard let cause = stopCause?.lowercased() else { return false }
+        return cause == "user"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -75,6 +86,24 @@ public struct TaskResult: Decodable, Equatable, Sendable {
         case commands
         case finishedAt = "finished_at"
         case replacedBy = "replaced_by"
+        case stopCause = "stop_cause"
+        case stoppedBy = "stopped_by"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        turns = try c.decodeIfPresent(Int.self, forKey: .turns)
+        commands = try c.decodeIfPresent(Int.self, forKey: .commands)
+        finishedAt = try c.decodeIfPresent(String.self, forKey: .finishedAt)
+        replacedBy = try c.decodeIfPresent(String.self, forKey: .replacedBy)
+        let cause = try? c.decodeIfPresent(String.self, forKey: .stopCause)
+        let by = try? c.decodeIfPresent(String.self, forKey: .stoppedBy)
+        stopCause = cause ?? by
     }
 }
 
@@ -184,18 +213,26 @@ public struct StartTaskResponse: Decodable, Equatable, Sendable {
     public let replaces: String?
     /// `stopped` のとき、止めた指示があったか
     public let stopped: Bool?
+    /// `duplicate` で、当たった指示が終わっていたとき（`200` の結果の形）の結末
+    public let status: String?
+    public let summary: String?
+    public let error: String?
 
     public init(id: String?, state: String? = nil, disposition: TaskDisposition,
-                replaces: String? = nil, stopped: Bool? = nil) {
+                replaces: String? = nil, stopped: Bool? = nil, status: String? = nil,
+                summary: String? = nil, error: String? = nil) {
         self.id = id
         self.state = state
         self.disposition = disposition
         self.replaces = replaces
         self.stopped = stopped
+        self.status = status
+        self.summary = summary
+        self.error = error
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, state, disposition, replaces, stopped
+        case id, state, disposition, replaces, stopped, status, summary, error
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,6 +243,9 @@ public struct StartTaskResponse: Decodable, Equatable, Sendable {
         disposition = TaskDisposition(rawValue: raw ?? "")
         replaces = try? c.decodeIfPresent(String.self, forKey: .replaces)
         stopped = try? c.decodeIfPresent(Bool.self, forKey: .stopped)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
+        summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 

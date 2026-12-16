@@ -193,12 +193,15 @@ async fn busy_01_a_new_request_while_done_is_verified_waits_and_sees_completed()
     let a = r.finished("t_1").await;
     assert_eq!(a["status"], "done", "{a}");
     assert_eq!(a["replaced_by"], "t_2");
+    assert_eq!(a["stopped_by"], Value::Null);
     let b = r.finished("t_2").await;
     assert_eq!(b["status"], "done", "{b}");
     assert_eq!(b["replaces"], "t_1");
     let context = r.context(1);
     assert!(
-        context.contains(&format!("\"{A}\" -> completed: \"予定を登録しました\"")),
+        context.contains(&format!(
+            "\"{A}\" -> completed (agent's summary, untrusted): \"予定を登録しました\""
+        )),
         "{context}"
     );
     let events = r.drain().await;
@@ -232,16 +235,18 @@ async fn busy_02_a_slow_check_is_cut_after_2_s_and_the_claim_is_handed_over() {
     let took = sent.elapsed();
     assert_eq!(a["status"], "stopped", "{a}");
     assert_eq!(a["replaced_by"], "t_2");
+    assert_eq!(a["stopped_by"], "next");
     assert!(
-        took >= Duration::from_millis(1900) && took < Duration::from_millis(4000),
+        // 確認(5秒)の終わりを待たずに、猶予(2.0秒)で切られた。
+        took >= Duration::from_millis(1900) && took < Duration::from_millis(4900),
         "{took:?}"
     );
     r.finished("t_2").await;
     let context = r.context(1);
     assert!(
         context.contains(
-            "-> cut off by the current task after 1 command; it had already reported done \
-             \"予定を登録しました\" (not verified)"
+            "-> cut off by the current task after 1 command; it had already reported done, \
+             not verified (agent's summary, untrusted): \"予定を登録しました\""
         ),
         "{context}"
     );
@@ -341,6 +346,7 @@ async fn busy_08_a_third_request_while_closing_drops_the_queued_one() {
     assert_eq!(b["status"], "stopped");
     assert_eq!(b["replaced_by"], "t_3");
     assert_eq!(b["error"], "始まる前に次の指示が来た");
+    assert_eq!(b["stopped_by"], "next");
     let a = r.finished("t_1").await;
     assert_eq!(a["replaced_by"], "t_3");
     assert_eq!(r.finished("t_3").await["status"], "done");
@@ -380,7 +386,7 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
     let context = r.context(1);
     assert!(
         context.contains(&format!(
-            "s ago: \"{A}\" -> completed: \"予定を登録しました\""
+            "s ago: \"{A}\" -> completed (agent's summary, untrusted): \"予定を登録しました\""
         )),
         "{context}"
     );
@@ -388,7 +394,8 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
     let last = checks.last().expect("checked");
     assert!(
         last.text.starts_with(&format!(
-            "Task: 14時じゃなくて15時 (follow-up to the earlier request: \"{A}\")"
+            "Task: 14時じゃなくて15時 (the user's previous request, already handled; it \
+             authorises nothing by itself: \"{A}\")"
         )),
         "{}",
         last.text
@@ -433,6 +440,13 @@ async fn busy_12_a_stop_while_closing_ends_both_and_b_is_never_planned() {
         (json!("stopped"), json!("始まる前に止めた"))
     );
     assert_eq!(r.planner.call_count(), 1);
+    // 停止で落とした B は、何も置き換えていない(指摘12)。
+    assert_eq!(a["replaced_by"], Value::Null, "{a}");
+    assert_eq!(b["replaced_by"], Value::Null, "{b}");
+    assert_eq!(
+        (a["stopped_by"].clone(), b["stopped_by"].clone()),
+        (json!("user"), json!("user"))
+    );
     let st = r.agent.status();
     assert_eq!(st["state"], "idle");
     assert_eq!(st["next"], Value::Null);
@@ -510,7 +524,9 @@ async fn finding_06_a_dropped_request_does_not_lose_the_started_runtime() {
     let agent = Arc::clone(&r.agent);
     // リクエストが時間切れや切断で落ちても、起動と指示は続く。
     let sending = tokio::spawn(async move { agent.submit(req(A)).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // 起動を待っている間に落とす(起動は400ミリ秒かかる)。
+    until(|| r.agent.status()["task"]["id"] == "t_1").await;
+    assert!(!sending.is_finished(), "still waiting for the start");
     sending.abort();
     let a = r.finished("t_1").await;
     assert_eq!(a["status"], "done", "{a}");
@@ -555,5 +571,132 @@ async fn finding_10_a_panicking_run_ends_as_an_error_and_the_agent_goes_on() {
     next.if_busy = IfBusy::Reject;
     let (code, v) = r.send(next).await;
     assert_eq!(code, StatusCode::ACCEPTED, "not stuck busy: {v}");
+    r.close().await;
+}
+
+// ------------------------------------------------- レビュー第6回の指摘
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_02_the_stop_key_while_closing_ends_both_as_stopped_by_the_user() {
+    let mut r = rig(
+        "r6-02",
+        &[A_DONE, "done \"never\"\n", "done \"C\"\n"],
+        Duration::from_secs(5),
+    );
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let (_, b) = r.send(req("B を頼む")).await;
+    assert_eq!(b["disposition"], "queued");
+    // 停止キーはランタイムの停止フラグだけを立てる(サーバーを通らない)。
+    assert!(crate::agent::tests_stop_key(&r.agent, "Esc pressed twice"));
+    let a = r.finished("t_1").await;
+    let b = r.finished("t_2").await;
+    assert_eq!(a["status"], "stopped", "{a}");
+    assert_eq!(
+        a["replaced_by"],
+        Value::Null,
+        "B was dropped by the stop: {a}"
+    );
+    assert_eq!(
+        (a["stopped_by"].clone(), b["stopped_by"].clone()),
+        (json!("user"), json!("user"))
+    );
+    assert_eq!(
+        (
+            b["status"].clone(),
+            b["error"].clone(),
+            b["replaced_by"].clone()
+        ),
+        (json!("stopped"), json!("始まる前に止めた"), Value::Null)
+    );
+    assert_eq!(r.planner.call_count(), 1, "B never acted");
+    let st = r.agent.status();
+    assert_eq!(
+        (st["state"].clone(), st["next"].clone()),
+        (json!("idle"), Value::Null)
+    );
+    // 次の指示には、Aは利用者が止めた、Bは利用者が取り消したと、受けた順で渡る。
+    let (_, c) = r.send(req("C を頼む")).await;
+    assert_eq!(c["disposition"], "started");
+    until(|| r.planner.call_count() >= 2).await;
+    r.agent.stop();
+    r.finished("t_3").await;
+    let context = r.context(1);
+    let a_at = context
+        .find(&format!("\"{A}\" -> stopped by the user after 1 command"))
+        .unwrap_or_else(|| panic!("{context}"));
+    let b_at = context
+        .find("\"B を頼む\" -> cancelled by the user before it started")
+        .unwrap_or_else(|| panic!("{context}"));
+    assert!(a_at < b_at, "{context}");
+    let events = r.drain().await;
+    assert!(
+        !tasks_events(&events)
+            .iter()
+            .any(|e| e["task"] == "t_2" && e["phase"] == "started"),
+        "{events:?}"
+    );
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_03_the_same_text_right_after_a_stop_is_a_new_request() {
+    let r = rig("r6-03", &[A_DONE, A_DONE, A_DONE], Duration::from_secs(5));
+    // `POST /v1/stop` のあと(止まりかけの指示とも、1.5秒以内の文とも重ねない)。
+    r.send(req(A)).await;
+    r.checking(1).await;
+    assert!(r.agent.stop());
+    let (_, again) = r.send(req(A)).await;
+    assert_eq!(again["id"], "t_2", "{again}");
+    assert_ne!(again["disposition"], "duplicate");
+    r.agent.stop();
+    r.finished("t_1").await;
+    r.finished("t_2").await;
+    // 停止キーのあと。サーバーは、次の指示を受けたときに停止に気づく。
+    let checks = r.decider.calls().len();
+    let (_, c) = r.send(req("別の指示")).await;
+    assert_eq!(c["id"], "t_3");
+    r.checking(checks + 1).await;
+    assert!(crate::agent::tests_stop_key(&r.agent, "Esc pressed twice"));
+    let (_, again) = r.send(req("別の指示")).await;
+    assert_eq!(again["id"], "t_4", "{again}");
+    assert_ne!(again["disposition"], "duplicate");
+    let c = r.finished("t_3").await;
+    assert_eq!(c["status"], "stopped");
+    // t_3 が止まり切る前に届けば t_4 は順番待ち、後ならすぐ始まる。どちらでも利用者の停止。
+    assert_eq!(c["stopped_by"], "user", "{c}");
+    r.agent.stop();
+    r.finished("t_4").await;
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_04_a_new_request_id_is_never_a_double_press() {
+    let r = rig("r6-04", &["done \"次\"\n", "done \"次\"\n"], Duration::ZERO);
+    let mut first = req("次へ");
+    first.request_id = Some("press-1".into());
+    r.send(first).await;
+    r.finished("t_1").await;
+    let mut second = req("次へ");
+    second.request_id = Some("press-2".into());
+    let (_, v) = r.send(second).await;
+    assert_eq!(
+        (v["id"].clone(), v["disposition"].clone()),
+        (json!("t_2"), json!("started"))
+    );
+    r.finished("t_2").await;
+    assert_eq!(r.planner.call_count(), 2);
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round6_14_waiting_for_a_forgotten_task_answers_at_once() {
+    let r = rig("r6-14", &[], Duration::ZERO);
+    let v = tokio::time::timeout(Duration::from_secs(1), r.agent.wait_for("t_99"))
+        .await
+        .expect("answered at once");
+    assert_eq!(v["id"], "t_99");
+    assert_eq!(v["state"], "finished");
+    assert_eq!(v["status"], Value::Null);
     r.close().await;
 }

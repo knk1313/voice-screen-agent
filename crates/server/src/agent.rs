@@ -20,8 +20,8 @@ use vsa_macos::{MissingPermission, PermissionKind, PermissionNeeds, Permissions}
 use vsa_runtime::{
     Mode, RunContext, RunResult, RunStatus, Runtime, RuntimeError, RuntimeOptions, wiring,
 };
-use vsa_types::InterruptFlag;
 use vsa_types::text::escape_hidden;
+use vsa_types::{InterruptFlag, StopFlag};
 
 use crate::errors::{ApiError, ErrorCode};
 use crate::events::EventHub;
@@ -191,6 +191,8 @@ struct Slot {
     cancel: watch::Sender<Option<StopCause>>,
     /// 区切りフラグ(`follow`)。
     wrap_up: InterruptFlag,
+    /// この指示の実行の停止フラグ(ランタイムに渡す)。停止キーもこれを立てる。
+    stop: StopFlag,
 }
 
 /// 記録と、終わっていない指示の止める手段。同じ鍵で守る。
@@ -397,6 +399,7 @@ impl Agent {
     fn plan(self: &Arc<Self>, req: &TaskRequest) -> Result<Plan, ApiError> {
         let now = Instant::now();
         let mut inner = lock(&self.inner);
+        self.note_stop_key(&mut inner);
         let rid = req.request_id.as_deref();
         // 1. 同じ `request_id` の再送。
         if let Some(seen) = rid.and_then(|r| inner.reg.recall(r)).cloned() {
@@ -418,7 +421,10 @@ impl Agent {
             return Ok(Plan::Stopped(v));
         }
         // 3. 実行中か順番待ちと同じ文、二度押し。
-        if let Some(id) = inner.reg.duplicate_of(&normalize(&req.text), now) {
+        if let Some(id) = inner
+            .reg
+            .duplicate_of(&normalize(&req.text), now, rid.is_some())
+        {
             if let Some(r) = rid {
                 inner.reg.remember(r, Remembered::Task(id.clone()));
             }
@@ -435,9 +441,11 @@ impl Agent {
         let at = now_rfc3339();
         let (cancel, cancel_rx) = watch::channel(None);
         let wrap_up = InterruptFlag::new();
+        let stop = StopFlag::new();
         let slot = Slot {
             cancel,
             wrap_up: wrap_up.clone(),
+            stop: stop.clone(),
         };
         let Some(cur) = cur else {
             // Idle -> Running。
@@ -452,7 +460,7 @@ impl Agent {
                     id.clone(),
                     req.text.clone(),
                     cancel_rx,
-                    wrap_up,
+                    (wrap_up, stop),
                     Some(tx),
                 ));
                 Some(rx)
@@ -461,7 +469,7 @@ impl Agent {
                     id.clone(),
                     req.text.clone(),
                     cancel_rx,
-                    wrap_up,
+                    (wrap_up, stop),
                     None,
                 ));
                 None
@@ -508,7 +516,7 @@ impl Agent {
             id.clone(),
             req.text.clone(),
             cancel_rx,
-            wrap_up,
+            (wrap_up, stop),
             None,
         ));
         Ok(Plan::Queued(id))
@@ -568,7 +576,7 @@ impl Agent {
         id: String,
         text: String,
         cancel: watch::Receiver<Option<StopCause>>,
-        wrap_up: InterruptFlag,
+        (wrap_up, stop): (InterruptFlag, StopFlag),
         started: Option<oneshot::Sender<Result<(), ApiError>>>,
     ) {
         let gate = Arc::clone(&self.run_gate);
@@ -607,6 +615,11 @@ impl Agent {
         // 起動の間に止められたか、次の指示が来た。
         let early = (*cancel.borrow()).or(wrap_up.is_set().then_some(StopCause::Next));
         if let Some(cause) = early {
+            if let Some(r) = lock(&self.inner).reg.get_mut(&id)
+                && r.stop_cause.is_none()
+            {
+                r.stop_cause = Some(cause);
+            }
             self.end_unstarted(&id, not_started(cause));
             report(Ok(()));
             return;
@@ -626,18 +639,28 @@ impl Agent {
         self.hub.set_task(Some(&id));
         self.publish_task(&id, "started", replaces.as_deref());
         let result = self
-            .run_guarded(&rt, &text, cancel, wrap_up.clone(), earlier)
+            .run_guarded(&rt, &text, cancel, (wrap_up.clone(), stop), earlier)
             .await;
         self.hub.set_task(None);
         let json = {
             let mut inner = lock(&self.inner);
             inner.slots.remove(&id);
-            if let Some(r) = inner.reg.get_mut(&id)
-                && r.stop_cause.is_none()
-                && result.status == RunStatus::Stopped
-                && wrap_up.is_set()
-            {
-                r.stop_cause = Some(StopCause::Next);
+            let stopped_here = result.status == RunStatus::Stopped
+                && inner.reg.get(&id).is_some_and(|r| r.stop_cause.is_none());
+            if stopped_here {
+                // サーバーが止めていない。区切りか猶予切れ(要約が `superseded`)でなければ、
+                // 停止キーなどで利用者が止めた。`POST /v1/stop` と同じく、順番待ちも落とす。
+                let cause = if wrap_up.is_set() && result.summary == StopCause::Next.reason() {
+                    StopCause::Next
+                } else {
+                    StopCause::User
+                };
+                if let Some(r) = inner.reg.get_mut(&id) {
+                    r.stop_cause = Some(cause);
+                }
+                if cause == StopCause::User {
+                    self.drop_queued_by_user(&mut inner);
+                }
             }
             inner
                 .reg
@@ -664,7 +687,7 @@ impl Agent {
         rt: &Arc<Runtime>,
         text: &str,
         mut cancel: watch::Receiver<Option<StopCause>>,
-        wrap_up: InterruptFlag,
+        (wrap_up, stop): (InterruptFlag, StopFlag),
         earlier: Vec<vsa_runtime::Earlier>,
     ) -> RunResult {
         let mut run = {
@@ -673,6 +696,7 @@ impl Agent {
             let ctx = RunContext {
                 earlier,
                 wrap_up: wrap_up.clone(),
+                stop: Some(stop.clone()),
             };
             tokio::spawn(async move { rt.run_with(&text, ctx).await })
         };
@@ -695,6 +719,8 @@ impl Agent {
                 } => StopCause::Next.reason(),
             };
             loop {
+                // この指示のフラグを立てる(実行が始まる前でも効く)。
+                stop.trigger(reason);
                 rt.stop_handle().stop(reason);
                 tokio::time::sleep(STOP_REPEAT).await;
             }
@@ -707,13 +733,42 @@ impl Agent {
         }
     }
 
+    /// 停止キー(Esc)など、サーバーを通らない停止で実行中の指示が止まりかけていれば、
+    /// `POST /v1/stop` と同じく利用者の停止として記録し、順番待ちを落とす。止まりかけの間に
+    /// 届いた指示を、止めた指示の重複にせず、順番待ちの後ろにも並べないため。
+    fn note_stop_key(&self, inner: &mut Inner) {
+        let Some(cur) = inner.reg.cur().map(str::to_owned) else {
+            return;
+        };
+        // 停止フラグは指示ごとに作るので、ほかの指示の停止と取り違えない。
+        let Some(reason) = inner.slots.get(&cur).and_then(|s| s.stop.reason()) else {
+            return;
+        };
+        if reason == StopCause::Next.reason() {
+            return;
+        }
+        match inner.reg.get_mut(&cur) {
+            Some(r) if r.ran && r.stop_cause.is_none() => r.stop_cause = Some(StopCause::User),
+            _ => return,
+        }
+        self.drop_queued_by_user(inner);
+    }
+
+    /// 利用者が止めた。順番待ちの指示を始めずに終え、それを指す `replaced_by` を消し、
+    /// 止める前に受けた文を二度押しの相手から外す。順番待ちがあれば true。
+    fn drop_queued_by_user(&self, inner: &mut Inner) -> bool {
+        inner.reg.forget_last_received();
+        let Some(q) = inner.reg.take_queued() else {
+            return false;
+        };
+        inner.reg.unlink_replaced_by(&q);
+        self.drop_queued(inner, &q, None, StopCause::User);
+        true
+    }
+
     /// 実行中の指示を止め、順番待ちの指示を始めずに終える。(止めた指示のID、何か止めたか)。
     fn stop_locked(&self, inner: &mut Inner) -> (Option<String>, bool) {
-        let mut any = false;
-        if let Some(q) = inner.reg.take_queued() {
-            self.drop_queued(inner, &q, None, StopCause::User);
-            any = true;
-        }
+        let mut any = self.drop_queued_by_user(inner);
         let cur = inner.reg.cur().map(str::to_owned);
         // 置き換えられて終わりかけの指示も含め、終わっていない指示をすべて止める。
         for id in inner.reg.in_flight() {
@@ -734,14 +789,15 @@ impl Agent {
         self.stop_locked(&mut inner).1
     }
 
-    /// 指示が終わったら、その JSON。
+    /// 指示が終わったら、その JSON。記録から消えた指示は、すでに終わっているので、待たずに
+    /// 結果のない形で返す。
     pub async fn wait_for(&self, id: &str) -> Value {
         let mut rx = self.finished.subscribe();
         loop {
-            if let Some(r) = lock(&self.inner).reg.get(id)
-                && r.finished.is_some()
-            {
-                return r.json();
+            match lock(&self.inner).reg.get(id) {
+                Some(r) if r.finished.is_some() => return r.json(),
+                Some(_) => {}
+                None => return forgotten_json(id),
             }
             if rx.changed().await.is_err() {
                 return json!({ "id": id, "state": "running" });
@@ -817,6 +873,35 @@ impl Agent {
 #[cfg(test)]
 pub(crate) fn tests_start_delay(agent: &Agent) -> MutexGuard<'_, Duration> {
     lock(&agent.start_delay)
+}
+
+/// テスト用: 停止キー(Esc)と同じく、ランタイムの停止だけを使って実行中の指示を止める。
+#[cfg(test)]
+pub(crate) fn tests_stop_key(agent: &Agent, reason: &str) -> bool {
+    match agent.runtime() {
+        Some(rt) => {
+            rt.stop_handle().stop(reason);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 記録から消えた(古くなって忘れた)指示の形。項目は [`Record::json`] と同じで、
+/// 結果の項目は `null`。
+fn forgotten_json(id: &str) -> Value {
+    json!({
+        "id": id,
+        "state": "finished",
+        "status": null,
+        "summary": null,
+        "error": null,
+        "turns": null,
+        "commands": null,
+        "replaces": null,
+        "replaced_by": null,
+        "stopped_by": null,
+    })
 }
 
 /// 停止の繰り返しは終わらないので、いつも実行のほうが先に終わる。

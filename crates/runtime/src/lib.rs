@@ -137,6 +137,10 @@ pub struct RunContext {
     /// `done` の確認を終えてから止まる。タスクごとに呼び出し側が作る(次のタスクに
     /// 届かないよう、ランタイムには置かない)。
     pub wrap_up: InterruptFlag,
+    /// このタスクの停止フラグ。呼び出し側が作って渡すと、停止キー([`StopHandle`] と
+    /// 入力の監視)はこのフラグを立てるので、呼び出し側は、どのタスクが止められたかを
+    /// 取り違えずに知れる。`None` ならランタイムが用意する。
+    pub stop: Option<StopFlag>,
 }
 
 impl Default for RuntimeOptions {
@@ -192,6 +196,12 @@ impl StopHandle {
         self.lock().clone()
     }
 
+    /// 今から始めるタスクのフラグを、呼び出し側が作ったものにする。
+    fn install(&self, flag: StopFlag) -> StopFlag {
+        *self.lock() = flag.clone();
+        flag
+    }
+
     /// 今から始めるタスクのフラグ。何も止めていなければ現在のもの、止めていれば新しい
     /// もの。
     fn begin_task(&self) -> StopFlag {
@@ -233,6 +243,9 @@ pub struct Runtime {
     last_log: Mutex<Option<PathBuf>>,
     /// 実行中のタスクの inbox(追加の指示)。タスクの合間は `None`。
     inbox: Mutex<Option<Inbox>>,
+    /// 最後に画面を変える入力を送ったセッション時刻。次のタスクの brain に渡し、最初の
+    /// ターンがその入力の結果を写す画面で計画するようにする。
+    last_input: Mutex<Option<f64>>,
     log_dir: PathBuf,
     background: Vec<JoinHandle<()>>,
     notice: Notice,
@@ -456,6 +469,7 @@ impl Runtime {
             confirmer: Mutex::new(confirmer),
             last_log: Mutex::new(None),
             inbox: Mutex::new(None),
+            last_input: Mutex::new(None),
             log_dir,
             background,
             notice,
@@ -474,7 +488,10 @@ impl Runtime {
     /// [`Runtime::run`] に、前の指示と区切りフラグを渡す。
     pub async fn run_with(&self, text: &str, ctx: RunContext) -> RunResult {
         let _one = self.run_lock.lock().await;
-        let stop = self.stop.begin_task();
+        let stop = match ctx.stop {
+            Some(flag) => self.stop.install(flag),
+            None => self.stop.begin_task(),
+        };
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
         let result = match self.brain(&stop, ctx.wrap_up) {
@@ -483,6 +500,7 @@ impl Runtime {
                 *lock(&self.inbox) = Some(brain.inbox());
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
+                *lock(&self.last_input) = brain.last_input_t();
                 self.capturer.set_active(false);
                 *lock(&self.inbox) = None;
                 r
@@ -538,6 +556,7 @@ impl Runtime {
             on(n);
         })
         .await;
+        *lock(&self.last_input) = brain.last_input_t();
         task.abort();
         self.running.store(false, Ordering::SeqCst);
         Ok(last)
@@ -694,7 +713,9 @@ impl Runtime {
         if let (true, Some(tap)) = (plan.acts(), &self.tap) {
             deps.can_act = Some(killswitch::can_act_now(Arc::clone(tap)));
         }
-        Ok(Brain::new(deps, plan.brain.clone()))
+        let mut brain = Brain::new(deps, plan.brain.clone());
+        brain.set_after_input(*lock(&self.last_input));
+        Ok(brain)
     }
 
     /// セッションの notice コールバックを通して、人に向けた1行を出す。

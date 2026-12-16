@@ -26,6 +26,8 @@ final class AgentController: ObservableObject {
     private var runningKeys: [String: String]?
     /// 起動し直しが重なったとき、古い方を途中でやめるための番号
     private var generation = 0
+    /// アプリの終了の処理を始めた
+    private var isQuitting = false
     private var eventsTask: Task<Void, Never>?
     private var statusTimer: Timer?
 
@@ -84,6 +86,9 @@ final class AgentController: ObservableObject {
 
     /// アプリの終了時に呼ぶ。サーバーが後始末（押したままの入力を離す、server.json を消す）を終えるまで待つ
     func shutdown() {
+        // 先に番号を進め、途中の起動し直しが、終了を待つ間に次のサーバーを起動しないようにする
+        generation += 1
+        isQuitting = true
         statusTimer?.invalidate()
         statusTimer = nil
         stopEvents()
@@ -92,6 +97,8 @@ final class AgentController: ObservableObject {
 
     /// サーバーを起動し直す。`rotateToken` が true なら、APIのトークンを作り直させる
     func restartServer(rotateToken: Bool = false) {
+        // 終了の処理を始めたら、起動し直さない
+        guard !isQuitting else { return }
         generation += 1
         let current = generation
         Task {

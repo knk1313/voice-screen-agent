@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VoiceScreenAgentCore
 
 /// メニューバーのアイコンの真下に出すパネル（memory-pressure-dock のパネルと同じ作り）。
 ///
@@ -19,7 +20,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// パネルがキーウィンドウか（キー入力を受ける状態か）
     var isKey: Bool { panel.isKeyWindow }
 
-    /// このプロセスIDから来た入力をパネルで受けない（サーバー、つまりエージェントが送った入力）
+    /// エージェントが送った入力をパネルで受けない。印で見分け、このプロセスIDも予備に見る
     var blockedSourcePID: (() -> Int32?)? {
         get { panel.blockedSourcePID }
         set { panel.blockedSourcePID = newValue }
@@ -120,17 +121,22 @@ final class PanelController: NSObject, NSWindowDelegate {
 /// 枠のないパネルは既定ではキーウィンドウになれないため、文字を打てるようにする
 final class KeyablePanel: NSPanel {
     var onCancel: (() -> Void)?
-    /// このプロセスIDが送った入力は捨てる。エージェントのキー入力やクリックが、パネルに届かないようにする
+    /// サーバーのプロセスID。印（`AgentInputFilter.agentTag`）に加えて、このプロセスが送った入力も捨てる
     var blockedSourcePID: (() -> Int32?)?
 
     override var canBecomeKey: Bool { true }
     /// Esc でパネルを閉じる（実行中の指示を止める Esc は、サーバーが別に受ける）
     override func cancelOperation(_ sender: Any?) { onCancel?() }
 
+    /// エージェントが付けた印（`kCGEventSourceUserData`）のある入力を捨てる。送り元のプロセスIDも予備に見る
     override func sendEvent(_ event: NSEvent) {
-        if let pid = blockedSourcePID?(), pid > 0, let cgEvent = event.cgEvent,
-           cgEvent.getIntegerValueField(.eventSourceUnixProcessID) == Int64(pid) {
-            return
+        if let cgEvent = event.cgEvent {
+            let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
+            let sourcePID = cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
+            let blockedPID: Int32? = blockedSourcePID?()
+            if AgentInputFilter.shouldDrop(userData: userData, sourcePID: sourcePID, blockedPID: blockedPID) {
+                return
+            }
         }
         super.sendEvent(event)
     }

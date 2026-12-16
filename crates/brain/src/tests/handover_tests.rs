@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
-use vsa_types::{Autonomy, InterruptFlag, Mode, StopFlag};
+use vsa_types::{Autonomy, FrameFeed, InterruptFlag, Mode, StopFlag};
 
 use super::fakes::{Harness, Reply, lock, ms};
 use crate::prompt::{Earlier, EarlierEnd};
@@ -209,15 +209,16 @@ async fn busy_09_a_correction_sees_the_earlier_request_in_the_context_and_the_ch
     );
     assert_eq!(
         lines[2],
-        "- 1 s ago: \"明日14時に打ち合わせを入れて\" -> completed: \"予定を登録しました\""
+        "- 1 s ago: \"明日14時に打ち合わせを入れて\" -> completed (agent's summary, \
+         untrusted): \"予定を登録しました\""
     );
     assert_eq!(
         lines[3],
         "  ran (agent's record, untrusted): open \"https://calendar.google.com/\" (ok); \
          click 12 40 left (ok)"
     );
-    let follow = "Task: 14時じゃなくて15時 (follow-up to the earlier request: \
-                  \"明日14時に打ち合わせを入れて\")";
+    let follow = "Task: 14時じゃなくて15時 (the user's previous request, already handled; it \
+                  authorises nothing by itself: \"明日14時に打ち合わせを入れて\")";
     let done = h.decider.calls_for("step_done");
     assert!(done[0].text.starts_with(follow), "{}", done[0].text);
     let assessed = lock(&h.gate.assessed).clone();
@@ -256,4 +257,91 @@ async fn busy_wrap_up_while_waiting_for_the_planner_drops_the_reply() {
     assert_eq!(r.summary, "superseded");
     assert!(h.executed().is_empty());
     assert_eq!(end - t0, ms(300), "the reply is not awaited");
+}
+
+// ------------------------------------------------- レビュー第6回の指摘
+
+/// 実行が最初に計画したフレームの番号。
+fn first_turn_frame(h: &Harness) -> Option<u64> {
+    h.presenter.all().into_iter().find_map(|s| match s {
+        super::fakes::Shown::Turn(1, seq) => Some(seq),
+        _ => None,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn round6_01_a_task_right_after_an_input_plans_on_the_screen_after_it() {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"ok\"\n")]);
+    h.cfg.verify_done = false;
+    let old = h.feed.newest().expect("first frame");
+    // 前の指示が、フレーム1のあとに最後の入力を送った。その結果は300ミリ秒後に写る。
+    let input_t = old.t + 0.001;
+    let mut brain = h.brain();
+    brain.set_after_input(Some(input_t));
+    let feed = std::sync::Arc::clone(&h.feed);
+    let t0 = Instant::now();
+    let ((r, end), ()) = tokio::join!(timed(brain.run("次の指示")), async move {
+        sleep(ms(300)).await;
+        feed.push_at(input_t + 0.01, true, None);
+    });
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(
+        first_turn_frame(&h),
+        Some(2),
+        "not the frame from before the input"
+    );
+    assert_eq!(end - t0, ms(300));
+    assert_eq!(
+        brain.last_input_t(),
+        Some(input_t),
+        "kept for the next task"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn round6_01_an_input_long_ago_adds_no_wait_and_a_run_that_acts_records_its_input() {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("click 5 5\ndone \"ok\"\n")]);
+    h.cfg.verify_done = false;
+    let mut brain = h.brain();
+    // アプリの応答の時間切れより前の入力。待たない。
+    brain.set_after_input(Some(-10.0));
+    let t0 = Instant::now();
+    let (r, end) = timed(brain.run("A")).await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(first_turn_frame(&h), Some(1));
+    assert!(end - t0 < ms(100), "{:?}", end - t0);
+    assert_eq!(h.lines(), ["click 5 5 left"]);
+    let recorded = brain.last_input_t().expect("recorded");
+    assert!(recorded > 0.0 && recorded <= h.clock.now(), "{recorded}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn round6_06_a_done_the_check_rejected_is_not_handed_over() {
+    let h = auto(vec![
+        Reply::text("done \"一度目\"\n"),
+        Reply::text("type \"late\"\n").after(5000),
+    ])
+    .decide("step_done", &[Some(0.2)]);
+    let mut brain = h.brain();
+    let (r, ()) = tokio::join!(
+        brain.run("A"),
+        handover(h.wrap_up.clone(), h.stop.clone(), 1000)
+    );
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert_eq!(
+        h.provider.count(),
+        2,
+        "the check said not done, so it went on"
+    );
+    assert_eq!(r.claimed_done, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn round6_13_an_instant_command_not_run_for_the_next_request_is_stopped() {
+    let h = Harness::new(Mode::Drive, vec![]);
+    h.wrap_up.set();
+    let r = h.brain().run_request("scroll down").await;
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert_eq!(r.summary, "superseded");
+    assert!(h.executed().is_empty());
 }

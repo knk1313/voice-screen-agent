@@ -146,6 +146,14 @@ pub enum StopCause {
 }
 
 impl StopCause {
+    /// 結果の `stopped_by` の値。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Next => "next",
+        }
+    }
+
     /// ランタイムに渡す停止の理由。
     pub fn reason(self) -> &'static str {
         match self {
@@ -275,7 +283,18 @@ impl Record {
             "commands": commands,
             "replaces": self.replaces,
             "replaced_by": self.replaced_by,
+            "stopped_by": self.stopped_by(),
         })
+    }
+
+    /// `stopped` で終わった指示を止めたもの(`user` か `next`)。ほかは `None`。
+    pub fn stopped_by(&self) -> Option<&'static str> {
+        match &self.finished {
+            Some((o, _)) if o.status == RunStatus::Stopped.name() => {
+                self.stop_cause.map(StopCause::name)
+            }
+            _ => None,
+        }
     }
 
     /// `POST /v1/tasks` の `202` の本文。
@@ -326,7 +345,11 @@ impl Record {
         let age = now.saturating_duration_since(self.finished_at?);
         let status = RunStatus::from_name(o.status).unwrap_or(RunStatus::Error);
         let end = if !self.ran {
-            EarlierEnd::NotStarted
+            if self.stop_cause == Some(StopCause::User) {
+                EarlierEnd::CancelledByUser
+            } else {
+                EarlierEnd::NotStarted
+            }
         } else {
             match status {
                 RunStatus::Done => EarlierEnd::Done,
@@ -343,8 +366,10 @@ impl Record {
             EarlierEnd::Done | EarlierEnd::Unverified | EarlierEnd::Asked => {
                 Some(o.raw_summary.clone())
             }
-            EarlierEnd::CutOff | EarlierEnd::StoppedByUser => o.claimed_done.clone(),
-            EarlierEnd::Failed(_) | EarlierEnd::NotStarted => None,
+            EarlierEnd::CutOff | EarlierEnd::StoppedByUser | EarlierEnd::Failed(_) => {
+                o.claimed_done.clone()
+            }
+            EarlierEnd::NotStarted | EarlierEnd::CancelledByUser => None,
         };
         Some(Earlier {
             text: self.text.clone(),
@@ -512,16 +537,23 @@ impl Registry {
         }
     }
 
-    /// 文で見た重複。実行中か順番待ちの指示と同じ文、または最後に受けた指示と同じ文で
-    /// [`DOUBLE_PRESS`] 以内。
-    pub fn duplicate_of(&self, norm: &str, now: Instant) -> Option<String> {
+    /// 文で見た重複。実行中か順番待ちの指示と同じ文(止めている指示は除く)、または
+    /// `request_id` のないリクエストで、最後に受けた指示と同じ文で [`DOUBLE_PRESS`] 以内。
+    /// `request_id` があれば再送はそれで見分けるので、続けて送った同じ文は別の指示とする。
+    pub fn duplicate_of(&self, norm: &str, now: Instant, has_request_id: bool) -> Option<String> {
         for id in [self.cur.as_deref(), self.queued.as_deref()]
             .into_iter()
             .flatten()
         {
-            if self.get(id).is_some_and(|r| r.norm == norm) {
+            if self
+                .get(id)
+                .is_some_and(|r| r.norm == norm && r.stop_cause.is_none())
+            {
                 return Some(id.to_owned());
             }
+        }
+        if has_request_id {
+            return None;
         }
         match &self.last_received {
             Some((n, at, id))
@@ -533,15 +565,25 @@ impl Registry {
         }
     }
 
-    /// 次の指示に渡す前の指示。終わった順(古い順)。数と時間の上限はブレインが当てる。
+    /// 利用者が止めた。止める前に受けた文は、二度押しの相手にしない(止めたあとの同じ文は、
+    /// わざと頼み直したもの)。
+    pub fn forget_last_received(&mut self) {
+        self.last_received = None;
+    }
+
+    /// `id` を指す `replaced_by` を消す(始まる前に利用者が止めた指示は、何も置き換えていない)。
+    pub fn unlink_replaced_by(&mut self, id: &str) {
+        for r in &mut self.records {
+            if r.replaced_by.as_deref() == Some(id) {
+                r.replaced_by = None;
+            }
+        }
+    }
+
+    /// 次の指示に渡す前の指示。受けた順(古い順)。終わった順にすると、始まる前に止めた
+    /// 指示が、先に受けた指示より前に並ぶ。数と時間の上限はブレインが当てる。
     pub fn earlier(&self, now: Instant) -> Vec<Earlier> {
-        let mut done: Vec<(&Record, Instant)> = self
-            .records
-            .iter()
-            .filter_map(|r| r.finished_at.map(|t| (r, t)))
-            .collect();
-        done.sort_by_key(|(_, t)| *t);
-        done.iter().filter_map(|(r, _)| r.earlier(now)).collect()
+        self.records.iter().filter_map(|r| r.earlier(now)).collect()
     }
 
     /// まだ終わっていない指示のID。
@@ -704,6 +746,7 @@ mod tests {
         let rec = r.finish("t_1", done(1), "t1", now).expect("finished");
         assert_eq!(rec.json()["status"], "done");
         assert_eq!(rec.json()["replaced_by"], Value::Null);
+        assert_eq!(rec.json()["stopped_by"], Value::Null);
         assert_eq!(r.cur(), None);
         assert_eq!(
             r.last().and_then(Record::last_json).expect("last")["finished_at"],
@@ -743,16 +786,21 @@ mod tests {
         r.set_cur(Some(a.clone()));
         assert_eq!(r.recall("k1"), Some(&Remembered::Task(a.clone())));
         assert_eq!(
-            r.duplicate_of("明日 14時", t0 + Duration::from_secs(60)),
+            r.duplicate_of("明日 14時", t0 + Duration::from_secs(60), true),
             Some(a.clone())
         );
         r.finish(&a, done(1), "t", t0);
         assert_eq!(
-            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1500)),
+            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1500), false),
             Some(a.clone())
         );
         assert_eq!(
-            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1501)),
+            r.duplicate_of("明日 14時", t0 + Duration::from_millis(1501), false),
+            None
+        );
+        // `request_id` のあるリクエストは、二度押しの決まりで捨てない(指摘4)。
+        assert_eq!(
+            r.duplicate_of("明日 14時", t0 + Duration::from_millis(200), true),
             None
         );
         r.forget_request(&a);
@@ -791,6 +839,49 @@ mod tests {
         assert_eq!(list[0].age, Duration::from_secs(14));
         assert_eq!(list[0].ran, ["click 1 1 left (ok)"]);
         assert_eq!(list[1].end, EarlierEnd::NotStarted);
+    }
+
+    #[test]
+    fn a_stopped_task_is_no_duplicate_and_a_user_stop_is_told_apart_in_receipt_order() {
+        let t0 = Instant::now();
+        let mut r = Registry::default();
+        let a = begin(&mut r, "A", t0);
+        let b = r.add("B", None, Phase::Queued, Some(a.clone()), t0, "t");
+        r.set_queued(Some(b.clone()));
+        if let Some(rec) = r.get_mut(&a) {
+            rec.replaced_by = Some(b.clone());
+            rec.stop_cause = Some(StopCause::User);
+        }
+        // 止めている指示と同じ文は重複にしない(指摘3)。
+        assert_eq!(r.duplicate_of("A", t0, false), None);
+        assert_eq!(r.duplicate_of("B", t0, true), Some(b.clone()), "queued");
+        if let Some(rec) = r.get_mut(&b) {
+            rec.stop_cause = Some(StopCause::User);
+        }
+        assert_eq!(
+            r.duplicate_of("B", t0, false),
+            Some(b.clone()),
+            "double press"
+        );
+        r.forget_last_received();
+        assert_eq!(r.duplicate_of("B", t0, false), None);
+        // 利用者が落とした順番待ちは、何も置き換えていない(指摘12)。
+        r.unlink_replaced_by(&b);
+        assert_eq!(r.get(&a).and_then(|x| x.replaced_by.clone()), None);
+        r.finish(&b, Outcome::not_run(RunStatus::Stopped, "x"), "t", t0);
+        let mut failed = done(2);
+        failed.status = "timeout";
+        failed.claimed_done = Some("済み".into());
+        r.finish(&a, failed, "t", t0 + Duration::from_secs(1));
+        let list = r.earlier(t0 + Duration::from_secs(2));
+        // 受けた順(Aが先)。Bは先に終わっても後ろに並ぶ(指摘5)。
+        assert_eq!(
+            list.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(list[0].end, EarlierEnd::Failed(RunStatus::Timeout));
+        assert_eq!(list[0].summary.as_deref(), Some("済み"), "指摘6");
+        assert_eq!(list[1].end, EarlierEnd::CancelledByUser);
     }
 
     #[test]

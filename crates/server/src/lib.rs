@@ -310,6 +310,11 @@ fn is_vsa_answer(text: &str) -> bool {
     text.starts_with("HTTP/1.1 401") && text.contains("\"code\":\"unauthorized\"")
 }
 
+/// 起動時の確認の上限。トークンのない確認にも、失敗が続いた接続元への遅れ
+/// ([`BadTokens::DELAY`])が付くので、それより長くする。
+const PROBE_LIMIT: Duration = Duration::from_secs(2);
+const _: () = assert!(PROBE_LIMIT.as_millis() > BadTokens::DELAY.as_millis());
+
 /// `port` で vsa のサーバーが `GET /v1/health` に答えれば true。
 async fn probe_health(port: u16) -> bool {
     let attempt = async {
@@ -319,7 +324,7 @@ async fn probe_health(port: u16) -> bool {
         let _ = s.take(4096).read_to_end(&mut buf).await;
         Some(is_vsa_answer(&String::from_utf8_lossy(&buf)))
     };
-    tokio::time::timeout(Duration::from_secs(1), attempt)
+    tokio::time::timeout(PROBE_LIMIT, attempt)
         .await
         .ok()
         .flatten()

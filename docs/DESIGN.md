@@ -1044,9 +1044,9 @@ wide characters count as two, `vsa_types::text::display_width`);
 
 仕様は [API.md](API.md)。`vsa serve` が使い、メニューバーのアプリ(Swift)が子プロセスとして起動する。
 
-- tokio と hyper 1(HTTP/1.1のみ、TLSなし)。待ち受けは `127.0.0.1` だけで、変える手段はない
-- 規則は素の関数にして単体テストする。`guards`(5つの決まり、トークンの比較、間違いが続く接続元を待たせる)、`token` と `state`(0600のファイル)、`tasks`(記録、重複、停止の言葉)、`agent`(起動、引き継ぎ、`ready`)、`events`(SSE)。`http` はつなぐだけ
+- tokio と hyper 1(HTTP/1.1のみ、TLSなし)。待ち受けは `127.0.0.1` だけ
+- 規則は素の関数にして単体テストする。`guards`、`token` と `state`、`tasks`(記録、重複、停止の言葉)、`agent`(起動、引き継ぎ、`ready`)、`events`(SSE)。`http` はつなぐだけ
 - 指示は、ランタイムの起動より前に記録する。起動と実行は切り離したタスクで動き、実行のパニックはエラーの結果になる。ランタイムは使い回す
-- 引き継ぎ: 状態は `Idle`、`Running`、`Closing`(順番待ち1件)。実行中に指示が来たら、前の指示の区切りフラグ(`RunContext::wrap_up`)を立てる。ブレインは、まだ始めていないコマンドを始めず、実行中のコマンドと `done` の確認は終えて `Stopped`(`superseded`)で終わる。2.0秒で終わらなければ止め続ける。次の指示は、前の指示の結末(`RunResult::claimed_done` と最後の8行)を `Earlier` として受け取り、プランナーの「Earlier requests」と判定の `Task:` に入る。重複(`request_id`、同じ文)と停止の言葉は状態より先に調べる。設計は [review/round5-busy-design.md](review/round5-busy-design.md)
-- 止めるときは、順番待ちも含めて取り消し、走っている指示のフラグを、その実行が終わるまで立て直し続ける
+- 引き継ぎ: 状態は `Idle`、`Running`、`Closing`(順番待ち1件)。実行中に指示が来たら、前の指示の区切りフラグ(`RunContext::wrap_up`)を立てる。ブレインは、まだ始めていないコマンドを始めず、実行中のコマンドと `done` の確認は終えて `Stopped`(`superseded`)で終わる。2.0秒で終わらなければ止め続ける。次の指示は、前の指示の結末(`RunResult::claimed_done` と最後の8行)を受けた順の `Earlier` として受け取る。最初のターンは、前の実行の最後の入力のあとの落ち着いた画面を待つ(`Brain::set_after_input`)。設計は [review/round5-busy-design.md](review/round5-busy-design.md)
+- 止めるときは、順番待ちも含めて取り消し、走っている指示のフラグを、その実行が終わるまで立て直し続ける。停止フラグは指示ごとに作って渡す(`RunContext::stop`)ので、停止キーの停止も利用者の停止として扱える
 - イベントは上限つきの broadcast で配る。遅い購読者は古いイベントを失う
