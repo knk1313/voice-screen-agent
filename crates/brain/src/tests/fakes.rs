@@ -369,6 +369,11 @@ pub(crate) struct ScriptedProvider {
     last: Mutex<Option<Reply>>,
     pub calls: Mutex<Vec<Call>>,
     pub space: CoordinateSpace,
+    /// リクエストの使用量の書き込み先に書く値。
+    pub usage: Mutex<Option<vsa_types::ModelUsage>>,
+    pub warm_ups: std::sync::atomic::AtomicUsize,
+    /// `warm_up` が返す接続時間。
+    pub warm_ms: Mutex<Option<f64>>,
 }
 
 impl ScriptedProvider {
@@ -378,6 +383,9 @@ impl ScriptedProvider {
             last: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             space: CoordinateSpace::Pixels,
+            usage: Mutex::new(None),
+            warm_ups: std::sync::atomic::AtomicUsize::new(0),
+            warm_ms: Mutex::new(None),
         }
     }
 
@@ -411,7 +419,15 @@ impl Provider for ScriptedProvider {
         self.space
     }
 
+    async fn warm_up(&self) -> Option<f64> {
+        self.warm_ups.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.warm_ms)
+    }
+
     async fn stream(&self, request: ChatRequest) -> Result<TextStream, ModelError> {
+        if let (Some(slot), Some(usage)) = (&request.usage, lock(&self.usage).clone()) {
+            slot.update(|u| *u = usage);
+        }
         let reply = {
             let next = lock(&self.replies).pop_front();
             let mut last = lock(&self.last);
@@ -733,6 +749,7 @@ pub(crate) struct ScriptedDecider {
     pub blind: AtomicBool,
     pub delay: Mutex<Duration>,
     pub calls: Mutex<Vec<Decided>>,
+    pub usage: Mutex<Option<vsa_types::ModelUsage>>,
 }
 
 impl ScriptedDecider {
@@ -753,6 +770,16 @@ impl ScriptedDecider {
 impl Decider for ScriptedDecider {
     fn name(&self) -> &str {
         "scripted"
+    }
+
+    async fn decide_with_usage(
+        &self,
+        questions: &[Question],
+        text: &str,
+        images: &[SharedFrame],
+    ) -> Result<(Vec<Answer>, Option<vsa_types::ModelUsage>), ModelError> {
+        let answers = self.decide(questions, text, images).await?;
+        Ok((answers, lock(&self.usage).clone()))
     }
 
     fn sees_screen(&self) -> bool {

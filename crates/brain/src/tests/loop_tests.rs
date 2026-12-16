@@ -1207,3 +1207,104 @@ fn config_defaults_match_the_design() {
     assert_eq!(c.replan_threshold, 0.6);
     assert_eq!(c.own_dispatch_window, ms(1000));
 }
+
+fn sample_usage() -> vsa_types::ModelUsage {
+    vsa_types::ModelUsage {
+        input_tokens: Some(31),
+        output_tokens: Some(12),
+        cache_read_input_tokens: Some(1200),
+        cache_creation_input_tokens: Some(0),
+        stop_reason: Some("end_turn".into()),
+        headers_ms: Some(240.5),
+    }
+}
+
+#[tokio::test]
+async fn turn_done_records_usage_and_stop_reason_without_screen_text() {
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
+    *lock(&h.provider.usage) = Some(sample_usage());
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done);
+    let done = h.log.of("turn_done");
+    let usage = &done[0]["usage"];
+    assert_eq!(usage["input_tokens"], 31);
+    assert_eq!(usage["output_tokens"], 12);
+    assert_eq!(usage["cache_read_input_tokens"], 1200);
+    assert_eq!(usage["cache_creation_input_tokens"], 0);
+    assert_eq!(usage["stop_reason"], "end_turn");
+    assert_eq!(usage["headers_ms"], 240.5);
+    assert_eq!(
+        usage.as_object().map(|o| o.len()),
+        Some(6),
+        "numbers and the stop reason only"
+    );
+}
+
+#[tokio::test]
+async fn turn_done_leaves_unreported_usage_null() {
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
+    h.brain().run("t").await;
+    let usage = &h.log.of("turn_done")[0]["usage"];
+    assert!(usage["input_tokens"].is_null());
+    assert!(usage["stop_reason"].is_null());
+}
+
+#[tokio::test]
+async fn decision_records_usage_of_the_decider_call() {
+    let h = Harness::new(Mode::Drive, vec![Reply::text("click 1 1\ndone \"x\"\n")])
+        .decide("step_done", &[Some(0.99)]);
+    *lock(&h.decider.usage) = Some(sample_usage());
+    h.brain().run("t").await;
+    let decisions = h.log.of("decision");
+    assert!(!decisions.is_empty());
+    assert_eq!(decisions[0]["usage"]["cache_read_input_tokens"], 1200);
+    assert_eq!(decisions[0]["usage"]["stop_reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn a_run_warms_the_connection_once_per_task_and_logs_the_connect_time() {
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
+    *lock(&h.provider.warm_ms) = Some(187.34);
+    let mut brain = h.brain();
+    brain.run("first").await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.provider
+            .warm_ups
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let warm = h.log.of("warm_up");
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0]["connect_ms"], 187.3);
+    brain.run("second").await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.provider
+            .warm_ups
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "each accepted task asks; the provider decides to skip a recent connection"
+    );
+}
+
+#[tokio::test]
+async fn a_skipped_warm_up_writes_no_log_record() {
+    let h = Harness::dry(vec![Reply::text("click 1 1\ndone \"x\"\n")]);
+    h.brain().run("t").await;
+    tokio::task::yield_now().await;
+    assert!(h.log.of("warm_up").is_empty());
+}
+
+#[tokio::test]
+async fn instant_commands_do_not_warm_the_model_connection() {
+    let h = Harness::dry(vec![]);
+    let _ = h.brain().run_instant("scroll down").await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.provider
+            .warm_ups
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}

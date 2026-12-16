@@ -1,16 +1,17 @@
 //! Anthropic Messages API の provider(SSE でストリーミングする)。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use vsa_types::{ChatRequest, ModelError, Provider, TextStream};
+use vsa_types::{ChatRequest, ModelError, Provider, TextStream, UsageSlot};
 
 use crate::config::{KeySource, ModelConfig};
 use crate::http::{
-    EventHandler, Step, check_status, finished_cleanly, map_error, sse_events, text_stream,
+    EventHandler, Step, WarmState, check_status, count, finished_cleanly, map_error,
+    record_headers_ms, sse_events, text_stream, warm_up,
 };
 use crate::redact::{scrub, truncate_chars};
 use crate::sse::SseEvent;
@@ -30,6 +31,7 @@ pub(crate) struct AnthropicProvider {
     keys: KeySource,
     client: reqwest::Client,
     timeout: Duration,
+    pub(crate) warm: WarmState,
 }
 
 impl AnthropicProvider {
@@ -50,10 +52,13 @@ impl AnthropicProvider {
             keys: cfg.key_source(),
             client: cfg.client()?,
             timeout: cfg.timeout(),
+            warm: WarmState::default(),
         })
     }
 
-    /// JSON のリクエストボディ。system プロンプトを先頭に置き、画像はテキストの前に並べる。
+    /// JSON のリクエストボディ。ターンをまたいで変わらない system プロンプトを、
+    /// キャッシュの区切り(`cache_control`)つきの先頭のブロックにし、ターンごとに
+    /// 変わる画像とテキストはその後ろに置く。画像はテキストの前に並べる。
     pub(crate) fn body(&self, req: &ChatRequest) -> Value {
         let mut content: Vec<Value> = req
             .images
@@ -77,7 +82,11 @@ impl AnthropicProvider {
             "messages": [{"role": "user", "content": content}],
         });
         if !req.system.is_empty() {
-            body["system"] = Value::String(req.system.clone());
+            body["system"] = json!([{
+                "type": "text",
+                "text": req.system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
         body
     }
@@ -98,6 +107,7 @@ impl Provider for AnthropicProvider {
                 env: self.key_env.clone(),
             })?;
         let secrets = [key.as_str()];
+        let sent = Instant::now();
         let send = self
             .client
             .post(&self.url)
@@ -112,14 +122,21 @@ impl Provider for AnthropicProvider {
                 ModelError::Timeout(u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX))
             })?
             .map_err(|e| map_error(&e, self.timeout, &secrets))?;
+        record_headers_ms(request.usage.as_ref(), sent);
+        self.warm.touch();
         let resp = check_status(VENDOR, resp, self.timeout, &secrets).await?;
         Ok(text_stream(
             sse_events(resp, self.timeout),
             AnthropicEvents {
                 key,
                 truncated: false,
+                usage: request.usage,
             },
         ))
+    }
+
+    async fn warm_up(&self) -> Option<f64> {
+        warm_up(&self.client, &self.url, &self.warm, self.timeout).await
     }
 }
 
@@ -130,6 +147,31 @@ struct AnthropicEvents {
     /// `message_delta` が、返信を途中で打ち切る停止理由を報告した
     /// ([`finished_cleanly`] を参照)。
     truncated: bool,
+    usage: Option<UsageSlot>,
+}
+
+impl AnthropicEvents {
+    /// `usage` オブジェクトにある、報告された項目だけを書き込む。
+    fn record_usage(&self, usage: Option<&Value>) {
+        let (Some(slot), Some(usage)) = (&self.usage, usage) else {
+            return;
+        };
+        let field = |name: &str| count(usage.get(name));
+        slot.update(|u| {
+            u.input_tokens = field("input_tokens").or(u.input_tokens);
+            u.output_tokens = field("output_tokens").or(u.output_tokens);
+            u.cache_read_input_tokens =
+                field("cache_read_input_tokens").or(u.cache_read_input_tokens);
+            u.cache_creation_input_tokens =
+                field("cache_creation_input_tokens").or(u.cache_creation_input_tokens);
+        });
+    }
+
+    fn record_stop_reason(&self, reason: Option<&str>) {
+        if let (Some(slot), Some(reason)) = (&self.usage, reason) {
+            slot.update(|u| u.stop_reason = Some(reason.to_owned()));
+        }
+    }
 }
 
 impl EventHandler for AnthropicEvents {
@@ -157,11 +199,17 @@ impl EventHandler for AnthropicEvents {
                     _ => Step::Skip,
                 }
             }
+            "message_start" => {
+                self.record_usage(value.get("message").and_then(|m| m.get("usage")));
+                Step::Skip
+            }
             "message_delta" => {
+                self.record_usage(value.get("usage"));
                 let reason = value
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str);
+                self.record_stop_reason(reason);
                 if !finished_cleanly(reason) {
                     self.truncated = true;
                 }

@@ -386,6 +386,7 @@ impl Brain {
         // 確認のプロンプトに費やした時間が、この締め切りをずらす（`Pauses` を参照）。
         let deadline = deadline_after(secs(sh.cfg.max_seconds));
         log_start(&sh, task, None);
+        spawn_warm_up(&sh);
         let first = unless_stopped(
             &sh,
             until_deadline(
@@ -718,6 +719,20 @@ async fn prepare(
         }
     }
     Ok((frame, table, checked))
+}
+
+/// タスクを受けたら、最初のキャプチャと並行して、モデルへの接続を先に開く。
+/// 待たない。省くかどうかは provider が決める(直近に使った接続があれば何もしない)。
+fn spawn_warm_up(sh: &Arc<Shared>) {
+    let sh = Arc::clone(sh);
+    tokio::spawn(async move {
+        if let Some(ms) = sh.provider.warm_up().await {
+            sh.log(
+                kinds::WARM_UP,
+                json!({ "connect_ms": (ms * 10.0).round() / 10.0 }),
+            );
+        }
+    });
 }
 
 fn log_start(sh: &Shared, task: &str, instant_lines: Option<Vec<&str>>) {

@@ -55,6 +55,8 @@ pub use key::{
 };
 pub use log::{EventLog, NullLog};
 pub use mode::{Autonomy, Mode, StopKey};
-pub use model::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
+pub use model::{
+    ChatRequest, CoordinateSpace, ModelError, ModelUsage, Provider, TextStream, UsageSlot,
+};
 pub use present::{AgentState, Ink, NullPresenter, Presenter};
 pub use safety::{AppRef, Assessment, Confirmer, SafetyGate, Situation, Verdict};

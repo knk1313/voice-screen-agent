@@ -1,6 +1,7 @@
 //! オフラインのテスト用の小さな HTTP/1.1 サーバー。用意したレスポンスを順に返し、
 //! 受け取ったリクエストを記録する。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +53,8 @@ pub struct Canned {
     pub chunked: bool,
     /// `location` ヘッダ(リダイレクト用)。
     pub location: Option<String>,
+    /// レスポンスのあとも接続を開けたままにし、同じ接続の次のリクエストも受ける。
+    pub keep_alive: bool,
 }
 
 impl Canned {
@@ -63,6 +66,7 @@ impl Canned {
             pieces: vec![Piece::text(body)],
             chunked: false,
             location: None,
+            keep_alive: false,
         }
     }
 
@@ -78,6 +82,7 @@ impl Canned {
             pieces,
             chunked: true,
             location: None,
+            keep_alive: false,
         }
     }
 
@@ -93,6 +98,8 @@ impl Canned {
 pub struct TestServer {
     pub base: String,
     pub requests: Arc<Mutex<Vec<Captured>>>,
+    /// 受け付けた TCP 接続の数。
+    pub connections: Arc<AtomicUsize>,
 }
 
 impl TestServer {
@@ -101,25 +108,28 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
+        let count = connections.clone();
+        let responses = Arc::new(responses);
         tokio::spawn(async move {
-            let mut index = 0usize;
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
                     return;
                 };
-                let canned = responses
-                    .get(index.min(responses.len() - 1))
-                    .cloned()
-                    .unwrap();
-                index += 1;
-                let seen = seen.clone();
+                count.fetch_add(1, Ordering::SeqCst);
+                let (seen, served, responses) = (seen.clone(), served.clone(), responses.clone());
                 tokio::spawn(async move {
-                    let _ = serve(socket, canned, seen).await;
+                    let _ = serve(socket, responses, served, seen).await;
                 });
             }
         });
-        Self { base, requests }
+        Self {
+            base,
+            requests,
+            connections,
+        }
     }
 
     pub fn captured(&self) -> Vec<Captured> {
@@ -209,11 +219,28 @@ async fn read_request(socket: &mut TcpStream) -> std::io::Result<Captured> {
 
 async fn serve(
     mut socket: TcpStream,
-    canned: Canned,
+    responses: Arc<Vec<Canned>>,
+    served: Arc<AtomicUsize>,
     seen: Arc<Mutex<Vec<Captured>>>,
 ) -> std::io::Result<()> {
-    let request = read_request(&mut socket).await?;
-    seen.lock().unwrap().push(request);
+    loop {
+        let request = read_request(&mut socket).await?;
+        let head_only = request.method == "HEAD";
+        seen.lock().unwrap().push(request);
+        let index = served.fetch_add(1, Ordering::SeqCst);
+        let canned = responses
+            .get(index.min(responses.len() - 1))
+            .cloned()
+            .unwrap();
+        let keep = canned.keep_alive;
+        respond(&mut socket, canned, head_only).await?;
+        if !keep {
+            return socket.shutdown().await;
+        }
+    }
+}
+
+async fn respond(socket: &mut TcpStream, canned: Canned, head_only: bool) -> std::io::Result<()> {
     let reason = match canned.status {
         200 => "OK",
         401 => "Unauthorized",
@@ -223,13 +250,19 @@ async fn serve(
         _ => "Status",
     };
     let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\nconnection: close\r\n",
-        canned.status, canned.content_type
+        "HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\nconnection: {}\r\n",
+        canned.status,
+        canned.content_type,
+        if canned.keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        }
     );
     if let Some(to) = &canned.location {
         head.push_str(&format!("location: {to}\r\n"));
     }
-    if canned.chunked {
+    if canned.chunked && !head_only {
         head.push_str("transfer-encoding: chunked\r\n\r\n");
         socket.write_all(head.as_bytes()).await?;
         for piece in &canned.pieces {
@@ -255,8 +288,9 @@ async fn serve(
         }
         head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
         socket.write_all(head.as_bytes()).await?;
-        socket.write_all(&body).await?;
+        if !head_only {
+            socket.write_all(&body).await?;
+        }
     }
-    socket.flush().await?;
-    socket.shutdown().await
+    socket.flush().await
 }

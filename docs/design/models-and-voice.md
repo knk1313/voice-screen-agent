@@ -19,10 +19,34 @@ Freefallの対応箇所：`providers/base.py`、`anthropic.py`、`openai_compati
 
 ### プランナーの接続
 
-- `anthropic:<model>`はMessages APIをSSEで使う。`x-api-key`と`anthropic-version`を付け、システムプロンプトは最上位の`system`に入れ、画像はbase64の`image`ブロックとして文の前に置く
+- `anthropic:<model>`はMessages APIをSSEで使う。`x-api-key`と`anthropic-version`を付ける。システムプロンプト（規則とコマンドの文法。ターンをまたいで変わらない）は、最上位の`system`に`cache_control: {"type":"ephemeral"}`つきの1ブロックとして入れ、ターンごとに変わる画像（base64の`image`ブロック。文の前に置く）と文はその後ろに置く。区切りはここ1か所だけで、`messages`には付けない。システムプロンプトが空なら`system`も`cache_control`も付けない
 - `openai`、`openrouter`、`ollama`、`lmstudio`、`openai-compatible`は、どれもChat Completionsを`stream: true`で使う。画像は`image_url`のdata URLにする。違うのは、接続先、キーの環境変数、キーが必須かどうかだけである
+- OpenAI系は、システムメッセージを必ず先頭に置く（キャッシュは自動で、前置きが同じなら効く）。リクエストに`cache_control`は付けない
 - `fake:<name>`は台本どおりに返す。呼び出しごとの返事と、チャンクごとの遅れを指定でき、受けたリクエストを記録する
 - 座標の方式の既定は、モデルの系統から決める（`Provider::coordinate_space`）。名前に`gemini`を含むモデルは`Norm1000`、ほかは`Pixels`である
+
+### キャッシュの効き方
+
+プロンプトのキャッシュには最小の長さがある。公式の文書（https://platform.claude.com/docs/en/build-with-claude/prompt-caching）では、Claude Haiku 5.5は512トークン、Claude Haiku 4.5は4,096トークンである。足りない長さでもエラーにはならず、キャッシュされないだけである。
+
+このプロジェクトのシステムプロンプトは、操作モードの英語で約4,700文字（約1,200トークン）、要素の一覧つきで約5,250文字（約1,310トークン）である。Haiku 5.5では効く。Haiku 4.5を指定したときは効かない。判定モデルのシステムプロンプトは約100トークンで、どのHaikuでも最小に届かない（長さを水増しはしない）。効いたかどうかは、実行ログの`usage`の`cache_read_input_tokens`と`cache_creation_input_tokens`で見る。どちらも0なら、キャッシュされていない。
+
+### 使用量と停止理由
+
+プランナーと判定モデルの呼び出しごとに、応答が報告した次の値を`ModelUsage`にして実行ログへ書く（画面の文字は入らない）。報告のない項目は0ではなく`null`にする。
+
+- `input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`stop_reason`。Anthropicは`message_start`の`usage`を先に、`message_delta`の`usage`と`stop_reason`を後に読み、後のものが前のものを置き換える。OpenAI系は`finish_reason`と、チャンクに`usage`があるときだけ`prompt_tokens`、`completion_tokens`、`prompt_tokens_details.cached_tokens`を読む。数でない値は報告なしとして扱う
+- `headers_ms`：リクエストを送ってから応答のヘッダが届くまで。新しく接続したときは、その接続とTLSを含む。最初の文字までの時間（`ttft_ms`）とは別に記録する
+
+プランナーは`turn_done`の`usage`に、判定モデルは`decision`の`usage`に書く。呼び出し側は`ChatRequest.usage`（`UsageSlot`）を渡し、provider が書き込む。判定モデルは`Decider::decide_with_usage`で受け取る。
+
+### 接続の使い回しとウォームアップ
+
+- HTTPクライアントは`ModelConfig`に1つで、そこから作ったproviderと判定モデルが共有する。`vsa serve`ではランタイムを起動するときに1回だけ作り、ターンをまたいでも、タスクをまたいでも同じ接続を使う。サーバーがHTTP/2を示せばHTTP/2、そうでなければHTTP/1.1のkeep-aliveになる
+- 返信が`message_stop`などで完結したら、本文の残り（終端のチャンク）を別のタスクで読み切る。読まずに閉じると、HTTP/1.1では接続が閉じ、次のターンが接続とTLSをやり直す
+- `Provider::warm_up()`は、キーも本文もない`HEAD`を接続先に送り、接続（DNS、TCP、TLS）だけを先に開く。トークンは使わず、応答のステータスは見ない。直近60秒以内にその接続を使っていたら送らず、失敗しても無視する。送ったときだけ、かかったミリ秒を返す
+- ブレインはタスクを受けたとき、最初のキャプチャを待つのと並行して`warm_up()`を呼ぶ（待たない）。送ったときだけ、`warm_up`イベントの`connect_ms`に記録する。モデルを使わない即時コマンドでは呼ばない
+- 接続時間は、リクエストごとには取れない（`headers_ms`に混ざる）。純粋な接続時間は`warm_up`の`connect_ms`で見る
 
 ### キーの扱い
 
