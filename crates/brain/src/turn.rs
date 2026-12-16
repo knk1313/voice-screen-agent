@@ -533,6 +533,7 @@ pub(crate) async fn play_turn(
             "frame_seq": frame.seq,
             "frame_t": frame.t,
             "request_t": request_t,
+            "observation_ms": ((request_t - obs_t) * 10_000.0).round() / 10.0,
             "context": context,
             "images": images.len(),
             "elements": table.as_ref().map_or(0, |t| t.elements.len()),

@@ -35,16 +35,17 @@ Freefallの対応箇所：`providers/base.py`、`anthropic.py`、`openai_compati
 
 プランナーと判定モデルの呼び出しごとに、応答が報告した次の値を`ModelUsage`にして実行ログへ書く（画面の文字は入らない）。報告のない項目は0ではなく`null`にする。
 
-- `input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`stop_reason`。Anthropicは`message_start`の`usage`を先に、`message_delta`の`usage`と`stop_reason`を後に読み、後のものが前のものを置き換える。OpenAI系は`finish_reason`と、チャンクに`usage`があるときだけ`prompt_tokens`、`completion_tokens`、`prompt_tokens_details.cached_tokens`を読む。数でない値は報告なしとして扱う
+- `input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`stop_reason`。Anthropicは`message_start`の`usage`を先に、`message_delta`の`usage`と`stop_reason`を後に読み、後のものが前のものを置き換える。OpenAI系は、OpenAIとOpenRouterにだけ`stream_options: {"include_usage": true}`を付け（ローカルのサーバーは未知の項目を拒むことがあるので付けない）、`finish_reason`と、チャンクに`usage`があるときだけ`prompt_tokens`、`completion_tokens`、`prompt_tokens_details.cached_tokens`を読む。数でない値は報告なしとして扱う
 - `headers_ms`：リクエストを送ってから応答のヘッダが届くまで。新しく接続したときは、その接続とTLSを含む。最初の文字までの時間（`ttft_ms`）とは別に記録する
 
 プランナーは`turn_done`の`usage`に、判定モデルは`decision`の`usage`に書く。呼び出し側は`ChatRequest.usage`（`UsageSlot`）を渡し、provider が書き込む。判定モデルは`Decider::decide_with_usage`で受け取る。
 
 ### 接続の使い回しとウォームアップ
 
-- HTTPクライアントは`ModelConfig`に1つで、そこから作ったproviderと判定モデルが共有する。`vsa serve`ではランタイムを起動するときに1回だけ作り、ターンをまたいでも、タスクをまたいでも同じ接続を使う。サーバーがHTTP/2を示せばHTTP/2、そうでなければHTTP/1.1のkeep-aliveになる
+- HTTPクライアントは`ModelConfig`に1つで、そこから作ったproviderと判定モデルが共有する。`vsa serve`ではランタイムを起動するときに1回だけ作り、ターンをまたいでも、タスクをまたいでも同じ接続を使う。常にHTTP/1.1のkeep-aliveである（reqwestの`http2`は使わない。macOSのnative-tlsはALPNを送らず、HTTP/2にならないため）
 - 返信が`message_stop`などで完結したら、本文の残り（終端のチャンク）を別のタスクで読み切る。読まずに閉じると、HTTP/1.1では接続が閉じ、次のターンが接続とTLSをやり直す
 - `Provider::warm_up()`は、キーも本文もない`HEAD`を接続先に送り、接続（DNS、TCP、TLS）だけを先に開く。トークンは使わず、応答のステータスは見ない。直近60秒以内にその接続を使っていたら送らず、失敗しても無視する。送ったときだけ、かかったミリ秒を返す
+- 最初のリクエストは、進行中のウォームアップが終わるまで最大300ミリ秒待ち、同じ接続を使う（待たないと、開きかけの接続とは別の接続を開く）
 - ブレインはタスクを受けたとき、最初のキャプチャを待つのと並行して`warm_up()`を呼ぶ（待たない）。送ったときだけ、`warm_up`イベントの`connect_ms`に記録する。モデルを使わない即時コマンドでは呼ばない
 - 接続時間は、リクエストごとには取れない（`headers_ms`に混ざる）。純粋な接続時間は`warm_up`の`connect_ms`で見る
 

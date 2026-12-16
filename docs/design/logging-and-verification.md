@@ -34,7 +34,7 @@ Freefallの対応箇所：`telemetry.py`、`clock.py`。
 | `wait_requested_ms`、`wait_actual_ms` | モデルが書いた`wait`の、頼んだ時間と実際に待った時間の合計（`command`） |
 | `settle_ms` | 画面が落ち着くのを自動で待った時間の合計（`command.settle_ms`） |
 | `auto_pause_ms` | 自動の一時停止の合計（`auto_pause.seconds`。中断した分も予定の長さ） |
-| `observation_ms` | 観測（キャプチャと要素の表）。ターンごとの`request_t - frame_t`の合計 |
+| `observation_ms` | 観測（キャプチャと要素の表）。ターンごとの、画面がフレームと一致すると最後に確認した時刻からリクエストまでの合計。`turn`の`observation_ms`を使い、古いログは、ターンの最初の`timing`の`clocks.observation`、なければ最初の`command`の`clocks`の`obs=`を使う。`request_t - frame_t`は、フレームの待ちを含むので使わない |
 | `input_tokens`、`cache_read_tokens`、`cache_write_tokens`、`output_tokens` | プランナーのトークンの合計（`turn_done.usage`。deciderの分は含まない） |
 | `max_tokens_cuts` | `max_tokens`で打ち切られた返信の数 |
 

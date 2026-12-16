@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 use std::error::Error as _;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_core::Stream;
@@ -62,6 +63,19 @@ pub(crate) fn build_client(timeout: Duration) -> Result<reqwest::Client, ModelEr
 pub(crate) struct WarmState {
     window: Duration,
     last: Mutex<Option<Instant>>,
+    in_flight: Arc<AtomicBool>,
+}
+
+/// 最初のリクエストが、進行中のウォームアップを待つ上限。
+pub(crate) const WARM_WAIT: Duration = Duration::from_millis(300);
+
+/// ウォームアップの実行中を示す。落とすと(取り消されても)実行中でなくなる。
+pub(crate) struct WarmGuard(Arc<AtomicBool>);
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// この時間内に使った接続は、まだ開いているとみなして、ウォームアップしない。
@@ -75,6 +89,20 @@ impl WarmState {
         Self {
             window,
             last: Mutex::new(None),
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn begin(&self) -> WarmGuard {
+        self.in_flight.store(true, Ordering::SeqCst);
+        WarmGuard(Arc::clone(&self.in_flight))
+    }
+
+    /// 進行中のウォームアップが終わるまで、最大 [`WARM_WAIT`] 待つ。なければ待たない。
+    pub(crate) async fn settle(&self) {
+        let deadline = Instant::now() + WARM_WAIT;
+        while self.in_flight.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -112,6 +140,7 @@ pub(crate) async fn warm_up(
     if state.is_recent() {
         return None;
     }
+    let _guard = state.begin();
     let started = Instant::now();
     let sent = tokio::time::timeout(timeout.min(WARM_LIMIT), client.head(url).send()).await;
     let resp = sent.ok()?.ok()?;

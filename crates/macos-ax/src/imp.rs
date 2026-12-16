@@ -31,7 +31,7 @@ use vsa_types::{
 use crate::drive::{DriveExecCore, DriveSourceCore};
 use crate::exec::{ExecCore, blocking};
 use crate::node::{AttrValue, AxNode, ReadError};
-use crate::table::{FullTree, SourceCore, WalkLimits, picture_key};
+use crate::table::{FullTree, SourceCore, WalkLimits};
 
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;
@@ -616,10 +616,7 @@ impl ElementSource for DriveElementSource {
         let core = Arc::clone(&self.core);
         let mapping = Mapping::for_frame(frame);
         let seq = frame.seq;
-        let picture = picture_key(frame);
-        let table = blocking(move || core.read_seen(mapping, seq, Some(picture)))
-            .await
-            .flatten()?;
+        let table = blocking(move || core.read(mapping, seq)).await.flatten()?;
         table.fits(frame).then_some(table)
     }
 

@@ -1484,6 +1484,9 @@ async fn a_run_writes_one_run_summary_after_run_done_with_numbers_only() {
     assert_eq!(s["max_tokens_cuts"], 0);
     assert_eq!(s["wait_actual_ms"], 0.0);
     assert!(s["total_ms"].is_number());
+    let turn = &h.log.of("turn")[0];
+    assert!(turn["observation_ms"].is_number());
+    assert_eq!(s["observation_ms"], turn["observation_ms"]);
     assert!(!s.to_string().contains("secret"));
     let kinds: Vec<String> = lock(&h.log.events).iter().map(|e| e.0.clone()).collect();
     let done = kinds

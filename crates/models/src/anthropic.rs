@@ -107,6 +107,7 @@ impl Provider for AnthropicProvider {
                 env: self.key_env.clone(),
             })?;
         let secrets = [key.as_str()];
+        self.warm.settle().await;
         let sent = Instant::now();
         let send = self
             .client
