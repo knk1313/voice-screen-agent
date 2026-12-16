@@ -135,6 +135,8 @@ fn options(a: &ServeArgs, keys: Option<KeyLookup>) -> Result<RuntimeOptions, Str
         max_turns: a.max_turns,
         max_seconds: a.max_seconds,
         auto_pause: Duration::from_secs_f64(a.auto_pause),
+        effort: a.effort.0,
+        loop_check: a.loop_check,
         key_lookup: keys,
         key_envs,
         base_urls,

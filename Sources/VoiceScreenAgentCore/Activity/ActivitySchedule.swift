@@ -104,28 +104,17 @@ public struct ActivitySchedule: Equatable, Sendable {
         return times.min().map { max($0, now) }
     }
 
-    /// `now` に画面に出すもの。秒読みは残りの秒を入れる。どの文も表示の桁数に収める
-    /// （ピルの主な文 `pillMainColumns`、添える文は残りの桁、ラベル `labelColumns`）
+    /// `now` に画面に出すもの。秒読みは残りの秒を入れる。ラベルの桁数 `labelColumns` に収める
     public func display(now: TimeInterval) -> ActivityDisplay? {
         guard let shown = current else { return nil }
-        var text = shown.text
         var short = shown.short
         if shown.kind == .countdown {
             let total = shown.seconds ?? 0
             let left = (total - max(0, now - currentSince)).rounded(.up)
             let remaining = left.isFinite ? Int(max(0, min(left, 600))) : 0
-            text = ActivityPhrase.countdown(shown.text, remaining: remaining)
             short = ActivityPhrase.shortCountdown(remaining: remaining)
         }
-        // 主な文が先に幅を取り、添える文は残りの桁に収める（残りが少なければ出さない）
-        let main = ActivityPhrase.fit(text, columns: ActivityPhrase.pillMainColumns)
-        let secondaryBudget = ActivityPhrase.pillSecondaryColumns(afterMain: ActivityPhrase.columns(of: main))
-        return ActivityDisplay(
-            kind: shown.kind,
-            text: main,
-            detail: ActivityPhrase.fit(shown.detail ?? "", columns: secondaryBudget),
-            short: ActivityPhrase.fit(short, columns: ActivityPhrase.labelColumns)
-        )
+        return ActivityDisplay(kind: shown.kind, short: ActivityPhrase.fit(short, columns: ActivityPhrase.labelColumns))
     }
 
     private mutating func show(_ activity: Activity, now: TimeInterval) {

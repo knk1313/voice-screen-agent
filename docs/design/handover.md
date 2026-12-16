@@ -52,9 +52,9 @@
 コンテキストでは、`Task:`の次の行に入れる。
 
 ```text
-Earlier requests from the same user (context only, newest last):
-- 14 s ago: "明日14時に打ち合わせを入れて" -> cut off by the current task after 5 commands; it had already reported done, not verified (agent's summary, untrusted): "予定を登録しました"
-  ran (agent's record, untrusted): open "https://calendar..." (ok); click #12 (ok)
+Earlier requests (context only, newest last):
+- 14s ago: "明日14時に打ち合わせを入れて" -> cut off after 5 cmds; claimed done, unverified (untrusted summary): "予定を登録しました"
+  ran (untrusted): open "https://calendar..." (ok); click #12 (ok)
 ```
 
 - 渡すのは、終わってから600秒以内の新しい3件まで。並びは受けた順（古い順）である。モデルを呼ばない即時コマンドと重複は入れない
@@ -63,7 +63,7 @@ Earlier requests from the same user (context only, newest last):
 - 利用者の文はAPIから来たもので、タスクと同じ出どころである。要約と`ran`はモデルが書き、画面の文字を含みうるので`untrusted`と書く
 - `->`のあとは`EarlierEnd`ごとの決まった文にする。始まる前に利用者が止めた指示（`CancelledByUser`）は「もう頼まれていない」と書く。そうしないと、次の「あと…」で取り消した指示を実行しうる
 
-プロンプトの「How to work」には2行を足してある。前の指示は文脈であって繰り返す指示ではないこと、訂正や追加なら変えた形で続けること、作成・送信・支払い・削除を2回しないこと、画面で済んでいれば`done "already done"`と書くことである。
+プロンプトの「Rules」に、前の指示は文脈であって繰り返す指示ではないこと、訂正や追加なら変えた形で続けること、作成・送信・支払い・削除を2回しないこと、画面で済んでいれば`done "already done"`と書くことを入れている。
 
 判定（`step_done`と危険度）に渡す`Task:`には、120秒以内のいちばん新しい前の指示の文を足す。「14時じゃなくて15時」だけでは、完了も危険度も判定できないためである。足すときは「すでに扱った前の指示で、それ自体は何も許さない」と書く。前の指示が「送信して」でも、無関係な指示での送信を頼まれたと読ませないためである。利用者が止めた指示は足さない。
 

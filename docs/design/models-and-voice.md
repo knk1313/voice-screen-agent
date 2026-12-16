@@ -25,11 +25,19 @@ Freefallの対応箇所：`providers/base.py`、`anthropic.py`、`openai_compati
 - `fake:<name>`は台本どおりに返す。呼び出しごとの返事と、チャンクごとの遅れを指定でき、受けたリクエストを記録する
 - 座標の方式の既定は、モデルの系統から決める（`Provider::coordinate_space`）。名前に`gemini`を含むモデルは`Norm1000`、ほかは`Pixels`である
 
+### 考える量
+
+Claude Haiku 5.5は、何も指定しないと返信の前に考える（思考は既定でオン、量は`medium`）。思考は画面に出ないが、出力トークンとして`max_tokens`に数えられ、最初のコマンド行が届くまでの時間をそのまま延ばす（[公式の文書](https://platform.claude.com/docs/en/build-with-claude/effort)）。そこで、プランナーと判定モデルのリクエストに`output_config: {"effort": "low"}`を付ける。プランナーの量は`--effort`で変えられる（`default`ならモデルの既定）。判定モデルは短い分類なので、常に`low`にし、思考も切る（`thinking: {"type": "disabled"}`）。
+
+- `effort`を受け付けないモデル（Haiku 4.5など）に送ると400になるため、Anthropicの接続は、名前が対応する系統（`claude-haiku-5`、`claude-sonnet-5`、`claude-opus-5`、`claude-opus-4-5`〜`4-8`、`claude-sonnet-4-6`、`claude-fable-5`、`claude-mythos-5`）のときだけ送る。OpenAI系には送らない
+- プランナーには`thinking`を送らない（適応的な思考のまま）。判定モデルの思考を切る指定は、名前が`claude-haiku-5`のときだけ送る。Opus 5.5などでは400になり、Haiku 5.5でも`effort`が`high`以下のときしか効かないため
+- プランナーの`max_tokens`は1500にする。600では、思考だけで上限に達し、コマンドのない返信になることがあった
+
 ### キャッシュの効き方
 
 プロンプトのキャッシュには最小の長さがある。公式の文書（https://platform.claude.com/docs/en/build-with-claude/prompt-caching）では、Claude Haiku 5.5は512トークン、Claude Haiku 4.5は4,096トークンである。足りない長さでもエラーにはならず、キャッシュされないだけである。
 
-このプロジェクトのシステムプロンプトは、操作モードの英語で約4,700文字（約1,200トークン）、要素の一覧つきで約5,250文字（約1,310トークン）である。Haiku 5.5では効く。Haiku 4.5を指定したときは効かない。判定モデルのシステムプロンプトは約100トークンで、どのHaikuでも最小に届かない（長さを水増しはしない）。効いたかどうかは、実行ログの`usage`の`cache_read_input_tokens`と`cache_creation_input_tokens`で見る。どちらも0なら、キャッシュされていない。
+このプロジェクトのシステムプロンプトは、操作モードの英語で約2,800文字（約700トークン）、要素の一覧つきで約3,050文字（約760トークン）である。Haiku 5.5では効く（512トークン以上を保つようテストで固定している）。Haiku 4.5を指定したときは効かない。判定モデルのシステムプロンプトは約70トークンで、どのHaikuでも最小に届かない（長さを水増しはしない）。効いたかどうかは、実行ログの`usage`の`cache_read_input_tokens`と`cache_creation_input_tokens`で見る。どちらも0なら、キャッシュされていない。
 
 ### 使用量と停止理由
 
@@ -66,7 +74,7 @@ Freefallの対応箇所：`providers/base.py`、`anthropic.py`、`openai_compati
 
 判定モデルは、決まった形の質問（自分への発話か、指示が完結したか、終わったか、危険度、計画が古いか）に答える。
 
-- `structured:<プランナーの指定>`は、JSONの`{"answers":[{name,type,probability|choice|score}]}`を求める。数、名前、種類、範囲、知っている選択肢を厳しく確かめる。コードフェンスは外す。違反はすべて`ModelError::Protocol`にする
+- `structured:<プランナーの指定>`は、JSONの`{"answers":[{name,probability|choice|score}]}`を求める（`type`があれば一致も検証する）。数、名前、種類、範囲、知っている選択肢を厳しく確かめる。コードフェンスは外す。違反はすべて`ModelError::Protocol`にする
 - `local`はオフラインのキーワードの判定で、`sees_screen()`は`false`である
   - 危険度：送信、削除、支払い、パスワードなどは最上位、保存、ダウンロード、インストールなどは中位
   - `addressed_to_agent`：命令の形なら0.85、ほかは0.3

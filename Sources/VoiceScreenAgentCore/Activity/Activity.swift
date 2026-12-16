@@ -1,6 +1,6 @@
 import Foundation
 
-/// 「作業中」の表示（画面上部のピルとポインタの横のラベル）の種類
+/// 「作業中」の表示（ポインタの横のラベル）の種類
 public enum ActivityKind: String, Equatable, Sendable {
     /// 動いている（考え中…、クリック中…）
     case working
@@ -28,14 +28,14 @@ public enum ActivityKind: String, Equatable, Sendable {
     }
 }
 
-/// いまの動き。サーバーのイベントから `AgentReducer` が作り、ピルとポインタのラベルの両方が同じものを出す
+/// いまの動き。サーバーのイベントから `AgentReducer` が作り、ポインタのラベルが短い形を出す
 public struct Activity: Equatable, Sendable {
     public var kind: ActivityKind
-    /// ピルの主な文。秒読みでは秒を含まない語幹（「⌘Deleteを入力」）で、表示のときに秒を足す
+    /// 動きを表す文。短い形の元で、同じ動きかどうかの判断にも使う。秒読みでは秒を含まない語幹（「⌘Deleteを入力」）
     public var text: String
     /// ポインタのラベルに出す短い形（「入力中…」「クリック中…」）。引用した文字やキーの名前を含めない
     public var short: String
-    /// ピルの主な文のあとに添える文（秒読みの止め方、エージェントの一言、結末の要約や理由）。なければ nil
+    /// 文に添える情報（秒読みの止め方、エージェントの一言、結末の要約や理由）。なければ nil
     public var detail: String?
     /// 秒読みの長さ（秒）。秒読みのときだけ使う
     public var seconds: Double?
@@ -69,21 +69,15 @@ public struct Activity: Equatable, Sendable {
     }
 }
 
-/// 画面に出す形。ピルの主な文と添える文、ポインタのラベルの短い形。どれも表示の桁数に収めてある
+/// 画面に出す形。ポインタのラベルの短い形で、表示の桁数に収めてある
 /// （`ActivitySchedule.display(now:)`。秒読みの秒は表示する時刻で決める）
 public struct ActivityDisplay: Equatable, Sendable {
     public var kind: ActivityKind
-    /// ピルの主な文
-    public var text: String
-    /// ピルの添える文。なければ空
-    public var detail: String
     /// ポインタのラベル
     public var short: String
 
-    public init(kind: ActivityKind, text: String, detail: String = "", short: String) {
+    public init(kind: ActivityKind, short: String) {
         self.kind = kind
-        self.text = text
-        self.detail = detail
         self.short = short
     }
 }

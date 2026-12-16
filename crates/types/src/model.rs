@@ -22,8 +22,48 @@ pub struct ChatRequest {
     pub user: String,
     pub images: Vec<SharedFrame>,
     pub max_tokens: u32,
+    /// 考える量（Anthropic の `output_config.effort`）。`None` ならモデルの既定。
+    /// 対応しないモデルやプロバイダは無視する。
+    pub effort: Option<Effort>,
+    /// 返信の前に考えさせない。短い分類で使う。思考を切れるモデルにだけ効き、ほかでは無視する。
+    pub no_thinking: bool,
     /// 返信の使用量の書き込み先。`None` なら記録しない。
     pub usage: Option<UsageSlot>,
+}
+
+/// モデルが返信の前に考える量。低いほど速く、安い。思考は出力トークンに数えられ、
+/// 最初のコマンド行が届くまでの時間をそのまま延ばす。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// API に送る値。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Effort::Low),
+            "medium" => Ok(Effort::Medium),
+            "high" => Ok(Effort::High),
+            other => Err(format!(
+                "unknown effort {other:?} (use low, medium or high)"
+            )),
+        }
+    }
 }
 
 /// 1 回のモデル呼び出しの使用量と停止理由。値は応答が報告したものだけで、
@@ -137,6 +177,20 @@ pub trait Provider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_parses_the_three_levels_and_rejects_others() {
+        for (s, e) in [
+            ("low", Effort::Low),
+            (" Medium ", Effort::Medium),
+            ("HIGH", Effort::High),
+        ] {
+            assert_eq!(s.parse::<Effort>(), Ok(e));
+            assert_eq!(e.as_str().parse::<Effort>(), Ok(e));
+        }
+        assert!("max".parse::<Effort>().is_err());
+        assert!("".parse::<Effort>().is_err());
+    }
 
     #[test]
     fn usage_json_keeps_unreported_fields_null_instead_of_zero() {

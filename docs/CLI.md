@@ -33,7 +33,7 @@ cargo build --release
 | 変数 | 既定 | 意味 |
 | --- | --- | --- |
 | `VSA_MAX_ELEMENTS` | 40 | 要素の表の件数（1〜150）。[要素の表](design/macos.md) |
-| `VSA_MAX_EDGE` | 1120 | スクリーンショットの長辺（px）。[取得](design/capture-and-input.md) |
+| `VSA_MAX_EDGE` | 1008 | スクリーンショットの長辺（px）。[取得](design/capture-and-input.md) |
 | `VSA_JPEG_QUALITY` | 70 | スクリーンショットのJPEGの品質（1〜100） |
 
 ## 最初のドライラン（APIキーも権限も不要）
@@ -42,7 +42,7 @@ cargo build --release
 VSA_MAX_EDGE=1280 vsa run --provider fake:demo --text "search for Jev" --frames a.png b.png
 ```
 
-`fake:demo`は台本どおりに動くプランナーである。`--frames`は保存したスクリーンショットを再生する。PNGかJPEGなら何でもよく、1280x800が理想である。台本の座標は幅1280pxを前提にするので、`VSA_MAX_EDGE=1280`を付けて動かす（既定の1120だと、再生した画像が縮み、座標がずれる）。オフラインでも、どのOSでも動く。
+`fake:demo`は台本どおりに動くプランナーである。`--frames`は保存したスクリーンショットを再生する。PNGかJPEGなら何でもよく、1280x800が理想である。台本の座標は幅1280pxを前提にするので、`VSA_MAX_EDGE=1280`を付けて動かす（既定の1008だと、再生した画像が縮み、座標がずれる）。オフラインでも、どのOSでも動く。
 
 出力には、各コマンドと安全ゲートの判定、実行したら送るはずの入力イベントが出る。次はLinuxでの実際の出力である。時間の表と最後の2行は省いた。
 
@@ -91,7 +91,7 @@ VSA_MAX_EDGE=1280 vsa run --provider fake:demo --text "search for Jev" --frames 
 
 `--autonomy ask`は、慎重なモードである。クリックとキー入力は、新しいスクリーンショットをもとに判定モデルが危険度を判断する。判定したときと画面が同じように見える間だけ実行し、危険なものはターミナルで`[y/N]`と尋ねる。詳しい動きは次の「モードと`--live`」にある。
 
-1つの作業の上限は、`--max-turns N`（既定30）と`--max-seconds S`（既定300）で決める。
+1つの作業の上限は、`--max-turns N`（既定30）と`--max-seconds S`（既定300）で決める。モデルが返信の前に考える量は`--effort low|medium|high|default`（既定`low`。`default`はモデルの既定）で変えられる。高いほど1ターンが遅くなる（[考える量](design/models-and-voice.md#考える量)）。同じ画面に戻るループの扱いは`--loop-check off|log|feedback|escalate`（既定`log`。環境変数`VSA_LOOP_CHECK`）で変えられる（[ループ](design/turn-loop.md#同じ画面に戻るループ)）。
 
 ## Webのページ
 

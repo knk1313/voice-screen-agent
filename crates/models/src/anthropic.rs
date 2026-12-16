@@ -19,6 +19,38 @@ use crate::sse::SseEvent;
 const VENDOR: &str = "anthropic";
 const API_VERSION: &str = "2023-06-01";
 
+/// `output_config.effort` を受け付けるモデルの名前の一部。ほかのモデル（Haiku 4.5 など）に
+/// 送ると 400 になるため、送らずにモデルの既定で動かす。
+const EFFORT_MODELS: &[&str] = &[
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5",
+];
+
+/// `thinking: {"type": "disabled"}` を受け付けるモデルの名前の一部。Opus 5.5 などは
+/// 思考を切れず、送ると 400 になる。Haiku 5.5 は effort が high 以下なら切れる
+/// (https://platform.claude.com/docs/en/build-with-claude/effort)。
+const NO_THINKING_MODELS: &[&str] = &["claude-haiku-5"];
+
+/// `model` が思考を切る指定を受け付けるか。
+pub(crate) fn can_disable_thinking(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    NO_THINKING_MODELS.iter().any(|p| m.contains(p))
+}
+
+/// `model` が `output_config.effort` を受け付けるか。
+pub(crate) fn supports_effort(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    EFFORT_MODELS.iter().any(|p| m.contains(p))
+}
+
 /// `stream: true` で `POST {base}/v1/messages` を呼ぶ。
 ///
 /// キーの値ではなく、キーを入れた変数の*名前*を保持する。
@@ -81,6 +113,14 @@ impl AnthropicProvider {
             "stream": true,
             "messages": [{"role": "user", "content": content}],
         });
+        if let Some(effort) = req.effort.filter(|_| supports_effort(&self.model)) {
+            body["output_config"] = json!({"effort": effort.as_str()});
+        }
+        // 思考を切れるのは effort が high 以下のときだけ。指定がなければモデルの既定
+        // (Haiku 5.5 は medium)で、どれも high 以下である
+        if req.no_thinking && can_disable_thinking(&self.model) {
+            body["thinking"] = json!({"type": "disabled"});
+        }
         if !req.system.is_empty() {
             body["system"] = json!([{
                 "type": "text",

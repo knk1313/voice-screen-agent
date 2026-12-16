@@ -11,8 +11,8 @@ mod sck;
 mod tap;
 
 pub use apps::{
-    activate_app, find_app, frontmost_app, frontmost_app_excluding, host_terminal,
-    on_screen_windows, permissions, request_accessibility, request_input_monitoring,
+    activate_app, find_app, frontmost_app, frontmost_app_excluding, frontmost_app_label,
+    host_terminal, on_screen_windows, permissions, request_accessibility, request_input_monitoring,
     request_microphone, request_screen_recording, running_app_bundle, screen_recording_allowed,
     secure_input_active,
 };

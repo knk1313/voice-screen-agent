@@ -2,17 +2,15 @@ import AppKit
 import SwiftUI
 import VoiceScreenAgentCore
 
-/// 「作業中」の表示（画面上部のピルとポインタの横のラベル）をまとめて動かす。
+/// 「作業中」の表示（ポインタの横のラベル）を動かす。
 ///
 /// 状態の `activity` を `ActivitySchedule` に渡し、出す速さ（文ごとに少なくとも0.4秒、結果を見せる時間、秒読み）を
-/// 決めてから、ピルとラベルに同じものを出す。どちらの窓もクリックを通し、キーウィンドウにならず、
-/// 画面の取得から外す（`OverlayPanel`）
+/// 決めてからラベルに出す。窓はクリックを通し、キーウィンドウにならず、画面の取得から外す（`OverlayPanel`）
 @MainActor
 final class ActivityOverlayController {
     private var schedule = ActivitySchedule()
     private var settings: ActivityDisplaySettings
     private var timer: Timer?
-    private let pill = ActivityPillController()
     private let cursor = CursorCompanionController()
 
     init(settings: ActivityDisplaySettings) {
@@ -26,7 +24,7 @@ final class ActivityOverlayController {
         render(now: now)
     }
 
-    /// 設定（ピルとラベルを出すか）が変わったときに呼ぶ
+    /// 設定（ラベルを出すか）が変わったときに呼ぶ
     func apply(_ newSettings: ActivityDisplaySettings) {
         settings = newSettings
         render(now: Self.now())
@@ -35,7 +33,6 @@ final class ActivityOverlayController {
     private func render(now: TimeInterval) {
         schedule.advance(now: now)
         let display = schedule.display(now: now)
-        pill.show(settings.showsPill ? display : nil)
         cursor.show(settings.showsCursorLabel ? display : nil)
         scheduleWake(now: now)
     }
@@ -99,7 +96,7 @@ final class OverlayPanel: NSPanel {
     }
 }
 
-/// 表示の種類ごとの色。ピルの印とポインタの輪・点で使う
+/// 表示の種類ごとの色。ポインタの輪と点で使う
 enum ActivityPalette {
     static func tint(_ kind: ActivityKind) -> Color {
         switch kind {

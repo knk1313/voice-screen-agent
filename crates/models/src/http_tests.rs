@@ -52,6 +52,8 @@ fn request(with_image: bool) -> ChatRequest {
             vec![]
         },
         max_tokens: 321,
+        effort: None,
+        no_thinking: false,
         usage: None,
     }
 }
@@ -949,6 +951,59 @@ async fn anthropic_marks_only_the_system_prompt_as_a_cache_breakpoint() {
     let content = body["messages"][0]["content"].as_array().unwrap();
     assert!(content.iter().all(|c| c.get("cache_control").is_none()));
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn anthropic_sends_effort_only_to_models_that_accept_it() {
+    for (model, sent) in [
+        ("claude-haiku-5-5", Some("low")),
+        ("claude-opus-5-5", Some("low")),
+        ("claude-haiku-4-5", None),
+    ] {
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+        let p = AnthropicProvider::new(model, &cfg("anthropic", &server.base)).unwrap();
+        let mut req = request(false);
+        req.effort = Some(vsa_types::Effort::Low);
+        drain(p.stream(req).await.unwrap()).await;
+        let body = server.captured()[0].json();
+        assert_eq!(body["output_config"]["effort"].as_str(), sent, "{model}");
+        assert!(
+            body.get("thinking").is_none(),
+            "{model}: thinking stays adaptive"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_turns_thinking_off_only_on_models_that_allow_it() {
+    for (model, off) in [
+        ("claude-haiku-5-5", true),
+        ("claude-opus-5-5", false),
+        ("claude-sonnet-5-5", false),
+        ("claude-haiku-4-5", false),
+    ] {
+        let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+        let p = AnthropicProvider::new(model, &cfg("anthropic", &server.base)).unwrap();
+        let mut req = request(false);
+        req.no_thinking = true;
+        drain(p.stream(req).await.unwrap()).await;
+        let body = server.captured()[0].json();
+        let sent = body["thinking"] == serde_json::json!({"type": "disabled"});
+        assert_eq!(sent, off, "{model}");
+    }
+    // 頼まなければ送らない
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = AnthropicProvider::new("claude-haiku-5-5", &cfg("anthropic", &server.base)).unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert!(server.captured()[0].json().get("thinking").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_without_effort_leaves_the_model_default() {
+    let server = TestServer::start(vec![Canned::sse(vec![Piece::text(MESSAGE_STOP)])]).await;
+    let p = AnthropicProvider::new("claude-haiku-5-5", &cfg("anthropic", &server.base)).unwrap();
+    drain(p.stream(request(false)).await.unwrap()).await;
+    assert!(server.captured()[0].json().get("output_config").is_none());
 }
 
 #[tokio::test]

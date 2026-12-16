@@ -143,10 +143,6 @@ struct SettingsView: View {
 
     private var activitySection: some View {
         SettingsSection("作業中の表示", footer: "エージェントが動いている間だけ出す。クリックを受けず、エージェントのスクリーンショットにも写らない。保存しなくてもすぐ反映する") {
-            SettingsToggleRow("画面上部の表示",
-                              subtitle: "画面の上の中央、メニューバーのすぐ下に、いまの動きを短く出す",
-                              isOn: activityBinding(\.showsPill))
-            SettingsDivider()
             SettingsToggleRow("ポインタの横の表示",
                               subtitle: "ポインタの先に輪を重ね、右下にいまの動きを出す",
                               isOn: activityBinding(\.showsCursorLabel))

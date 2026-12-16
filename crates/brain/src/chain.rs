@@ -244,6 +244,9 @@ mod tests {
         assert!(keys_after_open("Notes", false, notes, None).is_err());
         assert!(keys_after_open("Notes", true, Some("Mail"), None).is_err());
         assert!(keys_after_open("Notes", true, None, None).is_err());
+        let calendar = Some("Calendar (カレンダー)");
+        assert_eq!(keys_after_open("Calendar", true, calendar, None), Ok(()));
+        assert_eq!(keys_after_open("カレンダー", true, calendar, None), Ok(()));
         let receiver = app("Notes", "com.apple.Notes");
         assert_eq!(
             keys_after_open("Notes", true, None, Some(&receiver)),

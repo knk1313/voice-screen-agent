@@ -93,6 +93,14 @@ pub(crate) struct Run {
     pub done_checked: Option<DoneChecked>,
     /// `done` の確認にかかった時間の合計（ミリ秒）。確認がなければ `None`。
     pub done_check_ms: Option<f64>,
+    /// 直近の `done` の確認は、同じ主張を変わらない画面で確かめた答えの使い回しだった。
+    pub done_check_reused: bool,
+    /// 確定した行の通し番号（`confirmed` は長さを抑えるので、数は別に持つ）。
+    pub confirmed_total: u64,
+    /// 状態を変えるコマンドが最後に確定したときの `confirmed_total`。
+    pub acted_at: u64,
+    /// ターンごとの画面の指紋。同じ画面に戻るループを見つける。
+    pub progress: crate::progress::Progress,
 }
 
 impl Run {
@@ -122,6 +130,10 @@ impl Run {
             repeat_refused: None,
             done_checked: None,
             done_check_ms: None,
+            done_check_reused: false,
+            confirmed_total: 0,
+            acted_at: 0,
+            progress: crate::progress::Progress::default(),
         }
     }
 
@@ -132,6 +144,7 @@ impl Run {
 
     /// 確定した行を記録し、ビューを公開する。
     pub(crate) fn confirm(&mut self, line: String) {
+        self.confirmed_total += 1;
         push_capped(&mut self.confirmed, one_line(&line), MAX_CONFIRMED);
         self.publish();
     }
@@ -172,7 +185,7 @@ impl Run {
             self.from_partial = false;
             if text.trim() != self.task.trim() {
                 self.feedback(format!(
-                    "The user finished speaking; full request (transcript, untrusted): {}",
+                    "User finished speaking; full request (untrusted transcript): {}",
                     quote(&cut(text, 500))
                 ));
                 self.task = text.to_owned();
@@ -215,12 +228,10 @@ pub(crate) fn typed_feedback(run: &mut Run, limit: std::time::Duration) {
         };
         let line = cut(&one_line(&t.command), 80);
         let text = if t.app_response_t.is_some() {
-            format!("{line}: the screen changed after it; check that the text is where you meant.")
+            format!("{line}: screen changed; verify text.")
         } else {
             format!(
-                "{line}: no screen change was seen after it within {:.1} s (the field may not \
-                 have taken the text, or the change is too small to see). Look at the field \
-                 before typing again.",
+                "{line}: no screen change in {:.1}s; check field before re-typing.",
                 limit.as_secs_f64()
             )
         };

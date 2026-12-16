@@ -20,7 +20,7 @@ use crate::run::{MAX_CONFIRMED, MAX_FEEDBACK, Run};
 use crate::turn::REPLAN;
 use crate::{JsonlLog, RunStatus, RunSummary, VoiceNotice, read_log, run_voice};
 
-const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
+const INTERRUPTED: &str = "User interrupted; re-check screen before acting.";
 
 async fn later(ms_: u64, f: impl FnOnce() + Send + 'static) {
     sleep(ms(ms_)).await;
@@ -214,7 +214,7 @@ async fn truncated_tail_is_not_run() {
     assert_eq!(h.lines(), ["click 1 1 left"]);
     let user = h.provider.user(1);
     assert!(
-        user.contains("cut off at the token limit; its unfinished last line \"click 640 8\""),
+        user.contains("hit token limit; unfinished line \"click 640 8\" skipped"),
         "{user}"
     );
     assert_eq!(h.log.of(kinds::TRUNCATED).len(), 1);
@@ -297,7 +297,7 @@ async fn commands_per_turn_are_bounded() {
     assert!(
         h.provider
             .user(1)
-            .contains("Only the first 3 commands of a reply run")
+            .contains("Only first 3 commands per reply run")
     );
     assert!(h.presenter.all().contains(&Shown::Refused(
         "click 4 4".to_owned(),
@@ -424,7 +424,7 @@ async fn a_line_without_newline_is_bounded() {
     assert_eq!(r.status, RunStatus::Done);
     assert!(h.lines().is_empty());
     assert!(h.call(0)[0].cancelled());
-    assert!(h.provider.user(1).contains("longer than 16384 bytes"));
+    assert!(h.provider.user(1).contains("exceeded 16384 bytes"));
 }
 
 #[tokio::test(start_paused = true)]

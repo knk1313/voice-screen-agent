@@ -204,10 +204,7 @@ async fn a_coordinate_click_after_open_is_not_run_and_the_model_looks_again() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(h.lines(), ["open \"Notes\""]);
     let next = h.provider.user(1);
-    assert!(
-        next.contains("and the rest of that reply were not run"),
-        "{next}"
-    );
+    assert!(next.contains("and rest skipped"), "{next}");
 }
 
 #[tokio::test(start_paused = true)]

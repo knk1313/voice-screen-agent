@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vsa_act::{EventExecutor, RecordingBackend};
-use vsa_brain::{BrainConfig, FocusFn, ReceiverFn};
+use vsa_brain::{BrainConfig, FocusFn, LoopCheck, ReceiverFn};
 use vsa_capture::{CaptureConfig, Capturer, FrameRing, ReplayGrabber};
 use vsa_macos::{
     AppInfo, CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener,
@@ -24,7 +24,7 @@ use vsa_models::{
 use vsa_safety::{GateConfig, RuleGate, Takeover};
 use vsa_types::decide::Decider;
 use vsa_types::{
-    AppOpener, AppRef, Autonomy, CommandSink, Confirmer, CoordinateSpace, ElementSource,
+    AppOpener, AppRef, Autonomy, CommandSink, Confirmer, CoordinateSpace, Effort, ElementSource,
     InterruptFlag, Mode, PostTarget, Provider, ScreenGrabber, SessionClock, StopFlag, Stt,
 };
 
@@ -105,6 +105,8 @@ pub struct PlanOptions {
     pub max_turns: u32,
     pub max_seconds: f64,
     pub auto_pause: Duration,
+    pub effort: Option<Effort>,
+    pub loop_check: LoopCheck,
     /// Drive モードは、前面のアプリの要素テーブルを読む(再生したフレームのときは
     /// 読まない。テーブルが別の画面を表してしまうため)。
     pub drive_elements: bool,
@@ -119,6 +121,8 @@ impl Default for PlanOptions {
             max_turns: brain.max_turns,
             max_seconds: brain.max_seconds,
             auto_pause: brain.auto_pause,
+            effort: brain.effort,
+            loop_check: brain.loop_check,
             drive_elements: false,
         }
     }
@@ -148,6 +152,8 @@ pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<Session
         max_turns: opts.max_turns,
         max_seconds: opts.max_seconds,
         auto_pause: opts.auto_pause,
+        effort: opts.effort,
+        loop_check: opts.loop_check,
         element_wait: if mode == Mode::Drive && opts.drive_elements {
             DRIVE_ELEMENT_WAIT
         } else {
@@ -664,10 +670,14 @@ mod tests {
                 max_turns: 30,
                 max_seconds: 300.0,
                 auto_pause: Duration::from_secs(2),
+                effort: Some(Effort::High),
+                loop_check: LoopCheck::Log,
                 drive_elements: true,
             },
         )
         .expect("plan");
+        assert_eq!(plan.brain.effort, Some(Effort::High));
+        assert_eq!(plan.brain.loop_check, LoopCheck::Log);
         assert_eq!(plan.gate.autonomy, Autonomy::Auto);
         assert_eq!(plan.brain.autonomy, Autonomy::Auto);
         assert_eq!((plan.brain.max_turns, plan.brain.max_seconds), (30, 300.0));

@@ -30,10 +30,10 @@ public struct AgentState: Equatable, Sendable {
     /// 停止を押した（停止の言葉を含む）。止めたあとに届く `replaced_by` 付きの結果では、次の指示を追わない。
     /// 利用者が止めると、サーバーは順番待ちの指示も始めずに終えるため
     public var stopPending = false
-    /// 「作業中」の表示（画面上部のピルとポインタの横のラベル）に出す、いまの動き。出さないときは nil。
+    /// 「作業中」の表示（ポインタの横のラベル）に出す、いまの動き。出さないときは nil。
     /// 出す速さ（文ごとに少なくとも0.4秒、結果を見せる時間）は `ActivitySchedule` が決める
     public var activity: Activity?
-    /// エージェントの直近の一言（`say`。1行40文字まで）。ピルの添える文に出す。指示が変わると消す
+    /// エージェントの直近の一言（`say`。1行40文字まで）。動きに添える情報にする。指示が変わると消す
     public var said: String?
 
     public init() {}
@@ -82,7 +82,7 @@ public enum AgentReducer {
     public static func reduce(_ state: AgentState, _ action: AgentAction) -> AgentState {
         var s = reduceLine(state, action)
         // 「作業中」の表示が、状態の区分と食い違わないようにする。動いているのに何も出ていない（結果のまま）なら
-        // 「操作中…」を出し、動いていないのに「〜中…」が残っていたら消す（ピルが出たままにならないように）
+        // 「操作中…」を出し、動いていないのに「〜中…」が残っていたら消す（表示が出たままにならないように）
         if s.isBusy {
             if s.activity == nil || s.activity?.kind.isResult == true {
                 s.activity = Activity.working(ActivityPhrase.Text.working, detail: s.said)

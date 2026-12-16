@@ -133,6 +133,7 @@ mod tests {
         assert_eq!(super::visual_tokens(200, 200), 64);
         assert_eq!(super::visual_tokens(1, 1), 1);
         assert_eq!(super::visual_tokens(1120, 727), 1040);
+        assert_eq!(super::visual_tokens(1008, 655), 864);
         assert_eq!(super::visual_tokens(0, 100), 0);
     }
 

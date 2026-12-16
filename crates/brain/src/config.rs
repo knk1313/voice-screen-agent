@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vsa_types::{
-    Activity, AppRef, Autonomy, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
-    FrameFeed, GlobalPoint, InterruptFlag, Mode, NullLog, NullPresenter, Presenter, Provider,
-    SafetyGate, SessionClock, StopFlag,
+    Activity, AppRef, Autonomy, CommandSink, CoordinateSpace, Decider, Effort, ElementSource,
+    EventLog, FrameFeed, GlobalPoint, InterruptFlag, Mode, NullLog, NullPresenter, Presenter,
+    Provider, SafetyGate, SessionClock, StopFlag,
 };
 
 /// ポインタのいまの位置。グローバルなポイントで表す（`None` は不明）。
@@ -22,6 +22,19 @@ pub type ReceiverFn = Arc<dyn Fn() -> Option<AppRef> + Send + Sync>;
 /// 伝える（例: "Secure Input hides keys from the kill switch"）。
 pub type CanActFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// 同じ画面に戻るループ（[`crate::progress`]）の扱い。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopCheck {
+    /// 指紋を取らない。
+    Off,
+    /// 指紋と、前のターンとの違いをログに書くだけ。
+    Log,
+    /// ループを見つけたら、次のターンのフィードバックで伝える。
+    Feedback,
+    /// フィードバックに加え、2 回目からのループでは、そのターンだけ考える量を上げる。
+    Escalate,
+}
+
 /// プランナーのループの上限と振る舞い。
 #[derive(Clone, Debug)]
 pub struct BrainConfig {
@@ -29,8 +42,13 @@ pub struct BrainConfig {
     pub max_turns: u32,
     /// 1 回の実行に使える実時間の予算（秒）。
     pub max_seconds: f64,
-    /// プランナーの返信 1 回あたりの出力トークンの上限。
+    /// プランナーの返信 1 回あたりの出力トークンの上限。思考もここに数えられ、
+    /// 足りないと思考だけで打ち切られて、そのターンのコマンドがなくなる。
     pub max_tokens: u32,
+    /// プランナーが返信の前に考える量。`None` ならモデルの既定（Haiku 5.5 は medium）。
+    pub effort: Option<Effort>,
+    /// 同じ画面に戻るループの扱い。
+    pub loop_check: LoopCheck,
     /// 操作のあと、画面が反応するのを待つ時間。
     pub app_response_timeout: Duration,
     pub mode: Mode,
@@ -92,7 +110,9 @@ impl Default for BrainConfig {
         Self {
             max_turns: 30,
             max_seconds: 300.0,
-            max_tokens: 600,
+            max_tokens: 1500,
+            effort: Some(Effort::Low),
+            loop_check: LoopCheck::Log,
             app_response_timeout: Duration::from_millis(1500),
             mode: Mode::Drive,
             live: false,

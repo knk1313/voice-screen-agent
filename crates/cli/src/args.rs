@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use vsa_brain::LoopCheck;
 use vsa_models::{DEFAULT_PROVIDER, is_fake_spec};
 use vsa_runtime::{DEFAULT_AUTO_PAUSE, DEFAULT_MAX_SECONDS, DEFAULT_MAX_TURNS};
-use vsa_types::{Autonomy, CoordinateSpace, Mode, StopKey};
+use vsa_types::{Autonomy, CoordinateSpace, Effort, Mode, StopKey};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -162,6 +163,14 @@ pub struct RunArgs {
     /// 待つ間は表示し、stop か引き継ぎでスキップできる。0 にすると一時停止をなくす。
     #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
     pub auto_pause: f64,
+    /// プランナーが返信の前に考える量。low がいちばん速い。default はモデルの既定
+    /// （Haiku 5.5 は medium）。対応しないモデルでは無視する。
+    #[arg(long, default_value = "low", value_parser = parse_effort, value_name = "low|medium|high|default")]
+    pub effort: EffortArg,
+    /// 同じ画面に戻るループの扱い。off: 調べない。log(既定): ログに書くだけ。feedback: 次のターンに
+    /// 伝える。escalate: 伝えたうえで、2 回目からはそのターンだけ考える量を上げる。
+    #[arg(long, env = "VSA_LOOP_CHECK", default_value = "log", value_parser = parse_loop_check, value_name = "off|log|feedback|escalate")]
+    pub loop_check: LoopCheck,
     /// live の実行が、vsa を動かしている端末に入力を送ることを許す。
     /// エージェントのキー入力が、シェルに入ってしまう。
     #[arg(long)]
@@ -226,6 +235,14 @@ pub struct ServeArgs {
     /// cmd+delete 系と Return を押すテキストの前に待つ秒数(0: なし)。
     #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
     pub auto_pause: f64,
+    /// プランナーが返信の前に考える量。low がいちばん速い。default はモデルの既定
+    /// （Haiku 5.5 は medium）。対応しないモデルでは無視する。
+    #[arg(long, default_value = "low", value_parser = parse_effort, value_name = "low|medium|high|default")]
+    pub effort: EffortArg,
+    /// 同じ画面に戻るループの扱い。off: 調べない。log(既定): ログに書くだけ。feedback: 次のターンに
+    /// 伝える。escalate: 伝えたうえで、2 回目からはそのターンだけ考える量を上げる。
+    #[arg(long, env = "VSA_LOOP_CHECK", default_value = "log", value_parser = parse_loop_check, value_name = "off|log|feedback|escalate")]
+    pub loop_check: LoopCheck,
     /// background モード: 操作するアプリ(デフォルト: タスク開始時に最前面にあるアプリ)。
     #[arg(long, value_name = "NAME")]
     pub target_app: Option<String>,
@@ -406,6 +423,29 @@ fn parse_pause(s: &str) -> Result<f64, String> {
         Ok(v) if v.is_finite() && (0.0..=60.0).contains(&v) => Ok(v),
         _ => Err(format!("{s:?} is not a number of seconds between 0 and 60")),
     }
+}
+
+/// `--effort` の値。`None` はモデルの既定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortArg(pub Option<Effort>);
+
+fn parse_loop_check(s: &str) -> Result<LoopCheck, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(LoopCheck::Off),
+        "log" => Ok(LoopCheck::Log),
+        "feedback" => Ok(LoopCheck::Feedback),
+        "escalate" => Ok(LoopCheck::Escalate),
+        _ => Err(format!("{s:?} is not off, log, feedback or escalate")),
+    }
+}
+
+fn parse_effort(s: &str) -> Result<EffortArg, String> {
+    if s.trim().eq_ignore_ascii_case("default") {
+        return Ok(EffortArg(None));
+    }
+    s.parse::<Effort>()
+        .map(|e| EffortArg(Some(e)))
+        .map_err(|_| format!("{s:?} is not low, medium, high or default"))
 }
 
 fn parse_mode(s: &str) -> Result<ModeArg, String> {
@@ -710,6 +750,49 @@ mod tests {
         assert_eq!(a.stop_key, StopKey::EscTwice);
         assert_eq!((a.max_turns, a.max_seconds), (30, 300.0));
         assert_eq!(a.auto_pause, 3.0);
+        assert_eq!(a.effort, EffortArg(Some(Effort::Low)));
+    }
+
+    #[test]
+    fn loop_check_takes_one_of_four_levels() {
+        assert_eq!(
+            run_args(&["--text", "x"]).expect("parses").loop_check,
+            LoopCheck::Log
+        );
+        for (v, want) in [
+            ("off", LoopCheck::Off),
+            ("ESCALATE", LoopCheck::Escalate),
+            ("feedback", LoopCheck::Feedback),
+        ] {
+            let a = run_args(&["--text", "x", "--loop-check", v]).expect("parses");
+            assert_eq!(a.loop_check, want, "{v}");
+        }
+        assert!(run_args(&["--text", "x", "--loop-check", "on"]).is_err());
+        assert_eq!(
+            serve_args(&["--loop-check", "log"])
+                .expect("parses")
+                .loop_check,
+            LoopCheck::Log
+        );
+    }
+
+    #[test]
+    fn effort_takes_a_level_or_the_model_default() {
+        for (v, want) in [
+            ("medium", Some(Effort::Medium)),
+            ("HIGH", Some(Effort::High)),
+            ("default", None),
+        ] {
+            let a = run_args(&["--text", "x", "--effort", v]).expect("parses");
+            assert_eq!(a.effort, EffortArg(want), "{v}");
+        }
+        assert!(run_args(&["--text", "x", "--effort", "max"]).is_err());
+        let a = serve_args(&["--effort", "high"]).expect("parses");
+        assert_eq!(a.effort, EffortArg(Some(Effort::High)));
+        assert_eq!(
+            serve_args(&[]).expect("parses").effort,
+            EffortArg(Some(Effort::Low))
+        );
     }
 
     #[test]

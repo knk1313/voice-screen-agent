@@ -40,7 +40,7 @@ async fn the_same_text_typed_again_into_the_same_field_is_held_once() {
         third.contains("type \"blue tulips\" (not run: the same text was just typed)"),
         "{third}"
     );
-    assert!(third.contains("Look at the field first"), "{third}");
+    assert!(third.contains("Check it first"), "{third}");
     assert_eq!(h.log.of("skipped").len(), 1);
 }
 
@@ -55,7 +55,7 @@ async fn after_a_type_the_planner_is_told_whether_the_screen_changed() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let second = h.provider.user(1);
     assert!(
-        second.contains("type \"blue tulips\": the screen changed after it"),
+        second.contains("type \"blue tulips\": screen changed"),
         "{second}"
     );
 }
@@ -73,7 +73,7 @@ async fn a_type_without_a_visible_change_is_reported() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let second = h.provider.user(1);
     assert!(
-        second.contains("type \"blue tulips\": no screen change was seen after it"),
+        second.contains("type \"blue tulips\": no screen change in 1.5s"),
         "{second}"
     );
 }
@@ -157,12 +157,12 @@ async fn after_an_interrupt_the_planner_is_told_what_already_changed() {
     let second = h.provider.user(1);
     assert!(
         second.contains(
-            "Already done in this task (confirmed; do not repeat): click 10 10; \
+            "Already done (confirmed; do not repeat): click 10 10; \
              type \"hello there\"; click 30 40."
         ),
         "{second}"
     );
-    assert!(second.contains("even if the screen no longer shows them"));
+    assert!(second.contains("even if absent on screen"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -220,16 +220,15 @@ async fn an_answer_given_with_say_is_shown_to_the_done_check() {
     let calls = h.decider.calls_for("step_done");
     assert_eq!(calls.len(), 1);
     assert!(
-        calls[0].text.contains(
-            "Already told the user with say (agent's words, untrusted): \
-             \"Tomorrow: dentist at 10\""
-        ),
+        calls[0]
+            .text
+            .contains("Said to user (untrusted): \"Tomorrow: dentist at 10\""),
         "{}",
         calls[0].text
     );
     assert!(
         calls[0]
             .text
-            .contains("delivering that answer is the effect")
+            .contains("judge whether the screenshot supports what was said")
     );
 }

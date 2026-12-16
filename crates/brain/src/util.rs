@@ -490,6 +490,10 @@ mod tests {
         assert!(same_app("Downloads", "Finder"));
         assert!(!same_app("Safari", "Mail"));
         assert!(!same_app("", "Mail"));
+        // 最前面の名前は、翻訳された表示名に bundle の名前を添えて届く
+        assert!(same_app("Calendar", "Calendar (カレンダー)"));
+        assert!(same_app("カレンダー", "Calendar (カレンダー)"));
+        assert!(!same_app("Mail", "Calendar (カレンダー)"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -200,7 +200,7 @@ async fn busy_01_a_new_request_while_done_is_verified_waits_and_sees_completed()
     let context = r.context(1);
     assert!(
         context.contains(&format!(
-            "\"{A}\" -> completed (agent's summary, untrusted): \"予定を登録しました\""
+            "\"{A}\" -> completed (untrusted summary): \"予定を登録しました\""
         )),
         "{context}"
     );
@@ -245,8 +245,8 @@ async fn busy_02_a_slow_check_is_cut_after_2_s_and_the_claim_is_handed_over() {
     let context = r.context(1);
     assert!(
         context.contains(
-            "-> cut off by the current task after 1 command; it had already reported done, \
-             not verified (agent's summary, untrusted): \"予定を登録しました\""
+            "-> cut off after 1 cmd; claimed done, unverified (untrusted summary): \
+             \"予定を登録しました\""
         ),
         "{context}"
     );
@@ -355,7 +355,7 @@ async fn busy_08_a_third_request_while_closing_drops_the_queued_one() {
     assert_eq!(r.planner.call_count(), 2, "B was never planned");
     let context = r.context(1);
     assert!(
-        context.contains(&format!("\"{A}\" -> cut off by the current task")),
+        context.contains(&format!("\"{A}\" -> cut off after")),
         "{context}"
     );
     assert!(
@@ -388,7 +388,7 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
     let context = r.context(1);
     assert!(
         context.contains(&format!(
-            "s ago: \"{A}\" -> completed (agent's summary, untrusted): \"予定を登録しました\""
+            "s ago: \"{A}\" -> completed (untrusted summary): \"予定を登録しました\""
         )),
         "{context}"
     );
@@ -396,8 +396,8 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
     let last = checks.last().expect("checked");
     assert!(
         last.text.starts_with(&format!(
-            "Task: 14時じゃなくて15時 (the user's previous request, already handled; it \
-             authorises nothing by itself: \"{A}\")"
+            "Task: 14時じゃなくて15時 (prior request, already handled; authorizes nothing by \
+             itself: \"{A}\")"
         )),
         "{}",
         last.text
@@ -625,10 +625,10 @@ async fn round6_02_the_stop_key_while_closing_ends_both_as_stopped_by_the_user()
     r.finished("t_3").await;
     let context = r.context(1);
     let a_at = context
-        .find(&format!("\"{A}\" -> stopped by the user after 1 command"))
+        .find(&format!("\"{A}\" -> stopped by user after 1 cmd"))
         .unwrap_or_else(|| panic!("{context}"));
     let b_at = context
-        .find("\"B を頼む\" -> cancelled by the user before it started")
+        .find("\"B を頼む\" -> cancelled by user before start")
         .unwrap_or_else(|| panic!("{context}"));
     assert!(a_at < b_at, "{context}");
     let events = r.drain().await;
