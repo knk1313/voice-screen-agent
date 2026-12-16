@@ -212,3 +212,34 @@ async fn auto_pause_zero_runs_the_command_at_once() {
     assert_eq!(ex[0].start - t0, ms(0));
     assert!(pauses(&h).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_gate_gets_the_focused_field_read_just_before_each_command() {
+    let mut h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.focus = Some(vsa_types::FocusedField {
+        role: "AXTextField".to_owned(),
+        subrole: Some("AXSearchField".to_owned()),
+        ..vsa_types::FocusedField::default()
+    });
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let seen = lock(&h.gate.focuses).clone();
+    assert_eq!(
+        h.gate.finalized.lock().expect("lock")[0],
+        "type \"rust\\n\""
+    );
+    assert_eq!(
+        seen[0].as_ref().and_then(|f| f.subrole.as_deref()),
+        Some("AXSearchField")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_focus_reader_the_gate_gets_no_focus_even_if_the_table_names_one() {
+    let mut h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.elements = true;
+    *lock(&h.element_src.focused) = Some(2);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(lock(&h.gate.focuses).iter().all(Option::is_none));
+}

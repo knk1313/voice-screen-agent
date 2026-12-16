@@ -430,10 +430,12 @@ impl<'a> Dispatcher<'a> {
         // ターミナルへの入力を拒否する。
         let receiver = sh.receiver.as_ref().and_then(|f| f());
         let keyboard = sh.keyboard.as_ref().and_then(|f| f());
+        let focus = sh.focus.as_ref().and_then(|f| f());
         let now = Situation {
             held: &held,
             receiver: receiver.as_ref(),
             keyboard: keyboard.as_ref(),
+            focus: focus.as_ref(),
         };
         // プロンプトで過ごした時間は、実行の時間に数えない。操作する実行の
         // `finalize` はすべて尋ねることがある。操作しない実行は、すぐに返る。

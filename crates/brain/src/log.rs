@@ -24,7 +24,7 @@ pub mod kinds {
     /// モデルを使わないコマンドでは、`instant: true` と `lines`。
     pub const RUN_START: &str = "run_start";
     /// 実行が終わった。`status`、`summary`、`turns`、`commands`、`error`、
-    /// `verified_p`。
+    /// `verified_p`、`done_check_ms`。
     pub const RUN_DONE: &str = "run_done";
     /// プランナーのターンが始まった。`turn`、`frame_seq`、`frame_t`、`request_t`、
     /// `context`、`images`、`elements`。
@@ -80,6 +80,10 @@ pub mod kinds {
     pub const DONE_AFTER_INTERRUPT: &str = "done_after_interrupt";
     /// `done` の事前確認（最前面のアプリ）。`ok`、`reason`。
     pub const DONE_CHECK: &str = "done_check";
+    /// `done` の確認が終わった。`turn`、`latency_ms`、`p`、`reused_frame`（そのターンの
+    /// フレームと表を使った）、`cached`（同じ主張を同じ画面で確かめ済みで、答えを
+    /// 使い回した）。
+    pub const DONE_CHECK_TIMING: &str = "done_check_timing";
     /// 並行して走らせた `step_done` が答えた。`turn`、`p`。
     pub const EARLY_DONE_CHECK: &str = "early_done_check";
     /// Autonomy auto が、ルールなら尋ねるはずのコマンドの前で

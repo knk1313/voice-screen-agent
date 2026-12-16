@@ -100,6 +100,22 @@ pub struct AppRef {
     pub bundle_id: Option<String>,
 }
 
+/// キーボードの焦点を持つ入力欄について、アクセシビリティが答えた分類の材料。
+/// 文字列はアプリの文字なので信頼しない。分類に使うだけで、表示や記録には使わない。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FocusedField {
+    /// `AXRole`。例: "AXTextField"。
+    pub role: String,
+    /// `AXSubrole`。例: "AXSearchField"。
+    pub subrole: Option<String>,
+    /// `AXRoleDescription`。
+    pub role_description: Option<String>,
+    /// 名前、タイトル、プレースホルダーのうち、人が読める最良のもの。
+    pub label: Option<String>,
+    /// `AXIdentifier`。
+    pub identifier: Option<String>,
+}
+
 /// コマンドを実行する時点で成り立っていること。それに依存するルールが使う。
 #[derive(Clone, Copy, Debug)]
 pub struct Situation<'a> {
@@ -113,6 +129,10 @@ pub struct Situation<'a> {
     /// (メニューバーのパネルなど)のとき、そのアプリ。前面のアプリを切り替えずに
     /// キーウィンドウになるパネルがあるため、`receiver` とは別に見る。ほかのときは `None`。
     pub keyboard: Option<&'a AppRef>,
+    /// キーボードの焦点を持つ入力欄。このコマンドの直前に読めたものだけを入れる。
+    /// 読めない、古いかもしれない、焦点がないときは `None`（`None` は「不明」で、
+    /// 不明な欄を安全な欄として扱ってはならない）。
+    pub focus: Option<&'a FocusedField>,
 }
 
 impl<'a> Situation<'a> {
@@ -122,6 +142,7 @@ impl<'a> Situation<'a> {
             held,
             receiver: None,
             keyboard: None,
+            focus: None,
         }
     }
 }

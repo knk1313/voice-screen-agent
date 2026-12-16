@@ -9,6 +9,7 @@
 mod arbiter;
 mod confirm;
 mod esc;
+mod focus;
 mod gate;
 mod keys;
 mod rules;

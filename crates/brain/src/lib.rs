@@ -38,7 +38,7 @@ mod util;
 mod voice;
 
 pub use brain::Brain;
-pub use config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FrontmostAppFn, ReceiverFn};
+pub use config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FocusFn, FrontmostAppFn, ReceiverFn};
 pub use dispatch::status_text;
 pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};

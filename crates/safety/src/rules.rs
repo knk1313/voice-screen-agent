@@ -12,9 +12,11 @@ use crate::shell::{shell_assessment, shell_text};
 /// 制御文字(タブ、U+0003 のテンキー Enter、垂直タブ、改ページ、NEL、DEL など)と、
 /// Unicode の行区切りと段落区切りは、フィールドを確定したりフォーカスを動かしたり
 /// しうる。
+pub(crate) const MULTILINE_REASON: &str = "multiline text presses Return";
+
 fn break_or_control(text: &str) -> Option<&'static str> {
     if text.contains(['\n', '\r']) {
-        return Some("multiline text presses Return");
+        return Some(MULTILINE_REASON);
     }
     text.chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))

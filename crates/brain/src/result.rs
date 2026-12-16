@@ -67,6 +67,9 @@ pub struct RunResult {
     pub error: Option<String>,
     /// 実行が検証されたときの、`step_done` の確率。
     pub verified_p: Option<f64>,
+    /// `done` の確認（`step_done` を含む）にかかった時間の合計（ミリ秒）。確認しなかった
+    /// 実行は `None`。プランナーのターンや待ちの時間は含まない。
+    pub done_check_ms: Option<f64>,
     /// モデルが書いた `done` の要約。`done` の行を実行したときに入れ、止められても
     /// 消さない(止める前に作業が済んでいたことを、次の指示に伝えるため)。
     pub claimed_done: Option<String>,
@@ -92,6 +95,7 @@ impl RunResult {
             timings: Vec::new(),
             error: None,
             verified_p: None,
+            done_check_ms: None,
             claimed_done: None,
             recent: Vec::new(),
         }
