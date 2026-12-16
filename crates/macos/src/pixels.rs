@@ -144,12 +144,10 @@ fn convert(
     for (y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
         let start = y.checked_mul(bytes_per_row)?;
         let src_row = data.get(start..start.checked_add(row_bytes)?)?;
-        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-            let (&[s0, s1, s2, s3], [d0, d1, d2, d3]) = (src, dst) else {
-                return None;
-            };
-            let [r, g, b] = rgb([s0, s1, s2, s3]);
-            (*d0, *d1, *d2, *d3) = (r, g, b, 255);
+        let (dst_px, src_px) = (dst_row.as_chunks_mut::<4>().0, src_row.as_chunks::<4>().0);
+        for (dst, &src) in dst_px.iter_mut().zip(src_px) {
+            let [r, g, b] = rgb(src);
+            *dst = [r, g, b, 255];
         }
     }
     Some(())

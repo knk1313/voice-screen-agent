@@ -14,11 +14,8 @@ const CELLS: usize = TW * TH;
 const CELL_THRESHOLD: u8 = 6;
 
 /// RGBA ピクセルの輝度(0..=255。重みの合計は256)。
-fn luma(px: &[u8]) -> u32 {
-    match px {
-        [r, g, b, ..] => (77 * u32::from(*r) + 150 * u32::from(*g) + 29 * u32::from(*b)) >> 8,
-        _ => 0,
-    }
+fn luma(&[r, g, b, _]: &[u8; 4]) -> u32 {
+    (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8
 }
 
 /// RGBA から直接作る箱平均のグレースケールサムネイル(96x60)。整数演算で計算する。
@@ -32,7 +29,7 @@ fn thumbnail_into(img: &RawImage, out: &mut [u8]) {
     let (w, h) = (img.width as usize, img.height as usize);
     let xb = |c: usize| c * w / TW;
     let stride = w * 4;
-    for (r, orow) in out.chunks_exact_mut(TW).enumerate() {
+    for (r, orow) in out.as_chunks_mut::<TW>().0.iter_mut().enumerate() {
         let y0 = r * h / TH;
         let y1 = ((r + 1) * h / TH).max(y0 + 1).min(h);
         let mut sums = [0u32; TW];
@@ -44,7 +41,7 @@ fn thumbnail_into(img: &RawImage, out: &mut [u8]) {
                 let x0 = xb(c);
                 let x1 = xb(c + 1).max(x0 + 1).min(w);
                 if let Some(px) = row.get(x0 * 4..x1 * 4) {
-                    *sum += px.chunks_exact(4).map(luma).sum::<u32>();
+                    *sum += px.as_chunks::<4>().0.iter().map(luma).sum::<u32>();
                 }
             }
         }

@@ -176,9 +176,10 @@ fn mixdown(data: &[u8], channels: usize) -> Vec<i16> {
     data.chunks_exact(frame)
         .map(|f| {
             let sum: i32 = f
-                .chunks_exact(2)
-                .filter_map(|s| <[u8; 2]>::try_from(s).ok())
-                .map(|s| i32::from(i16::from_le_bytes(s)))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&s| i32::from(i16::from_le_bytes(s)))
                 .sum();
             (sum / channels as i32) as i16
         })

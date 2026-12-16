@@ -75,7 +75,7 @@ fn bilinear(img: &RawImage, nw: u32, nh: u32, dst: &mut RawImage) {
         ) else {
             continue;
         };
-        for (opx, &(x0, x1, fx)) in orow.chunks_exact_mut(4).zip(&xs) {
+        for (opx, &(x0, x1, fx)) in orow.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
             for (ch, o) in opx.iter_mut().enumerate() {
                 let at = |row: &[u8], x: usize| row.get(x * 4 + ch).copied().map_or(0, u32::from);
                 let top = at(r0, x0) * (256 - fx) + at(r0, x1) * fx;
@@ -108,8 +108,8 @@ pub(crate) fn encode_jpeg_with(
     let pixels = img.width as usize * img.height as usize;
     rgb.clear();
     rgb.reserve(pixels * 3);
-    for px in img.rgba.chunks_exact(4).take(pixels) {
-        rgb.extend_from_slice(px.get(..3).unwrap_or(&[0, 0, 0]));
+    for &[r, g, b, _] in img.rgba.as_chunks::<4>().0.iter().take(pixels) {
+        rgb.extend_from_slice(&[r, g, b]);
     }
     let mut out = Vec::with_capacity(pixels / 8 + 1024);
     JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100))
@@ -140,7 +140,13 @@ mod tests {
         let out = downscale(solid(400, 200, [10, 120, 250, 255]), 100);
         assert_eq!((out.width, out.height), (100, 50));
         assert_eq!(out.rgba.len(), 100 * 50 * 4);
-        assert!(out.rgba.chunks_exact(4).all(|p| p == [10, 120, 250, 255]));
+        assert!(
+            out.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 120, 250, 255])
+        );
     }
 
     #[test]
@@ -161,7 +167,7 @@ mod tests {
         let (w, h) = (200u32, 100u32);
         let mut img = solid(w, h, [0, 0, 0, 255]);
         for row in img.rgba.chunks_exact_mut((w * 4) as usize) {
-            for px in row[(w as usize / 2) * 4..].chunks_exact_mut(4) {
+            for px in row[(w as usize / 2) * 4..].as_chunks_mut::<4>().0 {
                 px[..3].copy_from_slice(&[255, 255, 255]);
             }
         }
@@ -182,7 +188,13 @@ mod tests {
         let ptr = out.rgba.as_ptr();
         assert!(resize_into(&solid(400, 200, [1, 2, 3, 255]), 100, &mut out));
         assert_eq!(out.rgba.as_ptr(), ptr, "same buffer");
-        assert!(out.rgba.chunks_exact(4).all(|p| p == [1, 2, 3, 255]));
+        assert!(
+            out.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [1, 2, 3, 255])
+        );
         assert!(!resize_into(&src, 1000, &mut out), "no scaling needed");
     }
 
