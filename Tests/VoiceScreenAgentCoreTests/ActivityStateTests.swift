@@ -246,20 +246,19 @@ struct ActivityStateTests {
         return defaults
     }
 
-    @Test func 作業中の表示はどちらも既定でオン() {
+    @Test func 作業中の表示は既定でオン() {
         let s = ActivityDisplaySettings.load(from: emptyDefaults())
-        #expect(s.showsPill)
         #expect(s.showsCursorLabel)
     }
 
     @Test func 作業中の表示の設定を読み戻せる() {
         let defaults = emptyDefaults()
-        let s = ActivityDisplaySettings(showsPill: false, showsCursorLabel: true)
+        let s = ActivityDisplaySettings(showsCursorLabel: false)
         s.save(to: defaults)
         #expect(ActivityDisplaySettings.load(from: defaults) == s)
-        // 形の違う値は既定にする
+        // 形の違う値は既定にする。以前の画面上部の表示の設定は読まない
         defaults.set("yes", forKey: "activityShowsCursorLabel")
         defaults.set(false, forKey: "activityShowsPill")
-        #expect(ActivityDisplaySettings.load(from: defaults) == ActivityDisplaySettings(showsPill: false, showsCursorLabel: true))
+        #expect(ActivityDisplaySettings.load(from: defaults) == ActivityDisplaySettings(showsCursorLabel: true))
     }
 }

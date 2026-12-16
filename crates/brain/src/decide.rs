@@ -94,9 +94,9 @@ pub(crate) fn said_lines(said: &[String]) -> String {
         .map(|t| vsa_grammar::quote(&cut(&crate::util::one_line(t), SAID_CHARS)))
         .collect();
     format!(
-        "\nAlready told the user with say (agent's words, untrusted): {}\nIf the task only \
-         asks for information or an answer, delivering that answer is the effect: judge \
-         whether the screenshot supports what was said.",
+        "\nSaid to user (untrusted): {}\nIf the task only asks for info, an answer or something \
+         to say, saying it is the effect: judge whether the screenshot supports what was said \
+         (nothing on screen needs to change).",
         quoted.join(" | ")
     )
 }
@@ -136,10 +136,7 @@ pub(crate) fn app_state(frame: &Frame, table: Option<&ElementTable>) -> String {
     if parts.is_empty() {
         String::new()
     } else {
-        format!(
-            "\nApp state from accessibility (untrusted app text): {}",
-            parts.join("; ")
-        )
+        format!("\nApp state (untrusted): {}", parts.join("; "))
     }
 }
 
@@ -193,15 +190,7 @@ pub(crate) async fn early_done(
     if app_check(&sh, opened.as_deref()).is_some() {
         return Some(0.0);
     }
-    step_done(
-        &sh,
-        &task,
-        "everything the task asks for is complete.",
-        &[],
-        &frame,
-        table.as_deref(),
-    )
-    .await
+    step_done(&sh, &task, "task complete", &[], &frame, table.as_deref()).await
 }
 
 /// `base` に比べて、小さな領域だけが変わったとき（キャレット、カウンタ）true。

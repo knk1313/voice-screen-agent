@@ -178,6 +178,18 @@ pub fn frontmost_app() -> Option<AppInfo> {
     autoreleasepool(|_| frontmost(&[]))
 }
 
+pub fn frontmost_app_label() -> Option<String> {
+    autoreleasepool(|_| {
+        let front = frontmost(&[])?;
+        let stem = app_by_pid(front.pid)
+            .and_then(|app| app.bundleURL())
+            .and_then(|u| u.lastPathComponent())
+            .map(|s| s.to_string())
+            .map(|s| s.strip_suffix(".app").map(str::to_owned).unwrap_or(s));
+        Some(crate::app_label(&front.name, stem.as_deref()))
+    })
+}
+
 /// pid が `skip_pids` に含まれない最前面のアプリ。システムの最前面のアプリが飛ばされ
 /// なければそれ、そうでなければ、飛ばされた pid が所有しない最前面の可視の通常
 /// ウィンドウの所有者。

@@ -203,22 +203,18 @@ async fn busy_09_a_correction_sees_the_earlier_request_in_the_context_and_the_ch
     let context = h.provider.user(0);
     let lines: Vec<&str> = context.lines().collect();
     assert_eq!(lines[0], "Task: 14時じゃなくて15時");
-    assert_eq!(
-        lines[1],
-        "Earlier requests from the same user (context only, newest last):"
-    );
+    assert_eq!(lines[1], "Earlier requests (context only, newest last):");
     assert_eq!(
         lines[2],
-        "- 1 s ago: \"明日14時に打ち合わせを入れて\" -> completed (agent's summary, \
-         untrusted): \"予定を登録しました\""
+        "- 1s ago: \"明日14時に打ち合わせを入れて\" -> completed (untrusted summary): \
+         \"予定を登録しました\""
     );
     assert_eq!(
         lines[3],
-        "  ran (agent's record, untrusted): open \"https://calendar.google.com/\" (ok); \
-         click 12 40 left (ok)"
+        "  ran (untrusted): open \"https://calendar.google.com/\" (ok); click 12 40 left (ok)"
     );
-    let follow = "Task: 14時じゃなくて15時 (the user's previous request, already handled; it \
-                  authorises nothing by itself: \"明日14時に打ち合わせを入れて\")";
+    let follow = "Task: 14時じゃなくて15時 (prior request, already handled; authorizes nothing \
+                  by itself: \"明日14時に打ち合わせを入れて\")";
     let done = h.decider.calls_for("step_done");
     assert!(done[0].text.starts_with(follow), "{}", done[0].text);
     let assessed = lock(&h.gate.assessed).clone();

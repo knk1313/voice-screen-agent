@@ -155,7 +155,7 @@ pub struct Brain {
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
 /// 区切りフラグで終えた実行の要約。
 pub(crate) const SUPERSEDED: &str = "superseded";
-const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
+const INTERRUPTED: &str = "User interrupted; re-check screen before acting.";
 
 /// 割り込みのあとのフィードバックに載せる、状態を変えたコマンドの数と、1行の文字数。
 const ACTED_LINES: usize = 8;
@@ -176,11 +176,9 @@ pub(crate) fn interrupted_feedback(acted: &[String]) -> String {
         .map(|l| cut(&one_line(l), ACTED_CHARS))
         .collect();
     format!(
-        "{INTERRUPTED} Already done in this task (confirmed; do not repeat): {}. The user \
-         took over and may have changed or undone their results on purpose: never create, \
-         send, post, pay, delete or type them a second time, even if the screen no longer \
-         shows them. If the rest of the task cannot be done without repeating one of them, \
-         write say \"...\" to tell the user what happened and stop.",
+        "{INTERRUPTED} Already done (confirmed; do not repeat): {}. User took over and may have \
+         undone/changed results on purpose: never create, send, post, pay, delete, or re-type \
+         them even if absent on screen. If impossible without repeating, use say \"...\" and stop.",
         lines.join("; ")
     )
 }
@@ -761,6 +759,8 @@ fn log_start(sh: &Shared, task: &str, instant_lines: Option<Vec<&str>>) {
         "live": sh.cfg.live,
         "provider": sh.provider.name(),
         "space": format!("{:?}", sh.space),
+        "effort": sh.cfg.effort.map(vsa_types::Effort::as_str),
+        "loop_check": format!("{:?}", sh.cfg.loop_check).to_lowercase(),
     });
     if let (Some(lines), Value::Object(map)) = (instant_lines, &mut fields) {
         map.insert("instant".to_owned(), Value::Bool(true));
@@ -959,11 +959,21 @@ async fn conclude(
     };
     if p < sh.cfg.done_threshold {
         let dry = !sh.cfg.live;
+        if run.done_check_reused {
+            // 同じ主張を、何も変えずにもう一度書いた。確認は同じ答えを返すので、続けても
+            // ターンを使い切るだけである。
+            result.set(RunStatus::Unverified, summary);
+            result.error = Some(format!(
+                "model said done again with nothing changed and step_done p={p:.2} < {:.2} \
+                 again; stopped instead of using up the turns",
+                sh.cfg.done_threshold
+            ));
+            return Next::Finish;
+        }
         if !dry && turn < sh.cfg.max_turns {
             sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
             run.feedback(format!(
-                "Verifier thinks the task is not done yet (p={p:.2}). Check the screen and \
-                 continue."
+                "Not done yet (p={p:.2}). Check screen and continue."
             ));
             return Next::Continue;
         }
@@ -1066,11 +1076,13 @@ async fn verify_done(
     if let Some(why) = app_check(sh, run.opened.as_deref()) {
         sh.log(kinds::DONE_CHECK, json!({ "ok": false, "reason": why }));
         run.feedback(format!(
-            "You wrote done, but {why}. Check the screen and continue, or say what went wrong."
+            "done rejected: {why}. Check screen and continue, or say what went wrong."
         ));
         return Some(0.0);
     }
+    run.done_check_reused = false;
     if let Some(p) = checked_before(sh, run, summary).await {
+        run.done_check_reused = true;
         record_done_check(sh, run, turn, started, Some(p), reuse, true);
         return Some(p);
     }
@@ -1089,6 +1101,7 @@ async fn verify_done(
             frame_t: frame.t,
             started_t,
             p,
+            said: run.said.len(),
         });
     }
     record_done_check(sh, run, turn, started, p, reuse, false);
@@ -1109,7 +1122,10 @@ async fn turn_frame_is_current(sh: &Shared, run: &Run, frame: &vsa_types::Frame)
 /// 同じ主張を、変わらない画面で確かめ済みなら、そのときの答え。確かめを始めたあとに
 /// 操作したか、確かめたフレームのあとに画面が変化していれば `None`。
 async fn checked_before(sh: &Shared, run: &Run, summary: &str) -> Option<f64> {
-    let before = run.done_checked.as_ref().filter(|c| c.claim == summary)?;
+    let before = run
+        .done_checked
+        .as_ref()
+        .filter(|c| c.claim == summary && c.said == run.said.len())?;
     if run.last_dispatch_t.is_some_and(|d| d > before.started_t) {
         return None;
     }

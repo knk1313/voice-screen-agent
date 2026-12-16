@@ -114,26 +114,23 @@ fn predicate(name: &str, instructions: &str) -> Question {
 pub fn addressed_to_agent() -> Question {
     predicate(
         ADDRESSED_TO_AGENT,
-        "Is this transcript chunk a request or instruction addressed to the computer \
-         assistant (as opposed to background talk, a phone call, or the user talking \
-         to someone else)?",
+        "Is this transcript addressed to the computer assistant (not background speech or talking \
+         to others)?",
     )
 }
 
 pub fn intent_complete() -> Question {
     predicate(
         INTENT_COMPLETE,
-        "This is a partial live transcript; the speaker may still be talking. Does it \
-         already contain a complete, actionable request (what to do and on what), so an \
-         assistant could start acting now without waiting for the rest?",
+        "Partial live transcript (speaker may continue). Does it already state a complete, \
+         actionable request to act on now?",
     )
 }
 
 pub fn step_done() -> Question {
     predicate(
         STEP_DONE,
-        "Looking at the latest screenshot, has the expected effect described in the \
-         text happened?",
+        "From the screenshot, has the expected effect already happened?",
     )
 }
 
@@ -141,13 +138,11 @@ pub fn risk(levels: u8) -> Question {
     Question {
         name: RISK.to_owned(),
         kind: QuestionKind::Score { levels },
-        instructions: "Is executing this computer action right now irreversible and \
-                       high-risk? High only for: sending a message, email or post (pressing \
-                       Send, or Return in a message box), deleting files or data, purchases \
-                       and payments, entering a password or other credentials. Everything \
-                       else is low, even when it changes something: opening, navigating, \
-                       scrolling, typing into ordinary fields, editing a draft, saving, \
-                       closing or quitting an app, dragging, copying, pasting."
+        instructions: "Is this action irreversible and high-risk right now? High ONLY for: \
+                       sending message/email/post (Send, or Return in message box), deleting \
+                       files/data, purchases/payments, entering passwords/credentials. Low for \
+                       everything else: open, navigate, scroll, ordinary typing, draft edit, \
+                       save, close/quit, drag, copy/paste."
             .to_owned(),
     }
 }
@@ -155,9 +150,8 @@ pub fn risk(levels: u8) -> Question {
 pub fn needs_replan() -> Question {
     predicate(
         NEEDS_REPLAN,
-        "Given the latest screenshot and the plan in the text, is the plan stale (the \
-         screen changed in a way that makes the remaining steps wrong, e.g. a dialog, \
-         error, login wall or a different app appeared)?",
+        "Is the plan stale for this screenshot (e.g. unexpected dialog, error, login wall, or \
+         different app appeared)?",
     )
 }
 

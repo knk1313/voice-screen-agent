@@ -24,23 +24,24 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use vsa_grammar::{LineParser, ParserConfig};
 use vsa_types::{
-    AgentState, Assessment, ChatRequest, Command, CommandSink, ElementTable, Mapping, Mode,
+    AgentState, Assessment, ChatRequest, Command, CommandSink, Effort, ElementTable, Mapping, Mode,
     ModelError, Parsed, ParsedCommand, Rejected, SharedFrame, TextStream, UsageSlot, quote,
 };
 
+use crate::LoopCheck;
 use crate::brain::Shared;
 use crate::decide::{early_done, replan_watch};
 use crate::dispatch::Dispatcher;
 use crate::log::kinds;
+use crate::progress;
 use crate::prompt::{ContextInput, build_context, system_prompt};
 use crate::run::{Run, View, fill_app_responses, typed_feedback};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::util::{Abort, AbortOnDrop, cut, describe_element, global_shortcut, halted, snap_point};
 
-pub(crate) const NO_COMMANDS: &str =
-    "Your last reply had no valid command lines. Reply with commands only.";
-pub(crate) const REPLAN: &str = "The screen changed unexpectedly; re-plan from the new screenshot.";
+pub(crate) const NO_COMMANDS: &str = "Last reply had no valid commands. Reply with commands only.";
+pub(crate) const REPLAN: &str = "Screen changed unexpectedly; replan from new screenshot.";
 /// これより長い行（改行がまだない）は、返信を終わらせる。改行を送ってこない
 /// ストリームのせいで、パーサーのバッファが増え続けてはならない。
 pub(crate) const MAX_PENDING_LINE: usize = 16 * 1024;
@@ -169,7 +170,10 @@ pub(crate) fn assess_context(
             describe_element(el, 80)
         ));
     }
-    ctx.push_str(&format!("Task: {task}\nRecent: {recent}"));
+    ctx.push_str(&format!("Task: {task}"));
+    if !recent.is_empty() {
+        ctx.push_str(&format!("\nRecent: {recent}"));
+    }
     ctx
 }
 
@@ -467,6 +471,95 @@ pub(crate) struct Observed {
     pub table: Option<Arc<ElementTable>>,
 }
 
+/// ループで考える量を上げたターンの、出力トークンの上限の下限。
+const ESCALATED_MAX_TOKENS: u32 = 4000;
+
+/// ループのフィードバックで並べる、確定した行の最大数。
+const LOOP_LINES: usize = 6;
+/// この回数ループしたら、やり方を変えさせるのをやめ、何が妨げているかを利用者に
+/// 伝えて終えるよう求める（`say` だけのターンは、実行を `Asked` で終える）。
+const LOOP_GIVE_UP: u32 = 4;
+
+/// ターンの画面の指紋を取り、前のターンと比べる。同じ画面に戻るループなら、
+/// 設定に応じてフィードバックを足し、2 回目からはこのターンの考える量を上げる。
+/// このターンのリクエストに使う考える量を返す。
+async fn check_progress(
+    sh: &Shared,
+    run: &mut Run,
+    n: u32,
+    frame: &SharedFrame,
+    table: Option<&Arc<ElementTable>>,
+) -> Option<Effort> {
+    let base = sh.cfg.effort;
+    if sh.cfg.loop_check == LoopCheck::Off {
+        return base;
+    }
+    let (f, t) = (Arc::clone(frame), table.cloned());
+    let Some(fp) = tokio::task::spawn_blocking(move || progress::fingerprint(&f, t.as_deref()))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return base;
+    };
+    let digest = fp.digest();
+    let acted_at = run.acted_at;
+    let (found, distances) = run
+        .progress
+        .observe(n, fp, run.confirmed_total, |at| acted_at > at);
+    let mut effort = base;
+    if let Some(l) = &found
+        && sh.cfg.loop_check != LoopCheck::Log
+    {
+        let take = usize::try_from(l.lines)
+            .unwrap_or(usize::MAX)
+            .min(LOOP_LINES);
+        let start = run.confirmed.len().saturating_sub(take);
+        let steps = run.confirmed.get(start..).unwrap_or(&[]).join("; ");
+        let what = if l.since_turn + 1 == n {
+            "The screen did not visibly change after".to_owned()
+        } else {
+            format!(
+                "Loop: the screen is back to how it was at turn {} after",
+                l.since_turn
+            )
+        };
+        let next = if l.count >= LOOP_GIVE_UP && sh.cfg.loop_check == LoopCheck::Escalate {
+            "You have looped several times. Stop now: say in the task's language what blocks \
+             you, and write no other command."
+        } else {
+            "Repeating those steps will not help. Try another way (type into a field, a keyboard \
+             shortcut, inspect) or ask the user with say."
+        };
+        run.feedback(format!("{what}: {steps}. {next}"));
+        if sh.cfg.loop_check == LoopCheck::Escalate && l.count >= 2 {
+            effort = Some(match base {
+                Some(Effort::Low) => Effort::Medium,
+                _ => Effort::High,
+            });
+        }
+    }
+    let changed: serde_json::Map<String, serde_json::Value> = distances
+        .iter()
+        .map(|(t, c)| (t.to_string(), json!(c)))
+        .collect();
+    sh.log(
+        kinds::SCREEN,
+        json!({
+            "turn": n,
+            "digest": digest,
+            "changed_cells": changed,
+            "loop": found.as_ref().map(|l| json!({
+                "since_turn": l.since_turn,
+                "lines": l.lines,
+                "count": l.count,
+            })),
+            "effort": effort.map(Effort::as_str),
+        }),
+    );
+    effort
+}
+
 /// `seen` に対してプランナーのターンを 1 回実行する。最初のコマンドがディスパッチされる
 /// 前に `hold` が true になっていなければならない（並行の `step_done` が、
 /// それでもタスクを終わらせることがある）。
@@ -504,6 +597,7 @@ pub(crate) async fn play_turn(
     let notes = tasks.notes(active, CONTEXT_NOTES);
     let tasks_summary = tasks.summary();
     let held = sink.held().describe();
+    let effort = check_progress(sh, run, n, &frame, table.as_ref()).await;
     let context = build_context(&ContextInput {
         task: &run.task,
         earlier: &run.earlier,
@@ -551,7 +645,14 @@ pub(crate) async fn play_turn(
         system,
         user: context,
         images,
-        max_tokens: sh.cfg.max_tokens,
+        // 考える量を上げたターンは、思考で上限を使い切らないよう、上限も広げる
+        max_tokens: if effort == sh.cfg.effort {
+            sh.cfg.max_tokens
+        } else {
+            sh.cfg.max_tokens.max(ESCALATED_MAX_TOKENS)
+        },
+        effort,
+        no_thinking: false,
         usage: Some(usage.clone()),
     };
 
@@ -619,27 +720,23 @@ pub(crate) async fn play_turn(
     }
     if let Some(tail) = &produced.truncated {
         run.feedback(if tail.is_empty() {
-            "Your last reply was cut off at the token limit. Write fewer lines per reply."
-                .to_owned()
+            "Last reply hit token limit; write fewer lines.".to_owned()
         } else {
             format!(
-                "Your last reply was cut off at the token limit; its unfinished last line {} \
-                 was not run. Write fewer lines per reply.",
+                "Last reply hit token limit; unfinished line {} skipped. Write fewer lines.",
                 quote(&cut(tail, 80))
             )
         });
     }
     if produced.over_limit {
         run.feedback(format!(
-            "Only the first {} commands of a reply run; the rest of your last reply was \
-             ignored. Write fewer commands per turn.",
+            "Only first {} commands per reply run; rest ignored. Write fewer commands.",
             sh.cfg.max_commands_per_turn
         ));
     }
     if produced.overflow {
         run.feedback(format!(
-            "A line of your last reply was longer than {} bytes; it and the rest of the reply \
-             were dropped.",
+            "A line exceeded {} bytes; it and the rest were dropped.",
             MAX_PENDING_LINE
         ));
     }

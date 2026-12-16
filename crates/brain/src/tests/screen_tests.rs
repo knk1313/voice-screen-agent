@@ -167,7 +167,7 @@ async fn an_approved_click_is_not_run_when_the_screen_around_it_changed() {
     );
     let next = h.provider.user(1);
     assert!(
-        next.contains("click 1 1 was approved but not run: the screen around it changed"),
+        next.contains("click 1 1 approved but skipped (the screen around it changed"),
         "{next}"
     );
     // 2 回目も、gate の `Confirm` がもう一度プロンプトに届いた。
@@ -207,7 +207,7 @@ async fn open_followed_by_a_click_ends_the_turn_in_a_live_drive_run() {
     assert_eq!(h.lines(), ["open \"Notes\""]);
     let next = h.provider.user(1);
     assert!(
-        next.contains("open \"Notes\" ran; click 5 5 and the rest of that reply were not run"),
+        next.contains("open \"Notes\" ran; click 5 5 and rest skipped"),
         "{next}"
     );
     // dry-run では行わない。どのアプリにも何も届かない。

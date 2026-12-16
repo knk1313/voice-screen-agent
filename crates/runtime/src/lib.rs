@@ -24,13 +24,13 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog};
+use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LoopCheck};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
 use vsa_macos::{AppInfo, InputTap, MissingPermission, PermissionNeeds};
 use vsa_safety::InputArbiter;
 use vsa_types::{
-    Activity, AudioStream, Confirmer, Decider, ElementSource, EventLog, FrameFeed, InputBackend,
-    InterruptFlag, Presenter, Provider, SessionClock, StopFlag, Stt,
+    Activity, AudioStream, Confirmer, Decider, Effort, ElementSource, EventLog, FrameFeed,
+    InputBackend, InterruptFlag, Presenter, Provider, SessionClock, StopFlag, Stt,
 };
 use vsa_voice::{MuteGate, VoiceConfig, VoicePipeline};
 
@@ -87,6 +87,10 @@ pub struct RuntimeOptions {
     /// `Autonomy::Auto`: 固定ルールなら確認するコマンド(cmd+delete 系、Return を
     /// 押すテキスト)の前に置く一時停止。ゼロなら置かない。
     pub auto_pause: Duration,
+    /// プランナーが返信の前に考える量。`None` ならモデルの既定。
+    pub effort: Option<Effort>,
+    /// 同じ画面に戻るループの扱い。
+    pub loop_check: LoopCheck,
     /// 環境変数名 -> 値。`None` ならプロセスの環境。
     pub key_lookup: Option<KeyLookup>,
     /// ベンダーのキーを別の変数から読む: `(vendor, ENV)`。
@@ -160,6 +164,8 @@ impl Default for RuntimeOptions {
             max_turns: DEFAULT_MAX_TURNS,
             max_seconds: DEFAULT_MAX_SECONDS,
             auto_pause: DEFAULT_AUTO_PAUSE,
+            effort: vsa_brain::BrainConfig::default().effort,
+            loop_check: vsa_brain::BrainConfig::default().loop_check,
             key_lookup: None,
             key_envs: Vec::new(),
             base_urls: Vec::new(),
@@ -361,6 +367,8 @@ impl Runtime {
                 max_turns: options.max_turns,
                 max_seconds: options.max_seconds,
                 auto_pause: options.auto_pause,
+                effort: options.effort,
+                loop_check: options.loop_check,
                 drive_elements: options.frames.is_empty(),
             },
         )
@@ -723,7 +731,7 @@ impl Runtime {
         deps.elements = parts.elements.map(|e| e as Arc<dyn ElementSource>);
         deps.activity = Some(Arc::clone(&self.arbiter) as Arc<dyn Activity>);
         deps.cursor = Some(Arc::new(vsa_macos::cursor_position));
-        deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
+        deps.frontmost_app = Some(Arc::new(vsa_macos::frontmost_app_label));
         deps.receiver = receiver;
         deps.keyboard = keyboard;
         deps.focus = parts.focus;

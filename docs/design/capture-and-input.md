@@ -14,7 +14,7 @@ Freefallの対応箇所：`capture/gate.py`、`ring.py`、`capturer.py`、Swift�
 | --- | --- | --- |
 | `fps` | 4 | 指示を実行している間の取得の頻度 |
 | `idle_fps` | 1 | 待機中の頻度 |
-| `max_edge` | 1120 | 縮めたあとの長辺（px）。環境変数`VSA_MAX_EDGE` |
+| `max_edge` | 1008 | 縮めたあとの長辺（px）。環境変数`VSA_MAX_EDGE` |
 | `jpeg_quality` | 70 | モデルに送るJPEGの品質。環境変数`VSA_JPEG_QUALITY` |
 | `threshold` | 1.5 | 変化とみなす点数 |
 | `heartbeat` | 2秒 | 変化がなくても1枚残す間隔 |
@@ -22,7 +22,7 @@ Freefallの対応箇所：`capture/gate.py`、`ring.py`、`capturer.py`、Swift�
 | `permission_backoff` | 1秒 | 許可のエラーのあと、取り直すまでの間 |
 | リングの大きさ | 8 | 残すフレームの数（`RING_SIZE`） |
 
-画像の長辺は、画像のトークン数（28x28 pxのパッチの数、`ceil(幅/28) x ceil(高さ/28)`。[Anthropicのvisionの文書](https://platform.claude.com/docs/en/build-with-claude/vision)）で選んだ。1512x982 ptの画面では、1280pxで1380トークン、1120pxで1040トークン（約25%減）である。1120は28の倍数で、パッチに端数が出ない。小さな文字（13 ptが9.6 px）は読めるが、1280より縮むので、細かい文字は要素の表の名前で補う。読みにくい画面は`VSA_MAX_EDGE=1280`で戻す。トークン数は品質によらない。品質は送るバイト数にだけ効く。`inspect`は保存したフレームを拡大するだけで、取り直さない。そのため細部が増えるわけではない。
+画像の長辺は、画像のトークン数（28x28 pxのパッチの数、`ceil(幅/28) x ceil(高さ/28)`。[Anthropicのvisionの文書](https://platform.claude.com/docs/en/build-with-claude/vision)）で選んだ。1512x982 ptの画面では、1280pxで1380トークン、1120pxで1040トークン、1008pxで864トークンである。トークンが少ないほど、モデルが最初の文字を返すまでが短い。1008は28の倍数で、パッチに端数が出ない。小さな文字（13 ptが8.7 px）は読めるが、細かい文字は要素の表の名前で補う。読みにくい画面は`VSA_MAX_EDGE=1120`か`1280`で戻す。トークン数は品質によらない。品質は送るバイト数にだけ効く。`inspect`は保存したフレームを拡大するだけで、取り直さない。そのため細部が増えるわけではない。
 
 ### 残すフレームを選ぶ（`ChangeGate`）
 

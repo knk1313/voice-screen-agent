@@ -26,6 +26,10 @@ pub fn frontmost_app() -> Option<AppInfo> {
     None
 }
 
+pub fn frontmost_app_label() -> Option<String> {
+    None
+}
+
 pub fn frontmost_app_excluding(_skip_pids: &[i32]) -> Option<AppInfo> {
     None
 }

@@ -19,8 +19,9 @@ use std::sync::Arc;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use vsa_types::{
-    AgentState, Assessment, Autonomy, Command, CommandSink, ExecError, ExecOutcome, FocusedField,
-    Frame, Ink, Mode, ParsedCommand, Point, SharedFrame, Situation, TaskOp, Verdict, Via,
+    AgentState, Assessment, Autonomy, Command, CommandSink, ElementTable, ExecError, ExecOutcome,
+    FocusedField, Frame, Ink, Mode, ParsedCommand, Point, SharedFrame, Situation, TaskOp, Verdict,
+    Via,
 };
 
 use crate::brain::Shared;
@@ -34,7 +35,8 @@ use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
 use crate::util::{
-    Abort, AbortOnDrop, corner, halted, point_label, pointer_target, push_capped, release, same_app,
+    Abort, AbortOnDrop, corner, describe_element, halted, point_label, pointer_target, push_capped,
+    release, same_app,
 };
 
 const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -246,9 +248,8 @@ impl<'a> Dispatcher<'a> {
         {
             drop(assess);
             let feedback = format!(
-                "{wait} returned and the screen did not change since the last action (a page \
-                 that is still loading can look still); {written} and the rest of that reply \
-                 were not run. Look at the new screenshot again."
+                "{wait} returned with no screen change (may still be loading); {written} and rest \
+                 skipped. Check new screenshot."
             );
             self.skip_for_look(
                 &cmd,
@@ -265,8 +266,8 @@ impl<'a> Dispatcher<'a> {
             if !chain::may_follow_open(&cmd.command) {
                 drop(assess);
                 let feedback = format!(
-                    "{opened} ran; {written} and the rest of that reply were not run. Look at \
-                     the new screenshot before clicking or using #N."
+                    "{opened} ran; {written} and rest skipped. Check new screenshot before \
+                     clicking or #N."
                 );
                 self.skip_for_look(
                     &cmd,
@@ -280,14 +281,12 @@ impl<'a> Dispatcher<'a> {
             if chain::is_keyboard(&cmd.command) {
                 let held_back = if let Err(why) = keys {
                     Some(format!(
-                        "{opened} ran; {written} and the rest of that reply were not run: {why}. \
-                         Look at the new screenshot first."
+                        "{opened} ran; {written} and rest skipped: {why}. Check new screenshot."
                     ))
                 } else if chain::is_return_press(&cmd.command) {
                     Some(format!(
-                        "{opened} ran; {written} and the rest of that reply were not run: Return \
-                         needs a fresh look at the screen. Look at the new screenshot, then press \
-                         return."
+                        "{opened} ran; {written} and rest skipped: Return needs a fresh \
+                         screenshot first."
                     ))
                 } else {
                     None
@@ -307,9 +306,8 @@ impl<'a> Dispatcher<'a> {
                     && let Some(head) = chain::before_newline(text)
                 {
                     let note = format!(
-                        "{opened} ran; the Return in {written} and the rest of that reply were \
-                         not run: Return needs a fresh look at the screen. Look at the new \
-                         screenshot, then press return."
+                        "{opened} ran; Return in {written} and rest skipped: check new screenshot \
+                         first, then press return."
                     );
                     if head.is_empty() {
                         drop(assess);
@@ -790,7 +788,8 @@ impl<'a> Dispatcher<'a> {
             }
         }
         self.run.retype.ran(&cmd.command, finished);
-        if finished && cmd.command.is_mutating() && outcome.via != Via::DryRun {
+        let acted = finished && cmd.command.is_mutating() && outcome.via != Via::DryRun;
+        if acted {
             push_capped(&mut self.run.acted, written.to_owned(), MAX_CONFIRMED);
         }
         let status = status_text(verdict, &outcome);
@@ -802,7 +801,13 @@ impl<'a> Dispatcher<'a> {
                 json!({ "turn": self.turn.n, "line": cmd.line, "reason": verdict.reason }),
             );
         }
-        self.run.confirm(format!("{written} ({status})"));
+        self.run.confirm(format!(
+            "{written}{} ({status})",
+            target_label(&cmd.command, self.turn.table.as_deref())
+        ));
+        if acted {
+            self.run.acted_at = self.run.confirmed_total;
+        }
         let events: Vec<String> = outcome
             .events
             .iter()
@@ -958,12 +963,8 @@ impl<'a> Dispatcher<'a> {
         let reason = "not run: the same text was just typed";
         self.run.confirm(format!("{written} ({reason})"));
         self.run.feedback(format!(
-            "{written} was not run, and neither was the rest of that reply: your earlier type \
-             already typed this text and nothing since then left that field, so it probably \
-             holds the text already. Look at the field first. If the text is there, do not \
-             type it again: press return or click the search or send button. To replace the \
-             text, press cmd+a first. If you really mean to type it again, write the line \
-             again."
+            "{written} and rest skipped: same text was just typed in this field. Check it first; \
+             if present, press return/submit (or cmd+a to replace). Repeat line only if intended."
         ));
         self.sh.log(
             kinds::SKIPPED,
@@ -1045,9 +1046,8 @@ impl<'a> Dispatcher<'a> {
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
         self.run.confirm(format!("{written} ({short})"));
         self.run.feedback(format!(
-            "{written} was approved but not run: {long}. The rest of that reply was not run \
-             either. Check the new screenshot; if the line is still right, write it again (the \
-             user will be asked again)."
+            "{written} approved but skipped ({long}); rest skipped. Re-emit if still right on new \
+             screenshot (user will be asked again)."
         ));
         self.sh.log(
             kinds::SKIPPED,
@@ -1117,8 +1117,7 @@ impl<'a> Dispatcher<'a> {
                 self.run
                     .confirm(format!("{written} (refused: guide mode never acts)"));
                 self.run.feedback(format!(
-                    "{written} refused: Guide mode never acts. Show it with point, circle or \
-                     arrow and let the user do it."
+                    "{written} refused: Guide mode never acts. Use point/circle/arrow instead."
                 ));
                 self.sh.log(
                     kinds::GUIDE_REFUSED,
@@ -1138,10 +1137,8 @@ impl<'a> Dispatcher<'a> {
                 self.run
                     .confirm(format!("{written} (refused: background mode)"));
                 self.run.feedback(format!(
-                    "{written} refused: in Background mode keys reach only the app in front, \
-                     so system shortcuts like Spotlight (cmd+space) and the app switcher \
-                     (cmd+tab) do nothing. To launch or switch to an app write open \"App \
-                     Name\". The rest of that turn was skipped."
+                    "{written} refused: Background mode refuses system shortcuts. Use open \"App \
+                     Name\". Rest of turn skipped."
                 ));
                 self.sh.log(
                     kinds::BACKGROUND_REFUSED,
@@ -1366,4 +1363,14 @@ fn screen_points(cmd: &Command) -> Vec<Point> {
         points.push(*to);
     }
     points
+}
+
+/// 履歴の行に添える、`#N` の対象の名前（` [untrusted: button "次の日"]`。アプリの文字）。`#N` の番号は
+/// ターンごとに振り直されるので、番号だけでは前に何を押したのかがモデルにわからない。
+/// 実行したターンの表から引く。`#N` でない行と、表にない番号では空。
+pub(crate) fn target_label(cmd: &Command, table: Option<&ElementTable>) -> String {
+    cmd.element_id()
+        .and_then(|id| table?.get(id))
+        .map(|el| format!(" [untrusted: {}]", describe_element(el, 40)))
+        .unwrap_or_default()
 }

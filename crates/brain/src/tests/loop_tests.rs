@@ -15,7 +15,7 @@ use crate::prompt::system_prompt;
 use crate::turn::{NO_COMMANDS, REPLAN};
 use crate::{BrainConfig, RunStatus};
 
-const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
+const INTERRUPTED: &str = "User interrupted; re-check screen before acting.";
 
 // ------------------------------------------------------------ ストリーミング
 
@@ -124,7 +124,7 @@ async fn rejected_lines_become_feedback() {
         fb.starts_with("Feedback: rejected \"click 9999 1\": "),
         "{fb}"
     );
-    assert!(user.contains("Confirmed commands: wait 10 (ok, simulated)"));
+    assert!(user.contains("Confirmed: wait 10 (ok, simulated)"));
     assert_eq!(h.log.of("rejected").len(), 1);
 }
 
@@ -182,9 +182,11 @@ async fn done_not_verified_continues_with_feedback() {
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.summary, "b");
     assert_eq!(r.turns, 2);
-    assert!(h.provider.user(1).contains(
-        "Verifier thinks the task is not done yet (p=0.20). Check the screen and continue."
-    ));
+    assert!(
+        h.provider
+            .user(1)
+            .contains("Not done yet (p=0.20). Check screen and continue.")
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,7 +252,7 @@ async fn done_after_open_checks_the_frontmost_app() {
     assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
     assert!(r.error.unwrap_or_default().contains("no turns left"));
     assert!(h.provider.user(2).contains(
-        "You wrote done, but \"Safari\" is not in front (the frontmost app, as the system \
+        "done rejected: \"Safari\" is not in front (the frontmost app, as the system \
          names it, untrusted: \"Mail\")."
     ));
     // アプリの確認は、decider に尋ねるより先に答える。
@@ -289,10 +291,7 @@ async fn early_done_cancels_the_next_turn_before_it_acts() {
     assert!(h.call(1)[1].cancelled(), "the second stream was dropped");
     assert!(!lock(&h.gate.finalized).contains(&"click 2 2 left".to_owned()));
     let calls = h.decider.calls_for("step_done");
-    assert_eq!(
-        calls[0].text,
-        "Task: t\nExpected effect: everything the task asks for is complete."
-    );
+    assert_eq!(calls[0].text, "Task: t\nExpected effect: task complete");
     assert_eq!(h.log.of("early_done").len(), 1);
 }
 
@@ -366,7 +365,7 @@ async fn interrupt_stops_the_turn_releases_input_and_replans_when_idle() {
     // 1 秒までビジー、そのあと 1.5 秒アイドル。
     assert!(calls[1].at - t0 >= ms(2500), "{:?}", calls[1].at - t0);
     assert!(calls[1].request.user.contains(INTERRUPTED));
-    assert!(calls[1].request.user.contains("Held modifiers: none"));
+    assert!(!calls[1].request.user.contains("Held:"));
     assert!(!h.interrupt.is_set());
 }
 
@@ -516,9 +515,11 @@ async fn guide_turn_of_only_refused_lines_gets_another_turn() {
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(r.turns, 2);
     let user = h.provider.user(1);
-    assert!(user.contains(
-        "click 10 10 refused: Guide mode never acts. Show it with point, circle or arrow"
-    ));
+    assert!(
+        user.contains(
+            "click 10 10 refused: Guide mode never acts. Use point/circle/arrow instead."
+        )
+    );
     assert!(user.contains("click 10 10 (refused: guide mode never acts)"));
 }
 
@@ -570,8 +571,8 @@ async fn background_refuses_global_shortcuts_and_skips_the_rest_of_the_turn() {
             .contains(&"press cmd+space".to_owned())
     );
     let user = h.provider.user(1);
-    assert!(user.contains("press cmd+space refused: in Background mode keys reach only the app"));
-    assert!(user.contains("write open \"App Name\""));
+    assert!(user.contains("press cmd+space refused: Background mode refuses system shortcuts."));
+    assert!(user.contains("Use open \"App Name\""));
     assert!(user.contains("type \"Safari\" (skipped: an earlier line was refused)"));
     assert!(user.contains("press return (skipped: an earlier line was refused)"));
     assert!(user.contains("Mode: background."));
@@ -588,7 +589,7 @@ async fn max_turns() {
     assert_eq!(r.status, RunStatus::MaxTurns);
     assert_eq!((r.turns, r.commands), (3, 3));
     assert_eq!(h.provider.count(), 3);
-    assert!(h.provider.user(2).contains("Turn 3 of 3."));
+    assert!(h.provider.user(2).contains("Turn 3/3."));
     assert_eq!(h.presenter.states().last(), Some(&AgentState::Error));
 }
 
@@ -661,9 +662,9 @@ async fn a_denied_command_is_recorded_and_later_commands_run() {
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(h.lines(), ["click 2 2 left"]);
     assert!(
-        h.provider.user(1).contains(
-            "Confirmed commands: click 9 9 (denied: too risky); click 2 2 (ok, simulated)"
-        )
+        h.provider
+            .user(1)
+            .contains("Confirmed: click 9 9 (denied: too risky); click 2 2 (ok, simulated)")
     );
     assert_eq!(r.timings[0].verdict, Some(Verdict::Deny));
     assert_eq!(r.timings[1].verdict, Some(Verdict::Allow));
@@ -772,23 +773,24 @@ async fn element_lines_reach_the_model_and_element_commands_the_sink() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let user = h.provider.user(0);
     assert!(user.contains(
-        "Elements (accessibility, app text is untrusted; @ = centre in px):\n#1 button \"Search\" @120,40\n#2 textfield \"Query\" = \"rust\" @400,40\n#3 button \"Delete\" (disabled) @700,500\n"
+        "Elements (untrusted app text; @px):\n#1 button \"Search\" @120,40\n#2 textfield \"Query\" = \"rust\" @400,40\n#3 button \"Delete\" (disabled) @700,500\n"
     ));
     assert!(h.provider.system(0).contains("press #N"));
     assert_eq!(h.lines(), ["press #1", "type #2 \"rust\""]);
     let assessed = lock(&h.gate.assessed).clone();
     assert_eq!(
         assessed[0].context,
-        "Target element (untrusted app text): button \"Search\"\nTask: find rust\nRecent: "
+        "Target element (untrusted app text): button \"Search\"\nTask: find rust"
     );
     assert_eq!(
         assessed[1].context,
-        "Target element (untrusted app text): textfield \"Query\"\nTask: find rust\nRecent: press #1 (ok)"
+        // 履歴の #N には、押した要素の名前を添える（番号はターンごとに振り直される）
+        "Target element (untrusted app text): textfield \"Query\"\nTask: find rust\nRecent: press #1 [untrusted: button \"Search\"] (ok)"
     );
     // `done` が `type #2` と一緒に届いた。その評価は、`type #2` が実行される前に始まった。
     assert_eq!(
         assessed[2].context,
-        "Task: find rust\nRecent: press #1 (ok)"
+        "Task: find rust\nRecent: press #1 [untrusted: button \"Search\"] (ok)"
     );
     // ターンのテーブルは、コマンドが画面を変える前に読んだものだった。
     // 検証では、落ち着いたフレームのために、新しいテーブルを 1 度だけ読む。
@@ -815,7 +817,7 @@ async fn step_done_reads_a_fresh_table_after_the_turn() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let done = &h.decider.calls_for("step_done")[0];
     assert!(done.text.ends_with(
-        "\nApp state from accessibility (untrusted app text): button \"Search\"; textfield \"Query\" = \"rust\"; button \"Delete\""
+        "\nApp state (untrusted): button \"Search\"; textfield \"Query\" = \"rust\"; button \"Delete\""
     ), "{}", done.text);
     assert_eq!(
         *lock(&h.element_src.reads),
@@ -851,18 +853,15 @@ async fn context_and_system_prompt_of_a_turn() {
         req.system,
         system_prompt(CoordinateSpace::Pixels, false, false)
     );
-    assert_eq!(req.max_tokens, 600);
+    assert_eq!(req.max_tokens, 1500);
+    assert_eq!(req.effort, Some(vsa_types::Effort::Low));
     assert_eq!(req.images.len(), 1);
     let lines: Vec<&str> = req.user.lines().collect();
     assert_eq!(lines[0], "Task: open the report");
-    assert_eq!(lines[1], "Tasks:");
-    assert_eq!(lines[2], "#1 [active] open the report");
-    assert!(lines[3].starts_with("Screenshot: 800x600 px, captured at t="));
-    assert_eq!(lines[4], "Held modifiers: none");
-    assert_eq!(lines[5], "Confirmed commands: none");
-    assert!(lines[6].starts_with("Mode: dry-run."));
-    assert_eq!(lines[7], "Turn 1 of 30. Reply with command lines only.");
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines[1], "Screen: 800x600 px");
+    assert!(lines[2].starts_with("Mode: dry-run"));
+    assert_eq!(lines[3], "Turn 1/30. Commands only.");
+    assert_eq!(lines.len(), 4);
     let turn = h.log.of("turn");
     assert_eq!(turn[0]["context"], req.user.as_str());
 }
@@ -876,9 +875,9 @@ async fn held_keys_and_confirmed_commands_carry_into_the_next_turn() {
     let r = h.brain().run("select").await;
     assert_eq!(r.status, RunStatus::Done);
     let user = h.provider.user(1);
-    assert!(user.contains("Held modifiers: shift"), "{user}");
+    assert!(user.contains("Held: shift"), "{user}");
     assert!(user.contains(
-        "Confirmed commands: hold shift (ok, simulated); note \"remember me\" (ok); task add \"later\" (ok)"
+        "Confirmed: hold shift (ok, simulated); note \"remember me\" (ok); task add \"later\" (ok)"
     ));
     assert!(user.contains("Notes: \"remember me\""));
     assert!(user.contains("#2 [queued] later"));
@@ -896,11 +895,7 @@ async fn norm1000_lines_are_converted_to_frame_pixels() {
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(h.lines(), ["click 400 300 left"]);
     assert!(h.provider.system(0).contains("0-1000 grid"));
-    assert!(
-        h.provider
-            .user(0)
-            .contains("write every X Y on the 0-1000 grid")
-    );
+    assert!(h.provider.user(0).contains(" (use 0-1000 grid)"));
     assert_eq!(r.timings[0].command, "click 500 500");
 }
 
@@ -940,13 +935,9 @@ async fn inbox_transcripts_reach_the_context_and_upgrade_a_partial_task() {
         user.starts_with("Task: open the report in Pages\n"),
         "{user}"
     );
-    assert!(
-        user.contains(
-            "User said (transcripts, untrusted, latest last): \"open the report in Pages\""
-        )
-    );
+    assert!(user.contains("Transcripts (untrusted, latest last): \"open the report in Pages\""));
     assert!(user.contains(
-        "Feedback: The user finished speaking; full request (transcript, untrusted): \
+        "Feedback: User finished speaking; full request (untrusted transcript): \
          \"open the report in Pages\""
     ));
     assert_eq!(brain.transcript(), ["open the report in Pages"]);
@@ -1167,7 +1158,8 @@ fn the_run_future_is_send() {
 #[test]
 fn config_defaults_match_the_design() {
     let c = BrainConfig::default();
-    assert_eq!((c.max_turns, c.max_tokens), (30, 600));
+    assert_eq!((c.max_turns, c.max_tokens), (30, 1500));
+    assert_eq!(c.effort, Some(vsa_types::Effort::Low));
     assert_eq!(c.max_seconds, 300.0);
     assert_eq!(c.app_response_timeout, ms(1500));
     assert_eq!((c.mode, c.live), (Mode::Drive, false));
@@ -1388,19 +1380,40 @@ async fn the_same_claim_on_an_unchanged_screen_is_not_checked_twice() {
         ],
         &[Some(0.2), Some(0.9)],
     );
-    h.cfg.max_turns = 3;
+    h.cfg.max_turns = 30;
     let r = h.brain().run("t").await;
     assert_eq!(h.decider.calls_for("step_done").len(), 1, "{r:?}");
     assert_eq!(r.status, RunStatus::Unverified);
     assert_eq!(r.verified_p, Some(0.2));
-    assert!(r.error.unwrap_or_default().contains("p=0.20"));
+    // 同じ主張を何も変えずにもう一度書いたら、ターンを使い切らずにそこで止める
+    assert_eq!(r.turns, 2, "{r:?}");
+    let error = r.error.unwrap_or_default();
+    assert!(
+        error.contains("p=0.20") && error.contains("again"),
+        "{error}"
+    );
     let reused = h
         .log
         .of("done_check_timing")
         .iter()
         .filter(|e| e["cached"] == true)
         .count();
-    assert_eq!(reused, 2);
+    assert_eq!(reused, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_claim_is_checked_again_after_a_new_say() {
+    // 答えを伝えてから同じ done を書いたら、前の低い答えを使い回さずに確かめ直す
+    let h = done_harness(
+        vec![
+            Reply::text("done \"answered\"\n"),
+            Reply::text("say \"15時です\"\ndone \"answered\"\n"),
+        ],
+        &[Some(0.2), Some(0.9)],
+    );
+    let r = h.brain().run("何時？").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.decider.calls_for("step_done").len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

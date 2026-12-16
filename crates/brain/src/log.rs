@@ -20,7 +20,7 @@ use crate::timing::ActionTiming;
 
 /// brain が記録するすべてのイベントの `type`。
 pub mod kinds {
-    /// 実行が始まった。`task`、`mode`、`live`、`provider`、`space`。
+    /// 実行が始まった。`task`、`mode`、`live`、`provider`、`space`、`effort`、`loop_check`。
     /// モデルを使わないコマンドでは、`instant: true` と `lines`。
     pub const RUN_START: &str = "run_start";
     /// 実行が終わった。`status`、`summary`、`turns`、`commands`、`error`、
@@ -29,6 +29,9 @@ pub mod kinds {
     /// プランナーのターンが始まった。`turn`、`frame_seq`、`frame_t`、`request_t`、
     /// `context`、`images`、`elements`。
     pub const TURN: &str = "turn";
+    /// ターンの画面の指紋。`turn`、`digest`、`changed_cells`(前のターンの番号 -> 変わった
+    /// マスの数)、`loop`(見つけたループ。`since_turn`、`lines`、`count`)、`effort`。
+    pub const SCREEN: &str = "screen";
     /// プランナーのターンが終わった。`turn`、`commands`、`text`、`prose`、`ttft_ms`、
     /// `stopped`、`usage`(`input_tokens`、`output_tokens`、`cache_read_input_tokens`、
     /// `cache_creation_input_tokens`、`stop_reason`、`headers_ms`。報告のない項目は

@@ -14,9 +14,10 @@ use crate::ring::FrameRing;
 use crate::scale::{encode_jpeg_with, resize_into};
 
 /// モデルに見せるフレームの長辺の既定。28 の倍数にして、画像のトークン数
-/// (28x28 のパッチの数)に端数の無駄を出さない。1512x982 pt の画面で 1120x727 px、
-/// 1040 トークンになる(1280 px では 1380 トークン)。
-pub const DEFAULT_MAX_EDGE: u32 = 1120;
+/// (28x28 のパッチの数)に端数の無駄を出さない。1512x982 pt の画面で 1008x655 px、
+/// 864 トークンになる(1120 px では 1040、1280 px では 1380 トークン)。トークンが少ない
+/// ほど、モデルが最初の文字を返すまでが短い。
+pub const DEFAULT_MAX_EDGE: u32 = 1008;
 /// 長辺の下限と上限。上限は画像の長辺の上限(2576 px)。
 pub(crate) const MIN_MAX_EDGE: u32 = 280;
 pub(crate) const MAX_MAX_EDGE: u32 = 2576;

@@ -22,6 +22,12 @@ use crate::esc::EscDetector;
 const MOVE_EVENTS: usize = 3;
 /// 上の移動イベントが収まっていなければならない秒数。
 const MOVE_WINDOW: f64 = 0.3;
+/// [`MOVE_WINDOW`] の間にポインターが動いた道のりの合計(ポイント)が、これに届かなければ
+/// 操作とみなさない。机やトラックパッドに手が触れただけの数ポイントの動きでも、移動
+/// イベントは短い間に何回も来る(実際のログでは 0.01 秒に3回、合わせて数ポイント)。
+/// 引き継ぐつもりで握ったマウスは、0.3 秒でこれより大きく動く。クリック、キー入力、
+/// スクロールは、動いた距離によらずすぐに数える。
+const MOVE_DISTANCE: f64 = 30.0;
 
 /// ユーザーの入力が、実行中のターンに与える影響。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +55,8 @@ impl Takeover {
 #[derive(Default)]
 struct State {
     esc: EscDetector,
-    moves: VecDeque<f64>,
+    /// 窓の中の移動イベントの時刻と、そのイベントで動いた距離(ポイント)。
+    moves: VecDeque<(f64, f64)>,
     last_input: Option<Instant>,
     /// 現在開いている確認プロンプトの数。
     prompts: u32,
@@ -172,26 +179,43 @@ impl InputArbiter {
             return;
         }
 
-        let (counts, what) = match input.kind {
+        // active: 利用者が操作中であることを記録する(引き継ぎのあと、手が止まるまで待つ)。
+        // interrupts: 実行中のターンを止める。小さな揺れは止めないが、操作中には数える
+        let (active, interrupts, what) = match input.kind {
             InputKind::MouseMove => {
-                while st.moves.front().is_some_and(|&t| input.t - t > MOVE_WINDOW) {
+                while st
+                    .moves
+                    .front()
+                    .is_some_and(|&(t, _)| input.t - t > MOVE_WINDOW)
+                {
                     st.moves.pop_front();
                 }
-                st.moves.push_back(input.t);
-                let span = st.moves.front().map_or(0.0, |&t| input.t - t);
+                let step = (input.detail.dx as f64).hypot(input.detail.dy as f64);
+                st.moves
+                    .push_back((input.t, if step.is_finite() { step } else { 0.0 }));
+                let span = st.moves.front().map_or(0.0, |&(t, _)| input.t - t);
                 let n = st.moves.len();
-                (n >= MOVE_EVENTS, format!("MouseMove x{n} in {span:.2}s"))
+                let path: f64 = st.moves.iter().map(|&(_, d)| d).sum();
+                let active = n >= MOVE_EVENTS;
+                // 移動量を報告しない入力機器(どのイベントも 0)では、距離で判断できないので、
+                // 回数だけで止める
+                let far = path >= MOVE_DISTANCE || path == 0.0;
+                (
+                    active,
+                    active && far,
+                    format!("MouseMove x{n} {path:.0}pt in {span:.2}s"),
+                )
             }
             InputKind::KeyDown
             | InputKind::MouseDown
             | InputKind::MouseDrag
-            | InputKind::Scroll => (true, format!("{:?}", input.kind)),
+            | InputKind::Scroll => (true, true, format!("{:?}", input.kind)),
         };
-        if !counts {
+        if !active {
             return;
         }
         st.last_input = Some(now);
-        if self.takeover == Takeover::Interrupt {
+        if interrupts && self.takeover == Takeover::Interrupt {
             self.interrupt_for(&mut st, &input, what);
         }
     }
@@ -242,6 +266,23 @@ mod tests {
         }
     }
 
+    /// 手で握って動かしたくらいの移動(1回で 20 ポイント)。
+    fn mv(t: f64) -> ObservedInput {
+        nudge(t, 20, 0)
+    }
+
+    fn nudge(t: f64, dx: i64, dy: i64) -> ObservedInput {
+        ObservedInput {
+            detail: InputDetail {
+                event_type: 5,
+                dx,
+                dy,
+                ..InputDetail::default()
+            },
+            ..input(InputKind::MouseMove, t)
+        }
+    }
+
     fn esc(t: f64) -> ObservedInput {
         ObservedInput {
             kind: InputKind::KeyDown,
@@ -282,7 +323,7 @@ mod tests {
             a.handle(ObservedInput {
                 detail: InputDetail {
                     event_type: 5,
-                    dx: i as i64 + 1,
+                    dx: (i as i64 + 1) * 10,
                     ..InputDetail::default()
                 },
                 ..input(InputKind::MouseMove, t)
@@ -290,10 +331,10 @@ mod tests {
         }
         let cause = a.take_takeover_cause().unwrap_or_default();
         assert!(
-            cause.starts_with("MouseMove x3 in 0.20s untagged event_type=5"),
+            cause.starts_with("MouseMove x3 60pt in 0.20s untagged event_type=5"),
             "{cause}"
         );
-        assert!(cause.ends_with("dx=3 dy=0"), "{cause}");
+        assert!(cause.ends_with("dx=30 dy=0"), "{cause}");
     }
 
     fn arbiter(takeover: Takeover) -> (InputArbiter, StopFlag, InterruptFlag) {
@@ -473,19 +514,59 @@ mod tests {
     #[test]
     fn pointer_drift_is_tolerated() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
-        a.handle(input(InputKind::MouseMove, 1.0));
-        a.handle(input(InputKind::MouseMove, 1.1));
+        a.handle(mv(1.0));
+        a.handle(mv(1.1));
         assert!(!intr.is_set());
         assert_eq!(a.idle_for(), Duration::MAX, "drift is not activity");
     }
 
     #[test]
-    fn three_moves_within_window_count() {
+    fn a_small_nudge_does_not_interrupt_however_many_events_it_sends() {
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        // 実際のログの形: 0.01 秒に3回、最後の1回が dx=6 dy=-4
+        a.handle(nudge(1.000, 1, 0));
+        a.handle(nudge(1.005, 2, -1));
+        a.handle(nudge(1.010, 6, -4));
+        assert!(!intr.is_set());
+        // 止めはしないが、操作中には数える(引き継ぎのあと、手が止まるまで待つため)
+        assert!(
+            a.idle_for() < Duration::from_secs(5),
+            "a nudge is still activity"
+        );
+        // 窓の中で合わせて 30 ポイント動けば、操作とみなす
+        a.handle(nudge(1.05, 12, 16));
+        a.handle(nudge(1.10, 9, 12));
+        assert!(intr.is_set());
+    }
+
+    #[test]
+    fn devices_that_report_no_distance_interrupt_by_count_as_before() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
         a.handle(input(InputKind::MouseMove, 1.0));
-        a.handle(input(InputKind::MouseMove, 1.15));
+        a.handle(input(InputKind::MouseMove, 1.05));
         assert!(!intr.is_set());
-        a.handle(input(InputKind::MouseMove, 1.28));
+        a.handle(input(InputKind::MouseMove, 1.1));
+        assert!(intr.is_set());
+    }
+
+    #[test]
+    fn slow_deliberate_moves_keep_the_user_active_without_interrupting() {
+        // 引き継いだ利用者が、ポインターを 0.3 秒に 15 ポイントほどで合わせている
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        for t in [1.0, 1.1, 1.2] {
+            a.handle(nudge(t, 5, 0));
+        }
+        assert!(!intr.is_set());
+        assert!(a.idle_for() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn three_moves_within_window_count() {
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        a.handle(mv(1.0));
+        a.handle(mv(1.15));
+        assert!(!intr.is_set());
+        a.handle(mv(1.28));
         assert!(intr.is_set());
         assert!(a.idle_for() < Duration::from_secs(5));
     }
@@ -494,20 +575,20 @@ mod tests {
     fn moves_spread_beyond_window_do_not_count() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
         for t in [1.0, 1.2, 1.4, 1.6, 2.0, 2.5] {
-            a.handle(input(InputKind::MouseMove, t));
+            a.handle(mv(t));
         }
         assert!(!intr.is_set());
         // ぎりぎり範囲外: 1回目と3回目は0.31秒離れている。
-        a.handle(input(InputKind::MouseMove, 10.0));
-        a.handle(input(InputKind::MouseMove, 10.15));
-        a.handle(input(InputKind::MouseMove, 10.31));
+        a.handle(mv(10.0));
+        a.handle(mv(10.15));
+        a.handle(mv(10.31));
         assert!(!intr.is_set());
     }
 
     #[test]
     fn a_click_counts_at_once_even_after_drift() {
         let (a, _, intr) = arbiter(Takeover::Interrupt);
-        a.handle(input(InputKind::MouseMove, 1.0));
+        a.handle(mv(1.0));
         assert!(!intr.is_set());
         a.handle(input(InputKind::MouseDown, 1.05));
         assert!(intr.is_set());
@@ -517,7 +598,7 @@ mod tests {
     fn moves_under_ignore_do_not_interrupt_but_record_activity() {
         let (a, _, intr) = arbiter(Takeover::Ignore);
         for t in [1.0, 1.1, 1.2] {
-            a.handle(input(InputKind::MouseMove, t));
+            a.handle(mv(t));
         }
         assert!(!intr.is_set());
         assert!(a.idle_for() < Duration::from_secs(5));

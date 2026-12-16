@@ -27,6 +27,7 @@ mod dispatch;
 mod inbox;
 mod inspect;
 pub mod log;
+mod progress;
 pub mod prompt;
 mod result;
 mod retype;
@@ -39,7 +40,9 @@ mod util;
 mod voice;
 
 pub use brain::Brain;
-pub use config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FocusFn, FrontmostAppFn, ReceiverFn};
+pub use config::{
+    BrainConfig, BrainDeps, CanActFn, CursorFn, FocusFn, FrontmostAppFn, LoopCheck, ReceiverFn,
+};
 pub use dispatch::status_text;
 pub use inbox::Inbox;
 pub use log::{JsonlLog, RunSummary, read_log};

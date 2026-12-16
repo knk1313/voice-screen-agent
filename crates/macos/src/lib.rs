@@ -194,6 +194,23 @@ pub fn frontmost_app() -> Option<AppInfo> {
     platform::frontmost_app()
 }
 
+/// 最前面のアプリの、モデルに見せる名前。表示名は翻訳される（日本語のシステムでは
+/// Calendar が `カレンダー`）が、モデルは `open "Calendar"` のように英語の名前で開く。
+/// そのため、bundle のファイル名が表示名と違えば `Calendar (カレンダー)` の形で両方を返し、
+/// どちらの名前で開いても一致するようにする。
+pub fn frontmost_app_label() -> Option<String> {
+    platform::frontmost_app_label()
+}
+
+/// [`frontmost_app_label`] の組み立て。`file_stem` は bundle のファイル名から `.app` を
+/// 除いたもの。表示名と（大文字小文字を除いて）同じか、空なら表示名だけにする。
+pub fn app_label(name: &str, file_stem: Option<&str>) -> String {
+    match file_stem.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(stem) if !stem.eq_ignore_ascii_case(name.trim()) => format!("{stem} ({name})"),
+        _ => name.to_owned(),
+    }
+}
+
 /// [`frontmost_app`]。ただし、これらの pid のアプリは飛ばす。飛ばされなければ
 /// システムの最前面のアプリ、そうでなければ、飛ばされない最前面の可視の通常ウィンドウの
 /// 所有者。
@@ -331,6 +348,18 @@ pub fn warm_keyboard_layout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_label_adds_the_bundle_name_only_when_it_differs() {
+        assert_eq!(
+            app_label("カレンダー", Some("Calendar")),
+            "Calendar (カレンダー)"
+        );
+        assert_eq!(app_label("Safari", Some("Safari")), "Safari");
+        assert_eq!(app_label("Finder", Some("finder")), "Finder");
+        assert_eq!(app_label("メモ", None), "メモ");
+        assert_eq!(app_label("メモ", Some("  ")), "メモ");
+    }
 
     #[test]
     fn filter_invalidator_fires_once_per_invalidate() {

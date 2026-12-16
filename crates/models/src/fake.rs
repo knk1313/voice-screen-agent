@@ -384,6 +384,8 @@ mod tests {
             user: user.into(),
             images: vec![],
             max_tokens: 10,
+            effort: None,
+            no_thinking: false,
             usage: None,
         }
     }
