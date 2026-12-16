@@ -232,3 +232,84 @@ async fn an_answer_given_with_say_is_shown_to_the_done_check() {
             .contains("judge whether the screenshot supports what was said")
     );
 }
+
+// ------------------------------------------------------------- 同じ操作の繰り返し
+
+#[tokio::test(start_paused = true)]
+async fn the_same_actions_on_an_unchanged_screen_are_told_then_skipped_then_stopped() {
+    // Xで、文字が入らない欄にクリックと入力を繰り返した実行(Freefall の繰り返しの決まり)。
+    let mut h = drive(vec![
+        Reply::text("click 480 162\n"),
+        Reply::text("click 480 162\n"),
+        Reply::text("click 480 162\n"),
+        Reply::text("done \"x\"\n"),
+    ])
+    .decide("step_done", &[Some(0.9)]);
+    // 画面は操作に反応しない。
+    h.sink_cfg.react = None;
+    let r = h.brain().run("repost the top post").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    assert!(
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("kept repeating")),
+        "{r:?}"
+    );
+    let clicks = h.lines().iter().filter(|l| l.starts_with("click")).count();
+    assert_eq!(clicks, 2, "{:?}", h.lines());
+    let third = h.provider.user(2);
+    assert!(
+        third.contains("You wrote exactly the same actions as last turn: click 480 162."),
+        "{third}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_actions_that_keep_changing_the_screen_are_progress() {
+    // ウィザードの「次へ」のように、画面が変わり続けるなら繰り返しではない。
+    let h = drive(vec![
+        Reply::text("click 400 300\n"),
+        Reply::text("click 400 300\n"),
+        Reply::text("click 400 300\n"),
+        Reply::text("done \"x\"\n"),
+    ])
+    .decide("step_done", &[Some(0.9)]);
+    let r = h.brain().run("finish the setup").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let clicks = h.lines().iter().filter(|l| l.starts_with("click")).count();
+    assert_eq!(clicks, 3, "{:?} {r:?}", h.lines());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_then_done_that_the_check_rejects_is_counted_as_a_repeat() {
+    // 毎ターン `click X; done` を書き、確認が「まだ」と答えるループも止める。
+    let mut h = drive(vec![
+        Reply::text("click 480 162\ndone \"reposted\"\n"),
+        Reply::text("click 480 162\ndone \"reposted\"\n"),
+        Reply::text("click 480 162\ntype \"x\"\ndone \"reposted\"\n"),
+    ])
+    .decide("step_done", &[Some(0.1), Some(0.1), Some(0.1)]);
+    h.sink_cfg.react = None;
+    let r = h.brain().run("repost the top post").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    // 3回目の click は飛ばし、その前提で書かれた残り(type)も実行しない。
+    assert_eq!(
+        h.lines(),
+        ["click 480 162 left", "click 480 162 left"],
+        "{r:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_does_not_count_repeats() {
+    let mut h = Harness::dry(vec![
+        Reply::text("click 400 300\n"),
+        Reply::text("click 400 300\n"),
+        Reply::text("click 400 300\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    h.cfg.verify_done = false;
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines().len(), 3);
+}

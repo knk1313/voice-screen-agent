@@ -144,7 +144,10 @@ public enum ActivityPhrase {
             let base = Self.stem(forCommand: line) ?? "操作"
             return .show(.countdown(base, seconds: seconds ?? 3))
 
-        case .result, .task, .unknown:
+        case .confirm:
+            return .show(.waiting(Text.confirming))
+
+        case .confirmed, .result, .task, .unknown:
             return .keep
         }
     }

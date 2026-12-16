@@ -517,6 +517,10 @@ public enum AgentReducer {
         case let .pausing(_, line, seconds):
             let wait = seconds.map { "\(formatSeconds($0))秒後に" } ?? "まもなく"
             return cap("\(wait)実行：\(line)（停止できます）")
+        case let .confirm(_, _, line, _, _):
+            return cap("確認待ち：\(line)")
+        case let .confirmed(_, _, approved):
+            return approved ? nil : cap("実行しませんでした（許可されなかった）")
         case let .result(result):
             return line(for: result)
         case .task, .unknown:

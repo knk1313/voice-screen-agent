@@ -2,7 +2,7 @@
 //! 入力の arbiter(ユーザーによる引き継ぎ)、そして confirmer が使う純粋な
 //! ヘルパー(プロンプト行、回答のルール)。
 //!
-//! この crate には、独自のキーワードヒューリスティックはない。オフラインの
+//! この crate のキーワードは、要素の名前の下限([`words`])だけである。オフラインの
 //! ヒューリスティック decider は `vsa-models` にあり、ゲートの `fallback` として
 //! 注入される。端末の confirmer は、端末を持つ CLI にある。
 
@@ -14,6 +14,7 @@ mod gate;
 mod keys;
 mod rules;
 mod shell;
+mod words;
 
 pub use arbiter::{InputArbiter, PromptGuard, Takeover};
 pub use confirm::{confirmation_prompt, parse_yes};

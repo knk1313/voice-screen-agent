@@ -19,6 +19,7 @@ use crate::rules::{
     sends_image,
 };
 use crate::shell::{shell_assessment, shell_text};
+use crate::words::{backs_out, risky_word};
 
 /// 理由に含める decider のエラーの最大文字数。
 const MAX_ERROR_CHARS: usize = 120;
@@ -26,6 +27,11 @@ const MAX_ERROR_CHARS: usize = 120;
 const TARGET_PREFIX: &str = "Target element (untrusted app text): ";
 /// 理由(つまりプロンプト)に含める要素の説明の最大文字数。
 const MAX_TARGET_CHARS: usize = 200;
+/// 名前の下限の理由の書き出し。
+const FLOOR_REASON: &str = "the target is named like an irreversible action";
+/// 名前の下限を当てる要素の役割(押すもの)。入力欄や文字は、名前に語を含んでも
+/// 押して取り消せないことは起きない。
+const PRESSABLE_ROLES: &[&str] = &["button", "link", "menuitem", "menubutton", "popupbutton"];
 
 /// ゲートの設定。
 #[derive(Clone, Debug)]
@@ -54,9 +60,11 @@ pub struct GateConfig {
     /// 送るコマンドはすべて拒否する。届き先が端末かもしれないためである。
     pub receiver_expected: bool,
     /// `Ask`(ここでのデフォルト): すべてのルールとリスクの検査を行い、`Confirm` と
-    /// 判定されたら確認する。`Auto`: decider にリスクを問い合わせず、プロンプトも出さない。
+    /// 判定されたら確認する。`Auto`: 取り消せない操作(リスクの点数がしきい値以上か、
+    /// 対象の名前が取り消せない操作を表す)だけを確認する。確認できなければ実行しない。
+    /// 常に確認するルールは一時停止(pause)になり、誰も判定できなかったものは実行する。
     /// `Deny` の判定(危険なシェル文字列、ホスト端末やホストアプリへの入力、届き先不明、
-    /// 修飾キー以外の押しっぱなし)だけが有効で、`Confirm` はすべて実行される。
+    /// 修飾キー以外の押しっぱなし)は、どちらでも有効である。
     pub autonomy: Autonomy,
 }
 
@@ -180,16 +188,26 @@ impl RuleGate {
         if assessment.verdict != Verdict::Confirm {
             return assessment;
         }
-        if self.cfg.autonomy == Autonomy::Auto {
-            // Auto では Deny ルールだけが有効で、何も確認しない。
+        if self.cfg.autonomy == Autonomy::Auto && !irreversible(&assessment) {
+            // 取り消せない操作でなければ尋ねない。常に確認するルールは一時停止にして、
+            // 実行の瞬間のルール(ほかのターミナルへの入力など)はそのまま実行する。誰も
+            // 判定できなかったものも実行する(Auto は判定モデルの障害で止まらない)。
             let mut a = assessment;
             a.verdict = Verdict::Allow;
             a.reason.push_str(" (autonomy auto: not asked)");
             return a;
         }
+        if self.cfg.autonomy == Autonomy::Auto && (!self.cfg.can_ask || self.confirmer.is_none()) {
+            // 取り消せない操作は、利用者の許可なしには実行しない。
+            let mut a = assessment;
+            a.verdict = Verdict::Deny;
+            a.reason
+                .push_str(" (irreversible: needs the user's OK, and no one could be asked)");
+            return a;
+        }
         if !self.cfg.confirmations {
             let mut a = assessment;
-            if a.unjudged {
+            if a.unjudged || a.reason.starts_with(FLOOR_REASON) {
                 a.verdict = Verdict::Deny;
                 a.reason
                     .push_str(" (confirmations off, and nothing judged it: not run)");
@@ -396,11 +414,18 @@ impl SafetyGate for RuleGate {
             // Auto は誰にも確認しない。常に確認するルールは、一時停止(pause)になる。
             Some(mut rule) if self.cfg.autonomy == Autonomy::Auto => {
                 rule.pause = rule.verdict == Verdict::Confirm;
+                // 一時停止になるルール(改行で送る文など)も、取り消せない操作なら尋ねる。
+                if rule.pause && needs_risk_check(&cmd.command) {
+                    let judged = floor(self.risk(cmd, frame, context).await, cmd, context);
+                    if irreversible(&judged) {
+                        return judged;
+                    }
+                }
                 rule
             }
             Some(rule) => rule,
-            None if needs_risk_check(&cmd.command) && self.cfg.autonomy == Autonomy::Ask => {
-                self.risk(cmd, frame, context).await
+            None if needs_risk_check(&cmd.command) => {
+                floor(self.risk(cmd, frame, context).await, cmd, context)
             }
             None => Assessment::allow(),
         };
@@ -485,6 +510,65 @@ fn escalate(a: Assessment, rule: Assessment) -> Assessment {
         pause: a.pause || rule.pause,
         ..rule
     }
+}
+
+/// 名前の下限。押すコマンドの対象(ボタン、リンク、メニュー項目)の名前が取り消せない
+/// 操作を表していれば、点数に関わらず確認する(取り消す側のボタンは除く)。判定を
+/// 厳しくする方向にしか変えない。誰も判定できなかったものにも当てる。
+fn floor(a: Assessment, cmd: &ParsedCommand, context: &str) -> Assessment {
+    if a.verdict != Verdict::Allow && !a.unjudged {
+        return a;
+    }
+    let presses = matches!(
+        cmd.command,
+        Command::Click { .. } | Command::Double { .. } | Command::PressElement { .. }
+    );
+    if !presses {
+        return a;
+    }
+    let Some(target) = target_of(context) else {
+        return a;
+    };
+    let Some((role, name)) = role_and_name(&target) else {
+        return a;
+    };
+    if !PRESSABLE_ROLES.contains(&role) || backs_out(&name) {
+        return a;
+    }
+    let Some(word) = risky_word(&name) else {
+        return a;
+    };
+    Assessment {
+        verdict: Verdict::Confirm,
+        reason: format!("{FLOOR_REASON} (\"{word}\")"),
+        unjudged: false,
+        pause: false,
+        ..a
+    }
+}
+
+/// 利用者の許可なしには実行しない判定。危険度がしきい値以上か、名前の下限。
+fn irreversible(a: &Assessment) -> bool {
+    a.verdict == Verdict::Confirm
+        && !a.unjudged
+        && (a.reason.starts_with("risk ") || a.reason.starts_with(FLOOR_REASON))
+}
+
+/// 要素の説明(`button "Del\"ete" (under the point)`)の役割と、引用の中身
+/// (`\"` と `\\` を戻したもの)。引用がなければ `None`。
+fn role_and_name(target: &str) -> Option<(&str, String)> {
+    let (role, rest) = target.split_once(' ')?;
+    let rest = rest.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?),
+            '"' => return Some((role, name)),
+            c => name.push(c),
+        }
+    }
+    None
 }
 
 /// brain がリスクのコンテキストに入れた要素の説明。制御文字と不可視文字を取り除き、

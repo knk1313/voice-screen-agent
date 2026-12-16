@@ -110,7 +110,7 @@ struct SettingsView: View {
     private var behaviorSection: some View {
         SettingsSection("動作") {
             SettingsToggleRow("自律モード",
-                              subtitle: "オンは確認なしで進む。破壊的な操作の前だけ数秒待つ。オフは危ない操作の前に確かめる",
+                              subtitle: "オンは、送信・投稿・削除・支払いの前だけ確かめて進む。オフは、判定できない操作の前も確かめる",
                               isOn: autonomyOn)
             SettingsDivider()
             stepperRow("最大ターン数", "\(draft.maxTurns) 回",

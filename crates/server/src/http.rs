@@ -109,6 +109,11 @@ async fn route(
             read_body(req).await?;
             ok(json!({ "stopped": ctx.agent.stop() }))
         }
+        (&Method::POST, "/v1/confirm") => {
+            let body = read_body(req).await?;
+            let (id, approve) = parse_confirm(&body)?;
+            ok(json!({ "answered": ctx.agent.answer_confirm(id, approve) }))
+        }
         (&Method::POST, "/v1/tasks") => {
             let body = read_body(req).await?;
             let task = parse_task_request(&body)?;
@@ -133,6 +138,21 @@ async fn route(
         }
         _ => Err(ApiError::new(ErrorCode::NotFound)),
     }
+}
+
+/// `POST /v1/confirm` の本文 `{"id": 1, "approve": true}`。`approve` は真偽値だけを認める。
+fn parse_confirm(body: &[u8]) -> Result<(u64, bool), ApiError> {
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::invalid("本文がJSONとして読めない"))?;
+    let id = v
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ApiError::invalid("id が数ではない"))?;
+    let approve = v
+        .get("approve")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ApiError::invalid("approve が true でも false でもない"))?;
+    Ok((id, approve))
 }
 
 /// 本文。[`MAX_BODY`] バイトまで(読みながら数える)。

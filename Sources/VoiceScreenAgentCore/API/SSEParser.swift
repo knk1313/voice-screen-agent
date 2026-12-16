@@ -154,6 +154,11 @@ public enum ServerEvent: Equatable, Sendable {
     case refused(task: String?, line: String, reason: String?)
     /// 破壊的な操作の前の待ち
     case pausing(task: String?, line: String, seconds: Double?)
+    /// 取り消せない操作の前の確認。`POST /v1/confirm` で `id` に答えるまで、操作は実行しない。
+    /// 時間切れは「いいえ」
+    case confirm(task: String?, id: Int, line: String, reason: String?, seconds: Double?)
+    /// 確認が終わった（答えた、時間切れ、停止）
+    case confirmed(task: String?, id: Int, approved: Bool)
     case result(TaskResult)
     /// 指示の順番待ち、始まり、重複、置き換え
     case task(id: String?, phase: TaskPhase, replaces: String?)
@@ -183,6 +188,12 @@ public enum ServerEvent: Equatable, Sendable {
         case "pausing":
             guard let p = try? decoder.decode(PausingPayload.self, from: data) else { return nil }
             return .pausing(task: p.task, line: p.line, seconds: p.seconds)
+        case "confirm":
+            guard let p = try? decoder.decode(ConfirmPayload.self, from: data) else { return nil }
+            return .confirm(task: p.task, id: p.id, line: p.line, reason: p.reason, seconds: p.seconds)
+        case "confirmed":
+            guard let p = try? decoder.decode(ConfirmedPayload.self, from: data) else { return nil }
+            return .confirmed(task: p.task, id: p.id, approved: p.approved)
         case "result":
             guard let r = try? decoder.decode(TaskResult.self, from: data) else { return nil }
             return .result(r)
@@ -203,6 +214,8 @@ public enum ServerEvent: Equatable, Sendable {
         case let .command(task, _, _, _): return task
         case let .refused(task, _, _): return task
         case let .pausing(task, _, _): return task
+        case let .confirm(task, _, _, _, _): return task
+        case let .confirmed(task, _, _): return task
         case let .result(result): return result.id
         case let .task(id, _, _): return id
         case .unknown: return nil
@@ -243,6 +256,20 @@ private struct PausingPayload: Decodable {
     let task: String?
     let line: String
     let seconds: Double?
+}
+
+private struct ConfirmPayload: Decodable {
+    let task: String?
+    let id: Int
+    let line: String
+    let reason: String?
+    let seconds: Double?
+}
+
+private struct ConfirmedPayload: Decodable {
+    let task: String?
+    let id: Int
+    let approved: Bool
 }
 
 private struct TaskPayload: Decodable {

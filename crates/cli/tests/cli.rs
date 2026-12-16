@@ -123,13 +123,13 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     assert!(stdout.contains("mode drive, dry run"), "{stdout}");
     assert!(stdout.contains("decider local"), "{stdout}");
     assert!(stdout.contains("> click 640 360 left"), "{stdout}");
-    // autonomy は auto(デフォルト): モデルは何も判定せず、何も確認しない。
+    // autonomy は auto(デフォルト): 危険度は判定するが、取り消せない操作でなければ
+    // 確認しない。
     assert!(
         stdout.contains("> click 640 360 left  [allow] ok, simulated"),
         "{stdout}"
     );
     assert!(!stdout.contains("would ask user"), "{stdout}");
-    assert!(!stdout.contains("(risk "), "{stdout}");
     assert!(
         stdout.contains("> type \"hello from the demo\""),
         "{stdout}"
@@ -233,7 +233,7 @@ fn ask_mode_dry_run_shows_what_would_ask() {
 }
 
 #[test]
-fn auto_dry_run_with_the_local_decider_asks_nothing_and_scores_nothing() {
+fn auto_dry_run_with_the_local_decider_asks_nothing_for_ordinary_actions() {
     let dir = temp_dir("demo-auto-local");
     let out = dry_run_demo_with(&dir, &["--autonomy", "auto", "--decider", "local"]);
     let (stdout, stderr) = text(&out);
@@ -242,15 +242,13 @@ fn auto_dry_run_with_the_local_decider_asks_nothing_and_scores_nothing() {
     assert!(stdout.contains("decider local"), "{stdout}");
     assert!(!stdout.contains("[confirm]"), "{stdout}");
     assert!(!stdout.contains("would ask"), "{stdout}");
-    assert!(!stdout.contains("(risk "), "{stdout}");
     let events = log_events(&dir.join("runs"));
     let commands: Vec<_> = events.iter().filter(|e| e["type"] == "command").collect();
     assert!(!commands.is_empty());
+    // 画面を見られない `local` が答えたクリックは誰も判定できないが、Auto は止めない。
     assert!(
-        commands
-            .iter()
-            .all(|e| e["risk"].is_null() && e["verdict"] == "allow"),
-        "no risk call was made: {commands:?}"
+        commands.iter().all(|e| e["verdict"] == "allow"),
+        "ordinary actions ran: {commands:?}"
     );
     assert!(!kinds(&events).iter().any(|k| k == "would_ask"));
     let _ = std::fs::remove_dir_all(&dir);

@@ -91,6 +91,10 @@ pub(crate) struct Run {
     pub typed_before_takeover: Vec<String>,
     /// 引き継ぎのあと、打ち終えたテキストをもう一度打とうとした行。実行を終える。
     pub repeat_refused: Option<String>,
+    /// 利用者が確認で許可しなかった行(断った、答えなかった)。実行を終える。
+    pub declined: Option<String>,
+    /// 同じ操作の繰り返し([`crate::repeat`])。
+    pub repeats: crate::repeat::Repeats,
     /// 直近の `done` の確認。
     pub done_checked: Option<DoneChecked>,
     /// `done` の確認にかかった時間の合計（ミリ秒）。確認がなければ `None`。
@@ -130,6 +134,8 @@ impl Run {
             typed: Vec::new(),
             typed_before_takeover: Vec::new(),
             repeat_refused: None,
+            declined: None,
+            repeats: crate::repeat::Repeats::default(),
             done_checked: None,
             done_check_ms: None,
             done_check_reused: false,

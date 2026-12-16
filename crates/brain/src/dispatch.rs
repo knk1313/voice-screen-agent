@@ -341,6 +341,11 @@ impl<'a> Dispatcher<'a> {
             self.repeat_after_takeover(&cmd, &written, timing);
             return;
         }
+        if cmd.command.is_mutating() && self.run.repeats.blocks(cmd.as_written()) {
+            drop(assess);
+            self.repeated(&cmd, &written, timing);
+            return;
+        }
         if self.run.retype.blocks(&cmd.command) {
             drop(assess);
             self.already_typed(&cmd, &written, timing);
@@ -503,7 +508,9 @@ impl<'a> Dispatcher<'a> {
                 None => {
                     let recent = Run::recent(&self.run.view.borrow(), 4);
                     let task = self.run.judged_task();
-                    let ctx = assess_context(cmd, self.turn.table.as_deref(), &task, &recent);
+                    let current = judged.seq == self.turn.frame.seq;
+                    let ctx =
+                        assess_context(cmd, self.turn.table.as_deref(), current, &task, &recent);
                     sh.gate.assess(cmd, Some(Arc::clone(judged)), &ctx).await
                 }
             }
@@ -751,6 +758,7 @@ impl<'a> Dispatcher<'a> {
         if cmd.command.is_mutating() {
             self.run.last_dispatch_t = Some(dispatched);
             self.turn.mutated = true;
+            self.turn.acts.push(cmd.as_written().to_owned());
         }
         let finished = outcome.error.is_none() && !cut_short;
         if finished
@@ -974,6 +982,23 @@ impl<'a> Dispatcher<'a> {
         self.finish(timing);
     }
 
+    /// 直前の2ターンで、画面を変えずに同じ操作が走った([`crate::repeat`])。
+    /// この行も、返信の残りも実行しない。
+    fn repeated(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        // 返信の残りは、この行が実行された前提で書かれている。
+        self.abort.set();
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        self.turn.repeat_skipped += 1;
+        let reason = crate::repeat::SKIPPED;
+        self.run.confirm(format!("{written} ({reason})"));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, reason);
+        self.finish(timing);
+    }
+
     /// gate がコマンドを拒否した。
     fn denied(
         &mut self,
@@ -983,6 +1008,12 @@ impl<'a> Dispatcher<'a> {
         mut timing: ActionTiming,
     ) {
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        if verdict.asked {
+            // 利用者が許可しなかった。返信の残りは、この行が実行された前提で書かれて
+            // いるので実行せず、実行も終える(Freefall の `stops_on_refused_line`)。
+            self.abort.set();
+            self.run.declined = Some(written.to_owned());
+        }
         self.run
             .confirm(format!("{written} (denied: {})", verdict.reason));
         self.sh.log(
@@ -1001,10 +1032,20 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// `cmd` を、判定した画面でしか実行してはならないか
-    /// （[`Self::screen_still_as_judged`]）。画面で判定するコマンドで、
-    /// `Autonomy::Ask` で操作する実行のとき（`Auto` は、すぐにディスパッチする）。
+    /// （[`Self::screen_still_as_judged`]）。画面で判定するコマンドで、操作する実行のとき。
+    /// `Auto` も同じにする。返信の前の画面で判定すると、1つ目のクリックが開いた削除の
+    /// ダイアログの「削除」を、2つ目のクリックが確認なしで押しうるためである。
+    /// ただし `Auto` では、改行のない文字の入力は待たずに実行する（ふつうの欄への入力は
+    /// 取り消せない操作ではない。改行は固定のルールが一時停止にする）。
     fn checks_screen(&self, cmd: &Command) -> bool {
-        self.sh.cfg.acts() && self.sh.cfg.asks() && cmd.judged_on_screen()
+        if !self.sh.cfg.acts() || !cmd.judged_on_screen() {
+            return false;
+        }
+        if self.sh.cfg.asks() {
+            return true;
+        }
+        !matches!(cmd, Command::Type { text } | Command::TypeElement { text, .. }
+            if !text.contains(['\n', '\r']))
     }
 
     /// 実行しないコマンドと、その理由を記録する。

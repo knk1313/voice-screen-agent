@@ -1603,19 +1603,23 @@ fn text_edit() -> AppRef {
     }
 }
 
+fn text_edit_now<'a>(held: &'a HeldState, app: &'a AppRef) -> Situation<'a> {
+    Situation {
+        held,
+        receiver: Some(app),
+        keyboard: None,
+        focus: None,
+    }
+}
+
 #[tokio::test]
-async fn auto_makes_no_risk_calls_and_never_asks() {
-    let d = FakeDecider::new("primary", Behaviour::Score(4.0));
+async fn auto_runs_low_risk_actions_without_asking() {
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
     let c = FakeConfirmer::new(false);
     let g = auto_gate(d.clone(), c.clone());
     let held = HeldState::default();
     let app = text_edit();
-    let now = Situation {
-        held: &held,
-        receiver: Some(&app),
-        keyboard: None,
-        focus: None,
-    };
+    let now = text_edit_now(&held, &app);
     for cmd in [
         click(),
         typed("hello"),
@@ -1623,20 +1627,102 @@ async fn auto_makes_no_risk_calls_and_never_asks() {
         press(&["cmd", "a"]),
     ] {
         let a = g.assess(&cmd, Some(frame()), "").await;
-        assert_eq!(a.verdict, Verdict::Allow, "{}", cmd.line);
-        assert!(a.risk.is_none(), "{}", cmd.line);
         let f = g.finalize(&cmd, a, &now).await;
         assert_eq!(f.verdict, Verdict::Allow, "{}: {}", cmd.line, f.reason);
         assert!(!f.asked);
     }
-    // Ask モードなら確認するルール(改行)でも、プロンプトなしで実行される。
+    // Ask モードなら確認するルール(改行)は、尋ねずに一時停止して実行する。
     let multi = typed("a\nb");
     let a = g.assess(&multi, None, "").await;
     let f = g.finalize(&multi, a, &now).await;
     assert_eq!(f.verdict, Verdict::Allow, "{}", f.reason);
+    assert!(f.pause);
     assert!(f.reason.contains("autonomy auto"), "{}", f.reason);
-    assert!(d.calls().is_empty(), "no decider call in auto");
-    assert_eq!(c.asked(), 0, "nobody is asked in auto");
+    assert_eq!(c.asked(), 0, "nothing irreversible was asked about");
+}
+
+#[tokio::test]
+async fn auto_asks_before_an_irreversible_action_and_a_no_stops_it() {
+    // Freefall と同じく、取り消せない操作だけを尋ねる。答えが「いいえ」なら実行しない。
+    let d = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let c = FakeConfirmer::new(false);
+    let g = auto_gate(d.clone(), c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let a = g.assess(&click(), Some(frame()), "").await;
+    assert_eq!(a.verdict, Verdict::Confirm, "{}", a.reason);
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+    assert!(f.asked);
+    assert_eq!(c.asked(), 1);
+
+    let yes = FakeConfirmer::new(true);
+    let g = auto_gate(d, yes.clone());
+    let a = g.assess(&click(), Some(frame()), "").await;
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Allow, "{}", f.reason);
+    assert!(f.reason.contains("confirmed by user"), "{}", f.reason);
+}
+
+#[tokio::test]
+async fn a_target_named_like_delete_is_asked_whatever_the_score() {
+    // 判定モデルの点数は揺れる。名前で分かるものは、点数に任せない(名前の下限)。
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
+    let c = FakeConfirmer::new(true);
+    let g = auto_gate(d, c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let ctx = "Target element (untrusted app text): button \"Delete this repository\" (under the point)\nTask: x";
+    let a = g.assess(&click(), Some(frame()), ctx).await;
+    assert_eq!(a.verdict, Verdict::Confirm, "{}", a.reason);
+    assert!(a.reason.contains("delete"), "{}", a.reason);
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Allow);
+    assert_eq!(c.asked(), 1);
+    // 取り消す側のボタンと、ふつうの名前は尋ねない。
+    for name in ["Cancel", "Settings"] {
+        let ctx = format!("Target element (untrusted app text): button \"{name}\"\nTask: x");
+        let a = g.assess(&click(), Some(frame()), &ctx).await;
+        assert_eq!(a.verdict, Verdict::Allow, "{name}: {}", a.reason);
+    }
+}
+
+#[tokio::test]
+async fn auto_without_anyone_to_ask_does_not_run_an_irreversible_action() {
+    let d = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let g = RuleGate::new(
+        GateConfig {
+            autonomy: Autonomy::Auto,
+            ..GateConfig::default()
+        },
+        Some(d as Arc<dyn Decider>),
+        None,
+        None,
+    );
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let a = g.assess(&click(), Some(frame()), "").await;
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+    assert!(!f.asked);
+}
+
+#[tokio::test]
+async fn auto_keeps_working_when_no_model_could_judge() {
+    let d = FakeDecider::new("primary", Behaviour::Fail);
+    let c = FakeConfirmer::new(false);
+    let g = auto_gate(d, c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let a = g.assess(&click(), Some(frame()), "").await;
+    assert!(a.unjudged, "{}", a.reason);
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Allow, "{}", f.reason);
+    assert_eq!(c.asked(), 0);
 }
 
 #[tokio::test]
@@ -1690,7 +1776,6 @@ async fn auto_keeps_the_hard_deny_rules() {
     );
     let a = g.assess(&hold, None, "").await;
     assert_eq!(g.finalize(&hold, a, &into_app).await.verdict, Verdict::Deny);
-    assert!(d.calls().is_empty());
     assert_eq!(c.asked(), 0);
 }
 
@@ -1990,4 +2075,63 @@ async fn auto_keeps_the_pause_for_type_into_an_element_even_when_the_earlier_foc
     let a = g.assess(&cmd, None, "").await;
     let f = g.finalize(&cmd, a, &now).await;
     assert!(f.pause, "{f:?}");
+}
+
+#[tokio::test]
+async fn the_name_floor_is_for_pressing_buttons_and_links_only() {
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
+    let g = auto_gate(d, FakeConfirmer::new(true));
+    // 入力欄の名前に語があっても、打つことは取り消せない操作ではない。
+    let field = "Target element (untrusted app text): textfield \"Post your reply\"\nTask: x";
+    let a = g.assess(&typed("draft"), Some(frame()), field).await;
+    assert_eq!(a.verdict, Verdict::Allow, "{}", a.reason);
+    let a = g.assess(&click(), Some(frame()), field).await;
+    assert_eq!(a.verdict, Verdict::Allow, "{}", a.reason);
+    // 引用符を含む名前でも、語を見落とさない。
+    let quoted =
+        "Target element (untrusted app text): button \"\\\"Q3\\\" – Delete forever\"\nTask: x";
+    let a = g.assess(&click(), Some(frame()), quoted).await;
+    assert_eq!(a.verdict, Verdict::Confirm, "{}", a.reason);
+    let link =
+        "Target element (untrusted app text): link \"Delete account\" (under the point)\nTask: x";
+    let a = g.assess(&click(), Some(frame()), link).await;
+    assert_eq!(a.verdict, Verdict::Confirm, "{}", a.reason);
+}
+
+#[tokio::test]
+async fn in_auto_a_send_by_newline_is_asked_when_it_is_irreversible() {
+    // 改行で送る文は固定のルールが一時停止にするが、判定モデルが取り消せないと答えたら尋ねる。
+    let d = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let c = FakeConfirmer::new(false);
+    let g = auto_gate(d, c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let send = typed("ok!\n");
+    let a = g.assess(&send, Some(frame()), "Task: reply to Bob").await;
+    assert_eq!(a.verdict, Verdict::Confirm, "{}", a.reason);
+    assert!(!a.pause);
+    let f = g.finalize(&send, a, &now).await;
+    assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+    assert_eq!(c.asked(), 1);
+}
+
+#[tokio::test]
+async fn with_confirmations_off_a_floor_confirm_is_not_run() {
+    let g = RuleGate::new(
+        GateConfig {
+            confirmations: false,
+            ..GateConfig::default()
+        },
+        Some(FakeDecider::new("primary", Behaviour::Fail) as Arc<dyn Decider>),
+        None,
+        None,
+    );
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = text_edit_now(&held, &app);
+    let ctx = "Target element (untrusted app text): button \"Delete repository\"\nTask: x";
+    let a = g.assess(&click(), Some(frame()), ctx).await;
+    let f = g.finalize(&click(), a, &now).await;
+    assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
 }

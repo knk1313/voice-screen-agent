@@ -12,6 +12,7 @@
 pub mod agent;
 #[cfg(test)]
 mod busy_tests;
+pub mod confirm;
 pub mod errors;
 pub mod events;
 pub mod guards;

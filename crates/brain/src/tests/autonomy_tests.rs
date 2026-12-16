@@ -55,7 +55,7 @@ async fn auto_dispatches_every_line_as_it_parses_before_the_stream_ends() {
     let ex = h.executed();
     let lines: Vec<&str> = ex.iter().map(|e| e.line.as_str()).collect();
     assert_eq!(lines, ["click 1 1 left", "click 2 2 left", "press return"]);
-    // 各行は、改行が届いたときに実行される。待ちも、見直しもない。
+    // 各行は、改行が届いて、前の操作のあとの画面が届いたときに実行される。
     assert_eq!(ex[0].start - t0, ms(0));
     assert_eq!(ex[1].start - t0, ms(100));
     assert_eq!(ex[2].start - t0, ms(200));
@@ -65,9 +65,10 @@ async fn auto_dispatches_every_line_as_it_parses_before_the_stream_ends() {
         .and_then(|c| c.chunks.lock().ok().and_then(|c| c.last().map(|x| x.0)))
         .expect("chunks");
     assert!(ex.iter().all(|e| e.start < stream_end));
-    // どのコマンドも、ストリーム中にターンのフレームで 1 度だけ判定された。
-    assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(1)]);
-    assert_eq!(assessed_on(&h, "press return"), [Some(1)]);
+    // 操作のあとのクリックとキーは、その操作のあとの画面で判定し直す
+    // (返信の前の画面では、1つ目のクリックが開いたダイアログの中身がわからない)。
+    assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(2)]);
+    assert_eq!(assessed_on(&h, "press return"), [Some(1), Some(3)]);
     // `done` は 1 度だけ検証する。ほかに decider に尋ねるものはない。
     assert_eq!(h.decider.calls_for("step_done").len(), 1);
     assert_eq!(lock(&h.decider.calls).len(), 1, "only the done check");

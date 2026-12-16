@@ -29,6 +29,7 @@ mod inspect;
 pub mod log;
 mod progress;
 pub mod prompt;
+mod repeat;
 mod result;
 mod retype;
 mod run;

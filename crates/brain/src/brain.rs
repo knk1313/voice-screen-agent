@@ -125,6 +125,41 @@ async fn unless_halted<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     }
 }
 
+/// ターンの操作を [`crate::repeat`] に数える。`acts` は、そのターンで実行した操作の行、
+/// 繰り返しとして飛ばした行の数、ターンが見たフレームの時刻。そのフレームより後に変化した
+/// フレームがなければ、画面は変わらなかった。操作しない実行(ドライラン)は画面が変わらない
+/// ので数えない。実行を終えるなら true。
+async fn count_repeats(
+    sh: &Shared,
+    run: &mut Run,
+    result: &mut RunResult,
+    (acts, skipped, seen_t): &(Vec<String>, u32, f64),
+) -> bool {
+    if !sh.cfg.acts() {
+        return false;
+    }
+    if acts.is_empty() && *skipped > 0 {
+        // 操作がすべて、3回目の写しとして止められた。
+        result.fail(
+            RunStatus::Error,
+            "Stopped: the same actions kept repeating without progress".to_owned(),
+        );
+        return true;
+    }
+    if acts.is_empty() {
+        return false;
+    }
+    let changed = sh
+        .feed
+        .wait_change_after(*seen_t, Duration::ZERO)
+        .await
+        .is_some();
+    if run.repeats.end_turn(acts.clone(), changed) == Some(1) {
+        run.feedback(crate::repeat::repeat_feedback(acts));
+    }
+    false
+}
+
 /// `fut`。先に実行が stop されたときは `None`。
 async fn unless_stopped<F: Future>(sh: &Shared, fut: F) -> Option<F::Output> {
     tokio::select! {
@@ -178,7 +213,8 @@ pub(crate) fn interrupted_feedback(acted: &[String]) -> String {
     format!(
         "{INTERRUPTED} Already done (confirmed; do not repeat): {}. User took over and may have \
          undone/changed results on purpose: never create, send, post, pay, delete, or re-type \
-         them even if absent on screen. If impossible without repeating, use say \"...\" and stop.",
+         them even if absent on screen. If the screenshot shows the task's result, write done. \
+         If impossible without repeating, use say \"...\" and stop.",
         lines.join("; ")
     )
 }
@@ -504,6 +540,16 @@ impl Brain {
                 result.claimed_done = Some(summary.clone());
             }
             result.commands += end.commands;
+            if let Some(line) = run.declined.take() {
+                // 取り消せない操作を、利用者が許可しなかった。ほかの方法で続けない。
+                sink.release();
+                let summary = format!(
+                    "Not run: you did not approve {}.",
+                    cut(&one_line(&line), 120)
+                );
+                result.set(RunStatus::Stopped, summary);
+                break;
+            }
             if let Some(line) = run.repeat_refused.take() {
                 // 引き継ぎの前に済んだ入力を、繰り返そうとした。繰り返さずに尋ねて終える。
                 sink.release();
@@ -519,6 +565,7 @@ impl Brain {
             }
             run.turn_mutated = end.mutated;
             replanned = end.replanned;
+            let acts = (end.acts.clone(), end.repeat_skipped, end.observed.frame.t);
             if end.stopped && sh.halted() {
                 // stop は下で実行を終わらせ、割り込みは上で再計画する。ただし `done` を
                 // 書いたあとの利用者の引き継ぎでは、計画し直さずに終える。
@@ -538,6 +585,10 @@ impl Brain {
                 Next::Continue => {
                     // 確認が「まだ」と答えた。書いた `done` は、もう結末ではない。
                     result.claimed_done = None;
+                    // `click X; done` を画面を変えずに繰り返すループも数える。
+                    if count_repeats(&sh, &mut run, &mut result, &acts).await {
+                        break;
+                    }
                     continue;
                 }
                 Next::Halted => {
@@ -568,6 +619,9 @@ impl Brain {
                     break;
                 }
                 Some(Ok(())) => {}
+            }
+            if count_repeats(&sh, &mut run, &mut result, &acts).await {
+                break;
             }
         }
         sink.release();
