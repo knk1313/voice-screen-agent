@@ -31,7 +31,7 @@ use vsa_types::{
 use crate::drive::{DriveExecCore, DriveSourceCore};
 use crate::exec::{ExecCore, blocking};
 use crate::node::{AttrValue, AxNode, ReadError};
-use crate::table::{FullTree, SourceCore, WalkLimits};
+use crate::table::{FullTree, SourceCore, WalkLimits, picture_key};
 
 type AXUIElementRef = CFTypeRef;
 type AXError = i32;
@@ -478,7 +478,10 @@ impl AxElementSource {
         let full_tree = app.as_ref().map(FullTree::request);
         Self {
             pid,
-            core: Arc::new(SourceCore::new(app, WalkLimits::default())),
+            core: Arc::new(SourceCore::new(
+                app,
+                WalkLimits::default().with_env_max_elements(),
+            )),
             _full_tree: full_tree,
         }
     }
@@ -590,7 +593,7 @@ impl DriveElementSource {
             core: Arc::new(DriveSourceCore::new(
                 front,
                 Arc::new(AxRef::application),
-                WalkLimits::drive(),
+                WalkLimits::drive().with_env_max_elements(),
             )),
         }
     }
@@ -607,7 +610,10 @@ impl ElementSource for DriveElementSource {
         let core = Arc::clone(&self.core);
         let mapping = Mapping::for_frame(frame);
         let seq = frame.seq;
-        let table = blocking(move || core.read(mapping, seq)).await.flatten()?;
+        let picture = picture_key(frame);
+        let table = blocking(move || core.read_seen(mapping, seq, Some(picture)))
+            .await
+            .flatten()?;
         table.fits(frame).then_some(table)
     }
 

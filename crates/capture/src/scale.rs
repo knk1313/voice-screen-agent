@@ -5,6 +5,12 @@ use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
 use vsa_types::{CaptureError, RawImage, fit_size};
 
+/// 1枚の画像がモデルに渡すときの画像トークン数。28x28 px のパッチ1つが1トークン
+/// (Anthropic の vision の文書)。長辺が上限を超える画像は、モデルの側で縮小される。
+pub fn visual_tokens(width: u32, height: u32) -> u32 {
+    width.div_ceil(28) * height.div_ceil(28)
+}
+
 /// バッファが本当に `width * height` 個の RGBA ピクセルを持つときに true を返す。
 pub(crate) fn is_valid(img: &RawImage) -> bool {
     let need = (img.width as usize)
@@ -120,6 +126,16 @@ pub(crate) fn encode_jpeg_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visual_tokens_count_28_px_patches() {
+        assert_eq!(super::visual_tokens(1000, 1000), 1296);
+        assert_eq!(super::visual_tokens(1092, 1092), 1521);
+        assert_eq!(super::visual_tokens(200, 200), 64);
+        assert_eq!(super::visual_tokens(1, 1), 1);
+        assert_eq!(super::visual_tokens(1120, 727), 1040);
+        assert_eq!(super::visual_tokens(0, 100), 0);
+    }
+
     use super::*;
 
     fn solid(w: u32, h: u32, px: [u8; 4]) -> RawImage {

@@ -1,7 +1,7 @@
 //! 対象アプリ向けの Accessibility(macOS)と、Background モードの executor。
 //!
 //! - [`AxElementSource`] は1つのアプリの accessibility ツリーを、番号つきの
-//!   [`vsa_types::ElementTable`] に読み込む(操作できる role を先に、最大150要素、
+//!   [`vsa_types::ElementTable`] に読み込む(操作できる role を先に、既定で最大40要素(`VSA_MAX_ELEMENTS`)、
 //!   rect はフレームのピクセル単位)。ツリーの走査は属性をまとめて読み(ノードあたり
 //!   プロセス間呼び出しは1〜2回)、フォーカス中のウィンドウ、メインウィンドウ、その他の
 //!   順にたどり、約1秒たつか、アプリが応答しなくなった時点で止めて、テーブルに

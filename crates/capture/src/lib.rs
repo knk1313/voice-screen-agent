@@ -16,8 +16,8 @@ mod replay;
 mod ring;
 mod scale;
 
-pub use capturer::{CaptureConfig, CaptureStats, Capturer};
+pub use capturer::{CaptureConfig, CaptureStats, Capturer, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_EDGE};
 pub use gate::{ChangeGate, GateDecision};
 pub use replay::ReplayGrabber;
 pub use ring::FrameRing;
-pub use scale::{downscale, encode_jpeg};
+pub use scale::{downscale, encode_jpeg, visual_tokens};

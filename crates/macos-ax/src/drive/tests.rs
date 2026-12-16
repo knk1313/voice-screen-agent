@@ -143,6 +143,19 @@ fn identity() -> Mapping {
     Mapping::for_frame(&frame(1))
 }
 
+fn id_of(source: &DriveSourceCore<FakeNode>, name: &str) -> u32 {
+    source
+        .latest()
+        .and_then(|s| {
+            s.table
+                .elements
+                .iter()
+                .find(|e| e.name.as_deref() == Some(name))
+                .map(|e| e.id)
+        })
+        .unwrap_or(0)
+}
+
 fn names(source: &DriveSourceCore<FakeNode>) -> Vec<String> {
     source
         .latest()
@@ -161,7 +174,7 @@ fn the_table_follows_the_app_in_front_and_never_the_host() {
     let (w, source) = world();
     assert!(source.read(identity(), 1).is_some());
     assert_eq!(source.pid(), Some(10));
-    assert_eq!(names(&source), ["Save", "Docs", "Title"]);
+    assert_eq!(names(&source), ["Title", "Save", "Docs"]);
     w.front.store(20, Ordering::SeqCst);
     assert!(source.read(identity(), 2).is_some());
     assert_eq!(source.pid(), Some(20));
@@ -189,10 +202,11 @@ fn exec(
 async fn a_plain_button_is_pressed_through_accessibility() {
     let (w, source) = world();
     source.read(identity(), 1);
+    let save = id_of(&source, "Save");
     let sink = Sink::default();
     let mut ex = exec(&source, &sink, true);
     let out = ex
-        .execute(&pc(Command::PressElement { id: 1 }), Some(&frame(1)))
+        .execute(&pc(Command::PressElement { id: save }), Some(&frame(1)))
         .await;
     assert_eq!(out.via, Via::AxPress, "{out:?}");
     assert!(out.ok());
@@ -204,10 +218,11 @@ async fn a_plain_button_is_pressed_through_accessibility() {
 async fn links_and_held_keys_get_a_real_pointer_click_at_the_centre() {
     let (w, source) = world();
     source.read(identity(), 1);
+    let (save, docs) = (id_of(&source, "Save"), id_of(&source, "Docs"));
     let sink = Sink::default();
     let mut ex = exec(&source, &sink, true);
     let out = ex
-        .execute(&pc(Command::PressElement { id: 2 }), Some(&frame(1)))
+        .execute(&pc(Command::PressElement { id: docs }), Some(&frame(1)))
         .await;
     assert!(out.ok(), "{out:?}");
     assert_eq!(sink.lines(), ["click 350 210 left"]);
@@ -215,7 +230,7 @@ async fn links_and_held_keys_get_a_real_pointer_click_at_the_centre() {
     if let Ok(mut h) = sink.held.lock() {
         h.keys.push(Key::canonical("cmd").expect("cmd"));
     }
-    ex.execute(&pc(Command::PressElement { id: 1 }), Some(&frame(1)))
+    ex.execute(&pc(Command::PressElement { id: save }), Some(&frame(1)))
         .await;
     assert_eq!(
         sink.lines().last().map(String::as_str),
@@ -228,12 +243,13 @@ async fn links_and_held_keys_get_a_real_pointer_click_at_the_centre() {
 async fn type_clicks_the_field_then_types() {
     let (_w, source) = world();
     source.read(identity(), 1);
+    let title = id_of(&source, "Title");
     let sink = Sink::default();
     let mut ex = exec(&source, &sink, true);
     let out = ex
         .execute(
             &pc(Command::TypeElement {
-                id: 3,
+                id: title,
                 text: "Lunch".into(),
             }),
             Some(&frame(1)),
@@ -247,10 +263,11 @@ async fn type_clicks_the_field_then_types() {
 async fn focus_uses_accessibility_focus() {
     let (w, source) = world();
     source.read(identity(), 1);
+    let title = id_of(&source, "Title");
     let sink = Sink::default();
     let mut ex = exec(&source, &sink, true);
     let out = ex
-        .execute(&pc(Command::FocusElement { id: 3 }), Some(&frame(1)))
+        .execute(&pc(Command::FocusElement { id: title }), Some(&frame(1)))
         .await;
     assert_eq!(out.via, Via::AxFocus, "{out:?}");
     assert!(
@@ -266,10 +283,11 @@ async fn focus_uses_accessibility_focus() {
 async fn a_dry_run_decides_without_acting() {
     let (w, source) = world();
     source.read(identity(), 1);
+    let save = id_of(&source, "Save");
     let sink = Sink::default();
     let mut ex = exec(&source, &sink, false);
     let out = ex
-        .execute(&pc(Command::PressElement { id: 1 }), Some(&frame(1)))
+        .execute(&pc(Command::PressElement { id: save }), Some(&frame(1)))
         .await;
     assert_eq!(out.via, Via::DryRun);
     assert!(w.tree.performed().is_empty());
@@ -285,13 +303,14 @@ async fn moved_unknown_and_missing_elements_fail_clearly_and_pixels_pass_through
         .await;
     assert_eq!(out.error, Some(ExecError::NoElementTable));
     source.read(identity(), 1);
+    let save = id_of(&source, "Save");
     let out = ex
         .execute(&pc(Command::PressElement { id: 99 }), Some(&frame(1)))
         .await;
     assert_eq!(out.error, Some(ExecError::UnknownElement(99)));
     w.tree.set_frame(w.save, 600.0, 600.0, 100.0, 40.0);
     let out = ex
-        .execute(&pc(Command::PressElement { id: 1 }), Some(&frame(1)))
+        .execute(&pc(Command::PressElement { id: save }), Some(&frame(1)))
         .await;
     assert!(
         matches!(out.error, Some(ExecError::StaleTarget(_))),

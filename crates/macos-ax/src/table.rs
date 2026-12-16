@@ -5,11 +5,14 @@
 //! subrole 以外は決して読まず、列挙もしない。中心がフレーム上にない要素は捨てる。
 //! そのため、スクリーンショットに写らないものがテーブル経由でモデルに届くことはない。
 
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use vsa_types::{Element, ElementTable, GlobalPoint, Mapping, Rect};
+use vsa_types::limits::DEFAULT_TABLE_ELEMENTS;
+use vsa_types::{Element, ElementTable, Frame, GlobalPoint, Mapping, Rect};
 
 use crate::node::{
     AttrValue, AxNode, CONTEXT_ROLES, GlobalRect, ReadError, attr, frame_from, is_actionable,
@@ -35,8 +38,12 @@ pub(crate) struct WalkLimits {
     pub max_depth: usize,
     pub max_nodes: usize,
     pub max_time: Duration,
+    /// アプリの最初の走査に使う時間。以降は `max_time`。
+    pub first_max_time: Duration,
+    /// テーブルが残す要素の数(最大 [`MAX_ELEMENTS`])。
+    pub max_elements: usize,
     /// 走査が止まるまでに集める候補の数(テーブルは、そのうち最良の
-    /// [`MAX_ELEMENTS`] 個を残す)。
+    /// `max_elements` 個を残す)。
     pub max_candidates: usize,
     /// アプリが応答していないとみなして走査を止めるまでに、"cannot complete" が
     /// 返ってよい読み取りの回数。
@@ -52,19 +59,61 @@ impl Default for WalkLimits {
             // アプリなら、約1秒で数千ノードをカバーできる。読み取りはブロッキングの
             // ワーカースレッドで走る。
             max_time: Duration::from_millis(1000),
-            max_candidates: MAX_ELEMENTS * 3,
+            first_max_time: Duration::from_millis(1000),
+            max_elements: DEFAULT_TABLE_ELEMENTS,
+            max_candidates: DEFAULT_TABLE_ELEMENTS * CANDIDATES_PER_ELEMENT,
             max_not_answering: 3,
         }
     }
 }
 
+/// 残す要素1つにつき集める候補の数。並べ替えて切る前に、役に立つ要素が走査の後ろの
+/// ほうにあっても拾えるようにする。
+const CANDIDATES_PER_ELEMENT: usize = 4;
+
+/// `VSA_MAX_ELEMENTS` の値から、テーブルが残す要素の数を決める。空、数字でない、0 は
+/// 既定値。大きすぎる値は [`MAX_ELEMENTS`] に丸める。
+pub(crate) fn parse_max_elements(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map_or(DEFAULT_TABLE_ELEMENTS, |n| n.min(MAX_ELEMENTS))
+}
+
 impl WalkLimits {
     /// Drive モードは、プランナーを呼ぶ前に毎ターン最前面のアプリを読む。
-    /// そのため予算を短くしてある。
+    /// そのため予算を短くしてある。最初の走査はさらに短い。
     pub fn drive() -> Self {
         Self {
             max_time: Duration::from_millis(800),
+            first_max_time: Duration::from_millis(500),
             ..Self::default()
+        }
+    }
+
+    /// 残す要素の数を変える。候補の上限もそれに合わせる。
+    pub fn with_max_elements(self, n: usize) -> Self {
+        let n = n.clamp(1, MAX_ELEMENTS);
+        Self {
+            max_elements: n,
+            max_candidates: n * CANDIDATES_PER_ELEMENT,
+            ..self
+        }
+    }
+
+    /// 環境変数 `VSA_MAX_ELEMENTS` の数を使う。
+    pub fn with_env_max_elements(self) -> Self {
+        self.with_max_elements(parse_max_elements(
+            std::env::var("VSA_MAX_ELEMENTS").ok().as_deref(),
+        ))
+    }
+
+    /// 走査に使える時間。`first` は、そのアプリで最初の走査。
+    pub fn walk_time(&self, first: bool) -> Duration {
+        if first {
+            self.first_max_time.min(self.max_time)
+        } else {
+            self.max_time
         }
     }
 }
@@ -655,31 +704,69 @@ pub(crate) fn walk_focused<N: AxNode>(
     }
 }
 
-/// 並べ替える(操作できて有効なもの、次に操作できるが無効なもの、次に文脈用の
-/// テキスト。各グループは読み順)。そして `limit` で切る。残した候補と、切り捨てが
-/// あったかを返す。
+/// 走査で拾った候補から、モデルの役に立たないものを除く。
 ///
-/// グループの中では、最前面のウィンドウが他のウィンドウより先、`web_first`
+/// - 名前も値もないコントロール(テキストの欄とフォーカス中の要素は除く)。位置は
+///   スクリーンショットから分かり、行の長さだけが増える
+/// - role、名前、値、位置がすべて同じ重複(最初の1つを残す)
+///
+/// 番号は、これを通したあとに振る。`#N` が指す要素が、読み手の見る一覧と食い違わない。
+pub(crate) fn refine<N>(items: Vec<Candidate<N>>) -> Vec<Candidate<N>> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|c| {
+            let labelled = c.name.is_some() || c.value.is_some();
+            if !labelled && !c.focused && !is_text_role(&c.role) {
+                return false;
+            }
+            let at = (c.rect.x, c.rect.y, c.rect.w, c.rect.h);
+            seen.insert((c.role.clone(), c.name.clone(), c.value.clone(), at))
+        })
+        .collect()
+}
+
+/// 大きな組。操作できて有効なもの、操作できるが無効なもの、文脈用の文字の順。
+fn group<N>(c: &Candidate<N>) -> u8 {
+    match (c.actionable, c.snapshot.enabled) {
+        (true, true) => 0,
+        (true, false) => 1,
+        _ => 2,
+    }
+}
+
+/// 有効な操作できる要素の中の、役に立つ順。フォーカス中の要素、テキストの欄、普通の
+/// コントロール(ボタン、リンク、メニュー項目、…)、行とセルの順。
+fn tier<N>(c: &Candidate<N>) -> u8 {
+    if c.focused {
+        0
+    } else if is_text_role(&c.role) {
+        1
+    } else if c.role == "AXRow" || c.role == "AXCell" {
+        3
+    } else {
+        2
+    }
+}
+
+/// 並べ替える(操作できて有効なもの、次に操作できるが無効なもの、次に文脈用のテキスト)。
+/// そして `limit` で切る。残した候補と、切り捨てがあったかを返す。
+///
+/// 組の中では、最前面のウィンドウが他のウィンドウより先、`web_first`
 /// (web area がフォーカスを持つ)ならページの内容がブラウザ自身のツールバーより先、
-/// 名前のある要素が名前のない要素より先、その後は読み順。
+/// その中で [`tier`] の順、名前のある要素が名前のない要素より先、その後は読み順。
 pub(crate) fn order_and_cap<N>(
     mut items: Vec<Candidate<N>>,
     limit: usize,
     web_first: bool,
 ) -> (Vec<Candidate<N>>, bool) {
-    fn group<N>(c: &Candidate<N>) -> u8 {
-        match (c.actionable, c.snapshot.enabled) {
-            (true, true) => 0,
-            (true, false) => 1,
-            _ => 2,
-        }
-    }
     // stable sort なので、キーが等しいものは走査の順を保つ。
     items.sort_by_key(|c| {
         (
             group(c),
             c.window.min(1),
             web_first && !c.in_web,
+            tier(c),
             c.name.is_none() && c.value.is_none(),
             c.rect.y.div_euclid(8),
             c.rect.x,
@@ -713,7 +800,7 @@ pub(crate) fn build_table<N>(
     mapping: Mapping,
     limit: usize,
 ) -> StoredTable<N> {
-    let (kept, cut) = order_and_cap(result.candidates, limit, result.web_focused);
+    let (kept, cut) = order_and_cap(refine(result.candidates), limit, result.web_focused);
     let mut elements = Vec::with_capacity(kept.len());
     let mut entries = Vec::with_capacity(kept.len());
     let mut focused = None;
@@ -799,12 +886,116 @@ impl<N: AxNode> Drop for FullTree<N> {
     }
 }
 
+/// 同じ絵と同じウィンドウの形のとき、続けて前のテーブルを使い回してよい回数。内容が
+/// 少しずつ変わっても、この回数のあとには必ず読み直す。
+pub(crate) const MAX_CONSECUTIVE_REUSE: u32 = 3;
+
+/// 形を調べるウィンドウの数(フォーカス中のものから)。
+const SHAPE_WINDOWS: usize = 4;
+
+/// ウィンドウ1つの形。タイトル、位置と大きさ、直下の子の数。
+#[derive(Clone, Debug, PartialEq)]
+struct WindowShape {
+    title: Option<String>,
+    frame: Option<GlobalRect>,
+    children: usize,
+}
+
+/// フォーカス中の要素の形。値はテキストの欄だけ読む。メモリの中で比べるだけで、
+/// 外には出さない。
+#[derive(Clone, Debug, PartialEq)]
+struct FocusShape {
+    snapshot: Snapshot,
+    value: Option<String>,
+}
+
+/// ツリーを走査せずに読める、アプリの外形。前のテーブルを読んだときと同じなら、
+/// ウィンドウの並びと、フォーカス中のウィンドウと要素が変わっていない。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Shape {
+    windows: Vec<WindowShape>,
+    focus: Option<FocusShape>,
+}
+
+/// アプリの外形を読む(ウィンドウごとに1回、フォーカス中の要素に数回の呼び出し)。
+/// 読めなかったら `None`。そのときは使い回さない。
+fn shape_of<N: AxNode>(roots: &[N], focused: Option<&N>) -> Option<Shape> {
+    let mut windows = Vec::new();
+    for w in roots.iter().take(SHAPE_WINDOWS) {
+        let mut v = w
+            .read_attrs(&[attr::TITLE, attr::POSITION, attr::SIZE, attr::CHILDREN])
+            .ok()?
+            .into_iter();
+        let mut next = || v.next().unwrap_or(AttrValue::Missing);
+        let title = next().text();
+        let pos = next();
+        let size = next();
+        let children = next().into_nodes().len();
+        windows.push(WindowShape {
+            title,
+            frame: frame_from(&pos, &size),
+            children,
+        });
+    }
+    let focus = focused.and_then(|f| {
+        let snapshot = snapshot_of(f)?;
+        let value = if is_text_role(&snapshot.role) {
+            f.read_attrs(&[attr::VALUE])
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|v| v.text())
+        } else {
+            None
+        };
+        Some(FocusShape { snapshot, value })
+    });
+    Some(Shape { windows, focus })
+}
+
+/// 前のテーブルを読んだときの状態。
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    /// そのときのスクリーンショットの鍵([`picture_key`])。形を読めなかったときは `None`。
+    pub picture: Option<u64>,
+    pub mapping: Mapping,
+    pub shape: Shape,
+    /// そのテーブルを、続けて使い回した回数。
+    pub reused: u32,
+}
+
+/// スクリーンショットの鍵。同じ JPEG なら同じ値。絵が変わっていなければ、画面に見える
+/// 内容も変わっていない。形だけでは分からないページの中の変化(ウィンドウは同じで、
+/// 中身だけが変わる)を、この鍵が受け持つ。
+pub(crate) fn picture_key(frame: &Frame) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    frame.width.hash(&mut h);
+    frame.height.hash(&mut h);
+    frame.jpeg.hash(&mut h);
+    h.finish()
+}
+
+/// 前のテーブルを、今回の読み取りに使い回してよいか。絵(鍵があるときだけ)、
+/// mapping、外形がすべて同じで、続けて使い回した回数が上限未満のとき。
+pub(crate) fn can_reuse(
+    prev: &Seen,
+    picture: Option<u64>,
+    mapping: &Mapping,
+    shape: &Shape,
+) -> bool {
+    prev.picture.is_some()
+        && prev.picture == picture
+        && prev.mapping == *mapping
+        && prev.shape == *shape
+        && prev.reused < MAX_CONSECUTIVE_REUSE
+}
+
 /// 1つのアプリのテーブルを読み、最新のものを、生きたハンドルとともに覚えておく。
 pub(crate) struct SourceCore<N> {
     app: Option<N>,
     limits: WalkLimits,
     next_id: AtomicU64,
     latest: Mutex<Option<Arc<StoredTable<N>>>>,
+    seen: Mutex<Option<Seen>>,
 }
 
 impl<N: AxNode> SourceCore<N> {
@@ -814,6 +1005,7 @@ impl<N: AxNode> SourceCore<N> {
             limits,
             next_id: AtomicU64::new(1),
             latest: Mutex::new(None),
+            seen: Mutex::new(None),
         }
     }
 
@@ -823,11 +1015,25 @@ impl<N: AxNode> SourceCore<N> {
 
     /// ブロッキング。ツリーを走査し、結果を最新のテーブルとして保存する。`#N` は
     /// このテーブルに対して解決される。アプリやウィンドウがなく、読めないときは `None`。
+    /// 絵の鍵を渡さないので、使い回さない([`SourceCore::read_seen`])。
     ///
     /// 最新のテーブルを読んだフレームと同じフレーム(同じ `frame_seq` と mapping)への
     /// 2回目の読み取りは、再走査も置き換えもせずにそのテーブルを返す。そのため、
     /// プランナーにすでに見せた id は、同じ要素を指し続ける。
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<ElementTable>> {
+        self.read_seen(mapping, frame_seq, None)
+    }
+
+    /// [`SourceCore::read`]。`picture` は今のフレームの絵の鍵([`picture_key`])。
+    /// 前のテーブルと絵、mapping、アプリの外形が同じなら([`can_reuse`])、走査せずに
+    /// 前のテーブルを新しいフレームのものとして返す。要素の番号とハンドルは変わらない。
+    /// 使い回しは、操作の前の確かめ直しがあるので、古い要素を押すことはない。
+    pub fn read_seen(
+        &self,
+        mapping: Mapping,
+        frame_seq: u64,
+        picture: Option<u64>,
+    ) -> Option<Arc<ElementTable>> {
         let app = self.app.as_ref()?;
         if let Some(stored) = self.latest()
             && stored.table.frame_seq == frame_seq
@@ -835,17 +1041,46 @@ impl<N: AxNode> SourceCore<N> {
         {
             return Some(Arc::clone(&stored.table));
         }
-        let deadline = Instant::now() + self.limits.max_time;
         let (roots, focused) = app_roots(app);
         if roots.is_empty() {
             return None;
         }
+        let shape = shape_of(&roots, focused.as_ref());
+        let prior = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let (Some(prior), Some(shape), Some(stored)) = (&prior, &shape, self.latest())
+            && can_reuse(prior, picture, &mapping, shape)
+        {
+            let table = Arc::new(ElementTable {
+                frame_seq,
+                ..(*stored.table).clone()
+            });
+            let reused = StoredTable {
+                table: Arc::clone(&table),
+                mapping,
+                entries: stored.entries.clone(),
+            };
+            *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(reused));
+            *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen {
+                reused: prior.reused + 1,
+                ..prior.clone()
+            });
+            return Some(table);
+        }
+        let deadline = Instant::now() + self.limits.walk_time(prior.is_none());
         let result = walk_focused(roots, focused.as_ref(), &mapping, &self.limits, deadline);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let stored = build_table(result, id, frame_seq, mapping, MAX_ELEMENTS);
+        let stored = build_table(result, id, frame_seq, mapping, self.limits.max_elements);
         let table = Arc::clone(&stored.table);
         let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(Arc::new(stored));
+        drop(slot);
+        let readable = shape.is_some();
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen {
+            picture: picture.filter(|_| readable),
+            mapping,
+            shape: shape.unwrap_or_default(),
+            reused: 0,
+        });
         Some(table)
     }
 
@@ -999,7 +1234,7 @@ mod tests {
         Candidate {
             node: tag,
             role: role.into(),
-            name: None,
+            name: Some(format!("n{tag}")),
             value: None,
             rect: Rect::new(x, y, 10, 10),
             actionable,
@@ -1304,7 +1539,10 @@ mod tests {
         let (_tree, app) = wide_tree(500);
         let core = SourceCore::new(Some(app), WalkLimits::default());
         let t = core.read(mapping(), 1);
-        assert_eq!(t.as_ref().map(|t| t.elements.len()), Some(MAX_ELEMENTS));
+        assert_eq!(
+            t.as_ref().map(|t| t.elements.len()),
+            Some(WalkLimits::default().max_elements)
+        );
         assert_eq!(t.map(|t| t.truncated), Some(true));
     }
 
@@ -1774,7 +2012,13 @@ mod tests {
             "{all:?}"
         );
         // ページにフォーカスがあるときは、ページの内容が先に来る。
-        assert_eq!(all.first().map(String::as_str), Some("AXButton Create"));
+        assert_eq!(
+            all.first().map(String::as_str),
+            Some("AXTextField Search mail")
+        );
+        let create_at = all.iter().position(|n| n == "AXButton Create");
+        let back_at = all.iter().position(|n| n == "AXButton Back");
+        assert!(create_at < back_at, "{all:?}");
     }
 
     #[test]
@@ -1782,7 +2026,10 @@ mod tests {
         // ツールバーのコントロール43個 + ページのコントロール4個 + リンク150個 > 150。
         let (tree, app, _, web) = browser(150);
         tree.set_focused(Some(web));
-        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let core = SourceCore::new(
+            Some(app),
+            WalkLimits::default().with_max_elements(MAX_ELEMENTS),
+        );
         let Some(t) = core.read(mapping(), 1) else {
             panic!("no table");
         };
@@ -1801,17 +2048,21 @@ mod tests {
     fn with_the_address_field_focused_the_toolbar_keeps_reading_order() {
         let (tree, app, address, _) = browser(10);
         tree.set_focused(Some(address));
-        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let core = SourceCore::new(
+            Some(app),
+            WalkLimits::default().with_max_elements(MAX_ELEMENTS),
+        );
         let Some(t) = core.read(mapping(), 1) else {
             panic!("no table");
         };
         let all = names(&t);
-        assert_eq!(all.first().map(String::as_str), Some("AXButton Back"));
-        let address_at = all
-            .iter()
-            .position(|n| n == "AXTextField Address and search bar");
+        assert_eq!(
+            all.first().map(String::as_str),
+            Some("AXTextField Address and search bar")
+        );
+        let back_at = all.iter().position(|n| n == "AXButton Back");
         let create_at = all.iter().position(|n| n == "AXButton Create");
-        assert!(address_at < create_at, "{all:?}");
+        assert!(back_at < create_at, "{all:?}");
     }
 
     #[test]
@@ -1862,7 +2113,8 @@ mod tests {
         let mut back = cand("AXButton", 0, 0, true, true, 1);
         back.window = 1;
         back.name = Some("Other window".into());
-        let unnamed = cand("AXButton", 0, 10, true, true, 2);
+        let mut unnamed = cand("AXButton", 0, 10, true, true, 2);
+        unnamed.name = None;
         let mut named = cand("AXButton", 0, 20, true, true, 3);
         named.name = Some("OK".into());
         let mut web = cand("AXLink", 0, 30, true, true, 4);
@@ -1878,5 +2130,400 @@ mod tests {
         };
         assert_eq!(order(false), vec![3, 4, 2, 1]);
         assert_eq!(order(true), vec![4, 3, 2, 1]);
+    }
+    fn unnamed(mut c: Candidate<u32>) -> Candidate<u32> {
+        c.name = None;
+        c
+    }
+
+    fn nodes_of(items: &[Candidate<u32>]) -> Vec<u32> {
+        items.iter().map(|c| c.node).collect()
+    }
+
+    #[test]
+    fn refine_drops_unlabelled_controls_but_keeps_text_fields_and_the_focused_element() {
+        let mut focused = unnamed(cand("AXButton", 0, 0, true, true, 3));
+        focused.focused = true;
+        let items = vec![
+            unnamed(cand("AXButton", 0, 0, true, true, 1)),
+            unnamed(cand("AXTextField", 0, 20, true, true, 2)),
+            focused,
+            cand("AXButton", 0, 40, true, true, 4),
+            unnamed(cand("AXStaticText", 0, 60, false, true, 5)),
+        ];
+        assert_eq!(nodes_of(&refine(items)), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn refine_keeps_an_unlabelled_control_that_has_a_value() {
+        let mut c = unnamed(cand("AXSlider", 0, 0, true, true, 1));
+        c.value = Some("0.5".into());
+        assert_eq!(nodes_of(&refine(vec![c])), vec![1]);
+    }
+
+    #[test]
+    fn refine_drops_duplicates_with_the_same_role_label_value_and_position() {
+        let a = cand("AXButton", 10, 10, true, true, 1);
+        let mut twin = a.clone();
+        twin.node = 2;
+        let mut moved = a.clone();
+        moved.node = 3;
+        moved.rect = Rect::new(40, 10, 10, 10);
+        let mut other_role = a.clone();
+        other_role.node = 4;
+        other_role.role = "AXCheckBox".into();
+        let mut other_name = a.clone();
+        other_name.node = 5;
+        other_name.name = Some("different".into());
+        let kept = refine(vec![a, twin, moved, other_role, other_name]);
+        assert_eq!(nodes_of(&kept), vec![1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn order_ranks_text_fields_then_controls_then_rows_then_disabled_then_static_text() {
+        let items = vec![
+            cand("AXStaticText", 0, 0, false, true, 1),
+            cand("AXRow", 0, 10, true, true, 2),
+            cand("AXButton", 0, 20, true, false, 3),
+            cand("AXLink", 0, 30, true, true, 4),
+            cand("AXButton", 0, 40, true, true, 5),
+            cand("AXMenuItem", 0, 50, true, true, 6),
+            cand("AXSearchField", 0, 60, true, true, 7),
+            cand("AXTextField", 0, 70, true, true, 8),
+        ];
+        let (ordered, _) = order_and_cap(items, 150, false);
+        assert_eq!(nodes_of(&ordered), vec![7, 8, 4, 5, 6, 2, 3, 1]);
+    }
+
+    #[test]
+    fn order_puts_the_focused_element_first_even_among_text_fields() {
+        let mut focused = cand("AXButton", 0, 500, true, true, 1);
+        focused.focused = true;
+        let items = vec![cand("AXTextField", 0, 0, true, true, 2), focused];
+        let (ordered, _) = order_and_cap(items, 150, false);
+        assert_eq!(nodes_of(&ordered), vec![1, 2]);
+    }
+
+    #[test]
+    fn the_cap_keeps_the_most_useful_elements_not_the_first_in_reading_order() {
+        let mut items: Vec<_> = (0..10)
+            .map(|i| cand("AXStaticText", 0, i * 20, false, true, i as u32))
+            .collect();
+        items.push(cand("AXButton", 0, 900, true, true, 100));
+        items.push(cand("AXTextField", 0, 950, true, true, 101));
+        let (kept, cut) = order_and_cap(items, 3, false);
+        assert_eq!(nodes_of(&kept), vec![101, 100, 0]);
+        assert!(cut);
+    }
+
+    #[test]
+    fn build_numbers_the_elements_after_filtering_so_each_id_names_its_own_element() {
+        let a = cand("AXButton", 10, 10, true, true, 1);
+        let mut twin = a.clone();
+        twin.node = 2;
+        let candidates = vec![
+            unnamed(cand("AXButton", 0, 0, true, true, 3)),
+            a,
+            twin,
+            cand("AXTextField", 0, 50, true, true, 4),
+            cand("AXStaticText", 0, 90, false, true, 5),
+            cand("AXButton", 100, 100, true, true, 6),
+        ];
+        let t = build_table(
+            WalkResult {
+                candidates,
+                cut_short: false,
+                web_focused: false,
+            },
+            1,
+            1,
+            mapping(),
+            4,
+        );
+        let ids: Vec<u32> = t.table.elements.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        let nodes: Vec<u32> = ids
+            .iter()
+            .map(|id| t.lookup(*id).map(|(n, _)| n).unwrap_or(u32::MAX))
+            .collect();
+        assert_eq!(nodes, vec![4, 1, 6, 5]);
+        let names: Vec<_> = t
+            .table
+            .elements
+            .iter()
+            .map(|e| e.name.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(names, vec!["n4", "n1", "n6", "n5"]);
+        assert!(t.lookup(5).is_none());
+        assert!(!t.table.truncated);
+    }
+
+    #[test]
+    fn building_over_the_cap_marks_the_table_truncated_after_filtering() {
+        let candidates = (0..6)
+            .map(|i| cand("AXButton", i * 20, 0, true, true, i as u32))
+            .collect();
+        let t = build_table(
+            WalkResult {
+                candidates,
+                cut_short: false,
+                web_focused: false,
+            },
+            1,
+            1,
+            mapping(),
+            5,
+        );
+        assert_eq!(t.table.elements.len(), 5);
+        assert!(t.table.truncated);
+    }
+
+    #[test]
+    fn the_default_cap_is_forty_and_scales_the_candidate_limit() {
+        assert_eq!(WalkLimits::default().max_elements, 40);
+        assert_eq!(WalkLimits::drive().max_elements, 40);
+        let l = WalkLimits::default().with_max_elements(25);
+        assert_eq!(l.max_elements, 25);
+        assert_eq!(l.max_candidates, 100);
+    }
+
+    #[test]
+    fn the_cap_setting_is_parsed_clamped_and_falls_back_to_the_default() {
+        assert_eq!(parse_max_elements(None), 40);
+        assert_eq!(parse_max_elements(Some("")), 40);
+        assert_eq!(parse_max_elements(Some("abc")), 40);
+        assert_eq!(parse_max_elements(Some("0")), 40);
+        assert_eq!(parse_max_elements(Some(" 25 ")), 25);
+        assert_eq!(parse_max_elements(Some("100000")), MAX_ELEMENTS);
+    }
+
+    #[test]
+    fn a_read_applies_the_configured_cap() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 2000.0, 1000.0));
+        tree.set_windows(app, &[win]);
+        let buttons: Vec<usize> = (0..12)
+            .map(|i| {
+                tree.add(NodeSpec::new("AXButton").title(&format!("b{i}")).frame(
+                    10.0 + f64::from(i) * 100.0,
+                    100.0,
+                    80.0,
+                    40.0,
+                ))
+            })
+            .collect();
+        tree.set_children(win, &buttons);
+        let core = SourceCore::new(
+            Some(tree.node(app)),
+            WalkLimits::default().with_max_elements(5),
+        );
+        let table = core.read(mapping(), 1).expect("table");
+        assert_eq!(table.elements.len(), 5);
+        assert!(table.truncated);
+        drop(tree);
+    }
+
+    #[test]
+    fn the_first_walk_gets_a_tighter_time_budget_than_later_walks() {
+        let l = WalkLimits::drive();
+        assert!(l.walk_time(true) < l.walk_time(false));
+        assert_eq!(l.walk_time(false), l.max_time);
+        let b = WalkLimits::default();
+        assert!(b.walk_time(true) <= b.walk_time(false));
+    }
+
+    fn two_button_app() -> (FakeTree, usize, usize, usize, usize) {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(
+            NodeSpec::new("AXWindow")
+                .title("Main")
+                .frame(0.0, 0.0, 2000.0, 1000.0),
+        );
+        tree.set_windows(app, &[win]);
+        let ok = tree.add(
+            NodeSpec::new("AXButton")
+                .title("OK")
+                .frame(100.0, 100.0, 80.0, 40.0),
+        );
+        let field = tree.add(
+            NodeSpec::new("AXTextField")
+                .placeholder("Search")
+                .frame(100.0, 300.0, 200.0, 40.0),
+        );
+        tree.set_children(win, &[ok, field]);
+        (tree, app, win, ok, field)
+    }
+
+    #[test]
+    fn the_same_picture_and_window_shape_reuse_the_table_without_walking() {
+        let (tree, app, _win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let walked = tree.calls_for(ok).len();
+        assert!(walked > 0);
+        let second = core.read_seen(mapping(), 2, Some(7)).expect("second");
+        assert_eq!(tree.calls_for(ok).len(), walked);
+        assert_eq!(second.frame_seq, 2);
+        assert_eq!(second.table_id, first.table_id);
+        assert_eq!(second.elements, first.elements);
+        let latest = core.latest().expect("latest");
+        assert_eq!(latest.table.frame_seq, 2);
+        assert!(latest.lookup(1).is_some());
+        drop(tree);
+    }
+
+    #[test]
+    fn a_different_picture_walks_again() {
+        let (tree, app, _win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let walked = tree.calls_for(ok).len();
+        let second = core.read_seen(mapping(), 2, Some(8)).expect("second");
+        assert!(tree.calls_for(ok).len() > walked);
+        assert_ne!(second.table_id, first.table_id);
+        drop(tree);
+    }
+
+    #[test]
+    fn without_a_picture_key_every_new_frame_walks() {
+        let (tree, app, _win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        core.read_seen(mapping(), 1, None).expect("first");
+        let walked = tree.calls_for(ok).len();
+        core.read_seen(mapping(), 2, None).expect("second");
+        assert!(tree.calls_for(ok).len() > walked);
+        drop(tree);
+    }
+
+    #[test]
+    fn a_changed_window_title_walks_again_even_with_the_same_picture() {
+        let (tree, app, win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let walked = tree.calls_for(ok).len();
+        tree.set_string(win, attr::TITLE, "Other");
+        core.read_seen(mapping(), 2, Some(7)).expect("second");
+        assert!(tree.calls_for(ok).len() > walked);
+        drop(tree);
+    }
+
+    #[test]
+    fn a_moved_window_or_new_child_walks_again_even_with_the_same_picture() {
+        let (tree, app, win, ok, field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
+        tree.set_frame(win, 10.0, 0.0, 2000.0, 1000.0);
+        let second = core.read_seen(mapping(), 2, Some(7)).expect("second");
+        assert_ne!(second.table_id, first.table_id);
+        let extra = tree.add(
+            NodeSpec::new("AXButton")
+                .title("New")
+                .frame(500.0, 500.0, 50.0, 50.0),
+        );
+        tree.set_children(win, &[ok, field, extra]);
+        let third = core.read_seen(mapping(), 3, Some(7)).expect("third");
+        assert_ne!(third.table_id, second.table_id);
+        assert!(
+            third
+                .elements
+                .iter()
+                .any(|e| e.name.as_deref() == Some("New"))
+        );
+        drop(tree);
+    }
+
+    #[test]
+    fn a_changed_focused_element_or_its_value_walks_again() {
+        let (tree, app, _win, ok, field) = two_button_app();
+        tree.set_focused(Some(field));
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        let first = core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let again = core.read_seen(mapping(), 2, Some(7)).expect("again");
+        assert_eq!(again.table_id, first.table_id);
+        tree.set_string(field, attr::VALUE, "typed");
+        let second = core.read_seen(mapping(), 3, Some(7)).expect("second");
+        assert_ne!(second.table_id, first.table_id);
+        tree.set_focused(Some(ok));
+        let third = core.read_seen(mapping(), 4, Some(7)).expect("third");
+        assert_ne!(third.table_id, second.table_id);
+        drop(tree);
+    }
+
+    #[test]
+    fn a_different_mapping_walks_again() {
+        let (tree, app, _win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let walked = tree.calls_for(ok).len();
+        let mut other = mapping();
+        other.shot_w = 800;
+        other.shot_h = 400;
+        core.read_seen(other, 2, Some(7)).expect("second");
+        assert!(tree.calls_for(ok).len() > walked);
+        drop(tree);
+    }
+
+    #[test]
+    fn the_table_is_reused_at_most_a_few_times_in_a_row() {
+        let (tree, app, _win, ok, _field) = two_button_app();
+        let core = SourceCore::new(Some(tree.node(app)), WalkLimits::default());
+        core.read_seen(mapping(), 1, Some(7)).expect("first");
+        let walked = tree.calls_for(ok).len();
+        for seq in 2..=(1 + u64::from(MAX_CONSECUTIVE_REUSE)) {
+            core.read_seen(mapping(), seq, Some(7)).expect("reused");
+            assert_eq!(tree.calls_for(ok).len(), walked, "seq {seq}");
+        }
+        core.read_seen(mapping(), 10, Some(7)).expect("fresh");
+        assert!(tree.calls_for(ok).len() > walked);
+        drop(tree);
+    }
+
+    #[test]
+    fn the_reuse_decision_needs_every_condition() {
+        let m = mapping();
+        let shape = Shape::default();
+        let seen = Seen {
+            picture: Some(1),
+            mapping: m,
+            shape: shape.clone(),
+            reused: 0,
+        };
+        assert!(can_reuse(&seen, Some(1), &m, &shape));
+        assert!(!can_reuse(&seen, None, &m, &shape));
+        assert!(!can_reuse(&seen, Some(2), &m, &shape));
+        let mut other = m;
+        other.width_pt += 1.0;
+        assert!(!can_reuse(&seen, Some(1), &other, &shape));
+        let mut tired = seen.clone();
+        tired.reused = MAX_CONSECUTIVE_REUSE;
+        assert!(!can_reuse(&tired, Some(1), &m, &shape));
+        let mut none = seen;
+        none.picture = None;
+        assert!(!can_reuse(&none, None, &m, &shape));
+    }
+
+    fn shot(seq: u64, jpeg: &'static [u8], width: u32) -> Frame {
+        Frame {
+            jpeg: bytes::Bytes::from_static(jpeg),
+            width,
+            height: 500,
+            t: 0.0,
+            seq,
+            display: None,
+            changed: true,
+            diff: 0.0,
+            changed_rect: None,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_picture_key_depends_on_the_pixels_and_size_but_not_on_the_frame_number() {
+        let a = picture_key(&shot(1, b"abc", 1000));
+        assert_eq!(a, picture_key(&shot(9, b"abc", 1000)));
+        assert_ne!(a, picture_key(&shot(1, b"abd", 1000)));
+        assert_ne!(a, picture_key(&shot(1, b"abc", 900)));
     }
 }
