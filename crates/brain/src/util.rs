@@ -285,6 +285,16 @@ pub(crate) fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// `n` 文字に収める。超えるときは `n - 1` 文字に「…」を付ける。
+pub(crate) fn shorten(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// 要素の名前（前後の空白は除く）。名前があるときだけ。
 pub(crate) fn element_name(el: &Element) -> Option<&str> {
     el.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
@@ -391,6 +401,15 @@ mod tests {
         Command::Press {
             keys: parse_combo(combo).unwrap_or_default(),
         }
+    }
+
+    #[test]
+    fn shorten_keeps_short_text_and_marks_the_cut_with_an_ellipsis() {
+        assert_eq!(shorten("abc", 3), "abc");
+        assert_eq!(shorten("abcd", 3), "ab…");
+        assert_eq!(shorten("日本語のラベル", 4), "日本語…");
+        assert_eq!(shorten("abc", 0), "…");
+        assert_eq!(shorten("", 0), "");
     }
 
     #[test]

@@ -94,6 +94,7 @@ fn dry_run_demo_with(dir: &Path, extra: &[&str]) -> Output {
     let (a, b) = frames(dir);
     // --decider なし: fake の planner には、オフラインの `local` decider がつく。
     vsa()
+        .env("VSA_MAX_EDGE", "1280")
         .args(["run", "--text", "search for Jev", "--provider", "fake:demo"])
         .args(extra)
         .arg("--frames")

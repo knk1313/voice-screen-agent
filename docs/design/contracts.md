@@ -40,7 +40,7 @@
 
 - `text::{is_hidden_format, is_hidden_or_control, escape_hidden}`が、人に見せる信頼しない文字を無害にする唯一の処理である。制御文字と見えない文字を`\u{..}`の形にする。ほかに文字の一覧の写しを作らない
 - `Presenter::{turn, command, refused, released, pausing}`には既定の中身があり、実装しなくてよい。`ElementSource::latest`と`FrameFeed::last_error`も同じである
-- 共有の上限は`limits`にある。`MAX_LABEL_CHARS`（40）、`MAX_TABLE_ELEMENTS`（150）、`SCROLL_PX_PER_LINE`（40）、`MAX_TYPE_CHARS`（2000）である
+- 共有の上限は`limits`にある。`MAX_LABEL_CHARS`（40）、`MAX_TABLE_ELEMENTS`（150）、`DEFAULT_TABLE_ELEMENTS`（40）、`SCROLL_PX_PER_LINE`（40）、`MAX_TYPE_CHARS`（2000）である
 - `VoiceEvent`、`ModelError::Truncated`、`Autonomy`、`StopKey`、`url`のルールもここに置く
 
 ## macOSのクレートはどのOSでもビルドできる

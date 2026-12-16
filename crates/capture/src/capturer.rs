@@ -13,6 +13,34 @@ use crate::gate::ChangeGate;
 use crate::ring::FrameRing;
 use crate::scale::{encode_jpeg_with, resize_into};
 
+/// モデルに見せるフレームの長辺の既定。28 の倍数にして、画像のトークン数
+/// (28x28 のパッチの数)に端数の無駄を出さない。1512x982 pt の画面で 1120x727 px、
+/// 1040 トークンになる(1280 px では 1380 トークン)。
+pub const DEFAULT_MAX_EDGE: u32 = 1120;
+/// 長辺の下限と上限。上限は画像の長辺の上限(2576 px)。
+pub(crate) const MIN_MAX_EDGE: u32 = 280;
+pub(crate) const MAX_MAX_EDGE: u32 = 2576;
+/// モデルに送る JPEG の品質の既定。
+pub const DEFAULT_JPEG_QUALITY: u8 = 70;
+
+/// `VSA_MAX_EDGE` の値から長辺を決める。空、数字でない、0 は既定値。範囲に丸める。
+pub(crate) fn parse_max_edge(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .map_or(DEFAULT_MAX_EDGE, |n| n.clamp(MIN_MAX_EDGE, MAX_MAX_EDGE))
+}
+
+/// `VSA_JPEG_QUALITY` の値から品質を決める。空、数字でない、0 は既定値。100 に丸める。
+pub(crate) fn parse_jpeg_quality(value: Option<&str>) -> u8 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .map_or(DEFAULT_JPEG_QUALITY, |n| {
+            u8::try_from(n.min(100)).unwrap_or(DEFAULT_JPEG_QUALITY)
+        })
+}
+
 /// キャプチャの設定。
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
@@ -40,12 +68,23 @@ impl Default for CaptureConfig {
         Self {
             fps: 4.0,
             idle_fps: 1.0,
-            max_edge: 1280,
-            jpeg_quality: 70,
+            max_edge: DEFAULT_MAX_EDGE,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
             threshold: 1.5,
             heartbeat: Duration::from_secs(2),
             join_wait: Duration::from_secs(2),
             permission_backoff: Duration::from_secs(1),
+        }
+    }
+}
+
+impl CaptureConfig {
+    /// 既定値に、環境変数 `VSA_MAX_EDGE`(長辺)と `VSA_JPEG_QUALITY`(品質)を重ねる。
+    pub fn from_env() -> Self {
+        Self {
+            max_edge: parse_max_edge(std::env::var("VSA_MAX_EDGE").ok().as_deref()),
+            jpeg_quality: parse_jpeg_quality(std::env::var("VSA_JPEG_QUALITY").ok().as_deref()),
+            ..Self::default()
         }
     }
 }
@@ -698,6 +737,33 @@ mod tests {
         // 切り離したスレッドが終わるのを待つ。
         *lock(&gate.0) = true;
         gate.1.notify_all();
+    }
+
+    #[test]
+    fn the_default_edge_keeps_a_laptop_screenshot_near_a_thousand_image_tokens() {
+        let cfg = CaptureConfig::default();
+        assert_eq!(cfg.max_edge, DEFAULT_MAX_EDGE);
+        assert_eq!(cfg.max_edge % 28, 0);
+        let (w, h) = vsa_types::fit_size(3024, 1964, cfg.max_edge);
+        assert!(crate::visual_tokens(w, h) <= 1100, "{w}x{h}");
+        let before = vsa_types::fit_size(3024, 1964, 1280);
+        assert!(crate::visual_tokens(w, h) * 10 < crate::visual_tokens(before.0, before.1) * 8);
+    }
+
+    #[test]
+    fn the_image_settings_are_parsed_clamped_and_fall_back_to_the_defaults() {
+        assert_eq!(parse_max_edge(None), DEFAULT_MAX_EDGE);
+        assert_eq!(parse_max_edge(Some("")), DEFAULT_MAX_EDGE);
+        assert_eq!(parse_max_edge(Some("abc")), DEFAULT_MAX_EDGE);
+        assert_eq!(parse_max_edge(Some("0")), DEFAULT_MAX_EDGE);
+        assert_eq!(parse_max_edge(Some(" 1280 ")), 1280);
+        assert_eq!(parse_max_edge(Some("10")), MIN_MAX_EDGE);
+        assert_eq!(parse_max_edge(Some("99999")), MAX_MAX_EDGE);
+        assert_eq!(parse_jpeg_quality(None), DEFAULT_JPEG_QUALITY);
+        assert_eq!(parse_jpeg_quality(Some("85")), 85);
+        assert_eq!(parse_jpeg_quality(Some("0")), DEFAULT_JPEG_QUALITY);
+        assert_eq!(parse_jpeg_quality(Some("500")), 100);
+        assert_eq!(parse_jpeg_quality(Some("x")), DEFAULT_JPEG_QUALITY);
     }
 
     #[test]

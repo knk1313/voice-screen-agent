@@ -438,7 +438,7 @@ pub fn start_capture(
     clock: SessionClock,
 ) -> (Arc<FrameRing>, Capturer) {
     let ring = Arc::new(FrameRing::new(RING_SIZE));
-    let capturer = Capturer::start(grabber, Arc::clone(&ring), clock, CaptureConfig::default());
+    let capturer = Capturer::start(grabber, Arc::clone(&ring), clock, CaptureConfig::from_env());
     capturer.set_active(false);
     (ring, capturer)
 }

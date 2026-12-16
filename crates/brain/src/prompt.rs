@@ -11,7 +11,7 @@ use vsa_types::{CoordinateSpace, ElementTable, Frame, Mode, Point};
 
 use crate::result::RunStatus;
 
-use crate::util::{cut, element_name, one_line, role_name};
+use crate::util::{cut, element_name, one_line, role_name, shorten};
 
 /// コンテキストに載せる要素行の最大数（テーブルが持つ分だけ）。
 pub const MAX_ELEMENT_LINES: usize = vsa_types::limits::MAX_TABLE_ELEMENTS;
@@ -343,13 +343,13 @@ pub(crate) fn element_lines(table: &ElementTable, space: CoordinateSpace) -> Vec
             let mut line = format!("#{} {}", el.id, role_name(&el.role));
             if let Some(name) = name {
                 line.push(' ');
-                line.push_str(&quote(&cut(name, PROMPT_VALUE_CHARS)));
+                line.push_str(&quote(&shorten(name, PROMPT_VALUE_CHARS)));
             }
             if let Some(value) = el.value.as_deref().filter(|v| !v.is_empty())
                 && Some(value) != name
             {
                 line.push_str(" = ");
-                line.push_str(&quote(&cut(value, PROMPT_VALUE_CHARS)));
+                line.push_str(&quote(&shorten(value, PROMPT_VALUE_CHARS)));
             }
             if !el.enabled {
                 line.push_str(" (disabled)");
@@ -586,6 +586,21 @@ mod tests {
         assert_eq!(lines[2], "#3 button \"Delete\" (disabled) @700,500");
         let grid = element_lines(&t, CoordinateSpace::Norm1000);
         assert_eq!(grid[0], "#1 button \"Search\" @150,67");
+    }
+
+    #[test]
+    fn element_lines_shorten_long_labels_to_the_limit_with_an_ellipsis() {
+        let mut t = table(800, 600, 1);
+        t.elements.truncate(2);
+        t.elements[0].name = Some("n".repeat(100));
+        t.elements[1].name = Some("m".repeat(PROMPT_VALUE_CHARS));
+        t.elements[1].value = Some("v".repeat(100));
+        let lines = element_lines(&t, CoordinateSpace::Pixels);
+        let shortened = format!("{}…", "n".repeat(PROMPT_VALUE_CHARS - 1));
+        assert_eq!(lines[0], format!("#1 button \"{shortened}\" @120,40"));
+        let kept = "m".repeat(PROMPT_VALUE_CHARS);
+        let value = format!("{}…", "v".repeat(PROMPT_VALUE_CHARS - 1));
+        assert!(lines[1].starts_with(&format!("#2 textfield \"{kept}\" = \"{value}\"")));
     }
 
     #[test]

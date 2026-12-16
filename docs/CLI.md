@@ -24,13 +24,23 @@ cargo build --release
 | `vsa replay [LOG_DIR]` | 直近の実行の結果と時間の表を出す。`--log-dir`を使った場合は、そのフォルダを渡す |
 | `vsa serve` | ローカルAPIを動かす。`--live`がなければドライラン。例：`vsa serve --provider fake:demo --frames a.png b.png` |
 
+## 環境変数
+
+モデルに送る量を変える。どれも省くと既定値になる。
+
+| 変数 | 既定 | 意味 |
+| --- | --- | --- |
+| `VSA_MAX_ELEMENTS` | 40 | 要素の表の件数（1〜150）。[要素の表](design/macos.md) |
+| `VSA_MAX_EDGE` | 1120 | スクリーンショットの長辺（px）。[取得](design/capture-and-input.md) |
+| `VSA_JPEG_QUALITY` | 70 | スクリーンショットのJPEGの品質（1〜100） |
+
 ## 最初のドライラン（APIキーも権限も不要）
 
 ```sh
-vsa run --provider fake:demo --text "search for Jev" --frames a.png b.png
+VSA_MAX_EDGE=1280 vsa run --provider fake:demo --text "search for Jev" --frames a.png b.png
 ```
 
-`fake:demo`は台本どおりに動くプランナーである。`--frames`は保存したスクリーンショットを再生する。PNGかJPEGなら何でもよく、1280x800が理想である。オフラインでも、どのOSでも動く。
+`fake:demo`は台本どおりに動くプランナーである。`--frames`は保存したスクリーンショットを再生する。PNGかJPEGなら何でもよく、1280x800が理想である。台本の座標は幅1280pxを前提にするので、`VSA_MAX_EDGE=1280`を付けて動かす（既定の1120だと、再生した画像が縮み、座標がずれる）。オフラインでも、どのOSでも動く。
 
 出力には、各コマンドと安全ゲートの判定、実行したら送るはずの入力イベントが出る。次はLinuxでの実際の出力である。時間の表と最後の2行は省いた。
 
