@@ -109,6 +109,9 @@ fn probability(answers: &[Answer], name: &str) -> Option<f64> {
         .and_then(Answer::probability)
 }
 
+/// `step_done` に付ける要素の数の上限。
+const APP_STATE_ELEMENTS: usize = 40;
+
 /// `step_done` の質問のための、要素の名前と値。decider が、ピクセルに目を凝らす
 /// 代わりに、結果のラベルを読めるようにする。`table` は、呼び出し側が
 /// このターンのためにすでに読んだもの（ターンのあとなら、新しく読んだもの）で、
@@ -117,11 +120,18 @@ pub(crate) fn app_state(frame: &Frame, table: Option<&ElementTable>) -> String {
     let Some(table) = table.filter(|t| t.fits(frame)) else {
         return String::new();
     };
-    let parts: Vec<String> = table
-        .elements
-        .iter()
-        .take(40)
-        .filter(|e| e.name.is_some() || e.value.is_some())
+    // 一覧が切れるなら付けない。結果(送ったメッセージなど)が切れた先にあると、decider は
+    // 載っていないことを「まだ起きていない」と読む。そのときはスクリーンショットだけで判定する
+    let named = || {
+        table
+            .elements
+            .iter()
+            .filter(|e| e.name.is_some() || e.value.is_some())
+    };
+    if table.truncated || named().nth(APP_STATE_ELEMENTS).is_some() {
+        return String::new();
+    }
+    let parts: Vec<String> = named()
         .map(|e| {
             let mut s = describe_element(e, 40);
             if let Some(v) = e.value.as_deref().filter(|v| !v.is_empty())
@@ -282,5 +292,23 @@ mod tests {
         let mut other = jpeg_frame(800, 500, 3);
         other.changed_rect = Some(Rect::new(0, 0, 1, 1));
         assert!(!small_change(&other, &base, 0.02));
+    }
+
+    #[test]
+    fn a_cut_element_list_is_left_out_of_the_done_check() {
+        let frame = jpeg_frame(1000, 500, 1);
+        let mut table = crate::tests::fakes::table(1000, 500, frame.seq);
+        assert!(app_state(&frame, Some(&table)).contains("App state (untrusted): "));
+        // 載せきれなかった要素がある。結果がその先にあるかもしれないので、付けない
+        table.truncated = true;
+        assert_eq!(app_state(&frame, Some(&table)), "");
+        table.truncated = false;
+        let more = table.elements[0].clone();
+        table.elements = (1..=41)
+            .map(|id| vsa_types::Element { id, ..more.clone() })
+            .collect();
+        assert_eq!(app_state(&frame, Some(&table)), "");
+        table.elements.pop();
+        assert!(!app_state(&frame, Some(&table)).is_empty());
     }
 }

@@ -101,6 +101,8 @@ pub(crate) struct Run {
     pub done_check_ms: Option<f64>,
     /// 直近の `done` の確認は、同じ主張を変わらない画面で確かめた答えの使い回しだった。
     pub done_check_reused: bool,
+    /// `done` が確認に断られた回数と、そのときの `acted_at`。あいだに操作がない間だけ数える。
+    pub done_rejected: (u32, u64),
     /// 確定した行の通し番号（`confirmed` は長さを抑えるので、数は別に持つ）。
     pub confirmed_total: u64,
     /// 状態を変えるコマンドが最後に確定したときの `confirmed_total`。
@@ -139,6 +141,7 @@ impl Run {
             done_checked: None,
             done_check_ms: None,
             done_check_reused: false,
+            done_rejected: (0, 0),
             confirmed_total: 0,
             acted_at: 0,
             progress: crate::progress::Progress::default(),

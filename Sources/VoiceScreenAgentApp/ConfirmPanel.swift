@@ -1,4 +1,5 @@
 import AppKit
+import MacSettingsUI
 import SwiftUI
 import VoiceScreenAgentCore
 
@@ -6,7 +7,8 @@ import VoiceScreenAgentCore
 ///
 /// サーバーの `confirm` のイベントで出し、「実行する」か「やめる」で `POST /v1/confirm` に答える。
 /// 答えないまま時間が過ぎたら、サーバーが「いいえ」として扱う（Freefall と同じく、時間切れは実行しない）。
-/// 窓は前面のアプリを切り替えず（エージェントが操作しているアプリが前に残る）、画面の取得から外す
+/// 窓は前面のアプリを切り替えず（エージェントが操作しているアプリが前に残る）、画面の取得から外す。
+/// キーは窓が受ける：⌥⏎で実行、escでやめる（⏎だけでは実行しない。打ちかけの⏎で実行させない）
 @MainActor
 final class ConfirmPanelController {
     private var panel: ConfirmWindow?
@@ -33,6 +35,8 @@ final class ConfirmPanelController {
         panel.setContentSize(panel.contentView?.fittingSize ?? NSSize(width: 380, height: 160))
         place(panel)
         panel.orderFrontRegardless()
+        // キーを受けるため、窓だけを入力の先にする。アプリは前に出さない（非アクティブの窓）
+        panel.makeKey()
         startTimer()
     }
 
@@ -76,12 +80,13 @@ final class ConfirmPanelController {
         panel.isFloatingPanel = true
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         // エージェントのスクリーンショットに写さない
         panel.sharingType = .none
         panel.isMovableByWindowBackground = true
         panel.blockedSourcePID = { [weak self] in self?.blockedSourcePID?() }
+        panel.onAnswerKey = { [weak self] approve in self?.answer(approve) }
         panel.contentView = NSHostingView(rootView: ConfirmView(model: model) { [weak self] approve in
             self?.answer(approve)
         })
@@ -104,9 +109,14 @@ final class ConfirmPanelController {
     }
 }
 
-/// エージェントが送った入力を捨てる窓。エージェントが自分で「実行する」を押せないようにする
+/// エージェントが送った入力を捨てる窓。エージェントが自分で「実行する」を押せないようにする。
+/// 利用者のキーのうち、⌥⏎とescだけを答えにする
 final class ConfirmWindow: NSPanel {
     var blockedSourcePID: (() -> Int32?)?
+    /// ⌥⏎（true）かesc（false）を押したとき
+    var onAnswerKey: ((Bool) -> Void)?
+
+    override var canBecomeKey: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
         if let cgEvent = event.cgEvent {
@@ -116,7 +126,21 @@ final class ConfirmWindow: NSPanel {
                 return
             }
         }
+        if event.type == .keyDown, !event.isARepeat, let approve = Self.answer(for: event) {
+            onAnswerKey?(approve)
+            return
+        }
         super.sendEvent(event)
+    }
+
+    /// ⌥⏎は実行、escはやめる。ほかのキーは答えにしない
+    static func answer(for event: NSEvent) -> Bool? {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        switch event.keyCode {
+        case 36, 76: return mods == .option ? true : nil  // Return、テンキーのEnter
+        case 53: return mods.isEmpty ? false : nil  // esc
+        default: return nil
+        }
     }
 }
 
@@ -136,31 +160,27 @@ private struct ConfirmView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("取り消せない操作の前に確認します")
                 .font(.headline)
-            Text(model.action)
-                .font(.system(.body, design: .monospaced))
-                .lineLimit(2)
-                .truncationMode(.tail)
-            if !model.reason.isEmpty {
-                Text(model.reason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+            SettingsCard {
+                SettingsRow(icon: "exclamationmark.triangle", title: model.action,
+                            subtitle: model.reason.isEmpty ? nil : model.reason, truncation: .middle)
             }
-            HStack {
-                // 秒読みは文字だけを描き直す（ボタンは作り直さない）
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text("\(max(0, Int(model.deadline.timeIntervalSince(context.date).rounded(.up))))秒で取りやめ")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            HStack(spacing: 8) {
+                KeyHint(key: "esc", label: "やめる")
+                KeyHint(key: "⌥⏎", label: "実行する")
                 Spacer()
                 Button("やめる") { answer(false) }
+                    .buttonStyle(.settings)
                 Button("実行する") { answer(true) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .buttonStyle(.settingsDestructive)
+            }
+            // 秒読みは文字だけを描き直す（ボタンは作り直さない）
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("答えないと\(max(0, Int(model.deadline.timeIntervalSince(context.date).rounded(.up))))秒で取りやめます")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(16)
+        .padding(14)
         .frame(width: 380)
     }
 }

@@ -190,6 +190,47 @@ async fn done_not_verified_continues_with_feedback() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn done_rejected_three_times_without_acting_stops_the_run() {
+    let h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("done \"a\"\n"),
+            Reply::text("done \"b\"\n"),
+            Reply::text("done \"c\"\n"),
+            Reply::text("done \"d\"\n"),
+        ],
+    )
+    .decide("step_done", &[Some(0.1), Some(0.2), Some(0.3), Some(0.9)]);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
+    assert_eq!((r.turns, r.summary.as_str()), (3, "c"));
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("said done 3 times without acting"), "{e}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_action_between_rejected_dones_starts_the_count_again() {
+    let h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("done \"a\"\n"),
+            Reply::text("done \"b\"\n"),
+            Reply::text("click 1 1\ndone \"c\"\n"),
+            Reply::text("done \"d\"\n"),
+            Reply::text("done \"e\"\n"),
+        ],
+    )
+    .decide(
+        "step_done",
+        &[Some(0.1), Some(0.1), Some(0.1), Some(0.1), Some(0.9)],
+    );
+    let r = h.brain().run("t").await;
+    // 3つ目の done の前に操作したので、断られた数は数え直し、止めずに続く
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(r.summary, "d");
+}
+
+#[tokio::test(start_paused = true)]
 async fn done_without_a_verdict_in_an_acting_mode_is_unverified() {
     let h = Harness::new(Mode::Drive, vec![Reply::text("click 1 1\ndone \"x\"\n")])
         .decide("step_done", &[None]);
