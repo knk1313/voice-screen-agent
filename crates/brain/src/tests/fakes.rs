@@ -163,6 +163,7 @@ pub(crate) fn table(w: u32, h: u32, frame_seq: u64) -> ElementTable {
             ),
         ],
         truncated: false,
+        focused: None,
     }
 }
 

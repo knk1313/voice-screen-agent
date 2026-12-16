@@ -148,6 +148,8 @@ public enum ServerEvent: Equatable, Sendable {
     /// `thinking`、`working`、`paused`、`done`、`error`
     case state(task: String?, state: String, detail: String?)
     case say(task: String?, text: String)
+    /// 判定を通ったコマンドを、いまから実行する（実行が終わると `command` が続く）。古いサーバーは送らない
+    case acting(task: String?, line: String)
     case command(task: String?, line: String, verdict: String?, error: String?)
     case refused(task: String?, line: String, reason: String?)
     /// 破壊的な操作の前の待ち
@@ -169,6 +171,9 @@ public enum ServerEvent: Equatable, Sendable {
         case "say":
             guard let p = try? decoder.decode(SayPayload.self, from: data) else { return nil }
             return .say(task: p.task, text: p.text)
+        case "acting":
+            guard let p = try? decoder.decode(ActingPayload.self, from: data) else { return nil }
+            return .acting(task: p.task, line: p.line)
         case "command":
             guard let p = try? decoder.decode(CommandPayload.self, from: data) else { return nil }
             return .command(task: p.task, line: p.line, verdict: p.verdict, error: p.error)
@@ -194,6 +199,7 @@ public enum ServerEvent: Equatable, Sendable {
         switch self {
         case let .state(task, _, _): return task
         case let .say(task, _): return task
+        case let .acting(task, _): return task
         case let .command(task, _, _, _): return task
         case let .refused(task, _, _): return task
         case let .pausing(task, _, _): return task
@@ -213,6 +219,11 @@ private struct StatePayload: Decodable {
 private struct SayPayload: Decodable {
     let task: String?
     let text: String
+}
+
+private struct ActingPayload: Decodable {
+    let task: String?
+    let line: String
 }
 
 private struct CommandPayload: Decodable {

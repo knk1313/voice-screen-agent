@@ -26,11 +26,13 @@ use vsa_types::{
 use crate::brain::Shared;
 use crate::inspect;
 use crate::log::kinds;
-use crate::run::{Run, fresh_frame, settle, shows_screen_after};
+use crate::run::{MAX_CONFIRMED, Run, fresh_frame, settle, shows_screen_after};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
-use crate::util::{Abort, AbortOnDrop, corner, halted, point_label, pointer_target, release};
+use crate::util::{
+    Abort, AbortOnDrop, corner, halted, point_label, pointer_target, push_capped, release,
+};
 
 /// executor に渡したコマンド（dry-run なら渡すはずだったコマンド）がどうなったか。
 /// ログ、モデルのコンテキスト、ターミナルが使う言葉で表す。`ok`、
@@ -203,6 +205,18 @@ impl<'a> Dispatcher<'a> {
         if let Some(refusal) = self.refusal(&cmd.command) {
             drop(assess);
             self.refuse(refusal, &written, timing);
+            return;
+        }
+        if let Command::Type { text } | Command::TypeElement { text, .. } = &cmd.command
+            && self.run.typed_before_takeover.iter().any(|t| t == text)
+        {
+            drop(assess);
+            self.repeat_after_takeover(&cmd, &written, timing);
+            return;
+        }
+        if self.run.retype.blocks(&cmd.command) {
+            drop(assess);
+            self.already_typed(&cmd, &written, timing);
             return;
         }
         self.turn.showed = true;
@@ -554,6 +568,11 @@ impl<'a> Dispatcher<'a> {
             self.run.last_dispatch_t = Some(dispatched);
             self.turn.mutated = true;
         }
+        let finished = outcome.error.is_none() && !cut_short;
+        self.run.retype.ran(&cmd.command, finished);
+        if finished && cmd.command.is_mutating() && outcome.via != Via::DryRun {
+            push_capped(&mut self.run.acted, written.to_owned(), MAX_CONFIRMED);
+        }
         let status = status_text(verdict, &outcome);
         if verdict.verdict == Verdict::Confirm {
             // gate が尋ねられなかった（live でない）。status は、live の
@@ -623,6 +642,16 @@ impl<'a> Dispatcher<'a> {
                 self.run.feedback(format!("{written} failed: {e}"));
             }
         }
+        let typed = matches!(
+            cmd.command,
+            Command::Type { .. } | Command::TypeElement { .. }
+        );
+        if typed && finished && sh.cfg.acts() && outcome.via != Via::DryRun {
+            self.run.typed_checks.push(self.run.timings.len());
+            if let Some(text) = cmd.command.typed_text() {
+                push_capped(&mut self.run.typed, text.to_owned(), MAX_CONFIRMED);
+            }
+        }
         self.finish(timing);
     }
 
@@ -643,6 +672,52 @@ impl<'a> Dispatcher<'a> {
             json!({ "turn": self.turn.n, "line": cmd.line, "reason": "superseded" }),
         );
         self.sh.presenter.refused(written, "not run: superseded");
+        self.finish(timing);
+    }
+
+    /// 利用者が操作を引き継いだあと、それまでに打ち終えたテキストをもう一度打とうとした。
+    /// 実行せず、返信の残りも実行しない。実行は利用者に尋ねて終える(ループが見る)。
+    /// 利用者が投稿や送信を取り消したのかもしれず、作り直してはいけないためである。
+    fn repeat_after_takeover(
+        &mut self,
+        cmd: &ParsedCommand,
+        written: &str,
+        mut timing: ActionTiming,
+    ) {
+        self.abort.set();
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        let reason = "not run: already typed before the user took over";
+        self.run.confirm(format!("{written} ({reason})"));
+        self.run.repeat_refused = Some(written.to_owned());
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, reason);
+        self.finish(timing);
+    }
+
+    /// 直前に打ったのと同じテキストを、その間に欄を変えずにまた打とうとした
+    /// ([`crate::retype`])。実行せず、欄を見るよう返す。返信の残りも実行しない。
+    /// 次に同じ行が来れば実行する。
+    fn already_typed(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        self.abort.set();
+        timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
+        let reason = "not run: the same text was just typed";
+        self.run.confirm(format!("{written} ({reason})"));
+        self.run.feedback(format!(
+            "{written} was not run, and neither was the rest of that reply: your earlier type \
+             already typed this text and nothing since then left that field, so it probably \
+             holds the text already. Look at the field first. If the text is there, do not \
+             type it again: press return or click the search or send button. To replace the \
+             text, press cmd+a first. If you really mean to type it again, write the line \
+             again."
+        ));
+        self.sh.log(
+            kinds::SKIPPED,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
+        );
+        self.sh.presenter.refused(written, reason);
         self.finish(timing);
     }
 
@@ -860,6 +935,7 @@ impl<'a> Dispatcher<'a> {
             }
             c if c.is_show() => self.show(c),
             c => {
+                self.sh.presenter.acting(cmd);
                 if let Some(p) = pointer_target(c) {
                     self.sh
                         .presenter

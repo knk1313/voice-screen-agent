@@ -180,6 +180,7 @@ pub fn options(
         log_dir: Some(args::log_dir(a.log_dir.as_deref())),
         confirmer: None,
         host_app_pid: None,
+        capture_hidden_pids: Vec::new(),
         coords: a.coords.map(crate::args::CoordsArg::space),
         frames: a.frames.clone(),
         capture: a.capture.runtime(),

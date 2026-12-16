@@ -133,12 +133,50 @@ pub struct ObservedInput {
     pub tagged: bool,
     /// 単調増加の秒数。意味があるのは差だけ。
     pub t: f64,
+    /// 割り込みの原因をログに残すための、イベントの出どころ。
+    pub detail: InputDetail,
+}
+
+/// 入力イベントの出どころ。割り込みの原因を、次の実際の実行のログで確かめるために
+/// 記録する。打った文字はわからないようにする(文字のキーのキーコードは持たない)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputDetail {
+    /// イベントの型(`CGEventType` の値)。
+    pub event_type: u32,
+    /// 文字でないキー(Return、Tab、Esc、矢印、修飾キーなど)のキーコード。
+    /// 文字のキーと、キー以外のイベントでは `None`。
+    pub named_key: Option<u16>,
+    /// 送ったプロセス(`kCGEventSourceUnixProcessID`)。ハードウェアの入力は 0。
+    pub source_pid: i64,
+    /// イベントソースの状態(`kCGEventSourceStateID`)。
+    pub source_state: i64,
+    /// ポインターの移動量(`kCGMouseEventDeltaX`、`DeltaY`)。
+    pub dx: i64,
+    pub dy: i64,
+}
+
+impl std::fmt::Display for InputDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "event_type={}", self.event_type)?;
+        if let Some(k) = self.named_key {
+            write!(f, " keycode={k}")?;
+        }
+        write!(
+            f,
+            " src_pid={} src_state={} dx={} dy={}",
+            self.source_pid, self.source_state, self.dx, self.dy
+        )
+    }
 }
 
 /// ユーザーがマウスとキーボードに触れていない時間。
 pub trait Activity: Send + Sync {
     /// ユーザーの入力をまだ見ていないときは `Duration::MAX`。
     fn idle_for(&self) -> Duration;
+    /// 最後に割り込みを立てた入力の説明(ログ用)。読むと消える。打った文字は含まない。
+    fn take_takeover_cause(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

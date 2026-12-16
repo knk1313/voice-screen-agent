@@ -60,7 +60,8 @@ Freefallの対応箇所：`act/quartz.py`、`act/interrupt.py`、`capture/backen
 ## スクリーンショット（ScreenCaptureKit）
 
 - ScreenCaptureKitの1枚取りのAPI（`SCScreenshotManager`）を使う。取得の設定で`max_edge`に縮め、RGBAに変える。`CliGrabber`（`/usr/sbin/screencapture`）は、選べる遅い予備として残す
-- 自分のオーバーレイのウィンドウは決して写さない。フィルタは、ScreenCaptureKitが列挙する自分のウィンドウの数で形を選ぶ（`exclusion.rs`）。すべて列挙されていればウィンドウごとに除き、アプリだけ列挙されていればアプリごと除く。どちらでも覆えなければ、キャッシュせずに数え、3回に達したら取得を断る
+- 自分のオーバーレイのウィンドウと、守るプロセス（`GrabOptions::exclude_pids`。`vsa serve --protect-pid`のメニューバーのアプリの作業中の表示とパネル）のウィンドウは決して写さない。モデルがそれを読んで押そうとし、その動きで変化の検出も起きるためである。フィルタは、除くプロセスごとに、ScreenCaptureKitが列挙するウィンドウの数で形を選ぶ（`exclusion.rs`）。どのプロセスもすべて列挙されていればウィンドウごとに除き、ウィンドウのあるどのプロセスもアプリとして列挙されていればアプリごと除く。どちらでも覆えなければ、キャッシュせずに数え、3回に達したら取得を断る
+- `sharingType = none`だけでは外れない。macOS 15.4以降のScreenCaptureKitは、そのウィンドウも写すためである
 - オーバーレイのウィンドウが変わったら、`FilterInvalidator`でフィルタを作り直させる
 - `--overlay`は`--capture cli`と一緒に使えない。`screencapture`ではオーバーレイを隠せないためである
 
@@ -138,7 +139,7 @@ Freefallの対応箇所：`act/ax.py`、`elements.py`、Swiftの`AX.swift`、`Ex
 ピクセルのコマンドの扱いは次のとおり。
 
 1. 左の1回のクリックは、押せる要素なら`AXPress`にし、テキストの要素なら焦点を合わせる
-2. `type`は、焦点のある欄の選択範囲に文字を入れ、値が変わったことを確かめる
+2. `type`は、焦点のある欄の選択範囲に文字を入れ、値が変わったことを確かめる。改行かタブを含むテキストは挿入せず、`fallback`にキーで送らせる（`type #N`も、焦点を合わせたあとは同じ）。AXの挿入では、改行が文字として入るだけでReturnにならないためである
 3. 修飾キーのない1つのキーの押下で、AXに同じ操作があればそれを使う
 4. どれでもなければ`fallback`に渡す
 

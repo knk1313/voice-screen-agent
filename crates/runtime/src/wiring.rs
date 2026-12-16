@@ -385,8 +385,13 @@ pub fn screen_recording_by_capture(
     missing
 }
 
-/// 再生する画像、または macOS ではポインタの下の画面。
-pub fn grabber(frames: &[PathBuf], kind: CaptureKind) -> Result<Grabber, String> {
+/// 再生する画像、または macOS ではポインタの下の画面。`hide_pids` のプロセスのウィンドウは、
+/// ScreenCaptureKit の画像に写さない(自分自身のウィンドウはいつも写さない)。
+pub fn grabber(
+    frames: &[PathBuf],
+    kind: CaptureKind,
+    hide_pids: &[i32],
+) -> Result<Grabber, String> {
     if !frames.is_empty() {
         let g = ReplayGrabber::new(frames.to_vec(), REPLAY_PERIOD)
             .map_err(|e| format!("cannot replay frames: {e}"))?;
@@ -406,7 +411,11 @@ pub fn grabber(frames: &[PathBuf], kind: CaptureKind) -> Result<Grabber, String>
         .ok_or("no display found to capture")?;
     match kind {
         CaptureKind::Sck => {
-            let g = ScreenshotGrabber::new(display, GrabOptions::default())
+            let options = GrabOptions {
+                exclude_pids: hide_pids.to_vec(),
+                ..GrabOptions::default()
+            };
+            let g = ScreenshotGrabber::new(display, options)
                 .map_err(|e| format!("screen capture: {e}"))?;
             let invalidator = Some(g.invalidator());
             Ok(Grabber {
@@ -966,7 +975,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             return;
         }
-        let Err(err) = grabber(&[], CaptureKind::Sck) else {
+        let Err(err) = grabber(&[], CaptureKind::Sck, &[]) else {
             panic!("no capture off macOS");
         };
         assert!(

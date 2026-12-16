@@ -27,7 +27,14 @@ use objc2_core_graphics::{
 use vsa_types::control::ObservedInput;
 use vsa_types::event::InputError;
 
-use crate::classify::{TapHealth, TapVerdict, is_tap_disabled, observe, tap_mask};
+use crate::classify::{TapHealth, TapVerdict, input_detail, is_tap_disabled, observe, tap_mask};
+
+/// `kCGEventSourceUnixProcessID`、`kCGEventSourceStateID`、`kCGMouseEventDeltaX`、
+/// `kCGMouseEventDeltaY`。
+const FIELD_SOURCE_PID: u32 = 41;
+const FIELD_SOURCE_STATE: u32 = 45;
+const FIELD_DELTA_X: u32 = 4;
+const FIELD_DELTA_Y: u32 = 5;
 
 /// run loop の1スライス。停止要求や tap の死が、どれだけ早く見えるか。
 const SLICE_S: f64 = 0.2;
@@ -87,7 +94,19 @@ unsafe extern "C-unwind" fn tap_callback(
     let ev = unsafe { event.as_ref() };
     let keycode = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode);
     let user_data = CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUserData);
-    if let Some(o) = observe(etype.0, keycode, user_data, super::mono_now()) {
+    if let Some(mut o) = observe(etype.0, keycode, user_data, super::mono_now()) {
+        if !o.tagged {
+            // 割り込みの原因をログに残すため(文字のキーのキーコードは残さない)。
+            let field = |n: u32| CGEvent::integer_value_field(Some(ev), CGEventField(n));
+            o.detail = input_detail(
+                etype.0,
+                keycode,
+                field(FIELD_SOURCE_PID),
+                field(FIELD_SOURCE_STATE),
+                field(FIELD_DELTA_X),
+                field(FIELD_DELTA_Y),
+            );
+        }
         // Quartz の中へ unwind してはならない。
         let _ = catch_unwind(AssertUnwindSafe(|| (state.on_input)(o)));
     }

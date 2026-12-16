@@ -214,6 +214,17 @@ enum Plan {
     Queued(String),
 }
 
+/// 守るプロセス(`--protect-pid`。メニューバーのアプリ)のウィンドウも、スクリーンショットに
+/// 写さない。アプリが出す「作業中」の表示とパネルをモデルが読み、押そうとしないようにする。
+fn with_hidden(mut options: RuntimeOptions, protect_pids: &[i32]) -> RuntimeOptions {
+    for p in protect_pids {
+        if !options.capture_hidden_pids.contains(p) {
+            options.capture_hidden_pids.push(*p);
+        }
+    }
+    options
+}
+
 /// エージェント。設定、ランタイム、指示。
 pub struct Agent {
     options: RuntimeOptions,
@@ -235,7 +246,7 @@ impl Agent {
     pub fn new(options: RuntimeOptions, protect_pids: Vec<i32>, hub: Arc<EventHub>) -> Self {
         let (finished, _) = watch::channel(0);
         Self {
-            options,
+            options: with_hidden(options, &protect_pids),
             protect_pids,
             hub,
             runtime: Mutex::new(None),
@@ -915,6 +926,25 @@ mod tests {
 
     fn needs(acts: bool, screen: bool) -> Needs {
         Needs { acts, screen }
+    }
+
+    #[test]
+    fn protected_pids_are_also_hidden_from_the_screenshots() {
+        let options = RuntimeOptions {
+            host_app_pid: Some(7),
+            capture_hidden_pids: vec![42],
+            ..RuntimeOptions::default()
+        };
+        let merged = with_hidden(options, &[42, 4242]);
+        assert_eq!(merged.capture_hidden_pids, vec![42, 4242]);
+        // ランタイムが grabber に渡す一覧は、UI のホストを先にして重複を除く。
+        assert_eq!(vsa_runtime::hidden_pids(&merged), vec![7, 42, 4242]);
+        let agent = Agent::new(
+            RuntimeOptions::default(),
+            vec![300],
+            Arc::new(EventHub::new(1)),
+        );
+        assert_eq!(agent.options.capture_hidden_pids, vec![300]);
     }
 
     #[test]

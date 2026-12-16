@@ -23,6 +23,7 @@ struct SettingsView: View {
             SettingsPage {
                 modelSection
                 behaviorSection
+                activitySection
                 permissionSection
                 apiSection
                 logSection
@@ -136,6 +137,31 @@ struct SettingsView: View {
             Text(value).foregroundStyle(.secondary).monospacedDigit()
             Stepper("", value: binding, in: range, step: step).labelsHidden()
         }
+    }
+
+    // MARK: - 作業中の表示
+
+    private var activitySection: some View {
+        SettingsSection("作業中の表示", footer: "エージェントが動いている間だけ出す。クリックを受けず、エージェントのスクリーンショットにも写らない。保存しなくてもすぐ反映する") {
+            SettingsToggleRow("画面上部の表示",
+                              subtitle: "画面の上の中央（ノッチの位置）に、いまの動きを短く出す",
+                              isOn: activityBinding(\.showsPill))
+            SettingsDivider()
+            SettingsToggleRow("ポインタの横の表示",
+                              subtitle: "ポインタの先に輪を重ね、右下にいまの動きを出す",
+                              isOn: activityBinding(\.showsCursorLabel))
+        }
+    }
+
+    private func activityBinding(_ keyPath: WritableKeyPath<ActivityDisplaySettings, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { controller.activityDisplay[keyPath: keyPath] },
+            set: { value in
+                var next = controller.activityDisplay
+                next[keyPath: keyPath] = value
+                controller.setActivityDisplay(next)
+            }
+        )
     }
 
     // MARK: - 許可

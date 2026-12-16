@@ -33,7 +33,7 @@ use crate::decide::{early_done, replan_watch};
 use crate::dispatch::Dispatcher;
 use crate::log::kinds;
 use crate::prompt::{ContextInput, build_context, system_prompt};
-use crate::run::{Run, View, fill_app_responses};
+use crate::run::{Run, View, fill_app_responses, typed_feedback};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::util::{Abort, AbortOnDrop, cut, describe_element, global_shortcut, halted, snap_point};
@@ -485,6 +485,7 @@ pub(crate) async fn play_turn(
         .max(sh.feed.verified_t().unwrap_or(frame.t))
         .min(request_t);
     fill_app_responses(&mut run.timings, sh);
+    typed_feedback(run, sh.cfg.app_response_timeout);
 
     let cursor = sh
         .cursor

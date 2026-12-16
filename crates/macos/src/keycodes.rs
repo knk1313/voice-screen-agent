@@ -25,7 +25,7 @@ pub mod cg_flag {
 }
 
 /// 名前のあるすべてのキーと修飾キーの固定コード(Carbon の `Events.h` の `kVK_*`)。
-const NAMED_CODES: &[(&str, u16)] = &[
+pub(crate) const NAMED_CODES: &[(&str, u16)] = &[
     ("return", 36),
     ("tab", 48),
     ("space", 49),

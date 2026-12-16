@@ -46,6 +46,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.hasShadow = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        // エージェントのスクリーンショットに写さないよう求める（macOS 15.4 以降は、サーバーの
+        // content filter が `--protect-pid` のこのアプリの窓を除くことで外す）
+        panel.sharingType = .none
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false

@@ -229,6 +229,10 @@ impl Presenter for Presenters {
         self.items.iter().for_each(|p| p.turn(turn, frame_seq));
     }
 
+    fn acting(&self, cmd: &ParsedCommand) {
+        self.items.iter().for_each(|p| p.acting(cmd));
+    }
+
     fn command(&self, cmd: &ParsedCommand, verdict: &Assessment, outcome: &ExecOutcome) {
         self.items
             .iter()

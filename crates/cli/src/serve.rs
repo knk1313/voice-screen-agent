@@ -142,6 +142,7 @@ fn options(a: &ServeArgs, keys: Option<KeyLookup>) -> Result<RuntimeOptions, Str
         // 尋ねる相手はいない。--autonomy ask では、確認が要るコマンドは断る。
         confirmer: None,
         host_app_pid: None,
+        capture_hidden_pids: Vec::new(),
         coords: None,
         frames: a.frames.clone(),
         capture: a.capture.runtime(),

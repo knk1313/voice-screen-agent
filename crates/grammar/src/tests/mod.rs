@@ -71,5 +71,6 @@ pub(crate) fn table() -> Arc<ElementTable> {
             el(12, "Search", true),
         ],
         truncated: false,
+        focused: None,
     })
 }

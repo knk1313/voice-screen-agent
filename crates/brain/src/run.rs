@@ -4,6 +4,7 @@ use tokio::sync::watch;
 use vsa_types::{Frame, SharedFrame, Via, quote};
 
 use crate::brain::Shared;
+use crate::retype::RetypeGuard;
 use crate::timing::ActionTiming;
 use crate::util::{cut, one_line, push_capped};
 
@@ -54,6 +55,20 @@ pub(crate) struct Run {
     pub follow_up: Option<String>,
     /// 次の指示が来たので、始めなかったコマンドがある。
     pub superseded: bool,
+    /// 同じテキストを同じ欄へ続けて打つことを、一度だけ止める。
+    pub retype: RetypeGuard,
+    /// この指示で実行し、エラーなく終わった、状態を変えるコマンドの行。古い順。
+    /// 割り込みのあと、繰り返さないよう伝える。
+    pub acted: Vec<String>,
+    /// まだ画面の変化を伝えていない `type` の、`timings` の添字。
+    pub typed_checks: Vec<usize>,
+    /// この指示で打ち終えたテキスト。古い順。
+    pub typed: Vec<String>,
+    /// 利用者が操作を引き継いだ時点までに打ち終えたテキスト。引き継ぎのあと、同じ
+    /// テキストは打たない(利用者が消したものを、作り直すことになる)。
+    pub typed_before_takeover: Vec<String>,
+    /// 引き継ぎのあと、打ち終えたテキストをもう一度打とうとした行。実行を終える。
+    pub repeat_refused: Option<String>,
 }
 
 impl Run {
@@ -74,6 +89,12 @@ impl Run {
             earlier: Vec::new(),
             follow_up: None,
             superseded: false,
+            retype: RetypeGuard::default(),
+            acted: Vec::new(),
+            typed_checks: Vec::new(),
+            typed: Vec::new(),
+            typed_before_takeover: Vec::new(),
+            repeat_refused: None,
         }
     }
 
@@ -154,6 +175,29 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
             t.app_response_t = Some(f.t);
             t.app_frame_seq = Some(f.seq);
         }
+    }
+}
+
+/// 実行した `type` のあと、画面が変わったかをフィードバックにする。モデルは、打った
+/// 文が画面で見えないと、同じ文をもう一度打つためである。判断は `app_response_t`
+/// ([`fill_app_responses`] で埋めたもの)による。呼ぶ前に埋めておく。
+pub(crate) fn typed_feedback(run: &mut Run, limit: std::time::Duration) {
+    for i in std::mem::take(&mut run.typed_checks) {
+        let Some(t) = run.timings.get(i) else {
+            continue;
+        };
+        let line = cut(&one_line(&t.command), 80);
+        let text = if t.app_response_t.is_some() {
+            format!("{line}: the screen changed after it; check that the text is where you meant.")
+        } else {
+            format!(
+                "{line}: no screen change was seen after it within {:.1} s (the field may not \
+                 have taken the text, or the change is too small to see). Look at the field \
+                 before typing again.",
+                limit.as_secs_f64()
+            )
+        };
+        run.feedback(text);
     }
 }
 

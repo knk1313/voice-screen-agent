@@ -147,7 +147,8 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | --- | --- |
 | `state` | `{ "task": "t_4", "state": "thinking", "detail": "..." }`(`thinking`、`working`、`paused`、`done`、`error`) |
 | `say` | `{ "task": "t_4", "text": "..." }` エージェントからの一言 |
-| `command` | `{ "task": "t_4", "line": "click #12", "verdict": "allow", "error": null }` |
+| `acting` | `{ "task": "t_4", "line": "click #12" }` 判定を通ったコマンドを、いまから実行する（入力を送るコマンドと`open`、`wait`）。終わると`command`が続く |
+| `command` | `{ "task": "t_4", "line": "click #12", "verdict": "allow", "error": null }` 実行し終えた（判定で断ったものも含む） |
 | `refused` | `{ "task": "t_4", "line": "...", "reason": "..." }` |
 | `pausing` | `{ "task": "t_4", "line": "press cmd+delete", "seconds": 3 }` 破壊的な操作の前の待ち |
 | `result` | `GET /v1/tasks/{id}` と同じ形 |
@@ -197,7 +198,7 @@ vsa serve [--port 47821] [--live] [--mode drive|background|guide] [--autonomy au
 
 - `--live` がなければ、どの指示もドライラン(入力をOSに送らない)。確認の質問も始める前の秒読みもない。`--autonomy ask` では、確認が要る操作は断る(聞く相手がいないため)
 - `--keys-stdin`: 起動時に標準入力から1行のJSON(`{"ANTHROPIC_API_KEY":"..."}`)を読み、環境変数より先に使う。そのあと標準入力が閉じたら、実行中の指示を止め、押したままの入力を離して終わる
-- `--protect-pid`: 入力を送らず、画面の部品も読まないプロセス。サーバー自身はいつも含む
+- `--protect-pid`: 入力を送らず、画面の部品も読まず、スクリーンショットにも写さないプロセス。サーバー自身はいつも含む
 - 標準エラーに、アドレス、トークンのファイルの場所(値は出さない)、ライブかドライランか、モデルを1行ずつ出す
 - SIGINT、SIGTERM、SIGHUP では、指示を止め、入力を離し、`server.json` を消して、終了コード0で終わる
 - ポートが使われていれば終了コード1で終わり、ポートの番号を出す。`server.json` の指すサーバーが動いていれば、すでに動いていると出す(確かめるときはトークンを送らず、`401` と `"code":"unauthorized"` が返ればサーバーとみなす)

@@ -39,6 +39,8 @@ pub struct ElementTable {
     pub elements: Vec<Element>,
     /// アプリの要素が、テーブルに載せた数より多いとき true。
     pub truncated: bool,
+    /// キーボードの焦点を持つ要素の id。テーブルに載っていなければ `None`。
+    pub focused: Option<u32>,
 }
 
 impl ElementTable {

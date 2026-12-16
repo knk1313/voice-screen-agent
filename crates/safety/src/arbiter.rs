@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use vsa_types::InputDetail;
 use vsa_types::{Activity, InputKind, InterruptFlag, Mode, ObservedInput, StopFlag, StopKey};
 
 use crate::esc::EscDetector;
@@ -53,6 +55,8 @@ struct State {
     prompts: u32,
     /// これまでに観測したエージェント発のキーダウンの数。
     agent_keys: u64,
+    /// 割り込みフラグを立てた入力の説明。ログに残すまで、最初のものを保つ。
+    cause: Option<String>,
 }
 
 /// 開いている確認プロンプト。[`InputArbiter::open_prompt`] で開き、drop されるまで続く。
@@ -160,7 +164,7 @@ impl InputArbiter {
             }
             st.last_input = Some(now);
             if !stop && self.takeover == Takeover::Interrupt {
-                self.interrupt.set();
+                self.interrupt_for(&mut st, &input, "Esc".to_owned());
             }
             return;
         }
@@ -168,26 +172,41 @@ impl InputArbiter {
             return;
         }
 
-        let counts = match input.kind {
+        let (counts, what) = match input.kind {
             InputKind::MouseMove => {
                 while st.moves.front().is_some_and(|&t| input.t - t > MOVE_WINDOW) {
                     st.moves.pop_front();
                 }
                 st.moves.push_back(input.t);
-                st.moves.len() >= MOVE_EVENTS
+                let span = st.moves.front().map_or(0.0, |&t| input.t - t);
+                let n = st.moves.len();
+                (n >= MOVE_EVENTS, format!("MouseMove x{n} in {span:.2}s"))
             }
             InputKind::KeyDown
             | InputKind::MouseDown
             | InputKind::MouseDrag
-            | InputKind::Scroll => true,
+            | InputKind::Scroll => (true, format!("{:?}", input.kind)),
         };
         if !counts {
             return;
         }
         st.last_input = Some(now);
         if self.takeover == Takeover::Interrupt {
-            self.interrupt.set();
+            self.interrupt_for(&mut st, &input, what);
         }
+    }
+
+    /// 割り込みフラグを立て、まだ原因がなければ、その入力の説明を残す。
+    fn interrupt_for(&self, st: &mut State, input: &ObservedInput, what: String) {
+        if st.cause.is_none() {
+            st.cause = Some(format!("{what} untagged {}", input.detail));
+        }
+        self.interrupt.set();
+    }
+
+    /// 最後に割り込みを立てた入力の説明。読むと消える。
+    pub fn take_takeover_cause(&self) -> Option<String> {
+        self.lock().cause.take()
     }
 
     fn idle_at(&self, now: Instant) -> Duration {
@@ -203,6 +222,10 @@ impl Activity for InputArbiter {
     fn idle_for(&self) -> Duration {
         self.idle_at(Instant::now())
     }
+
+    fn take_takeover_cause(&self) -> Option<String> {
+        InputArbiter::take_takeover_cause(self)
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +238,7 @@ mod tests {
             is_escape: false,
             tagged: false,
             t,
+            detail: InputDetail::default(),
         }
     }
 
@@ -224,7 +248,52 @@ mod tests {
             is_escape: true,
             tagged: false,
             t,
+            detail: InputDetail::default(),
         }
+    }
+
+    #[test]
+    fn the_input_that_interrupted_is_kept_for_the_log() {
+        let (a, _, intr) = arbiter(Takeover::Interrupt);
+        assert_eq!(a.take_takeover_cause(), None);
+        let detail = InputDetail {
+            event_type: 1,
+            named_key: None,
+            source_pid: 0,
+            source_state: 1,
+            dx: 0,
+            dy: 0,
+        };
+        a.handle(ObservedInput {
+            detail,
+            ..input(InputKind::MouseDown, 1.0)
+        });
+        assert!(intr.is_set());
+        // 2 つ目は、最初の原因を上書きしない。
+        a.handle(input(InputKind::KeyDown, 1.1));
+        assert_eq!(
+            a.take_takeover_cause().as_deref(),
+            Some("MouseDown untagged event_type=1 src_pid=0 src_state=1 dx=0 dy=0")
+        );
+        assert_eq!(a.take_takeover_cause(), None);
+        // ポインターの移動は、数えた回数と時間も残す。
+        intr.clear();
+        for (i, t) in [2.0, 2.1, 2.2].into_iter().enumerate() {
+            a.handle(ObservedInput {
+                detail: InputDetail {
+                    event_type: 5,
+                    dx: i as i64 + 1,
+                    ..InputDetail::default()
+                },
+                ..input(InputKind::MouseMove, t)
+            });
+        }
+        let cause = a.take_takeover_cause().unwrap_or_default();
+        assert!(
+            cause.starts_with("MouseMove x3 in 0.20s untagged event_type=5"),
+            "{cause}"
+        );
+        assert!(cause.ends_with("dx=3 dy=0"), "{cause}");
     }
 
     fn arbiter(takeover: Takeover) -> (InputArbiter, StopFlag, InterruptFlag) {
@@ -346,12 +415,14 @@ mod tests {
             is_escape: true,
             tagged: false,
             t: 1.0,
+            detail: InputDetail::default(),
         });
         a.handle(ObservedInput {
             kind: InputKind::MouseDown,
             is_escape: true,
             tagged: false,
             t: 1.1,
+            detail: InputDetail::default(),
         });
         assert!(!stop.is_stopped());
     }

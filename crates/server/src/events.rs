@@ -228,6 +228,14 @@ impl Presenter for EventHub {
         );
     }
 
+    fn acting(&self, cmd: &ParsedCommand) {
+        self.set_detail(cut(&cmd.line, MAX_DETAIL_CHARS));
+        self.publish(
+            "acting",
+            json!({ "task": self.task_value(), "line": escape_hidden(&cmd.line) }),
+        );
+    }
+
     fn refused(&self, line: &str, reason: &str) {
         self.publish(
             "refused",
@@ -311,8 +319,15 @@ mod tests {
             verdict: Verdict::Allow,
             ..Assessment::allow()
         };
+        hub.acting(&parsed("type \"a\u{1b}\""));
         hub.command(&cmd, &verdict, &ExecOutcome::noop(None));
         hub.pausing(&parsed("press cmd+delete"), "rule", 3.0);
+        let ev = sub.next().await.expect("acting");
+        assert_eq!(ev.name, "acting");
+        assert_eq!(
+            ev.data,
+            json!({ "task": null, "line": "type \"a\\u{1b}\"" })
+        );
         let ev = sub.next().await.expect("command");
         assert_eq!(
             ev.data,

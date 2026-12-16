@@ -21,12 +21,12 @@ use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
 use crate::prompt::{Earlier, earlier_lines, follow_up_of};
 use crate::result::{RunResult, RunStatus};
-use crate::run::{Run, fill_app_responses, settle, settle_after_input};
+use crate::run::{Run, fill_app_responses, settle, settle_after_input, shows_screen_after};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::turn::{Queued, Step, Turn, TurnEnd, read_table, step_turn};
 use crate::util::{
-    Pauses, ReleaseReport, SinkGuard, cut, deadline_after, halted, push_capped, secs,
+    Pauses, ReleaseReport, SinkGuard, cut, deadline_after, halted, one_line, push_capped, secs,
     until_deadline,
 };
 
@@ -140,6 +140,34 @@ const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
 /// 区切りフラグで終えた実行の要約。
 pub(crate) const SUPERSEDED: &str = "superseded";
 const INTERRUPTED: &str = "The user interrupted; re-check the screen before acting.";
+
+/// 割り込みのあとのフィードバックに載せる、状態を変えたコマンドの数と、1行の文字数。
+const ACTED_LINES: usize = 8;
+const ACTED_CHARS: usize = 120;
+
+/// 割り込みのあとのフィードバック。この指示ですでに実行した、状態を変えるコマンドを
+/// 挙げ、画面に結果がなくても繰り返さないよう伝える(「Earlier requests」の決まりと
+/// 同じ言い方)。利用者が引き継いで、わざと取り消したかもしれないためである。
+pub(crate) fn interrupted_feedback(acted: &[String]) -> String {
+    if acted.is_empty() {
+        return INTERRUPTED.to_owned();
+    }
+    let start = acted.len().saturating_sub(ACTED_LINES);
+    let lines: Vec<String> = acted
+        .get(start..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|l| cut(&one_line(l), ACTED_CHARS))
+        .collect();
+    format!(
+        "{INTERRUPTED} Already done in this task (confirmed; do not repeat): {}. The user \
+         took over and may have changed or undone their results on purpose: never create, \
+         send, post, pay, delete or type them a second time, even if the screen no longer \
+         shows them. If the rest of the task cannot be done without repeating one of them, \
+         write say \"...\" to tell the user what happened and stop.",
+        lines.join("; ")
+    )
+}
 /// コンテキストのために保持する final の書き起こし（直近 5 件を表示する）。
 const MAX_TRANSCRIPT: usize = 50;
 
@@ -343,6 +371,8 @@ impl Brain {
         } = self;
         let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
         sh.interrupt.clear();
+        // 前の指示の間に残った割り込みの原因を、この指示のものにしない。
+        let _ = takeover_cause(&sh);
         sh.pauses.reset();
         sh.set_decision_error(None);
         if tasks.active().is_none_or(|t| t.title != task) {
@@ -406,7 +436,8 @@ impl Brain {
                     sh.log(kinds::INTERRUPT, json!({ "source": "replan" }));
                 } else {
                     wait_for_idle(&sh, sh.pauses.moved(deadline)).await;
-                    run.feedback(INTERRUPTED);
+                    run.feedback(interrupted_feedback(&run.acted));
+                    run.typed_before_takeover = run.typed.clone();
                 }
                 replanned = false;
                 sh.interrupt.clear();
@@ -455,11 +486,33 @@ impl Brain {
                 result.claimed_done = Some(summary.clone());
             }
             result.commands += end.commands;
+            if let Some(line) = run.repeat_refused.take() {
+                // 引き継ぎの前に済んだ入力を、繰り返そうとした。繰り返さずに尋ねて終える。
+                sink.release();
+                let ask = format!(
+                    "I stopped before repeating {} because it already ran in this task before \
+                     you took over. Tell me if it should run again.",
+                    cut(&one_line(&line), 120)
+                );
+                sh.presenter.say(&ask);
+                sh.log(kinds::ASKED, json!({ "turn": turn, "said": ask }));
+                result.set(RunStatus::Asked, ask);
+                break;
+            }
             run.turn_mutated = end.mutated;
             replanned = end.replanned;
             if end.stopped && sh.halted() {
-                // stop は下で実行を終わらせ、割り込みは上で再計画する。
+                // stop は下で実行を終わらせ、割り込みは上で再計画する。ただし `done` を
+                // 書いたあとの利用者の引き継ぎでは、計画し直さずに終える。
                 sink.release();
+                if let (Some(summary), false, false) = (
+                    end.done_summary.clone(),
+                    sh.stop.is_stopped(),
+                    end.replanned,
+                ) {
+                    done_then_takeover(&sh, &run, &mut result, summary).await;
+                    break;
+                }
                 continue;
             }
             match conclude(&sh, &mut run, &mut result, end, turn, deadline).await {
@@ -471,6 +524,13 @@ impl Brain {
                 }
                 Next::Halted => {
                     sink.release();
+                    // 確かめている間に利用者が操作を引き継いだ。計画し直さずに終える。
+                    if let (Some(summary), false) =
+                        (result.claimed_done.clone(), sh.stop.is_stopped())
+                    {
+                        done_then_takeover(&sh, &run, &mut result, summary).await;
+                        break;
+                    }
                     continue;
                 }
                 // 次の指示が来ている。画面を待たず、ループの先頭で終える。
@@ -732,6 +792,12 @@ fn stop_reason(sh: &Shared) -> String {
     sh.stop.reason().unwrap_or_else(|| "stopped".to_owned())
 }
 
+/// 割り込みを立てた入力の説明(イベントの型、送ったプロセスなど。打った文字は含まない)。
+/// 次の実際の実行のログで、割り込みが本当に利用者の操作だったかを確かめるため。
+fn takeover_cause(sh: &Shared) -> Option<String> {
+    sh.activity.as_ref().and_then(|a| a.take_takeover_cause())
+}
+
 /// 割り込みのあと、ユーザーが `idle_before_resume` のあいだ入力に触れなく
 /// なるまで待つ（実行の締め切りと stop フラグで上限を決める）。
 /// ユーザーが十分長く操作をやめていたはずの時刻までちょうど sleep し、
@@ -739,7 +805,10 @@ fn stop_reason(sh: &Shared) -> String {
 async fn wait_for_idle(sh: &Shared, deadline: Instant) {
     sh.presenter
         .state(AgentState::Paused, "interrupted: waiting for you to finish");
-    sh.log(kinds::INTERRUPT, json!({ "source": "user" }));
+    sh.log(
+        kinds::INTERRUPT,
+        json!({ "source": "user", "cause": takeover_cause(sh) }),
+    );
     let Some(activity) = sh.activity.as_ref() else {
         return;
     };
@@ -877,6 +946,58 @@ async fn conclude(
     Next::Finish
 }
 
+/// `done` を書いたあと、確かめる前か確かめている間に、利用者が操作を引き継いだ。
+/// 実行はここで終える。計画し直さない。利用者が結果を見て、わざと取り消したかも
+/// しれないためである(取り消したあとの画面を見たモデルは、投稿や送信をやり直す)。
+/// 割り込みを見た時点の、最後の操作のあとのフレームがあれば、それで `done` を確かめる。
+/// なければ、または確かめられなければ `Unverified` にする。
+async fn done_then_takeover(sh: &Shared, run: &Run, result: &mut RunResult, summary: String) {
+    sh.log(
+        kinds::INTERRUPT,
+        json!({ "source": "user", "after_done": true, "cause": takeover_cause(sh) }),
+    );
+    // 割り込みはすぐに見える(どの待ちも割り込みと競う)。いま最新のフレームは、利用者が
+    // 何かを取り消す前の画面である(取り消すには数秒かかる)。最後の操作のあとの画面で
+    // なければ使わない。
+    let frame = sh.feed.newest().filter(|f| {
+        run.last_dispatch_t
+            .is_none_or(|d| shows_screen_after(sh, f, d))
+    });
+    sh.log(
+        kinds::DONE_AFTER_INTERRUPT,
+        json!({ "frame_seq": frame.as_ref().map(|f| f.seq) }),
+    );
+    if !sh.cfg.verify_done {
+        result.set(RunStatus::Done, summary);
+        return;
+    }
+    let p = match &frame {
+        Some(f) if sh.decider.is_some() && sh.decider_sees_screen() => unless_stopped(
+            sh,
+            step_done(sh, &run.judged_task(), &summary, &run.said, f, None),
+        )
+        .await
+        .flatten(),
+        _ => None,
+    };
+    result.verified_p = p;
+    match p {
+        Some(p) if p >= sh.cfg.done_threshold => result.set(RunStatus::Done, summary),
+        _ => {
+            let why = match (p, &frame) {
+                (Some(p), _) => format!("step_done p={p:.2} on the last screen before that"),
+                (None, Some(_)) => "no verdict on the last screen before that".to_owned(),
+                (None, None) => "no screenshot from before that showed the result".to_owned(),
+            };
+            result.set(RunStatus::Unverified, summary);
+            result.error = Some(format!(
+                "the user took over after the agent said done; the agent stopped instead of \
+                 acting again ({why})"
+            ));
+        }
+    }
+}
+
 /// [`RunResult::recent`] に入れる行の数。
 const RECENT_LINES: usize = 8;
 
@@ -899,7 +1020,7 @@ async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
     let frame = sh.feed.newest()?;
     let table = read_table(sh, &frame).await;
     let task = run.judged_task();
-    step_done(sh, &task, summary, &frame, table.as_deref()).await
+    step_done(sh, &task, summary, &run.said, &frame, table.as_deref()).await
 }
 
 fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunResult {

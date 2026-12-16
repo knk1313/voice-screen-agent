@@ -319,6 +319,51 @@ async fn click_focuses_a_field_and_type_inserts_into_it() {
 }
 
 #[tokio::test]
+async fn text_with_a_newline_is_typed_as_keys_not_inserted() {
+    // AX の挿入は改行を文字として入れるだけで、Return にならない。キーで送る。
+    let mut r = rig();
+    let f = frame();
+    let out = r.exec.execute(&click(150, 210), Some(&f)).await;
+    assert_eq!(out.via, Via::AxFocus);
+    let cmd = pc(Command::Type {
+        text: "ada\n".into(),
+    });
+    let out = r.exec.execute(&cmd, Some(&f)).await;
+    assert_delegated(&out, &cmd);
+    assert_eq!(r.sink.executed(), vec![cmd]);
+    // AX では何も書き込んでいない。
+    assert_eq!(r.tree.string(r.ids.field, "AXValue").as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn type_element_with_a_tab_focuses_then_types_keys() {
+    let mut r = rig();
+    let f = frame();
+    assert!(r.source.read(Mapping::for_frame(&f), f.seq).is_some());
+    let to = element_id(&r, "To");
+    let out = r
+        .exec
+        .execute(
+            &pc(Command::TypeElement {
+                id: to,
+                text: "Jev\tnext".into(),
+            }),
+            Some(&f),
+        )
+        .await;
+    assert_eq!(out.error, None);
+    let executed = r.sink.executed();
+    assert_eq!(
+        executed.iter().map(|c| &c.command).collect::<Vec<_>>(),
+        vec![&Command::Type {
+            text: "Jev\tnext".into()
+        }]
+    );
+    // AX では何も書き込んでいない。
+    assert_eq!(r.tree.string(r.ids.field, "AXValue").as_deref(), Some(""));
+}
+
+#[tokio::test]
 async fn click_without_an_ax_target_is_delegated_unchanged() {
     let mut r = rig();
     let f = frame();

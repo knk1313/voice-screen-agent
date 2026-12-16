@@ -101,6 +101,9 @@ pub struct RuntimeOptions {
     /// エージェント自身の UI をホストするプロセス(アプリ)。そこへの入力は拒否し、
     /// そのコントロールは読まない。
     pub host_app_pid: Option<i32>,
+    /// スクリーンショットに写さないウィンドウの持ち主(`vsa serve --protect-pid` のメニューバーの
+    /// アプリ)。`host_app_pid` も写さない。自分自身のウィンドウは、これによらず写さない。
+    pub capture_hidden_pids: Vec<i32>,
     /// planner が座標をどう書くか。`None` ならモデルの慣習に従う。
     pub coords: Option<CoordinateSpace>,
     /// 画面をキャプチャする代わりに、これらの画像を再生する(ドライランのみ)。
@@ -163,6 +166,7 @@ impl Default for RuntimeOptions {
             log_dir: None,
             confirmer: None,
             host_app_pid: None,
+            capture_hidden_pids: Vec::new(),
             coords: None,
             frames: Vec::new(),
             capture: CaptureKind::Sck,
@@ -257,6 +261,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// shutdown での release が、バックエンドを待つ最大の時間。
 const RELEASE_WAIT: Duration = Duration::from_millis(500);
+
+/// スクリーンショットに写さないプロセス: エージェントの UI をホストするアプリと、
+/// `capture_hidden_pids`(重複を除く)。
+pub fn hidden_pids(options: &RuntimeOptions) -> Vec<i32> {
+    let mut out: Vec<i32> = options.host_app_pid.into_iter().collect();
+    for p in &options.capture_hidden_pids {
+        if !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    out
+}
 
 /// live のセッションに必要な権限を、まとめて返す。
 pub fn permission_needs(microphone: bool) -> PermissionNeeds {
@@ -364,10 +380,11 @@ impl Runtime {
             )));
         }
         let models = build_models(&options, &plan, &say)?;
+        let hidden = hidden_pids(&options);
         if plan.acts() && cfg!(target_os = "macos") {
             // Screen Recording を決めるのは、preflight ではなく ScreenCaptureKit である。
             let sck = (options.capture == CaptureKind::Sck)
-                .then(|| wiring::grabber(&options.frames, options.capture).is_ok());
+                .then(|| wiring::grabber(&options.frames, options.capture, &hidden).is_ok());
             let missing = wiring::screen_recording_by_capture(
                 vsa_macos::request_missing(&permission_needs(options.microphone)),
                 sck,
@@ -397,7 +414,7 @@ impl Runtime {
             drop(input.install(Box::new(backend)));
         }
 
-        let grab = wiring::grabber(&options.frames, options.capture).map_err(|e| {
+        let grab = wiring::grabber(&options.frames, options.capture, &hidden).map_err(|e| {
             if cfg!(target_os = "macos") {
                 RuntimeError::Other(e)
             } else {

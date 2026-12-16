@@ -149,7 +149,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
             return 1;
         }
     };
-    let grabber = match vsa_runtime::wiring::grabber(&args.frames, args.capture.runtime()) {
+    let grabber = match vsa_runtime::wiring::grabber(&args.frames, args.capture.runtime(), &[]) {
         Ok(g) => g.grabber,
         Err(e) => {
             errln!("vsa: {e}");

@@ -41,7 +41,7 @@ pub use clock::SessionClock;
 pub use command::{
     Command, HoldTarget, Parsed, ParsedCommand, Rejected, ReleaseTarget, TaskOp, quote,
 };
-pub use control::{Activity, InputKind, InterruptFlag, ObservedInput, StopFlag};
+pub use control::{Activity, InputDetail, InputKind, InterruptFlag, ObservedInput, StopFlag};
 pub use decide::{Answer, AnswerValue, Decider, Question, QuestionKind};
 pub use element::{Element, ElementSource, ElementTable};
 pub use event::{HeldState, InputBackend, InputError, OsEvent, PostTarget};
@@ -50,7 +50,9 @@ pub use frame::{
     CaptureError, DisplayGeometry, Frame, FrameFeed, RawImage, ScreenGrabber, SharedFrame,
 };
 pub use geometry::{GlobalPoint, Mapping, Point, Rect, fit_size};
-pub use key::{Key, Modifiers, MouseButton, SAFE_COMBOS, SAFE_KEYS};
+pub use key::{
+    Key, Modifiers, MouseButton, SAFE_COMBOS, SAFE_KEYS, key_in_text, text_presses_keys,
+};
 pub use log::{EventLog, NullLog};
 pub use mode::{Autonomy, Mode, StopKey};
 pub use model::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};

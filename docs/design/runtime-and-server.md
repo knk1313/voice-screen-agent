@@ -46,7 +46,7 @@ vsa-runtime  1つのセッション：モデル、キャプチャ、タップ、
 
 ### 守るプロセス
 
-守るpidは、エージェントのUIを持つアプリ（`host_app_pid`）と、フロントエンドが足すものである。CLIは、そのターミナルと、`yes`を打ったアプリを足す。サーバーは、自分自身と`--protect-pid`を足す。
+守るpidは、エージェントのUIを持つアプリ（`host_app_pid`）と、フロントエンドが足すものである。CLIは、そのターミナルと、`yes`を打ったアプリを足す。サーバーは、自分自身と`--protect-pid`を足す。サーバーは`--protect-pid`を`capture_hidden_pids`にも入れ、そのウィンドウをスクリーンショットから除く（[macOS](macos.md#スクリーンショットscreencapturekit)）。
 
 - 操作する実行は、守るpidへの入力を断る（`GateConfig::own_terminal`）
 - 守るpidがキーボードの焦点（`AXFocusedApplication`）を持つ間、キーを断る。前面を切り替えないパネルがあるためである

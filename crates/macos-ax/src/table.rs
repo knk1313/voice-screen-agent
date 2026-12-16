@@ -269,6 +269,8 @@ pub(crate) struct Candidate<N> {
     pub window: usize,
     /// web area の内側(ブラウザのページの内容、Electron のビュー)。
     pub in_web: bool,
+    /// アプリのフォーカス中の要素。
+    pub focused: bool,
 }
 
 /// 走査で見つかったもの。
@@ -465,6 +467,7 @@ fn candidate<N: AxNode>(
         },
         window: at.window,
         in_web: at.clip.is_some(),
+        focused: false,
     })
 }
 
@@ -609,8 +612,9 @@ pub(crate) fn walk_focused<N: AxNode>(
             child_at.owner = None;
         }
         if let Some(l) = read.listed
-            && let Some(c) = candidate(&n, &role, read.frame, l, m, &at)
+            && let Some(mut c) = candidate(&n, &role, read.frame, l, m, &at)
         {
+            c.focused = focused.is_some_and(|f| f.same_as(&n));
             let owned_text = context && at.clip.is_some() && at.owner.is_some();
             if owned_text {
                 // 名前のない web コントロールのテキストが、その名前になる。
@@ -712,8 +716,12 @@ pub(crate) fn build_table<N>(
     let (kept, cut) = order_and_cap(result.candidates, limit, result.web_focused);
     let mut elements = Vec::with_capacity(kept.len());
     let mut entries = Vec::with_capacity(kept.len());
+    let mut focused = None;
     for (i, c) in kept.into_iter().enumerate() {
         let id = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        if c.focused {
+            focused = Some(id);
+        }
         elements.push(Element {
             id,
             role: c.role,
@@ -732,6 +740,7 @@ pub(crate) fn build_table<N>(
             height: mapping.shot_h,
             elements,
             truncated: cut || result.cut_short,
+            focused,
         }),
         mapping,
         entries,
@@ -997,6 +1006,7 @@ mod tests {
             snapshot: s,
             window: 0,
             in_web: false,
+            focused: false,
         }
     }
 
@@ -1802,6 +1812,29 @@ mod tests {
             .position(|n| n == "AXTextField Address and search bar");
         let create_at = all.iter().position(|n| n == "AXButton Create");
         assert!(address_at < create_at, "{all:?}");
+    }
+
+    #[test]
+    fn the_focused_field_is_marked_in_the_table() {
+        let (tree, app, address, _) = browser(3);
+        tree.set_focused(Some(address));
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let Some(t) = core.read(mapping(), 1) else {
+            panic!("no table");
+        };
+        let focused = t.focused.and_then(|id| t.get(id));
+        assert_eq!(
+            focused.and_then(|e| e.name.as_deref()),
+            Some("Address and search bar")
+        );
+        // フォーカスがテーブルの外(web area 自体)にあれば、印は付かない。
+        let (tree, app, _, web) = browser(3);
+        tree.set_focused(Some(web));
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let Some(t) = core.read(mapping(), 1) else {
+            panic!("no table");
+        };
+        assert_eq!(t.focused, None);
     }
 
     #[test]

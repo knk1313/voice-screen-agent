@@ -41,6 +41,7 @@ circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear   (an `ink ` pre
 ## 引用符、制御文字、上限
 
 - `type`、`open`、`done`は、テキストを二重引用符で囲む。`say`と`note`は囲まなくてよい
+- `type`の`\n`はReturnを押し、`\t`はTabを押す（[入力の組み立て](capture-and-input.md#入力の組み立て)）
 - `type`、`say`、`note`、`done`、`task add`では、`\n`、`\r`、`\t`（とU+2028、U+2029）以外の制御文字を断る。書式の文字は通し、表示する側がエスケープする
 - 上限は次のとおり
 

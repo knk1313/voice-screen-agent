@@ -2,7 +2,9 @@
 //! スクリーンショット。GPU が要求サイズに縮小するので、5K ディスプレイでも、
 //! 1280 px のものとコストはほぼ同じである。
 //!
-//! 自分たちのウィンドウ(オーバーレイ)は、画像に決して写ってはならない。macOS 15.4 以降、
+//! 自分たちのウィンドウ(オーバーレイ)と、守るプロセス(`GrabOptions::exclude_pids`。
+//! `vsa serve --protect-pid` のメニューバーのアプリ)のウィンドウは、画像に決して写っては
+//! ならない。モデルがそれを読んで押そうとし、その動きで変化の検出も起きてしまう。macOS 15.4 以降、
 //! ScreenCaptureKit は共有タイプが `none` のウィンドウもキャプチャするので、それを
 //! 除外できるのは content filter だけになる。filter は自分たちのウィンドウを1つずつ除外し、
 //! 画面上の自分たちのウィンドウ数が変わるとすぐに作り直す(オーバーレイは、grabber を
@@ -39,7 +41,9 @@ use objc2_screen_capture_kit::{
 use vsa_types::fit_size;
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
-use crate::exclusion::{ExclusionForm, UnsureCount, exclusion_form};
+use crate::exclusion::{
+    ExclusionForm, OwnerWindows, UnsureCount, excluded_pids, exclusion_form_for,
+};
 use crate::pixels::{layout_from_bitmap_info, to_rgba_into};
 use crate::windows::window_count;
 use crate::{FilterInvalidator, GrabOptions};
@@ -71,8 +75,8 @@ unsafe impl<T> Send for Handoff<T> {}
 struct CachedFilter {
     filter: Retained<SCContentFilter>,
     built: Instant,
-    /// 作ったときの、画面上の自分たちのウィンドウ数。
-    own_windows: usize,
+    /// 作ったときの、除くプロセスごとの画面上のウィンドウ数。
+    own_windows: Vec<(i32, usize)>,
     /// 表示しているすべてのウィンドウをカバーしている。不確実な filter は再利用しない。
     complete: bool,
 }
@@ -171,9 +175,15 @@ fn own_pid() -> i32 {
     i32::try_from(std::process::id()).unwrap_or(-1)
 }
 
-/// いま自分たちが所有している画面上のウィンドウの数(ウィンドウ一覧の呼び出し1回)。
-fn own_window_count() -> usize {
-    window_count(&super::on_screen_windows(), own_pid())
+/// 除くプロセスごとの、画面上のウィンドウの数(ウィンドウ一覧の呼び出し1回)。
+fn owner_window_counts(pids: &[i32]) -> Vec<(i32, usize)> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let windows = super::on_screen_windows();
+    pids.iter()
+        .map(|p| (*p, window_count(&windows, *p)))
+        .collect()
 }
 
 impl ScreenshotGrabber {
@@ -219,12 +229,18 @@ impl ScreenshotGrabber {
         self.invalidator.clone()
     }
 
-    /// 自分たちのディスプレイ向けの、自分たちのウィンドウ(と `exclude_bundle_ids` の
-    /// アプリ)を除外する filter を作る。表示している `own_windows` のすべてを
-    /// どれだけ確実にカバーしているかを返す。
+    /// 画像から除くプロセス。自分自身(除くとき)と、守るプロセス。
+    fn owner_pids(&self) -> Vec<i32> {
+        let own = self.options.exclude_own_process.then(own_pid);
+        excluded_pids(own, &self.options.exclude_pids)
+    }
+
+    /// 自分たちのディスプレイ向けの、除くプロセスのウィンドウ(と `exclude_bundle_ids` の
+    /// アプリ)を除外する filter を作る。`shown`(除くプロセスごとの画面上のウィンドウ数)の
+    /// すべてをどれだけ確実にカバーしているかを返す。
     fn build_filter(
         &self,
-        own_windows: usize,
+        shown: &[(i32, usize)],
     ) -> Result<(Retained<SCContentFilter>, ExclusionForm), CaptureError> {
         let content = shareable_content(self.preflight_denied)?;
         // SAFETY (all calls in this block): 生きた ScreenCaptureKit のオブジェクトに対する、
@@ -239,34 +255,46 @@ impl ScreenshotGrabber {
                     self.display.display_id
                 ))
             })?;
-        let own = own_pid();
-        let exclude_own = self.options.exclude_own_process;
         // SAFETY: 上と同じ。
         let apps = unsafe { content.applications() };
-        let own_app: Option<Retained<SCRunningApplication>> = if exclude_own {
-            apps.iter().find(|a| unsafe { a.processID() } == own)
-        } else {
-            None
-        };
+        let owner_apps: Vec<Retained<SCRunningApplication>> = apps
+            .iter()
+            .filter(|a| {
+                let pid = unsafe { a.processID() };
+                shown.iter().any(|(p, _)| *p == pid)
+            })
+            .collect();
+        let app_listed = |pid: i32| owner_apps.iter().any(|a| unsafe { a.processID() } == pid);
         let none_windows = NSArray::<SCWindow>::new();
         if self.options.exclude_bundle_ids.is_empty() {
-            // 自分たちのウィンドウを1つずつ。bundle のないバイナリが `applications` に
+            // 除くプロセスのウィンドウを1つずつ。bundle のないバイナリが `applications` に
             // 列挙されているかどうかにかかわらず、これは動く。
-            let mine: Vec<Retained<SCWindow>> = if exclude_own {
-                unsafe { content.windows() }
-                    .iter()
-                    .filter(|w| {
-                        unsafe { w.owningApplication() }
-                            .is_some_and(|a| unsafe { a.processID() } == own)
+            let mine: Vec<Retained<SCWindow>> = unsafe { content.windows() }
+                .iter()
+                .filter(|w| {
+                    unsafe { w.owningApplication() }.is_some_and(|a| {
+                        let pid = unsafe { a.processID() };
+                        shown.iter().any(|(p, _)| *p == pid)
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let wanted = if exclude_own { own_windows } else { 0 };
-            let form = exclusion_form(wanted, mine.len(), own_app.is_some());
-            if let (ExclusionForm::Application, Some(app)) = (form, own_app) {
-                let excluded = NSArray::from_retained_slice(&[app]);
+                })
+                .collect();
+            let owners: Vec<OwnerWindows> = shown
+                .iter()
+                .map(|(pid, count)| OwnerWindows {
+                    shown: *count,
+                    listed: mine
+                        .iter()
+                        .filter(|w| {
+                            unsafe { w.owningApplication() }
+                                .is_some_and(|a| unsafe { a.processID() } == *pid)
+                        })
+                        .count(),
+                    app_listed: app_listed(*pid),
+                })
+                .collect();
+            let form = exclusion_form_for(&owners);
+            if form == ExclusionForm::Application {
+                let excluded = NSArray::from_retained_slice(&owner_apps);
                 // SAFETY: designated initializer に、有効で null でない引数を渡している。
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
@@ -290,7 +318,7 @@ impl ScreenshotGrabber {
             return Ok((filter, form));
         }
         // 他のアプリも除外する場合: アプリ単位の形にする(同時に個別のウィンドウは
-        // 除外できない)。その中に自分たちのアプリも含める。
+        // 除外できない)。その中に除くプロセスのアプリも含める。
         let mut excluded: Vec<Retained<SCRunningApplication>> = apps
             .iter()
             .filter(|a| {
@@ -301,14 +329,19 @@ impl ScreenshotGrabber {
                     .any(|b| b.eq_ignore_ascii_case(&bundle))
             })
             .collect();
-        let form = if !exclude_own || own_windows == 0 {
+        let form = if shown.iter().all(|(_, n)| *n == 0) {
             ExclusionForm::Windows
-        } else if own_app.is_some() {
+        } else if shown.iter().all(|(p, n)| *n == 0 || app_listed(*p)) {
             ExclusionForm::Application
         } else {
             ExclusionForm::Unsure
         };
-        excluded.extend(own_app);
+        for app in owner_apps {
+            let pid = unsafe { app.processID() };
+            if !excluded.iter().any(|a| unsafe { a.processID() } == pid) {
+                excluded.push(app);
+            }
+        }
         let apps = NSArray::from_retained_slice(&excluded);
         // SAFETY: designated initializer に、有効で null でない引数を渡している。
         let filter = unsafe {
@@ -323,26 +356,23 @@ impl ScreenshotGrabber {
     }
 
     /// キャッシュした filter。古い場合、不完全な場合、要求された場合、または作成後に
-    /// 画面上の自分たちのウィンドウ数が変わった場合に作り直す。作り直すときは、
+    /// 除くプロセスの画面上のウィンドウ数が変わった場合に作り直す。作り直すときは、
     /// ディスプレイのジオメトリも更新する(解像度や配置が変わっているかもしれない)。
     fn filter(&mut self) -> Result<Retained<SCContentFilter>, CaptureError> {
-        let own_windows = if self.options.exclude_own_process {
-            own_window_count()
-        } else {
-            0
-        };
+        let shown = owner_window_counts(&self.owner_pids());
         let forced = self.invalidator.take();
         if let Some(c) = self.filter.as_ref().filter(|c| {
-            !forced && c.complete && c.built.elapsed() < FILTER_TTL && c.own_windows == own_windows
+            !forced && c.complete && c.built.elapsed() < FILTER_TTL && c.own_windows == shown
         }) {
             return Ok(c.filter.clone());
         }
         self.filter = None;
-        let (filter, form) = self.build_filter(own_windows)?;
+        let (filter, form) = self.build_filter(&shown)?;
         if self.unsure.record(form, captures_unshared_windows()) {
             return Err(CaptureError::Failed(
-                "our own overlay windows are not listed by ScreenCaptureKit, so they cannot be \
-                 left out of the screenshot; run without --overlay"
+                "our own windows (the overlay, or the menu bar app given with --protect-pid) are \
+                 not listed by ScreenCaptureKit, so they cannot be left out of the screenshot; \
+                 run without --overlay, or restart the app"
                     .to_owned(),
             ));
         }
@@ -353,7 +383,7 @@ impl ScreenshotGrabber {
         self.filter = Some(CachedFilter {
             filter: filter.clone(),
             built: Instant::now(),
-            own_windows,
+            own_windows: shown,
             complete: form != ExclusionForm::Unsure,
         });
         Ok(filter)

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use vsa_types::{Command, HeldState, Point, StopFlag};
+use vsa_types::{Command, HeldState, Point, StopFlag, text_presses_keys};
 
 use crate::node::{
     AttrValue, AxNode, CONTAINER_ROLES, attr, frame_from, is_press_role, is_secure, is_text_role,
@@ -77,7 +77,9 @@ pub(crate) fn route(cmd: &Command, held: &HeldState) -> Route {
             button: vsa_types::MouseButton::Left,
             count: 1,
         } if plain => Route::Pixel(AxAttempt::Click(*at)),
-        Command::Type { text } if plain && !text.is_empty() => {
+        // 改行とタブはキーとして送る(`vsa_types::key_in_text`)。AX の挿入では、
+        // 文字として入るだけで Return や Tab にならない。
+        Command::Type { text } if plain && !text.is_empty() && !text_presses_keys(text) => {
             Route::Pixel(AxAttempt::Insert(text.clone()))
         }
         Command::Press { keys } if plain => match keys.as_slice() {

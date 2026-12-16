@@ -28,6 +28,7 @@ mod inspect;
 pub mod log;
 pub mod prompt;
 mod result;
+mod retype;
 mod run;
 pub mod tasks;
 mod timing;

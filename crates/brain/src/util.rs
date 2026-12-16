@@ -427,6 +427,7 @@ mod tests {
                 el(2, Rect::new(90, 90, 40, 20), Some("OK")),
             ],
             truncated: false,
+            focused: None,
         };
         let parsed = |line: &str| match vsa_grammar::parse_line(
             line,

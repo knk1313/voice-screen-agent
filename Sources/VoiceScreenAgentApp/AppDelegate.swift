@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var panel: PanelController?
     private lazy var settingsWindow = SettingsWindowController(controller: controller)
+    /// 画面上部のピルとポインタの横のラベル
+    private var activityOverlay: ActivityOverlayController?
     /// パネルを開いたときに前面にあったアプリ。指示を送る前に前面へ戻す
     private var targetApp: NSRunningApplication?
 
@@ -35,10 +37,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.blockedSourcePID = { [weak self] in self?.controller.serverPID }
         self.panel = panel
 
+        let overlay = ActivityOverlayController(settings: controller.activityDisplay)
+        activityOverlay = overlay
         controller.onStateChange = { [weak self] state in
             self?.updateIcon(state.phase)
+            self?.activityOverlay?.update(state.activity)
+        }
+        controller.onActivityDisplayChange = { [weak self] settings in
+            self?.activityOverlay?.apply(settings)
         }
         updateIcon(controller.state.phase)
+        overlay.update(controller.state.activity)
         controller.launch()
     }
 

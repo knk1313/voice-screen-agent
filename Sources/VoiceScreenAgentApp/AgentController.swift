@@ -10,9 +10,13 @@ final class AgentController: ObservableObject {
     @Published private(set) var logLines: [String] = []
     /// キーチェーンにキーがある環境変数の名前
     @Published private(set) var savedKeyNames: Set<String> = []
+    /// 「作業中の表示」の設定。サーバーの引数ではないので、変えても起動し直さない
+    @Published private(set) var activityDisplay: ActivityDisplaySettings
 
-    /// 状態が変わったとき（メニューバーのアイコンを変える）
+    /// 状態が変わったとき（メニューバーのアイコンと「作業中」の表示を変える）
     var onStateChange: ((AgentState) -> Void)?
+    /// 「作業中の表示」の設定が変わったとき
+    var onActivityDisplayChange: ((ActivityDisplaySettings) -> Void)?
 
     let paths = AppPaths()
     private let defaults = UserDefaults.standard
@@ -43,6 +47,7 @@ final class AgentController: ObservableObject {
     init() {
         let loaded = AppSettings.load(from: UserDefaults.standard)
         settings = loaded
+        activityDisplay = ActivityDisplaySettings.load(from: UserDefaults.standard)
         serverPort = loaded.port
         refreshSavedKeys()
 
@@ -343,6 +348,14 @@ final class AgentController: ObservableObject {
         refreshSavedKeys()
         restartIfNeeded()
         return nil
+    }
+
+    /// 「作業中の表示」の設定を保存して、すぐ反映する
+    func setActivityDisplay(_ newValue: ActivityDisplaySettings) {
+        guard newValue != activityDisplay else { return }
+        newValue.save(to: defaults)
+        activityDisplay = newValue
+        onActivityDisplayChange?(newValue)
     }
 
     func rotateToken() {

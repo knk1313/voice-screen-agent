@@ -331,6 +331,10 @@ fn try_element_ax<N: AxNode>(
             let Some(field) = field else {
                 return AxStep::TypeKeys { click_first: false };
             };
+            if vsa_types::text_presses_keys(text) {
+                // 改行とタブはキーとして送る。フォーカスしたフィールドにキーで入力する。
+                return AxStep::TypeKeys { click_first: false };
+            }
             insert_step(
                 &field,
                 text,

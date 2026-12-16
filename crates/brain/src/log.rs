@@ -70,6 +70,9 @@ pub mod kinds {
     pub const ASKED: &str = "asked";
     /// `step_done` が、まだ完了していないと答えた。`turn`、`p`。
     pub const NOT_DONE: &str = "not_done";
+    /// 確かめる前か確かめている間に割り込まれた `done` を、割り込みのあとに
+    /// 確かめ直す。`turn`。
+    pub const DONE_AFTER_INTERRUPT: &str = "done_after_interrupt";
     /// `done` の事前確認（最前面のアプリ）。`ok`、`reason`。
     pub const DONE_CHECK: &str = "done_check";
     /// 並行して走らせた `step_done` が答えた。`turn`、`p`。

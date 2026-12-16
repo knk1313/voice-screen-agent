@@ -140,6 +140,9 @@ pub struct GrabOptions {
     pub exclude_own_process: bool,
     /// これらのアプリ(bundle identifier)も除外する。
     pub exclude_bundle_ids: Vec<String>,
+    /// これらのプロセスのウィンドウも除外する(`vsa serve --protect-pid` のメニューバーのアプリ。
+    /// エージェントの状態を出すそのアプリの表示を、モデルが読んで押そうとしないように)。
+    pub exclude_pids: Vec<i32>,
     /// ポインタを画像に描く。既定は true。
     pub shows_cursor: bool,
 }
@@ -149,6 +152,7 @@ impl Default for GrabOptions {
         Self {
             exclude_own_process: true,
             exclude_bundle_ids: Vec::new(),
+            exclude_pids: Vec::new(),
             shows_cursor: true,
         }
     }

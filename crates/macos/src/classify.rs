@@ -1,11 +1,11 @@
 //! Quartz のイベント型の番号と、入力 tap とイベント post が使う純粋な分類。FFI は
 //! なく、番号は `CGEventType` の値である。
 
-use vsa_types::control::{InputKind, ObservedInput};
+use vsa_types::control::{InputDetail, InputKind, ObservedInput};
 use vsa_types::key::MouseButton;
 
 use crate::AGENT_TAG;
-use crate::keycodes::ESCAPE_KEY_CODE;
+use crate::keycodes::{ESCAPE_KEY_CODE, NAMED_CODES};
 
 /// `CGEventType` の生の値。
 pub mod event_type {
@@ -81,7 +81,37 @@ pub fn observe(etype: u32, keycode: i64, user_data: i64, t: f64) -> Option<Obser
         is_escape: kind == InputKind::KeyDown && keycode == i64::from(ESCAPE_KEY_CODE),
         tagged: user_data == AGENT_TAG,
         t,
+        detail: InputDetail::default(),
     })
+}
+
+/// 割り込みの原因をログに残すための、イベントの出どころ([`InputDetail`])。キーダウンは、
+/// 文字でない名前のあるキー(Return、Tab、Esc、矢印、修飾キーなど)だけキーコードを残す。
+/// 文字のキーとスペースは残さない(打った文字がわかってしまう)。
+pub fn input_detail(
+    etype: u32,
+    keycode: i64,
+    source_pid: i64,
+    source_state: i64,
+    dx: i64,
+    dy: i64,
+) -> InputDetail {
+    let named_key = (etype == event_type::KEY_DOWN)
+        .then(|| u16::try_from(keycode).ok())
+        .flatten()
+        .filter(|code| {
+            NAMED_CODES
+                .iter()
+                .any(|(name, c)| c == code && *name != "space")
+        });
+    InputDetail {
+        event_type: etype,
+        named_key,
+        source_pid,
+        source_state,
+        dx,
+        dy,
+    }
 }
 
 /// (down、up、dragged の)イベント型と、ボタンに対応する `CGMouseButton`。
@@ -211,6 +241,32 @@ mod tests {
             Some(InputKind::MouseDrag)
         );
         assert_eq!(observe(event_type::KEY_UP, 53, 0, 0.0), None);
+    }
+
+    #[test]
+    fn input_detail_keeps_named_keys_but_never_characters() {
+        let enter = input_detail(event_type::KEY_DOWN, 36, 0, 1, 0, 0);
+        assert_eq!(enter.named_key, Some(36));
+        assert_eq!(
+            enter.to_string(),
+            "event_type=10 keycode=36 src_pid=0 src_state=1 dx=0 dy=0"
+        );
+        // 文字のキー(a = 0)とスペースは残さない。
+        assert_eq!(
+            input_detail(event_type::KEY_DOWN, 0, 0, 1, 0, 0).named_key,
+            None
+        );
+        assert_eq!(
+            input_detail(event_type::KEY_DOWN, 49, 0, 1, 0, 0).named_key,
+            None
+        );
+        // マウスのイベントにはキーコードがない。
+        let moved = input_detail(event_type::MOUSE_MOVED, 36, 412, 0, 3, -2);
+        assert_eq!(moved.named_key, None);
+        assert_eq!(
+            moved.to_string(),
+            "event_type=5 src_pid=412 src_state=0 dx=3 dy=-2"
+        );
     }
 
     #[test]

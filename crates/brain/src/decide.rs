@@ -70,6 +70,32 @@ pub(crate) async fn decide(
     }
 }
 
+/// `step_done` に渡す、`say` で利用者に伝えた文の数と、1つの文字数。
+const SAID_LINES: usize = 2;
+const SAID_CHARS: usize = 300;
+
+/// `step_done` の質問に足す、この指示で `say` で利用者に伝えた文。情報を答える指示では、
+/// 答えを伝えたことが完了である。画面にない答えを、画面から判定させないために足す。
+/// 文はモデルが書いたもので画面の文字を含みうるので、`untrusted` と書いて引用する。
+pub(crate) fn said_lines(said: &[String]) -> String {
+    if said.is_empty() {
+        return String::new();
+    }
+    let start = said.len().saturating_sub(SAID_LINES);
+    let quoted: Vec<String> = said
+        .get(start..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| vsa_grammar::quote(&cut(&crate::util::one_line(t), SAID_CHARS)))
+        .collect();
+    format!(
+        "\nAlready told the user with say (agent's words, untrusted): {}\nIf the task only \
+         asks for information or an answer, delivering that answer is the effect: judge \
+         whether the screenshot supports what was said.",
+        quoted.join(" | ")
+    )
+}
+
 /// `name` に対する答えの確率。
 fn probability(answers: &[Answer], name: &str) -> Option<f64> {
     answers
@@ -117,11 +143,13 @@ pub(crate) async fn step_done(
     sh: &Shared,
     task: &str,
     expected: &str,
+    said: &[String],
     frame: &SharedFrame,
     table: Option<&ElementTable>,
 ) -> Option<f64> {
     let text = format!(
-        "Task: {task}\nExpected effect: {expected}{}",
+        "Task: {task}\nExpected effect: {expected}{}{}",
+        said_lines(said),
         app_state(frame, table)
     );
     let answers = decide(sh, &[dq::step_done()], &text, &[Arc::clone(frame)]).await?;
@@ -164,6 +192,7 @@ pub(crate) async fn early_done(
         &sh,
         &task,
         "everything the task asks for is complete.",
+        &[],
         &frame,
         table.as_deref(),
     )

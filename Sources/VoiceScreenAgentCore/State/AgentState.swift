@@ -30,6 +30,14 @@ public struct AgentState: Equatable, Sendable {
     /// 停止を押した（停止の言葉を含む）。止めたあとに届く `replaced_by` 付きの結果では、次の指示を追わない。
     /// 利用者が止めると、サーバーは順番待ちの指示も始めずに終えるため
     public var stopPending = false
+    /// 「作業中」の表示（画面上部のピルとポインタの横のラベル）に出す、いまの動き。出さないときは nil。
+    /// 出す速さ（文ごとに少なくとも0.4秒、結果を見せる時間）は `ActivitySchedule` が決める
+    public var activity: Activity?
+    /// エージェントの直近の一言（`say`。1行40文字まで）。「作業中」の表示の2行目に出す。指示が変わると消す
+    public var said: String?
+    /// いまの指示の文（1行）。ピルの2行目に、ほかに出すものがないときに出す。ほかのアプリが送った指示で、
+    /// 文がわからなければ nil
+    public var instruction: String?
 
     public init() {}
 
@@ -75,6 +83,25 @@ public enum AgentReducer {
     }
 
     public static func reduce(_ state: AgentState, _ action: AgentAction) -> AgentState {
+        var s = reduceLine(state, action)
+        // 「作業中」の表示が、状態の区分と食い違わないようにする。動いているのに何も出ていない（結果のまま）なら
+        // 「操作中…」を出し、動いていないのに「〜中…」が残っていたら消す（ピルが出たままにならないように）
+        if s.isBusy {
+            if s.activity == nil || s.activity?.kind.isResult == true {
+                s.activity = Activity.working(ActivityPhrase.Text.working, detail: s.said)
+            }
+        } else if let activity = s.activity, !activity.kind.isResult {
+            s.activity = nil
+        }
+        // ピルの2行目は、ほかに出すもの（一言、止め方、結末）がなければ利用者の指示にする
+        if var activity = s.activity, activity.detail == nil, let instruction = s.instruction {
+            activity.detail = instruction
+            s.activity = activity
+        }
+        return s
+    }
+
+    private static func reduceLine(_ state: AgentState, _ action: AgentAction) -> AgentState {
         var s = state
         switch action {
         case .serverStarting:
@@ -83,8 +110,15 @@ public enum AgentReducer {
             s.taskID = nil
             s.problems = []
             s.stopPending = false
+            s.activity = nil
+            s.said = nil
+            s.instruction = nil
 
         case let .serverFailed(message):
+            // 指示の途中でサーバーが終わったら、うまくいかなかったと出す
+            s.activity = s.isBusy
+                ? Activity.result(.failed, ActivityPhrase.Text.failed, detail: ActivityPhrase.Text.serverExited)
+                : nil
             s.phase = .serverDown
             s.statusLine = cap(message)
             s.taskID = nil
@@ -100,6 +134,9 @@ public enum AgentReducer {
             s.taskID = nil
             s.stopPending = false
             s.statusLine = cap("始めています：\(text)")
+            s.said = nil
+            s.instruction = ActivityPhrase.sanitizedLine(text, max: 200)
+            s.activity = Activity.working(ActivityPhrase.Text.sending)
 
         case let .taskAccepted(response):
             s = applyAccepted(s, response)
@@ -107,16 +144,19 @@ public enum AgentReducer {
         case let .taskFailed(message):
             s.phase = s.problems.isEmpty ? .idle : .notReady
             s.statusLine = cap("始められませんでした：\(message)")
+            s.activity = Activity.result(.failed, ActivityPhrase.Text.failed, detail: ActivityPhrase.sanitizedLine(message))
 
         case .taskCancelled:
             s.phase = s.problems.isEmpty ? .idle : .notReady
             s.stopPending = false
             s.statusLine = Text.cancelled
+            s.activity = Activity.result(.stopped, ActivityPhrase.Text.stopped)
 
         case .stopRequested:
             if s.isBusy {
                 s.statusLine = Text.stopping
                 s.stopPending = true
+                s.activity = Activity.working(ActivityPhrase.Text.stopping)
             }
 
         case let .event(event):
@@ -139,6 +179,7 @@ public enum AgentReducer {
                 // 追っている指示が、前の指示の区切りを待っている
                 if s.phase != .queued {
                     s.statusLine = Text.queued
+                    s.activity = Activity.waiting(ActivityPhrase.Text.queued)
                 }
                 s.phase = .queued
                 return s
@@ -147,6 +188,18 @@ public enum AgentReducer {
             if s.phase != .running || s.taskID != runningID {
                 let text = status.task?.detail ?? status.task?.text ?? ""
                 s.statusLine = cap(text.isEmpty ? Text.running : "実行中：\(text)")
+                // `detail` は直近のコマンドの行か「turn 3」などの名前。コマンドとして読めたものだけ文にする
+                let detail = status.task?.detail
+                let stem = detail.flatMap { ActivityPhrase.stem(forCommand: $0) }
+                if let stem, stem != "操作", let detail {
+                    s.activity = Activity.working(ActivityPhrase.progressive(stem),
+                                                  short: ActivityPhrase.shortPhrase(forCommand: detail))
+                } else {
+                    s.activity = Activity.working(ActivityPhrase.Text.working)
+                }
+                if s.taskID != runningID {
+                    s.instruction = status.task?.text.flatMap { ActivityPhrase.sanitizedLine($0, max: 200) }
+                }
             }
             s.phase = .running
             s.taskID = runningID
@@ -164,6 +217,7 @@ public enum AgentReducer {
                     s.phase = .finished
                     s.taskID = last.id
                     s.statusLine = line(for: last)
+                    s.activity = ActivityPhrase.result(last, said: s.said)
                 } else {
                     s.phase = .idle
                     s.taskID = nil
@@ -190,6 +244,7 @@ public enum AgentReducer {
             }
             s.phase = .running
             s.taskID = id
+            s.activity = Activity.working(ActivityPhrase.Text.preparing)
 
         case .queued:
             guard let id = response.id else { return neutral(s, response) }
@@ -199,13 +254,16 @@ public enum AgentReducer {
             s.phase = .queued
             s.taskID = id
             s.statusLine = Text.queued
+            s.activity = Activity.waiting(ActivityPhrase.Text.queued)
 
         case .duplicate:
             s.statusLine = Text.duplicate
             if let id = response.id {
                 s.taskID = id
                 switch response.state ?? "" {
-                case "queued": s.phase = .queued
+                case "queued":
+                    s.phase = .queued
+                    s.activity = Activity.waiting(ActivityPhrase.Text.queued)
                 case "finished":
                     s.phase = .finished
                     // 当たった指示が終わっていれば（`200`）、その結末を出す
@@ -213,8 +271,11 @@ public enum AgentReducer {
                         let result = TaskResult(id: id, status: response.status, summary: response.summary,
                                                 error: response.error)
                         s.statusLine = line(for: result)
+                        s.activity = ActivityPhrase.result(result, said: nil)
                     }
-                default: s.phase = .running
+                default:
+                    s.phase = .running
+                    s.activity = Activity.working(ActivityPhrase.Text.working)
                 }
             } else {
                 s.phase = s.problems.isEmpty ? .idle : .notReady
@@ -226,6 +287,7 @@ public enum AgentReducer {
                 s.phase = .finished
                 s.taskID = response.id
                 s.statusLine = Text.stopped
+                s.activity = Activity.result(.stopped, ActivityPhrase.Text.stopped)
                 // 止めた指示の結果に replaced_by が付いていても、順番待ちの指示は始まらない
                 s.stopPending = true
             } else {
@@ -254,6 +316,7 @@ public enum AgentReducer {
         case "queued":
             s.phase = .queued
             s.statusLine = Text.queued
+            s.activity = Activity.waiting(ActivityPhrase.Text.queued)
         case "finished":
             s.phase = .finished
         default:
@@ -274,7 +337,9 @@ public enum AgentReducer {
             break
         }
         var s = state
-        guard let text = line(for: event) else { return s }
+        let text = line(for: event)
+        let update = ActivityPhrase.update(for: event)
+        if text == nil && update == .keep { return s }
         let id = event.taskID
         switch s.phase {
         case .starting:
@@ -293,9 +358,34 @@ public enum AgentReducer {
         }
         s.phase = .running
         if let id {
+            if s.taskID != id {
+                // ほかのアプリが送った指示の動き。その指示の文はわからない
+                s.said = nil
+                s.instruction = nil
+            }
             s.taskID = id
         }
-        s.statusLine = text
+        if let text {
+            s.statusLine = text
+        }
+        // 停止を押したあとは「停止中…」のまま結果を待つ（止まるまでに届く動きで文を戻さない）
+        let effective: ActivityPhrase.Update = s.stopPending ? .keep : update
+        switch effective {
+        case .keep:
+            break
+        case var .show(activity):
+            // 動いている間の文には、エージェントの直近の一言を2行目に添える
+            if activity.detail == nil && (activity.kind == .working || activity.kind == .waiting) {
+                activity.detail = s.said
+            }
+            s.activity = activity
+        case let .said(line):
+            s.said = line
+            if var activity = s.activity, activity.kind == .working || activity.kind == .waiting {
+                activity.detail = line
+                s.activity = activity
+            }
+        }
         return s
     }
 
@@ -314,6 +404,7 @@ public enum AgentReducer {
             s.phase = .queued
             s.taskID = id
             s.statusLine = Text.queued
+            s.activity = Activity.waiting(ActivityPhrase.Text.queued)
 
         case .started:
             // 順番を待っている指示とは別の指示が始まった。置き換えか結果を待つ
@@ -321,10 +412,18 @@ public enum AgentReducer {
             if s.phase == .running && id == mine { return s }
             let keepLine = s.phase == .starting
             s.phase = .running
+            if id != mine {
+                s.said = nil
+                // 返事を待っている自分の指示でなければ、ほかのアプリの指示
+                if !keepLine {
+                    s.instruction = nil
+                }
+            }
             s.taskID = id
             if !keepLine {
                 s.statusLine = Text.started
             }
+            s.activity = Activity.working(ActivityPhrase.Text.preparing)
 
         case .duplicate:
             if id == mine || waitingForReply {
@@ -337,6 +436,7 @@ public enum AgentReducer {
                 s.phase = .queued
                 s.taskID = newer
                 s.statusLine = Text.dropped
+                s.activity = Activity.waiting(ActivityPhrase.Text.handingOver)
             } else {
                 // 置き換えた指示がない。利用者が止めたので、始まらずに終わった
                 s = stoppedBeforeStart(s, id: id)
@@ -359,6 +459,7 @@ public enum AgentReducer {
         s.taskID = id
         s.statusLine = Text.stopped
         s.stopPending = false
+        s.activity = Activity.result(.stopped, ActivityPhrase.Text.stopped)
         return s
     }
 
@@ -372,6 +473,7 @@ public enum AgentReducer {
                 s.phase = .queued
                 s.taskID = next
                 s.statusLine = Text.handedOver
+                s.activity = Activity.waiting(ActivityPhrase.Text.handingOver)
             }
             return s
         }
@@ -387,6 +489,7 @@ public enum AgentReducer {
         s.taskID = result.id
         s.statusLine = line(for: result)
         s.stopPending = false
+        s.activity = ActivityPhrase.result(result, said: s.said)
         return s
     }
 
@@ -414,6 +517,9 @@ public enum AgentReducer {
             return cap(base)
         case let .say(_, text):
             return cap("「\(text)」")
+        case let .acting(_, line):
+            // 実行が終わると同じ行の `command` が届く。1行の表示は同じにする
+            return cap("実行：\(line)")
         case let .command(_, line, verdict, error):
             if let error, !error.isEmpty {
                 return cap("失敗：\(line)（\(error)）")

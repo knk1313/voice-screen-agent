@@ -192,6 +192,21 @@ impl fmt::Display for MouseButton {
     }
 }
 
+/// `type` のテキストの中で、文字ではなくキーとして送る文字。`\n` と `\r` は Return、
+/// `\t` は Tab。`\r\n` は 1 回の Return にする（呼び出し側がまとめる）。
+pub fn key_in_text(ch: char) -> Option<Key> {
+    match ch {
+        '\n' | '\r' => Key::canonical("return"),
+        '\t' => Key::canonical("tab"),
+        _ => None,
+    }
+}
+
+/// テキストに、キーとして送る文字（[`key_in_text`]）が含まれるか。
+pub fn text_presses_keys(text: &str) -> bool {
+    text.chars().any(|c| key_in_text(c).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

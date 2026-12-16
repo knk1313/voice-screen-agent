@@ -51,6 +51,9 @@ pub trait Presenter: Send + Sync {
     fn clear(&self) {}
     /// 連番 `frame_seq` のフレームで、プランナーのターンが始まった。
     fn turn(&self, _turn: u32, _frame_seq: u64) {}
+    /// 判定を通ったコマンドを、いまから executor に渡す（入力を送るコマンドと `open`、`wait`）。
+    /// 実行が終わると [`Presenter::command`] が続く。「〜中」の表示に使う。
+    fn acting(&self, _cmd: &ParsedCommand) {}
     /// コマンドを判定し、executor に渡した（最終判定が `Allow` でなければ
     /// 渡していない）。行、判定、何が起きたかを持つ。`outcome.events` には
     /// `Sleep` も含まれる。表示するとき、presenter はそれを除く。

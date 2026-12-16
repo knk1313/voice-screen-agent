@@ -250,29 +250,61 @@ fn scroll_lines(px: i32) -> i32 {
 /// 分け、チャンクの間に短い間隔を入れる。切れ目は `char` の境界に置くので、
 /// サロゲートペアが分断されることはない。
 ///
+/// 改行（`\n`、`\r`、`\r\n`）は本物の Return キー、`\t` は本物の Tab キーとして
+/// 送る（[`vsa_types::key_in_text`]）。Unicode の改行は、1 行の入力欄（Web の検索欄など）が
+/// 無視するので、送信にならない。プロンプトとゲートも、改行を「Return を押す」と
+/// 扱っている。
+///
 /// 押下中の command、control、option は、入力テキストの flags にしない。
 /// テキストは文字として届けるものであり、これらの flags が付くとショートカットとして
 /// 届いてしまう（cmd を押したまま `type "q"` すると、アプリが終了する）。
+/// テキストの中のキーも同じ flags にする（cmd+return にはしない）。
 fn type_events(text: &str, flags: Modifiers) -> Vec<OsEvent> {
     let flags = flags - (Modifiers::CMD | Modifiers::CONTROL | Modifiers::OPTION);
     let mut events = Vec::new();
+    // テキストのチャンクかキー 1 つを足す。前に何かあれば、間隔を置く。
+    fn push(events: &mut Vec<OsEvent>, unit: Vec<OsEvent>) {
+        if !events.is_empty() {
+            events.push(OsEvent::Sleep { ms: TYPE_PACE_MS });
+        }
+        events.extend(unit);
+    }
     let mut chunk = String::new();
     let mut units = 0;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(key) = vsa_types::key_in_text(ch) {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if !chunk.is_empty() {
+                let text = std::mem::take(&mut chunk);
+                push(&mut events, vec![OsEvent::Unicode { text, flags }]);
+                units = 0;
+            }
+            push(
+                &mut events,
+                vec![
+                    OsEvent::KeyDown {
+                        key: key.clone(),
+                        flags,
+                    },
+                    OsEvent::KeyUp { key, flags },
+                ],
+            );
+            continue;
+        }
         let n = ch.len_utf16();
         if units + n > TYPE_CHUNK_UNITS {
-            events.push(OsEvent::Unicode {
-                text: std::mem::take(&mut chunk),
-                flags,
-            });
-            events.push(OsEvent::Sleep { ms: TYPE_PACE_MS });
+            let text = std::mem::take(&mut chunk);
+            push(&mut events, vec![OsEvent::Unicode { text, flags }]);
             units = 0;
         }
         chunk.push(ch);
         units += n;
     }
     if !chunk.is_empty() {
-        events.push(OsEvent::Unicode { text: chunk, flags });
+        push(&mut events, vec![OsEvent::Unicode { text: chunk, flags }]);
     }
     events
 }
@@ -699,6 +731,95 @@ mod tests {
                 text: "A".into(),
                 flags: Modifiers::SHIFT
             }]
+        );
+    }
+
+    #[test]
+    fn newline_in_text_is_a_real_return_key() {
+        // Web の検索欄は Unicode の改行を無視する。改行は本物の Return で送る。
+        let ev = plan(&Command::Type {
+            text: "みどり公園\n".into(),
+        });
+        let no_flags = Modifiers::empty();
+        assert_eq!(
+            ev,
+            vec![
+                OsEvent::Unicode {
+                    text: "みどり公園".into(),
+                    flags: no_flags
+                },
+                OsEvent::Sleep { ms: TYPE_PACE_MS },
+                down("return", no_flags),
+                up("return", no_flags),
+            ]
+        );
+        // 表示は送ったとおりになる（改行の文字は Unicode に残らない）。
+        let shown: Vec<String> = ev
+            .iter()
+            .filter(|e| !e.is_sleep())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "unicode(\"みどり公園\")",
+                "key_down(return)",
+                "key_up(return)"
+            ]
+        );
+    }
+
+    #[test]
+    fn crlf_cr_and_tab_become_keys_between_text_segments() {
+        let ev = plan(&Command::Type {
+            text: "a\r\nb\rc\td\n\n".into(),
+        });
+        let keys: Vec<String> = ev
+            .iter()
+            .filter_map(|e| match e {
+                OsEvent::Unicode { text, .. } => Some(format!("text:{text}")),
+                OsEvent::KeyDown { key, .. } => Some(format!("down:{}", key.name())),
+                OsEvent::KeyUp { key, .. } => Some(format!("up:{}", key.name())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "text:a",
+                "down:return",
+                "up:return",
+                "text:b",
+                "down:return",
+                "up:return",
+                "text:c",
+                "down:tab",
+                "up:tab",
+                "text:d",
+                "down:return",
+                "up:return",
+                "down:return",
+                "up:return",
+            ]
+        );
+        // どの 2 つの単位（テキストかキー）の間にも、短い間隔を置く。
+        assert!(!ev.first().is_some_and(OsEvent::is_sleep));
+        assert!(!ev.last().is_some_and(OsEvent::is_sleep));
+    }
+
+    #[test]
+    fn return_in_text_keeps_shift_but_never_shortcut_modifiers() {
+        let mut held = HeldState {
+            keys: vec![k("cmd"), k("shift")],
+            button: None,
+        };
+        let ev = plan_held(&Command::Type { text: "\n".into() }, &mut held);
+        assert_eq!(
+            ev,
+            vec![
+                down("return", Modifiers::SHIFT),
+                up("return", Modifiers::SHIFT)
+            ]
         );
     }
 

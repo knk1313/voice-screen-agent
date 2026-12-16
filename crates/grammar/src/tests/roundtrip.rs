@@ -309,5 +309,6 @@ fn table_with_ids() -> std::sync::Arc<vsa_types::ElementTable> {
         height: 800,
         elements,
         truncated: false,
+        focused: None,
     })
 }
