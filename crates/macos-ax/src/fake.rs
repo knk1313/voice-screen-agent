@@ -41,6 +41,9 @@ impl NodeSpec {
     pub fn title(self, v: &str) -> Self {
         self.string(attr::TITLE, v)
     }
+    pub fn description(self, v: &str) -> Self {
+        self.string(attr::DESCRIPTION, v)
+    }
     pub fn placeholder(self, v: &str) -> Self {
         self.string(attr::PLACEHOLDER, v)
     }

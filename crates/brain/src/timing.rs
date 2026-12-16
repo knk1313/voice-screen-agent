@@ -202,6 +202,31 @@ impl ActionTiming {
 }
 
 /// A fixed-width table of the derived clocks, one row per command.
+/// `text` cut (with "...") and padded to exactly `width` terminal columns,
+/// counting East Asian wide characters as two.
+fn fit_columns(text: &str, width: usize) -> String {
+    use vsa_types::text::{char_width, display_width};
+    let mut out = String::new();
+    let mut used = 0;
+    if display_width(text) <= width {
+        out.push_str(text);
+        used = display_width(text);
+    } else {
+        for c in text.chars() {
+            let w = char_width(c);
+            if used + w > width.saturating_sub(3) {
+                break;
+            }
+            out.push(c);
+            used += w;
+        }
+        out.push_str("...");
+        used += 3;
+    }
+    out.push_str(&" ".repeat(width.saturating_sub(used)));
+    out
+}
+
 pub fn timing_table(timings: &[ActionTiming]) -> String {
     const WIDTH: usize = 34;
     let head = format!(
@@ -225,14 +250,9 @@ pub fn timing_table(timings: &[ActionTiming]) -> String {
             None => format!("{:>7}", "-"),
         })
         .collect();
-        let command = if t.command.chars().count() <= WIDTH {
-            t.command.clone()
-        } else {
-            let cut: String = t.command.chars().take(WIDTH - 3).collect();
-            format!("{cut}...")
-        };
+        let command = fit_columns(&t.command, WIDTH);
         let id = format!("{}.{}", t.turn, t.index);
-        rows.push(format!("{id:>5}  {command:<WIDTH$}{cells}"));
+        rows.push(format!("{id:>5}  {command}{cells}"));
     }
     rows.join("\n")
 }
@@ -298,5 +318,20 @@ mod tests {
         assert!(rows[2].starts_with("  2.1  click 10 20 left"));
         assert!(rows[3].contains("..."));
         assert!(rows[2].contains("190"));
+    }
+
+    #[test]
+    fn the_table_aligns_by_display_width_with_cjk_text() {
+        let mut ja = sample();
+        ja.command = "type \"会議の予定を入れる\"".into();
+        let mut long = sample();
+        long.command = format!("type \"{}\"", "長".repeat(40));
+        let table = timing_table(&[sample(), ja, long]);
+        let widths: Vec<usize> = table.lines().map(vsa_types::text::display_width).collect();
+        assert!(
+            widths.iter().all(|w| *w == widths[0]),
+            "{table}\n{widths:?}"
+        );
+        assert!(table.contains("..."), "{table}");
     }
 }

@@ -34,6 +34,7 @@ pub mod model;
 pub mod present;
 pub mod safety;
 pub mod text;
+pub mod url;
 
 pub use audio::{AudioChunk, AudioError, AudioSource, AudioStream, Stt, VoiceEvent};
 pub use clock::SessionClock;
@@ -51,7 +52,7 @@ pub use frame::{
 pub use geometry::{GlobalPoint, Mapping, Point, Rect, fit_size};
 pub use key::{Key, Modifiers, MouseButton, SAFE_COMBOS, SAFE_KEYS};
 pub use log::{EventLog, NullLog};
-pub use mode::Mode;
+pub use mode::{Autonomy, Mode, StopKey};
 pub use model::{ChatRequest, CoordinateSpace, ModelError, Provider, TextStream};
 pub use present::{AgentState, Ink, NullPresenter, Presenter};
 pub use safety::{AppRef, Assessment, Confirmer, SafetyGate, Situation, Verdict};

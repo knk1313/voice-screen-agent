@@ -1,0 +1,88 @@
+[package]
+name = "vsa-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "VoiceScreenAgent: the macOS menu bar app of the voice and screen agent"
+
+[lints]
+workspace = true
+
+[features]
+default = ["runtime"]
+# The real agent: the adapter in `src/runner.rs` over `vsa-runtime`. Without
+# it every task fails with a message (for UI work only).
+runtime = ["dep:vsa-runtime"]
+
+[[bin]]
+name = "vsa-menubar"
+path = "src/main.rs"
+
+[dependencies]
+vsa-types.workspace = true
+vsa-models.workspace = true
+vsa-safety.workspace = true
+vsa-brain.workspace = true
+vsa-macos.workspace = true
+vsa-runtime = { path = "../runtime", optional = true }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+# `exception`: AppKit calls that may raise are wrapped in `objc2::exception::catch`.
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSUserDefaults",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "NSActionCell",
+    "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSSecureTextField",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSText",
+    "NSTextField",
+    "NSTextFieldCell",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+] }
+# The Keychain (generic passwords) through the Security framework. Already in
+# the dependency tree on macOS (native-tls).
+security-framework = "3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }

@@ -1,3 +1,4 @@
+mod autonomy_tests;
 pub(crate) mod fakes;
 mod live_tests;
 mod loop_tests;

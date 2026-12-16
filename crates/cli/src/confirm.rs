@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use vsa_macos::AppInfo;
 use vsa_safety::{InputArbiter, confirmation_prompt, parse_yes};
-use vsa_types::{Assessment, Confirmer, ParsedCommand, StopFlag};
+use vsa_types::{Assessment, Confirmer, ParsedCommand};
 
 use crate::focus::{HostTerminal, return_target};
 use crate::term::{Printer, StdinLines, shown};
@@ -76,9 +76,9 @@ pub struct Return {
 /// module doc.
 pub struct TtyConfirmer {
     lines: Arc<StdinLines>,
+    /// Also says which stop flag is the running task's.
     arbiter: Arc<InputArbiter>,
     printer: Printer,
-    stop: StopFlag,
     /// Live drive: return to the previous app after a yes.
     refocus: Option<Return>,
 }
@@ -88,14 +88,12 @@ impl TtyConfirmer {
         lines: Arc<StdinLines>,
         arbiter: Arc<InputArbiter>,
         printer: Printer,
-        stop: StopFlag,
         refocus: Option<Return>,
     ) -> Self {
         Self {
             lines,
             arbiter,
             printer,
-            stop,
             refocus,
         }
     }
@@ -113,9 +111,10 @@ impl TtyConfirmer {
         };
         let pid = app.pid;
         let activate = tokio::task::spawn_blocking(move || vsa_macos::activate_app(pid));
+        let stop = self.arbiter.stop_flag();
         let back = tokio::select! {
             biased;
-            () = self.stop.stopped() => false,
+            () = stop.stopped() => false,
             r = tokio::time::timeout(ACTIVATE_WAIT, activate) => matches!(r, Ok(Ok(true))),
         };
         if !back {
@@ -133,7 +132,8 @@ impl TtyConfirmer {
 #[async_trait]
 impl Confirmer for TtyConfirmer {
     async fn confirm(&self, cmd: &ParsedCommand, assessment: &Assessment) -> bool {
-        if self.stop.is_stopped() {
+        let stop = self.arbiter.stop_flag();
+        if stop.is_stopped() {
             return false;
         }
         // The app the user works in, before they come here to answer.
@@ -145,7 +145,7 @@ impl Confirmer for TtyConfirmer {
         let prompt = confirmation_prompt(cmd, assessment);
         let answer = tokio::select! {
             biased;
-            () = self.stop.stopped() => None,
+            () = stop.stopped() => None,
             a = self.lines.ask(&self.printer, &prompt, CONFIRM_TIMEOUT) => a,
         };
         match decide(answer.as_deref(), guard.agent_typed()) {
@@ -170,6 +170,7 @@ impl Confirmer for TtyConfirmer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vsa_types::StopFlag;
 
     #[test]
     fn start_needs_the_whole_word() {
@@ -208,7 +209,6 @@ mod tests {
             Arc::new(lines),
             arbiter,
             Printer::new(vsa_types::SessionClock::new()),
-            stop.clone(),
             refocus,
         );
         (tx, c)

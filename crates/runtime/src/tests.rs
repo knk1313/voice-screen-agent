@@ -1,0 +1,189 @@
+//! Runtime tests: offline, with replayed frames and a scripted planner.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use vsa_types::{Assessment, ExecOutcome, ParsedCommand, Presenter};
+
+use super::*;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vsa-runtime-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn frame(dir: &Path) -> PathBuf {
+    let a = dir.join("a.png");
+    image::RgbaImage::from_pixel(640, 400, image::Rgba([240, 240, 240, 255]))
+        .save(&a)
+        .expect("a.png");
+    a
+}
+
+/// Records commands; stops the task through `stop_on_turn` at its first
+/// turn when set.
+#[derive(Default)]
+struct Rec {
+    lines: Mutex<Vec<String>>,
+    stop_on_turn: Mutex<Option<StopHandle>>,
+}
+
+impl Presenter for Rec {
+    fn turn(&self, _turn: u32, _frame_seq: u64) {
+        if let Some(h) = self
+            .stop_on_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            h.stop("test stop");
+        }
+    }
+
+    fn command(&self, cmd: &ParsedCommand, _v: &Assessment, _o: &ExecOutcome) {
+        self.lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cmd.line.clone());
+    }
+}
+
+fn options(dir: &Path, replies: &[&str]) -> RuntimeOptions {
+    RuntimeOptions {
+        provider: "fake:script".into(),
+        frames: vec![frame(dir)],
+        log_dir: Some(dir.join("runs")),
+        fake_replies: replies.iter().map(|r| (*r).to_owned()).collect(),
+        ..RuntimeOptions::default()
+    }
+}
+
+#[test]
+fn the_runtime_is_send_and_sync_and_auto_is_the_default() {
+    fn check<T: Send + Sync>() {}
+    check::<Runtime>();
+    check::<StopHandle>();
+    let o = RuntimeOptions::default();
+    assert_eq!(o.autonomy, Autonomy::Auto);
+    assert_eq!((o.max_turns, o.max_seconds), (30, 300.0));
+    assert_eq!(o.stop_key, StopKey::EscTwice);
+    assert_eq!(o.provider, vsa_models::DEFAULT_PROVIDER);
+    assert_eq!(o.auto_pause, Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_tasks_run_back_to_back_and_a_stop_ends_only_the_first() {
+    let dir = temp_dir("two-tasks");
+    let rec = Arc::new(Rec::default());
+    let rt = Runtime::start(
+        options(&dir, &["click 20 20\ndone \"second\"\n"]),
+        rec.clone(),
+    )
+    .expect("start");
+    *rec.stop_on_turn.lock().expect("lock") = Some(rt.stop_handle());
+    let first = rt.run("first task").await;
+    assert_eq!(first.status, RunStatus::Stopped, "{first:?}");
+    assert!(!rt.is_running());
+    let first_log = rt.last_log().expect("log");
+    let second = rt.run("second task").await;
+    assert_eq!(second.status, RunStatus::Done, "{second:?}");
+    assert_eq!(second.summary, "second");
+    let lines = rec.lines.lock().expect("lock").clone();
+    // The first task was stopped before the planner was asked: the one
+    // scripted reply went to the second.
+    assert_eq!(lines, ["click 20 20 left", "done \"second\""]);
+    assert_ne!(rt.last_log(), Some(first_log), "a log file per task");
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_while_idle_does_not_carry_into_the_next_task() {
+    let dir = temp_dir("idle-stop");
+    let rt = Runtime::start(
+        options(&dir, &["done \"ok\"\n"]),
+        Arc::new(vsa_types::NullPresenter),
+    )
+    .expect("start");
+    rt.stop();
+    rt.stop_handle().stop("Esc pressed");
+    let r = rt.run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    // Instant commands run through the same entry point.
+    assert!(rt.is_instant("scroll down"));
+    let r = rt.run("scroll down").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_key_names_the_variable() {
+    let dir = temp_dir("missing-key");
+    let o = RuntimeOptions {
+        provider: "anthropic:claude-haiku-5-5".into(),
+        key_lookup: Some(Arc::new(|_| None)),
+        ..options(&dir, &[])
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let _guard = rt.enter();
+    let Err(e) = Runtime::start(o, Arc::new(vsa_types::NullPresenter)) else {
+        panic!("started without a key");
+    };
+    assert!(
+        matches!(&e, RuntimeError::MissingKey { env } if env == "ANTHROPIC_API_KEY"),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("ANTHROPIC_API_KEY"));
+    // A key from the lookup (the menu bar app's Keychain) is enough.
+    let o = RuntimeOptions {
+        provider: "anthropic:claude-haiku-5-5".into(),
+        decider: Some("local".into()),
+        key_lookup: Some(Arc::new(|n| {
+            (n == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+        })),
+        ..options(&dir, &[])
+    };
+    assert!(Runtime::start(o, Arc::new(vsa_types::NullPresenter)).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn errors_read_as_plain_language() {
+    let p = RuntimeError::Permission {
+        what: "Input Monitoring".into(),
+        fix: "Turn it on in System Settings.".into(),
+    };
+    assert_eq!(
+        p.to_string(),
+        "Input Monitoring is not allowed yet. Turn it on in System Settings."
+    );
+    assert_eq!(RuntimeError::Unsupported("x".into()).to_string(), "x");
+    let missing = permission_error(&vsa_macos::missing_permissions(
+        &vsa_macos::Permissions::default(),
+        &permission_needs(false),
+    ));
+    assert!(missing.to_string().contains("Accessibility"), "{missing}");
+}
+
+#[test]
+fn default_log_dirs() {
+    let home = Path::new("/Users/u");
+    assert_eq!(
+        default_log_dir(true, Some(home), None),
+        PathBuf::from("/Users/u/Library/Logs/vsa")
+    );
+    assert_eq!(
+        default_log_dir(false, Some(home), Some(Path::new("/state"))),
+        PathBuf::from("/state/vsa")
+    );
+    assert_eq!(
+        default_log_dir(false, Some(home), Some(Path::new("rel"))),
+        PathBuf::from("/Users/u/.local/state/vsa")
+    );
+    assert_eq!(default_log_dir(false, None, None), PathBuf::from("runs"));
+}

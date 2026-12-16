@@ -62,6 +62,11 @@ pub trait Presenter: Send + Sync {
     /// Held input was released in a live run (stop, interrupt, end of run);
     /// `events` are the releases that were posted, never empty.
     fn released(&self, _events: &[OsEvent]) {}
+    /// `Autonomy::Auto`: a command a fixed rule would ask about (the
+    /// cmd+delete family, text that presses Return...) runs after a pause
+    /// of `seconds`, unless the user stops or takes over meanwhile.
+    /// `reason` is the rule's reason. Shown once, before the pause.
+    fn pausing(&self, _cmd: &ParsedCommand, _reason: &str, _seconds: f64) {}
 }
 
 /// Shows nothing.

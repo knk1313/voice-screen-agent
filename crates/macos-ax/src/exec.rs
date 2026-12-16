@@ -161,7 +161,7 @@ enum AxStep<N> {
 
 /// A successful outcome; `t` is taken after the AX call (or, when not
 /// live, the decision) returned.
-fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
+pub(crate) fn ok(via: Via, t: f64, injected: bool) -> ExecOutcome {
     ExecOutcome {
         via,
         injected,

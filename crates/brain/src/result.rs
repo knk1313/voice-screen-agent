@@ -70,6 +70,14 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    /// A run that could not start (or ended in an error), with the reason.
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::new(RunStatus::Error)
+        }
+    }
+
     pub(crate) fn new(status: RunStatus) -> Self {
         Self {
             status,

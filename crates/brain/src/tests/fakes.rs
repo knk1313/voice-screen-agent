@@ -812,6 +812,8 @@ pub(crate) enum Shown {
     Refused(String, String),
     /// Released input, as event lines.
     Released(Vec<String>),
+    /// Line, reason, seconds of an auto pause.
+    Pausing(String, String, f64),
 }
 
 pub(crate) struct RecordingPresenter {
@@ -871,6 +873,10 @@ impl Presenter for RecordingPresenter {
 
     fn refused(&self, line: &str, reason: &str) {
         lock(&self.shown).push(Shown::Refused(line.to_owned(), reason.to_owned()));
+    }
+
+    fn pausing(&self, cmd: &ParsedCommand, reason: &str, seconds: f64) {
+        lock(&self.shown).push(Shown::Pausing(cmd.line.clone(), reason.to_owned(), seconds));
     }
 
     fn released(&self, events: &[OsEvent]) {

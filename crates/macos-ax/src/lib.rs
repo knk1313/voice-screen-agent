@@ -17,6 +17,11 @@
 //!   everything else goes to the `fallback` sink unchanged. The CLI passes
 //!   `vsa-act`'s event executor posting to `PostTarget::Process(pid)`, so
 //!   the event-posting loop and held-input tracking exist in one place.
+//! - [`DriveElementSource`] and [`DriveExecutor`] (Drive mode): the table
+//!   of whatever app is in front, read every turn (never the app hosting
+//!   the agent), and `#N` with the real pointer: `AXPress` for a plain
+//!   control when nothing is held, a pointer click at the element's centre
+//!   otherwise, `type #N` as a click then typing.
 //! - [`is_trusted`] asks whether this process may use Accessibility.
 //!
 //! All decisions live in platform-free modules written against a small
@@ -25,6 +30,8 @@
 //! exist but do nothing: `table_for` returns `None` and `execute` reports
 //! `unsupported`.
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drive;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod exec;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -45,6 +52,8 @@ mod imp;
 mod stub;
 
 #[cfg(target_os = "macos")]
-pub use imp::{AxElementSource, BackgroundExecutor, is_trusted};
+pub use imp::{AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, is_trusted};
 #[cfg(not(target_os = "macos"))]
-pub use stub::{AxElementSource, BackgroundExecutor, is_trusted};
+pub use stub::{
+    AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor, is_trusted,
+};

@@ -19,15 +19,16 @@ Set-up:
 - Use Apple's Terminal on a system whose language is Japanese for at least
   one pass, with the Japanese input method (Kotoeri, hiragana mode)
   installed. Have TextEdit open with an empty document.
-- Live runs below use the scripted planner `fake:demo` with `--fake-reply`,
-  so they need `--allow-fake-live` (a live run refuses a scripted planner
-  without it). The scripted planner gets the offline `local` decider, which
-  cannot see the screen: every click, drag and key press other than
-  arrows, Tab, Escape and a few safe shortcuts is unjudged. Without
-  `--no-confirm` each of those asks `[y/N]` in the terminal; with
-  `--no-confirm` each is refused ("nobody could judge it"). Steps say which
-  they use. `L="$V run --live --allow-fake-live --provider fake:demo --text t"`
-  saves typing.
+- Live runs in sections 1 to 8 use the scripted planner `fake:demo` with
+  `--fake-reply`, so they need `--allow-fake-live` (a live run refuses a
+  scripted planner without it), and they check the confirmations, so they
+  run with `--autonomy ask` (the default is `auto`, which never asks). The
+  scripted planner gets the offline `local` decider, which cannot see the
+  screen: in `--autonomy ask` every click, drag and key press other than
+  arrows, Tab, Escape and a few safe shortcuts is unjudged and asks `[y/N]`
+  in the terminal. Steps say when they use `--autonomy auto` instead.
+  `L="$V run --live --allow-fake-live --autonomy ask --provider fake:demo --text t"`
+  saves typing. Section 9 checks `--autonomy auto` with a real model.
 
 ## 1. Link and launch (5 min)
 
@@ -131,8 +132,8 @@ Set-up:
 ## 5. Drive mode in TextEdit (15 min)
 
 Start each run, then click TextEdit during the 3 s countdown. Unless a step
-says otherwise, run it as `$L --fake-reply ...` without `--no-confirm` and
-answer `y` to every question (switch to the terminal to answer; TextEdit
+says otherwise, run it as `$L --fake-reply ...` (that is, `--autonomy ask`)
+and answer `y` to every question (switch to the terminal to answer; TextEdit
 comes back by itself).
 
 1. Run this with the ABC layout:
@@ -183,9 +184,10 @@ comes back by itself).
    Expect `press cmd+tab` to ask (answer `y`), and the `type` and `press
    return` that would land in the terminal to be denied with "this would
    go into the terminal that runs vsa", without a question. With
-   `--no-confirm` instead, `press cmd+tab` is refused as unjudged and the
-   terminal never comes to the front; then `press return` is refused as
-   unjudged too: either denial reason is right. [round 2: F3, L5; round 3: T1]
+   `--autonomy auto` instead (replace `--autonomy ask` in `$L`), `press
+   cmd+tab` runs without a question, and the `type` and `press return` that
+   would land in the terminal are still denied with the same reason.
+   [round 2: F3, L5; round 3: T1]
 10. Another terminal as the receiver: start `vsa` from iTerm2 (or any
    terminal but Terminal.app), click a Terminal.app window during the
    countdown, and run `--fake-reply $'press c\npress control+m\npress cmd+v\nclick 640 400 middle\ndone "ok"'`.
@@ -217,7 +219,7 @@ comes back by itself).
    method on:
 
    ```sh
-   $V run --mode background --live --allow-fake-live --no-confirm --target-app TextEdit \
+   $V run --mode background --live --allow-fake-live --autonomy auto --target-app TextEdit \
      --provider fake:demo --text t --fake-reply $'type "background text"\ndone "ok"'
    ```
 
@@ -252,7 +254,8 @@ comes back by itself).
    source is dropped, so the extra tree can be released. [round 2: L7]
 8. Target TextEdit and keep another app (Safari) in front, covering
    TextEdit's window. Run `--fake-reply $'click 300 300\ndone "ok"'`
-   without `--no-confirm` and answer `y`. Expect "failed: the target app
+   with `--mode background --target-app TextEdit` and `--autonomy ask`, and
+   answer `y`. Expect "failed: the target app
    is not in front: use #N" and nothing to happen in TextEdit. Bring
    TextEdit to the front and run it again: expect the click to land.
    Note how soon after a switch the frontmost app is reported right.
@@ -265,7 +268,7 @@ comes back by itself).
    only comes forward after the `open` fallback, the first try (the
    activation request) is ignored for a process that is not active. Note
    which one worked. [round 2: L6 design decision, F2]
-2. A live drive run with a risky command and no `--no-confirm`, e.g.
+2. A live drive run with a risky command in `--autonomy ask`, e.g.
    `$L --fake-reply $'click 300 300\ndone "ok"'` (the offline decider
    makes every click ask). Click TextEdit during the countdown, switch to
    the terminal at the question and answer `y`. Expect TextEdit to come
@@ -312,6 +315,65 @@ comes back by itself).
    input device went away or could not be restarted ..." after about 6 s
    (three failed restarts, 3 s apart), then "no request addressed to the
    agent was heard", and no crash. [round 2: M4, M5; round 3: M3, T5]
+
+## 9. Autonomy auto with a real model (15 min)
+
+These runs use the default planner and the default autonomy (`auto`): no
+questions, no per-command risk calls. Set `ANTHROPIC_API_KEY`. Keep a hand
+near Esc. `A="$V run --live"` saves typing.
+
+1. A three-step TextEdit task. Open an empty TextEdit document, then run
+   this and click TextEdit during the countdown:
+
+   ```sh
+   $A --text "In TextEdit, type a shopping list with three items, one per line, then make the first line bold"
+   ```
+
+   Expect "autonomy auto" in the header and in the start-up warning, no
+   `[y/N]` question, the list typed, and the first line bold. Lines that
+   press Return (`type "...\n..."`) or `press cmd+delete` print "pausing
+   3.0 s before ..." and then run. Press Esc twice during such a pause in a
+   second run: expect the command skipped and exit code 3. Check the timing
+   table: `disp` stays in the low milliseconds (nothing waits for a
+   decider), and the log has no `would_ask` events.
+2. Takeover in auto. Start the same task and move the mouse or type during
+   the run. Expect the turn to stop ("The user interrupted") and the run to
+   go on once you are idle for 1.5 s.
+3. One Esc. Run `$A --stop-key esc --text "In TextEdit, type the numbers from 1 to 200, one per line"`
+   and press Esc once while it types. Expect "stopped: Esc pressed" and
+   exit code 3.
+4. A Chrome task with `click #N`. Open Chrome on a page with links and a
+   search field (for example a Wikipedia article), then run:
+
+   ```sh
+   $A --text "In Chrome, search this site for Kyoto and open the first result"
+   ```
+
+   Open the log (`$V replay`, then the JSON lines): the `turn` events'
+   `context` must list web content (`#N link "..."`, `#N text field
+   "Search ..."`) before the browser's toolbar, with names, and the model
+   should write `click #N` or `type #N "..."`. Expect the clicks to land
+   with the real pointer (it moves). Scroll the page so a link is half
+   hidden under the toolbar: it must not be listed at the toolbar's
+   position. With the address bar focused (cmd+l), expect the toolbar
+   first.
+5. The Google Calendar benchmark. Sign in to Google Calendar in Chrome
+   first (the agent never signs in). Then run:
+
+   ```sh
+   $A --text "Put this into my Google Calendar: lunch with the design team next Friday from 12:00 to 13:00 at the cafe"
+   ```
+
+   Expect `open "https://calendar.google.com/calendar/render?action=TEMPLATE&text=...&dates=..."`
+   with the right local times (no `Z`), the event form filled in, and a
+   click on Save (as `click #N` or pixels). Count the turns and the total
+   time from the result line; note whether the event appears once on the
+   right day. Then try it without the URL hint by asking for a change to
+   the event ("move it to 13:00"): the agent has to drive the page step by
+   step.
+6. Limits: `$A --max-turns 3 --max-seconds 20 --text "In TextEdit, write a long story"`.
+   Expect it to end with `max_turns` or `timeout` (exit code 1) and the
+   held keys released.
 
 ## What to report
 

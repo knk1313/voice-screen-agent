@@ -71,6 +71,9 @@ pub mod kinds {
     pub const DONE_CHECK: &str = "done_check";
     /// The overlapped `step_done` answered: `turn`, `p`.
     pub const EARLY_DONE_CHECK: &str = "early_done_check";
+    /// Autonomy auto paused before a command a rule would have asked
+    /// about: `turn`, `line`, `reason`, `seconds`.
+    pub const AUTO_PAUSE: &str = "auto_pause";
     /// The overlapped `step_done` ended the run: `turn`, `p`.
     pub const EARLY_DONE: &str = "early_done";
     /// A decider answered: `backend`, `questions`, `answers`.
@@ -116,6 +119,13 @@ impl JsonlLog {
     /// A new log file in `dir` (created owner-only when missing), named
     /// after the wall-clock time and the process id.
     pub fn in_dir(dir: impl AsRef<Path>, clock: SessionClock) -> io::Result<Self> {
+        Self::in_dir_numbered(dir, clock, 0)
+    }
+
+    /// Like [`JsonlLog::in_dir`], for the `n`-th task of a process that
+    /// runs several (`n > 0` adds `-n` to the name, so two tasks in the
+    /// same second get files of their own).
+    pub fn in_dir_numbered(dir: impl AsRef<Path>, clock: SessionClock, n: u32) -> io::Result<Self> {
         let dir = dir.as_ref();
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -128,7 +138,11 @@ impl JsonlLog {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let name = format!("{secs}-{}.jsonl", std::process::id());
+        let name = if n == 0 {
+            format!("{secs}-{}.jsonl", std::process::id())
+        } else {
+            format!("{secs}-{}-{n}.jsonl", std::process::id())
+        };
         Self::create(dir.join(name), clock)
     }
 

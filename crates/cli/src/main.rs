@@ -7,7 +7,6 @@ mod capture_cmd;
 mod confirm;
 mod doctor;
 mod focus;
-mod input;
 mod killswitch;
 #[cfg(test)]
 mod link_args;
@@ -18,7 +17,6 @@ mod run;
 mod session;
 mod term;
 mod threads;
-mod wiring;
 
 use std::process::ExitCode;
 
@@ -50,7 +48,7 @@ fn run_cmd(a: RunArgs) -> u8 {
             return run::EXIT_ERROR;
         }
     };
-    let slot = wiring::InvalidatorSlot::default();
+    let slot = vsa_runtime::InvalidatorSlot::default();
     let (handle, app) = if a.overlay {
         match vsa_overlay::overlay() {
             Ok((h, app)) => (Some(h), Some(app.on_windows_changed(slot.callback()))),

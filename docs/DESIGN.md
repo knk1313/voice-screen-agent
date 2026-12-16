@@ -74,7 +74,10 @@ Design decisions that everything else follows from:
 ## 2. Crates and layering
 
 ```
-vsa-cli  (bin `vsa`: wiring, terminal I/O and the kill switch's process side)
+vsa-cli  (bin `vsa`: flags, terminal I/O, the start-up "yes", signals)
+vsa-app  (bin `vsa-menubar`: the menu bar app; see PHASE2.md)
+  |
+vsa-runtime  (one session: models, capture, tap, arbiter, gate, sink, brain per task)
   |
   +-- vsa-brain      planner loop, prompt, context, tasks, timing   -> grammar
   +-- vsa-grammar    line parser, key names, instant commands
@@ -93,7 +96,8 @@ vsa-cli  (bin `vsa`: wiring, terminal I/O and the kill switch's process side)
 Rules:
 
 - Every crate depends on `vsa-types`. Only `vsa-brain` has one more internal
-  dependency (`vsa-grammar`). Only `vsa-cli` depends on everything. No other
+  dependency (`vsa-grammar`). Only `vsa-runtime` and the front ends on top
+  of it (`vsa-cli`, `vsa-app`) depend on everything. No other
   sideways dependencies: if two crates need to share something, it belongs in
   `vsa-types`.
 - Contracts in `vsa-types` that several crates rely on:
@@ -514,7 +518,7 @@ Reference: `brain/loop.py`, `brain/prompt.py`, `clock.py`, `tasks/__init__.py`,
 arrives as trait objects.
 
 ```rust
-pub struct BrainConfig { /* max_turns 6, max_seconds 120, max_tokens 600, app_response_timeout 1.5 s,
+pub struct BrainConfig { /* max_turns 30, max_seconds 300, autonomy Ask, auto_pause 3 s, max_tokens 600, app_response_timeout 1.5 s,
     mode: Mode (Drive), live: bool (false), verify_done true, done_threshold 0.5, early_done_threshold Some(0.8),
     replan_check (default: only when the run acts), replan_min_area 0.02, coordinate_space: Option<CoordinateSpace>,
     element_wait 300 ms, idle_before_resume 1.5 s, decision_timeout 8 s, first_frame_timeout 5 s,
@@ -809,20 +813,23 @@ behaviour (voice routing, instant commands, verification, the terminal
 rule of the gate) lives in the libraries; the CLI only connects them.
 Requires macOS 14 or later to act; dry runs with `--frames` work on any OS.
 
-Modules: `args` (flags and their rules), `wiring` (`plan_session`, models,
-gate, sink, receiver), `session` (`Session::build` / `Session::run`),
+Modules: `args` (flags and their rules), `session` (runtime options from
+the flags, `Session::build` / `Session::run` on top of `vsa_runtime`),
 `run` (exit codes, report, text and voice runs), `focus` (the host
-terminal), `confirm` (`TtyConfirmer`), `killswitch`, `input`
-(`SharedInput`), `presenters`, `term`, `threads`, and one file per other
-subcommand.
+terminal), `confirm` (`TtyConfirmer`), `killswitch` (signals, panic hook),
+`presenters`, `term`, `threads`, and one file per other subcommand. The
+session wiring (`plan_session`, models, gate, sink, receiver,
+`SharedInput`, the input tap) lives in `vsa-runtime` (section 5).
 
 Subcommands:
 
 - `vsa run [--text "..." | --voice | --voice-file x.wav] [--mode drive|background|guide]
   [--live] [--provider SPEC] [--decider SPEC] [--stt SPEC] [--key-env VENDOR=ENV]...
   [--base-url VENDOR=URL]... [--coords pixels|norm1000] [--target-app NAME]
-  [--frames a.png b.png ...] [--capture sck|cli] [--overlay] [--speak] [--no-confirm]
-  [--allow-terminal-focus] [--log-dir DIR] [--save-frames DIR] [--allow-fake-live]`
+  [--frames a.png b.png ...] [--capture sck|cli] [--overlay] [--speak]
+  [--autonomy auto|ask] [--stop-key esc|esc-twice] [--max-turns N] [--max-seconds S]
+  [--auto-pause S] [--allow-terminal-focus] [--log-dir DIR] [--save-frames DIR]
+  [--allow-fake-live]`
   (`--save-frames` writes every frame the planner could see as
   `frame-NNNNNN.jpg`, owner-only; `--allow-fake-live` lets a live run use a
   scripted planner or speech-to-text)
@@ -853,16 +860,17 @@ Rules (each is a plain, unit-tested function):
   speech-to-text or with `--fake-reply` unless `--allow-fake-live`,
   `--overlay` with `--capture cli`, `--target-app` outside background,
   background on a system without macOS accessibility.
-- `wiring::plan_session(mode, live, ..)` is the one function that builds
-  `BrainConfig`, `GateConfig` (`can_ask`, `confirmations`), the sink kind
-  and the takeover (`Takeover::for_mode`); `SessionPlan::{acts,
-  show_targets}` derive the rest.
+- `vsa_runtime::wiring::plan_session(mode, live, ..)` is the one function
+  that builds `BrainConfig`, `GateConfig` (`can_ask`, `autonomy`), the sink
+  kind and the takeover (`Takeover::for_mode`, the same in both
+  autonomies); `SessionPlan::{acts, show_targets}` derive the rest.
 - Models: the decider defaults to `default_decider_for(provider)`; a missing
   key falls back to `local` with a notice. A live run refuses a test-double
   decider (`is_fake_spec`). When the decider cannot see the screen
-  (`!sees_screen()`) a live run prints that risk checks are keyword-only and
-  that commands judged on screen ask (with `--no-confirm`: are refused);
-  the gate does this itself. `--live --no-confirm` prints one start-up line.
+  (`!sees_screen()`) a live `--autonomy ask` run prints that risk checks are
+  keyword-only and that commands judged on screen ask; the gate does this
+  itself. A live `--autonomy auto` run prints one start-up line saying what
+  still holds.
 - Default log folder: `~/Library/Logs/vsa` on macOS, `$XDG_STATE_HOME/vsa`
   or `~/.local/state/vsa` elsewhere (`./runs` only without a home folder),
   created owner-only; `--log-dir` overrides it, `vsa replay` uses the same
@@ -929,3 +937,120 @@ Rules (each is a plain, unit-tested function):
   each word after its own `-Xlinker` (a comma in the path is safe).
   ScreenCaptureKit is linked normally (not weak), so the binary needs
   macOS 14.
+
+## 5. Phase 2: the runtime, autonomy, elements in Drive mode, URLs
+
+See `docs/PHASE2.md` for the decisions.
+
+### 5.1 vsa-runtime
+
+```rust
+pub struct RuntimeOptions { provider, decider, stt, mode, live, autonomy, stop_key, target_app,
+    max_turns /*30*/, max_seconds /*300*/, auto_pause /*3 s*/, key_lookup, key_envs, base_urls,
+    log_dir, confirmer, host_app_pid, coords, frames, capture, fake_replies, allow_fake_live,
+    microphone, notice, invalidator }                       // Default: auto, esc-twice, Haiku
+impl Runtime {
+    pub fn start(options: RuntimeOptions, presenter: Arc<dyn Presenter>) -> Result<Runtime, RuntimeError>;
+    pub async fn run(&self, text: &str) -> RunResult;        // one task, instant commands included
+    pub async fn run_voice(&self, audio, mute, on) -> Result<Option<RunStatus>, RuntimeError>;
+    pub fn stop(&self); pub fn stop_handle(&self) -> StopHandle; pub fn is_running(&self) -> bool;
+    pub fn shutdown(self);                                   // also on drop
+    pub fn set_protected_pids(&self, Vec<i32>); pub fn set_target(&self, Option<AppInfo>);
+    pub fn set_confirmer(&self, Option<Arc<dyn Confirmer>>); pub fn arbiter(&self) -> Arc<InputArbiter>;
+}
+pub enum RuntimeError { MissingKey { env }, Permission { what, fix }, Unsupported(String), Other(String) }
+```
+
+- Lives for the session: the models, the frame ring and capture thread, the
+  input tap, one `InputArbiter`, one interrupt flag and, live, one input
+  backend installed in `SharedInput` (every task's executor posts through a
+  new handle on it, so the kill switch releases what any task holds).
+- Per task: a stop flag (`StopHandle` keeps the current one; a flag that
+  was triggered while idle is replaced when a task starts, so a stop
+  between tasks never reaches the next one; the arbiter is pointed at the
+  task's flag with `InputArbiter::set_stop`), a log file
+  (`JsonlLog::in_dir_numbered`), the sink, the gate (fresh typed-text
+  sequence state) and the brain. One task runs at a time.
+- Protected pids: `host_app_pid` (the app hosting the agent's UI) plus what
+  the front end adds (the CLI: its terminal and the app the "yes" was typed
+  in). A run that acts refuses input to them (`GateConfig::own_terminal`),
+  and no run reads their accessibility tree.
+- The CLI keeps argument rules, the typed "yes", the countdown and the
+  terminal-in-front refusal, the y/N `TtyConfirmer` (set with
+  `set_confirmer`, only in `--autonomy ask`), signals and the panic hook.
+
+### 5.2 Autonomy
+
+`vsa_types::Autonomy { Auto, Ask }`, carried by `BrainConfig` and
+`GateConfig` (both default to `Ask`; the runtime and the CLI default to
+`Auto`).
+
+- `Ask` is phase 1 unchanged.
+- `Auto`, in the gate: no risk call (`assess` runs the fixed rules only),
+  and `finalize` turns every remaining `Confirm` into `Allow`. What stays
+  `Deny`: dangerous shell text (alone or joined over `type` commands), input
+  to a protected pid, an unknown receiver when one is expected, `hold` of a
+  non-modifier. An always-confirm rule that needs no decider (the
+  cmd+delete family, text with a line break or control character, with
+  held keys too) sets `Assessment::pause`.
+- `Auto`, in the brain: no judging again on a frame after the reply's last
+  action, no "screen still as judged" check, no early `step_done`, no replan
+  watch. A line is assessed (rules only) and dispatched the moment it
+  parses; `done` is verified once. Before a command with `pause`, a run
+  that acts calls `Presenter::pausing(cmd, reason, seconds)` and waits
+  `auto_pause` (0: no wait); a stop or an interrupt (the user's own input,
+  `Takeover::Interrupt` in live drive, as in `Ask`) skips the command.
+
+### 5.3 Elements in Drive mode
+
+- `vsa_macos_ax::DriveElementSource::new(front)`: every turn, `front()`
+  names the frontmost app's pid (`None` for a protected pid); one
+  `SourceCore` per app, replaced when the app changes, with
+  `AXManualAccessibility` requested for it. Walk budget 0.8 s; the brain's
+  `element_wait` is 1 s in Drive with elements. Not with `--frames` (the
+  table would describe another screen).
+- Browser pages: inside an `AXWebArea` a subtree is visited only where it
+  overlaps the web area's frame (the viewport) and an element is listed only
+  when its centre is inside it (content scrolled away still reports frames,
+  often over the toolbar). An unnamed control takes its name from the static
+  text inside it (Chrome puts a link's text in a child), which is then not
+  listed. `max_candidates` bounds actionable elements; context text has its
+  own bound. Order within each group (actionable and enabled, disabled,
+  text): the front window first, page content before toolbar chrome when
+  the focused element is a web area or inside one, named before unnamed,
+  then reading order; cap 150.
+- `vsa_macos_ax::DriveExecutor` wraps the drive event executor: pixel
+  commands pass through. `press #N` / `click #N`: the element is checked
+  again (gone, moved, renamed, disabled); a plain control (button,
+  checkbox, radio button, tab, menu item, pop-up, disclosure triangle) with
+  `AXPress` and nothing held is pressed through accessibility; anything else
+  (links, text fields, a held modifier) is a left click at its centre with
+  the real pointer. `type #N "..."`: a click at the centre, then `type`.
+  `focus #N`: `AXFocused`, or a click for a text field that will not take
+  it. A dry run decides the same route and reports `Via::DryRun`.
+- The prompt lists `click #N | press #N`, `type #N`, `focus #N` and says to
+  prefer `#N` when the target is in the list and pixels otherwise.
+
+### 5.4 URLs
+
+- `vsa_types::url`: `looks_like_url` (a scheme and a colon) and
+  `check_web_url` (http or https, a host, at most 2048 characters, no
+  whitespace, control or invisible characters). The grammar takes
+  `open "https://..."` under that rule and refuses every other scheme; app
+  and folder names keep their 60-character cap.
+- `MacOpener` resolves such text to `OpenTarget::Url` and runs
+  `/usr/bin/open <url>` (`-g <url>` when not activating), one argument, no
+  shell, never starting with `-`. A dry run only checks.
+- The brain does not expect an app named after a URL in front at `done`.
+- The prompt: prefer a direct URL when a web app has one, with Google
+  Calendar's `render?action=TEMPLATE&text=..&dates=..&details=..&location=..`
+  form as the example (URL-encoded, local times), and that the event is
+  saved only by clicking Save; for multi-step web tasks, look at the next
+  screenshot instead of long waits, use cmd+l and tab where reliable, and
+  write one or two commands when the next depends on what appears.
+
+### 5.5 Small fixes
+
+The timing table pads the command column by display width (East Asian
+wide characters count as two, `vsa_types::text::display_width`); the unused
+workspace `regex` entry is gone; `.gitignore` covers `.env*`.

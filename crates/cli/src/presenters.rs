@@ -173,6 +173,19 @@ impl Presenter for TerminalPresenter {
             self.printer.line(&line);
         }
     }
+
+    fn pausing(&self, cmd: &ParsedCommand, reason: &str, seconds: f64) {
+        self.printer.line(&pausing_line(cmd, reason, seconds));
+    }
+}
+
+/// The terminal line before an auto pause.
+pub fn pausing_line(cmd: &ParsedCommand, reason: &str, seconds: f64) -> String {
+    format!(
+        "pausing {seconds:.1} s before {} ({}): stop or take over now to skip it",
+        shown(&cmd.line),
+        shown(reason)
+    )
 }
 
 /// Sends every call to each presenter in order.
@@ -229,6 +242,12 @@ impl Presenter for Presenters {
 
     fn released(&self, events: &[OsEvent]) {
         self.items.iter().for_each(|p| p.released(events));
+    }
+
+    fn pausing(&self, cmd: &ParsedCommand, reason: &str, seconds: f64) {
+        self.items
+            .iter()
+            .for_each(|p| p.pausing(cmd, reason, seconds));
     }
 }
 

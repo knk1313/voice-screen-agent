@@ -22,10 +22,12 @@ Be clear about what has been checked:
   planner loop with fake models, capture pipeline, voice routing, command
   line rules) and the binary is tested end to end on Linux with replayed
   screenshots.
-- The macOS code (screen capture, input posting, the input tap, accessibility,
-  the overlay, the microphone) is type-checked and linted for
-  `aarch64-apple-darwin`, but **nothing has been run on a Mac yet**. Expect
-  bugs there. Start with `vsa doctor` and dry runs.
+- Phase 1 has run on a real Mac: the build, ScreenCaptureKit capture, the
+  input tap, live clicks and typing in TextEdit with Claude Haiku, and the
+  check of `done`. What phase 2 added (autonomy `auto`, element tables in
+  drive mode, browser pages in them, `open "https://..."`, one-Esc stop) is
+  type-checked for `aarch64-apple-darwin` and unit-tested, but has not run
+  on a Mac yet: see section 9 of [docs/MAC-TESTPLAN.md](docs/MAC-TESTPLAN.md).
 
 ## Build and run
 
@@ -53,30 +55,33 @@ events it *would* post. This is the real output on Linux, without the
 timing table and the two closing lines (capture statistics, log path):
 
 ```
-[  0.000] vsa 0.1.0 | mode drive, dry run (nothing reaches the OS; add --live to act)
+[  0.000] vsa 0.1.0 | mode drive, dry run (nothing reaches the OS; add --live to act), autonomy auto
 [  0.000] planner fake:demo | decider local
 [  0.000] kill switch off in this dry run (there is no input tap on this system; nothing is posted)
-[  0.038] capture: replay, 1280x800 pt @1x
-[  0.038] task: search for Jev
-[  0.406] state: thinking (turn 1)
-[  0.406] turn 1 (frame #1)
-[  0.407] state: working (turn 1)
-[  0.411] say: This is a dry run. I plan every click and key, and post nothing.
-[  0.411] > move 640 360  [allow] ok, simulated
-[  0.411]     would post: mouse_move(640.5,360.5)
-[  0.411] > click 640 360 left  [confirm] ok, simulated, would ask user (risk 0.00)
-[  0.411]     would post: mouse_move(640.5,360.5)
-[  0.411]     would post: mouse_down(640.5,360.5) left
-[  0.411]     would post: mouse_up(640.5,360.5) left
-[  0.424] > type "hello from the demo"  [allow] ok, simulated (risk 0.00)
-[  0.424]     would post: unicode("hello from the demo")
-[  0.424] > done "dry run finished, nothing was sent to your apps"  [allow] ok
-[  0.425] state: done (done: dry run finished, nothing was sent to your apps)
-[  0.425] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
+[  0.068] capture: replay, 1280x800 pt @1x
+[  0.068] task: search for Jev
+[  0.458] state: thinking (turn 1)
+[  0.458] turn 1 (frame #1)
+[  0.459] state: working (turn 1)
+[  0.459] say: This is a dry run. I plan every click and key, and post nothing.
+[  0.463] > move 640 360  [allow] ok, simulated
+[  0.463]     would post: mouse_move(640.5,360.5)
+[  0.463] > click 640 360 left  [allow] ok, simulated
+[  0.463]     would post: mouse_move(640.5,360.5)
+[  0.463]     would post: mouse_down(640.5,360.5) left
+[  0.463]     would post: mouse_up(640.5,360.5) left
+[  0.481] > type "hello from the demo"  [allow] ok, simulated
+[  0.481]     would post: unicode("hello from the demo")
+[  0.481] > done "dry run finished, nothing was sent to your apps"  [allow] ok
+[  0.481] state: done (done: dry run finished, nothing was sent to your apps)
+[  0.481] result: done after 1 turn(s), 5 command(s): dry run finished, nothing was sent to your apps
 ```
 
-The click says `would ask user`: the offline `local` decider cannot see the
-screen, so nobody could judge the click, and a live run would ask you.
+Every line says `[allow]`: with the default autonomy (`auto`, see below)
+nothing is asked and no model scores the risk of a command. Add
+`--autonomy ask` to see what the cautious mode does: the click then says
+`[confirm] ... would ask user`, because the offline `local` decider cannot
+see the screen and nobody could judge the click.
 
 Add `--save-frames DIR` to `vsa run` to keep every frame the planner could
 see as a JPEG file (owner-only), to check what the model was shown.
@@ -111,6 +116,42 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 - Voice: `--voice --stt openai:gpt-4o-mini-transcribe`, or a local whisper
   with `--stt "command:whisper-cli -m model.bin -nt -f"`.
 
+## Autonomy, limits and the stop key
+
+In short: by default the agent acts on its own and fast; `--autonomy ask`
+makes it check and ask first.
+
+- `--autonomy auto` (the default): no `[y/N]` questions, and no model is
+  asked whether a command is risky, so each line runs the moment it is
+  written. What still holds, always: the agent never types dangerous shell
+  commands (`sudo`, `rm -r`, a download piped to a shell...), never sends
+  input to the terminal or app that runs it, and refuses input when it
+  cannot tell which app would receive it. Before the cmd+delete family and
+  text that presses Return (which can send or delete), it shows "pausing
+  3.0 s before ..." and waits, so you can stop it (`--auto-pause SECONDS`,
+  0 turns the pause off). In drive mode your own mouse or keyboard input
+  takes over at once: the agent stops what it is doing and waits until you
+  leave the computer alone. The stop key and Ctrl-C work as always. In
+  plain words: in `auto` the agent can click and type anything an
+  ordinary user could in the app in front, including sending a message,
+  so give it tasks you would let someone else do on your computer, and
+  watch it.
+- `--autonomy ask`: the cautious mode of phase 1. Each click and key press
+  is scored by the decider on a fresh screenshot and runs only while the
+  screen still looks as it did; risky ones ask `[y/N]` in the terminal
+  (details under "Modes and `--live`"). `--no-confirm` is gone; use
+  `--autonomy auto`.
+- `--max-turns N` (default 30) and `--max-seconds S` (default 300) bound one
+  task.
+- `--stop-key esc-twice` (the default: Esc twice within 1 s) or `esc` (one
+  Esc stops).
+- Web pages: the agent may open a web address directly with `open
+  "https://..."` (http and https only), for example Google Calendar's
+  "new event" form with the title and times filled in; the event is only
+  saved when it clicks Save. In drive mode it also gets the front app's
+  controls as a numbered list (links, buttons and fields of a browser page
+  included) and clicks them with the real pointer as `click #N`.
+
 ## Modes and `--live`
 
 | Mode | What it does |
@@ -121,7 +162,8 @@ vsa run --provider ollama:qwen3-vl:8b --base-url ollama=http://gpu-box:11434/v1 
 
 **`--live` is the only switch that lets anything reach the OS.** Without it
 every mode is a dry run of that mode: it plans, asks the safety gate and shows
-what it would post. A live run:
+what it would post. A live run (the items about judging and asking apply to
+`--autonomy ask`):
 
 - needs a real terminal on stdin and stdout, asks for every missing
   permission at once, and asks you to type `yes`;
@@ -161,19 +203,18 @@ what it would post. A live run:
 drive real input), without a terminal, and with a test-double decider
 (`--decider fake`). A scripted planner or speech-to-text (`fake:`, and the
 hidden `--fake-reply`) is refused too unless you add `--allow-fake-live`,
-for testing the input path on purpose. When the decider cannot see the
-screen (the offline `local` one, however you spell it), a live run says so:
-risk checks are keyword-only, and clicks, drags, element presses and every
-key press except arrows, Tab, Escape and a few safe shortcuts ask you every
-time. With `--no-confirm` nothing asks: commands a model judged run, and
-commands nobody could judge (those same clicks and keys, or anything while
-the decider is down) are refused.
+for testing the input path on purpose. With `--autonomy ask` and a
+decider that cannot see the screen (the offline `local` one, however you
+spell it), a live run says so: risk checks are keyword-only, and clicks,
+drags, element presses and every key press except arrows, Tab, Escape and a
+few safe shortcuts ask you every time.
 
 ## The kill switch
 
-- **Esc twice** within one second stops everything. It works through a
-  listen-only input tap (Input Monitoring permission). A live run will not
-  start without it, and stops if the tap dies.
+- **Esc twice** within one second stops everything (with `--stop-key esc`,
+  one Esc). It works through a listen-only input tap (Input Monitoring
+  permission). A live run will not start without it, and stops if the tap
+  dies.
 - While a password field or a terminal's Secure Keyboard Entry has focus,
   macOS hides keys from the tap: `vsa` tells you, and posts no input until
   it is off. Ctrl-C in the terminal still works.
@@ -188,9 +229,10 @@ the decider is down) are refused.
 ## What leaves the machine
 
 - The planner and decider get the screenshot (JPEG, long edge 1280 px), the
-  task, recent transcripts, notes and the commands so far, and in background
-  mode the names and values of the target app's controls (never password
-  fields). Risk questions send the screenshot only for commands judged on
+  task, recent transcripts, notes and the commands so far, and the names
+  and values of the controls of the app in front (drive mode, including the
+  link and field text of a browser page) or of the target app (background
+  mode), never password fields. Risk questions send the screenshot only for commands judged on
   screen.
 - Speech-to-text gets the recorded audio of each utterance.
 - With `ollama:`, `lmstudio:` or a `command:` speech model, nothing leaves the
@@ -211,8 +253,8 @@ Privacy & Security), then reopen the terminal:
 | Permission | Needed for |
 | --- | --- |
 | Screen & System Audio Recording | screenshots |
-| Accessibility | posting input (live), background mode |
-| Input Monitoring | the Esc-twice kill switch (live runs) |
+| Accessibility | posting input (live), reading the controls of the app in front |
+| Input Monitoring | the kill switch (Esc twice or Esc, live runs) |
 | Microphone | `--voice` |
 
 `vsa doctor` says what is missing and how to fix it; `vsa doctor --request`

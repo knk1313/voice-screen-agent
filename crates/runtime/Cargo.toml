@@ -1,0 +1,27 @@
+[package]
+name = "vsa-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vsa-types.workspace = true
+vsa-grammar.workspace = true
+vsa-act.workspace = true
+vsa-safety.workspace = true
+vsa-capture.workspace = true
+vsa-models.workspace = true
+vsa-voice.workspace = true
+vsa-brain.workspace = true
+vsa-macos.workspace = true
+vsa-macos-ax.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+image.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

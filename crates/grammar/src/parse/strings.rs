@@ -39,6 +39,12 @@ pub(super) fn string_line(verb: &str, capital: bool, rest: &str) -> Out {
             }
             Out::Command(Command::Type { text })
         }
+        "open" if vsa_types::url::looks_like_url(&text) => {
+            match vsa_types::url::check_web_url(&text) {
+                Ok(()) => Out::Command(Command::Open { name: text }),
+                Err(why) => reject(why),
+            }
+        }
         "open" => {
             if text.trim().is_empty() || text.chars().count() > MAX_OPEN_CHARS || has_control(&text)
             {

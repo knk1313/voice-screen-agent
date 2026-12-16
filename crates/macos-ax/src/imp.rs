@@ -29,6 +29,7 @@ use vsa_types::{
     OsEvent, ParsedCommand, SessionClock, StopFlag,
 };
 
+use crate::drive::{DriveExecCore, DriveSourceCore};
 use crate::exec::{ExecCore, blocking};
 use crate::node::{AttrValue, AxNode, ReadError};
 use crate::table::{FullTree, SourceCore, WalkLimits};
@@ -543,6 +544,85 @@ impl BackgroundExecutor {
 
 #[async_trait]
 impl CommandSink for BackgroundExecutor {
+    async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
+        self.core.execute(cmd, frame).await
+    }
+
+    fn held(&self) -> HeldState {
+        self.core.held()
+    }
+
+    fn release_all(&mut self) -> Vec<OsEvent> {
+        self.core.release_all()
+    }
+}
+
+/// Drive mode: the element table of the app in front, read again every
+/// turn. `front` returns the frontmost app's pid, or `None` when that app
+/// must not be read (the app or terminal hosting the agent) or is unknown.
+/// Each new app is asked for its full tree (`AXManualAccessibility`, for
+/// Chromium and Electron), undone when another app comes to the front.
+pub struct DriveElementSource {
+    core: Arc<DriveSourceCore<AxRef>>,
+}
+
+impl DriveElementSource {
+    pub fn new(front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
+        set_messaging_timeout();
+        Self {
+            core: Arc::new(DriveSourceCore::new(
+                front,
+                Arc::new(AxRef::application),
+                WalkLimits::drive(),
+            )),
+        }
+    }
+
+    /// The pid of the app whose table was read last.
+    pub fn pid(&self) -> Option<i32> {
+        self.core.pid()
+    }
+}
+
+#[async_trait]
+impl ElementSource for DriveElementSource {
+    async fn table_for(&self, frame: &Frame) -> Option<Arc<ElementTable>> {
+        let core = Arc::clone(&self.core);
+        let mapping = Mapping::for_frame(frame);
+        let seq = frame.seq;
+        let table = blocking(move || core.read(mapping, seq)).await.flatten()?;
+        table.fits(frame).then_some(table)
+    }
+
+    fn latest(&self) -> Option<Arc<ElementTable>> {
+        self.core.latest().map(|stored| Arc::clone(&stored.table))
+    }
+}
+
+/// Drive mode: `#N` commands with the real pointer and keyboard (AXPress
+/// for plain controls when nothing is held), everything else to
+/// `fallback`, the drive event executor. `source` resolves `#N`.
+pub struct DriveExecutor {
+    core: DriveExecCore<AxRef>,
+}
+
+impl DriveExecutor {
+    pub fn new(
+        fallback: Box<dyn CommandSink>,
+        source: Arc<DriveElementSource>,
+        clock: SessionClock,
+        stop: StopFlag,
+        live: bool,
+    ) -> Self {
+        set_messaging_timeout();
+        Self {
+            core: DriveExecCore::new(Arc::clone(&source.core), fallback, clock, stop, live),
+        }
+    }
+}
+
+#[async_trait]
+impl CommandSink for DriveExecutor {
     async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
         self.core.execute(cmd, frame).await
     }

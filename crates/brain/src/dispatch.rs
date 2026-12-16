@@ -225,12 +225,20 @@ impl<'a> Dispatcher<'a> {
                 return;
             }
         };
-        if let Err(why) = self.can_act(&cmd.command) {
-            self.blocked(&cmd, &written, &why, timing);
+        if verdict.verdict == Verdict::Deny {
+            if let Err(why) = self.can_act(&cmd.command) {
+                self.blocked(&cmd, &written, &why, timing);
+                return;
+            }
+            self.denied(&cmd, &written, &verdict, timing);
             return;
         }
-        if verdict.verdict == Verdict::Deny {
-            self.denied(&cmd, &written, &verdict, timing);
+        if self.auto_pause(&cmd, &verdict).await.is_err() {
+            self.skip(&cmd, &written);
+            return;
+        }
+        if let Err(why) = self.can_act(&cmd.command) {
+            self.blocked(&cmd, &written, &why, timing);
             return;
         }
         self.run_and_record(&cmd, &written, &verdict, timing).await;
@@ -416,6 +424,34 @@ impl<'a> Dispatcher<'a> {
         Ok((verdict, answered_t))
     }
 
+    /// `Autonomy::Auto`: before a command a fixed rule would have asked
+    /// about (`Assessment::pause`), show it and wait `auto_pause`, so the
+    /// user can stop it or take over. `Err`: the run halted meanwhile and
+    /// the command must not run. Only in a run that acts.
+    async fn auto_pause(&mut self, cmd: &ParsedCommand, verdict: &Assessment) -> Result<(), ()> {
+        let sh = self.sh;
+        let wait = sh.cfg.auto_pause;
+        if !verdict.pause || verdict.verdict != Verdict::Allow || !sh.cfg.acts() || wait.is_zero() {
+            return Ok(());
+        }
+        let reason = verdict
+            .reason
+            .split(" (autonomy auto")
+            .next()
+            .unwrap_or(&verdict.reason)
+            .to_owned();
+        sh.presenter.pausing(cmd, &reason, wait.as_secs_f64());
+        sh.log(
+            kinds::AUTO_PAUSE,
+            json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason, "seconds": wait.as_secs_f64() }),
+        );
+        tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => Err(()),
+            () = tokio::time::sleep(wait) => if sh.halted() { Err(()) } else { Ok(()) },
+        }
+    }
+
     /// Whether the screen a command was judged on is still the screen now.
     ///
     /// Invariant: a command whose risk depends on the screen
@@ -555,7 +591,9 @@ impl<'a> Dispatcher<'a> {
         if outcome.error.is_none() {
             match &cmd.command {
                 Command::Open { name } => {
-                    self.run.opened = Some(name.clone());
+                    // A URL opens in the browser: there is no app named
+                    // after it to find in front at `done`.
+                    self.run.opened = (!vsa_types::url::is_web_url(name)).then(|| name.clone());
                     if sh.cfg.mode == Mode::Drive && sh.cfg.acts() {
                         // The opened app comes to the front some time after
                         // `open` returns: input written after it in the same
@@ -608,9 +646,9 @@ impl<'a> Dispatcher<'a> {
 
     /// Whether `cmd` may only run on the screen it was judged on
     /// ([`Self::screen_still_as_judged`]): a command judged on the screen,
-    /// in a run that acts.
+    /// in a run that acts with `Autonomy::Ask` (`Auto` dispatches at once).
     fn checks_screen(&self, cmd: &Command) -> bool {
-        self.sh.cfg.acts() && cmd.judged_on_screen()
+        self.sh.cfg.acts() && self.sh.cfg.asks() && cmd.judged_on_screen()
     }
 
     /// Record a command that does not run, and why.

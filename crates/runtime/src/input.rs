@@ -65,7 +65,7 @@ impl SharedInput {
     }
 
     /// Use `fallback` to post releases when the installed backend is busy
-    /// (the CLI passes a fresh `CgEventBackend`).
+    /// (the runtime passes a fresh `CgEventBackend`).
     pub fn with_fallback(mut self, fallback: FallbackBackend) -> Self {
         self.fallback = Some(fallback);
         self
@@ -82,9 +82,26 @@ impl SharedInput {
         })
     }
 
+    /// Another handle on the installed backend (a new task's executor).
+    /// Posts fail while nothing is installed.
+    pub fn handle(&self) -> Box<dyn InputBackend> {
+        let name = lock(&self.backend)
+            .as_ref()
+            .map_or_else(|| "shared".to_owned(), |b| b.name().to_owned());
+        Box::new(Handle {
+            backend: Arc::clone(&self.backend),
+            held: Arc::clone(&self.held),
+            name,
+        })
+    }
+
+    /// True when a backend is installed (a live session).
+    pub fn is_installed(&self) -> bool {
+        lock(&self.backend).is_some()
+    }
+
     /// What is held now, per target (a copy).
-    #[cfg(test)]
-    pub fn held(&self) -> Held {
+    pub fn held(&self) -> Vec<(PostTarget, HeldState)> {
         lock(&self.held).clone()
     }
 
@@ -266,6 +283,26 @@ mod tests {
         let mut handle = shared.install(Box::new(rec.clone()));
         handle.settle();
         assert_eq!(rec.settles(), 1);
+    }
+
+    #[test]
+    fn a_second_handle_posts_through_the_same_backend_and_held_state() {
+        let rec = RecordingBackend::new();
+        let shared = SharedInput::new();
+        let mut first = shared.install(Box::new(rec.clone()));
+        first.post(&down("cmd"), PostTarget::Hid).expect("post");
+        drop(first);
+        let mut second = shared.handle();
+        second.post(&down("shift"), PostTarget::Hid).expect("post");
+        assert_eq!(rec.posted().len(), 2);
+        assert_eq!(shared.held()[0].1.keys.len(), 2);
+        assert!(shared.is_installed());
+        assert!(
+            SharedInput::new()
+                .handle()
+                .post(&down("a"), PostTarget::Hid)
+                .is_err()
+        );
     }
 
     #[test]

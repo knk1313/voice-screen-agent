@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use vsa_types::{Activity, InputKind, InterruptFlag, Mode, ObservedInput, StopFlag};
+use vsa_types::{Activity, InputKind, InterruptFlag, Mode, ObservedInput, StopFlag, StopKey};
 
 use crate::esc::EscDetector;
 
@@ -83,20 +83,41 @@ impl Drop for PromptGuard<'_> {
 /// Turns raw observed input into the stop flag, the interrupt flag and an
 /// idle timer. Safe to call from any thread.
 pub struct InputArbiter {
-    stop: StopFlag,
+    /// The flag Esc triggers: the running task's, swapped per task by a
+    /// front end that runs several tasks ([`InputArbiter::set_stop`]).
+    stop: Mutex<StopFlag>,
     interrupt: InterruptFlag,
     takeover: Takeover,
+    stop_key: StopKey,
     state: Mutex<State>,
 }
 
 impl InputArbiter {
     pub fn new(stop: StopFlag, interrupt: InterruptFlag, takeover: Takeover) -> Self {
         Self {
-            stop,
+            stop: Mutex::new(stop),
             interrupt,
             takeover,
+            stop_key: StopKey::EscTwice,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Which Escape pattern stops: twice within a second (the default) or
+    /// a single press.
+    pub fn with_stop_key(mut self, key: StopKey) -> Self {
+        self.stop_key = key;
+        self
+    }
+
+    /// The flag Esc triggers from now on (a new task's).
+    pub fn set_stop(&self, stop: StopFlag) {
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = stop;
+    }
+
+    /// The flag Esc triggers right now.
+    pub fn stop_flag(&self) -> StopFlag {
+        self.stop.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -130,9 +151,12 @@ impl InputArbiter {
         let prompting = st.prompts > 0;
 
         if input.is_escape && input.kind == InputKind::KeyDown {
-            let stop = st.esc.on_escape(input.t);
+            let (stop, why) = match self.stop_key {
+                StopKey::Esc => (true, "Esc pressed"),
+                StopKey::EscTwice => (st.esc.on_escape(input.t), "Esc pressed twice"),
+            };
             if stop {
-                self.stop.trigger("Esc pressed twice");
+                self.stop_flag().trigger(why);
             }
             if prompting {
                 return;
@@ -275,6 +299,37 @@ mod tests {
         a.handle(esc(1.5));
         assert!(stop.is_stopped());
         assert_eq!(stop.reason().as_deref(), Some("Esc pressed twice"));
+    }
+
+    #[test]
+    fn a_single_esc_stops_with_the_esc_stop_key() {
+        let stop = StopFlag::new();
+        let intr = InterruptFlag::new();
+        let a = InputArbiter::new(stop.clone(), intr.clone(), Takeover::Interrupt)
+            .with_stop_key(StopKey::Esc);
+        a.handle(ObservedInput {
+            tagged: true,
+            ..esc(0.5)
+        });
+        assert!(!stop.is_stopped(), "the agent's own Esc never stops");
+        a.handle(esc(1.0));
+        assert!(stop.is_stopped());
+        assert_eq!(stop.reason().as_deref(), Some("Esc pressed"));
+        assert!(!intr.is_set(), "a stop is not a takeover");
+    }
+
+    #[test]
+    fn a_swapped_stop_flag_gets_the_next_stop() {
+        let (a, first, _) = arbiter(Takeover::Ignore);
+        a.handle(esc(1.0));
+        a.handle(esc(1.2));
+        assert!(first.is_stopped());
+        let second = StopFlag::new();
+        a.set_stop(second.clone());
+        assert!(!a.stop_flag().is_stopped());
+        a.handle(esc(5.0));
+        a.handle(esc(5.3));
+        assert!(second.is_stopped());
     }
 
     #[test]

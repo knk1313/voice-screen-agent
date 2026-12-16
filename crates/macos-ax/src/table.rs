@@ -58,6 +58,17 @@ impl Default for WalkLimits {
     }
 }
 
+impl WalkLimits {
+    /// Drive mode reads the front app every turn, before the planner call:
+    /// a shorter budget.
+    pub fn drive() -> Self {
+        Self {
+            max_time: Duration::from_millis(800),
+            ..Self::default()
+        }
+    }
+}
+
 /// What identifies an element when it is listed, and again right before
 /// acting on it. The value is not part of it, so typing into a field does
 /// not make the field stale.
@@ -257,6 +268,11 @@ pub(crate) struct Candidate<N> {
     pub rect: Rect,
     pub actionable: bool,
     pub snapshot: Snapshot,
+    /// Index of the window it was found in, in [`app_windows`] order: 0 is
+    /// the focused (front) window.
+    pub window: usize,
+    /// Inside a web area (browser page content, an Electron view).
+    pub in_web: bool,
 }
 
 /// What a walk found.
@@ -264,7 +280,16 @@ pub(crate) struct WalkResult<N> {
     pub candidates: Vec<Candidate<N>>,
     /// The walk stopped at a bound before seeing the whole tree.
     pub cut_short: bool,
+    /// The app's focused element is a web area or inside one: page content
+    /// goes before the browser's own toolbar in the table.
+    pub web_focused: bool,
 }
+
+/// The role of browser page content (Chrome, Safari, Electron).
+pub(crate) const WEB_AREA: &str = "AXWebArea";
+
+/// Longest name an unnamed web control takes from the text inside it.
+const MAX_OWNED_NAME: usize = 200;
 
 /// Every window of the app we can reach, in the order the walk spends its
 /// budget on them: the focused window, the main window, then `AXWindows`.
@@ -272,6 +297,11 @@ pub(crate) struct WalkResult<N> {
 /// reference client does, the focused element's window and the app's
 /// `AXWindow` children are added too. Each window is listed once.
 pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
+    app_roots(app).0
+}
+
+/// [`app_windows`], and the app's focused element (read in the same call).
+pub(crate) fn app_roots<N: AxNode>(app: &N) -> (Vec<N>, Option<N>) {
     let Ok(values) = app.read_attrs(&[
         attr::FOCUSED_WINDOW,
         attr::MAIN_WINDOW,
@@ -279,7 +309,7 @@ pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
         attr::FOCUSED_ELEMENT,
         attr::CHILDREN,
     ]) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut values = values.into_iter();
     let mut next = || values.next().unwrap_or(AttrValue::Missing);
@@ -298,7 +328,7 @@ pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
     focused_window.into_iter().for_each(&mut add);
     main_window.into_iter().for_each(&mut add);
     windows.into_iter().for_each(&mut add);
-    if let Some(f) = focused
+    if let Some(f) = focused.clone()
         && let Ok(v) = f.read_attrs(&[attr::ROLE, attr::WINDOW])
     {
         let mut v = v.into_iter();
@@ -318,7 +348,7 @@ pub(crate) fn app_windows<N: AxNode>(app: &N) -> Vec<N> {
             add(c);
         }
     }
-    out
+    (out, focused)
 }
 
 /// What the second call returned for a node that is not a password field.
@@ -406,9 +436,18 @@ fn candidate<N: AxNode>(
     frame: Option<GlobalRect>,
     listed: (Names, Option<String>, bool),
     m: &Mapping,
+    at: &Place,
 ) -> Option<Candidate<N>> {
     let actionable = is_actionable(role);
     let frame = frame?;
+    // Page content scrolled out of the browser's viewport still reports a
+    // frame, often over the toolbar: only what the page shows is listed.
+    if let Some(clip) = at.clip {
+        let (cx, cy) = frame.center();
+        if !clip.contains(cx, cy) {
+            return None;
+        }
+    }
     let rect = to_frame_rect(frame, m)?;
     let (names, value, enabled) = listed;
     let value = clean_opt(value);
@@ -429,7 +468,18 @@ fn candidate<N: AxNode>(
             frame,
             enabled,
         },
+        window: at.window,
+        in_web: at.clip.is_some(),
     })
+}
+
+/// Where a node sits: its window, the viewport of the web area it is in,
+/// and the nearest unnamed web control above it (whose name it may give).
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    window: usize,
+    clip: Option<GlobalRect>,
+    owner: Option<usize>,
 }
 
 /// Depth-first walk over the app's windows (in [`app_windows`] order),
@@ -439,15 +489,51 @@ fn candidate<N: AxNode>(
 ///
 /// Privacy: the first call on every node asks for role and subrole only;
 /// a password field gets no second call, and nothing under it is visited.
+#[cfg(test)]
 pub(crate) fn walk<N: AxNode>(
     roots: Vec<N>,
     m: &Mapping,
     limits: &WalkLimits,
     deadline: Instant,
 ) -> WalkResult<N> {
+    walk_focused(roots, None, m, limits, deadline)
+}
+
+/// [`walk`], knowing the app's focused element (to tell whether a web area
+/// has focus).
+///
+/// Browser pages: inside an `AXWebArea` only nodes that overlap the web
+/// area's own frame (its viewport) are visited, an element is listed only
+/// when its centre is inside it, and an unnamed control (a link whose text
+/// is a child) takes its name from the static text inside it, which is
+/// then not listed on its own. `max_candidates` bounds the actionable
+/// elements; text for context has a bound of the same size of its own, so
+/// a page full of text cannot crowd out its links and buttons.
+pub(crate) fn walk_focused<N: AxNode>(
+    roots: Vec<N>,
+    focused: Option<&N>,
+    m: &Mapping,
+    limits: &WalkLimits,
+    deadline: Instant,
+) -> WalkResult<N> {
     let display = GlobalRect::new(m.origin_x, m.origin_y, m.width_pt, m.height_pt);
-    let mut candidates = Vec::new();
-    let mut stack: Vec<(N, usize)> = roots.into_iter().rev().map(|n| (n, 0)).collect();
+    let mut candidates: Vec<Candidate<N>> = Vec::new();
+    let mut actionable_count = 0usize;
+    let mut context_count = 0usize;
+    let mut web_focused = false;
+    let mut stack: Vec<(N, usize, Place)> = roots
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(i, n)| {
+            let at = Place {
+                window: i,
+                clip: None,
+                owner: None,
+            };
+            (n, 0, at)
+        })
+        .collect();
     let mut seen = 0usize;
     let mut not_answering = 0usize;
     let mut cut_short = false;
@@ -458,9 +544,9 @@ pub(crate) fn walk<N: AxNode>(
         }
         not_answering >= limits.max_not_answering
     };
-    while let Some((n, depth)) = stack.pop() {
+    while let Some((n, depth, at)) = stack.pop() {
         if seen >= limits.max_nodes
-            || candidates.len() >= limits.max_candidates
+            || actionable_count >= limits.max_candidates
             || Instant::now() >= deadline
         {
             cut_short = true;
@@ -481,7 +567,13 @@ pub(crate) fn walk<N: AxNode>(
             // Never read further, never listed, and nothing under it either.
             continue;
         }
-        let listed = is_actionable(&role) || CONTEXT_ROLES.contains(&role.as_str());
+        let web_area = role == WEB_AREA;
+        if !web_focused && (web_area || at.clip.is_some()) && focused.is_some_and(|f| f.same_as(&n))
+        {
+            web_focused = true;
+        }
+        let context = CONTEXT_ROLES.contains(&role.as_str());
+        let listed = is_actionable(&role) || context;
         // Text fields rarely hold more actionable children.
         let text = is_text_role(&role);
         let descend = !text && depth < limits.max_depth;
@@ -492,7 +584,9 @@ pub(crate) fn walk<N: AxNode>(
             cut_short = true;
             break;
         }
-        let read = match read_rest(&n, &role, listed, descend) {
+        // A web area's frame is read even though it is not listed: it is
+        // the viewport its content is clipped to.
+        let read = match read_rest(&n, &role, listed, descend || web_area) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(e) => {
@@ -510,25 +604,72 @@ pub(crate) fn walk<N: AxNode>(
             // Wholly off this display: nothing under it can be listed.
             continue;
         }
-        if let Some(l) = read.listed
-            && let Some(c) = candidate(&n, &role, read.frame, l, m)
+        if let (Some(clip), Some(f)) = (at.clip, read.frame)
+            && f.is_proper()
+            && !f.intersects(&clip)
         {
-            candidates.push(c);
+            // Page content scrolled out of the viewport.
+            continue;
         }
-        stack.extend(read.children.into_iter().rev().map(|c| (c, depth + 1)));
+        let mut child_at = at;
+        if web_area {
+            child_at.clip = read.frame.filter(GlobalRect::is_proper).or(at.clip);
+            child_at.owner = None;
+        }
+        if let Some(l) = read.listed
+            && let Some(c) = candidate(&n, &role, read.frame, l, m, &at)
+        {
+            let owned_text = context && at.clip.is_some() && at.owner.is_some();
+            if owned_text {
+                // The text of an unnamed web control is its name.
+                let text = c.value.clone().or_else(|| c.name.clone());
+                if let (Some(text), Some(owner)) =
+                    (text, at.owner.and_then(|i| candidates.get_mut(i)))
+                {
+                    let name = owner.name.get_or_insert_with(String::new);
+                    if name.chars().count() < MAX_OWNED_NAME {
+                        if !name.is_empty() {
+                            name.push(' ');
+                        }
+                        name.push_str(&text);
+                        *name = name.chars().take(MAX_OWNED_NAME).collect();
+                    }
+                }
+            } else if c.actionable {
+                child_at.owner =
+                    (c.name.is_none() && at.clip.is_some()).then_some(candidates.len());
+                actionable_count += 1;
+                candidates.push(c);
+            } else if context_count < limits.max_candidates {
+                context_count += 1;
+                candidates.push(c);
+            }
+        }
+        stack.extend(
+            read.children
+                .into_iter()
+                .rev()
+                .map(|c| (c, depth + 1, child_at)),
+        );
     }
     WalkResult {
         candidates,
         cut_short,
+        web_focused,
     }
 }
 
 /// Order (actionable and enabled first, then actionable but disabled, then
 /// context text; each group in reading order) and cap at `limit`. Returns
 /// the kept candidates and whether any were cut.
+///
+/// Within a group: the front window before other windows; with
+/// `web_first` (a web area has focus) page content before the browser's
+/// own toolbar; named elements before unnamed ones; then reading order.
 pub(crate) fn order_and_cap<N>(
     mut items: Vec<Candidate<N>>,
     limit: usize,
+    web_first: bool,
 ) -> (Vec<Candidate<N>>, bool) {
     fn group<N>(c: &Candidate<N>) -> u8 {
         match (c.actionable, c.snapshot.enabled) {
@@ -538,7 +679,16 @@ pub(crate) fn order_and_cap<N>(
         }
     }
     // A stable sort keeps the walk order for equal keys.
-    items.sort_by_key(|c| (group(c), c.rect.y.div_euclid(8), c.rect.x));
+    items.sort_by_key(|c| {
+        (
+            group(c),
+            c.window.min(1),
+            web_first && !c.in_web,
+            c.name.is_none() && c.value.is_none(),
+            c.rect.y.div_euclid(8),
+            c.rect.x,
+        )
+    });
     let cut = items.len() > limit;
     items.truncate(limit);
     (items, cut)
@@ -567,7 +717,7 @@ pub(crate) fn build_table<N>(
     mapping: Mapping,
     limit: usize,
 ) -> StoredTable<N> {
-    let (kept, cut) = order_and_cap(result.candidates, limit);
+    let (kept, cut) = order_and_cap(result.candidates, limit, result.web_focused);
     let mut elements = Vec::with_capacity(kept.len());
     let mut entries = Vec::with_capacity(kept.len());
     for (i, c) in kept.into_iter().enumerate() {
@@ -687,11 +837,11 @@ impl<N: AxNode> SourceCore<N> {
             return Some(Arc::clone(&stored.table));
         }
         let deadline = Instant::now() + self.limits.max_time;
-        let roots = app_windows(app);
+        let (roots, focused) = app_roots(app);
         if roots.is_empty() {
             return None;
         }
-        let result = walk(roots, &mapping, &self.limits, deadline);
+        let result = walk_focused(roots, focused.as_ref(), &mapping, &self.limits, deadline);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let stored = build_table(result, id, frame_seq, mapping, MAX_ELEMENTS);
         let table = Arc::clone(&stored.table);
@@ -855,6 +1005,8 @@ mod tests {
             rect: Rect::new(x, y, 10, 10),
             actionable,
             snapshot: s,
+            window: 0,
+            in_web: false,
         }
     }
 
@@ -868,13 +1020,13 @@ mod tests {
             cand("AXTextField", 0, 40, true, true, 5),
             cand("AXButton", 5, 103, true, true, 6),
         ];
-        let (all, cut) = order_and_cap(items.clone(), 150);
+        let (all, cut) = order_and_cap(items.clone(), 150, false);
         assert_eq!(
             all.iter().map(|c| c.node).collect::<Vec<_>>(),
             vec![5, 6, 3, 2, 4, 1]
         );
         assert!(!cut);
-        let (few, cut) = order_and_cap(items, 2);
+        let (few, cut) = order_and_cap(items, 2, false);
         assert_eq!(few.iter().map(|c| c.node).collect::<Vec<_>>(), vec![5, 6]);
         assert!(cut);
     }
@@ -887,6 +1039,7 @@ mod tests {
                 cand("AXButton", 0, 0, true, true, 2),
             ],
             cut_short: false,
+            web_focused: false,
         };
         let t = build_table(r, 7, 3, mapping(), 150);
         assert_eq!(t.table.table_id, 7);
@@ -913,6 +1066,7 @@ mod tests {
             WalkResult {
                 candidates,
                 cut_short: false,
+                web_focused: false,
             },
             1,
             1,
@@ -1460,5 +1614,249 @@ mod tests {
         // The short text area takes two calls; a text field still one.
         assert_eq!(tree.calls_for(note).len(), 3);
         assert_eq!(tree.calls_for(field).len(), 2);
+    }
+
+    /// A browser window: a toolbar (back, reload, address field, 40
+    /// bookmark buttons) above a web area (the viewport, y 200..1000 pt)
+    /// with a page of `links` links whose text is a child, a named button,
+    /// a search field with a placeholder, a checkbox, a menu item, a link
+    /// scrolled above the viewport, and 300 paragraphs of text. Returns
+    /// the tree, the app, the address field and the web area.
+    fn browser(links: usize) -> (FakeTree, crate::fake::FakeNode, usize, usize) {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let win = tree.add(NodeSpec::new("AXWindow").frame(0.0, 0.0, 2000.0, 1000.0));
+        tree.set_windows(app, &[win]);
+        tree.set_node_attr(app, "AXFocusedWindow", win);
+        let toolbar = tree.add(NodeSpec::new("AXToolbar").frame(0.0, 0.0, 2000.0, 200.0));
+        let mut chrome = vec![
+            tree.add(
+                NodeSpec::new("AXButton")
+                    .description("Back")
+                    .frame(10.0, 60.0, 40.0, 40.0),
+            ),
+            tree.add(
+                NodeSpec::new("AXButton")
+                    .description("Reload")
+                    .frame(60.0, 60.0, 40.0, 40.0),
+            ),
+        ];
+        let address = tree.add(
+            NodeSpec::new("AXTextField")
+                .description("Address and search bar")
+                .value("example.com")
+                .frame(120.0, 60.0, 1200.0, 40.0),
+        );
+        chrome.push(address);
+        for i in 0..40 {
+            chrome.push(
+                tree.add(
+                    NodeSpec::new("AXButton")
+                        .title(&format!("Bookmark {i}"))
+                        .frame(10.0 + 48.0 * i as f64, 140.0, 44.0, 30.0),
+                ),
+            );
+        }
+        tree.set_children(toolbar, &chrome);
+        let web = tree.add(
+            NodeSpec::new("AXWebArea")
+                .title("Example")
+                .frame(0.0, 200.0, 2000.0, 800.0),
+        );
+        let doc = tree.add(NodeSpec::new("AXGroup").frame(0.0, -2000.0, 2000.0, 6000.0));
+        let mut page = Vec::new();
+        // Scrolled out above the viewport: on screen it would sit over the
+        // toolbar.
+        let gone = tree.add(NodeSpec::new("AXLink").frame(100.0, 100.0, 200.0, 30.0));
+        let gone_text = tree.add(
+            NodeSpec::new("AXStaticText")
+                .value("Scrolled away")
+                .frame(100.0, 100.0, 200.0, 30.0),
+        );
+        tree.set_children(gone, &[gone_text]);
+        page.push(gone);
+        page.push(
+            tree.add(
+                NodeSpec::new("AXButton")
+                    .description("Create")
+                    .frame(20.0, 220.0, 120.0, 40.0),
+            ),
+        );
+        page.push(
+            tree.add(
+                NodeSpec::new("AXTextField")
+                    .placeholder("Search mail")
+                    .frame(200.0, 220.0, 600.0, 40.0),
+            ),
+        );
+        page.push(
+            tree.add(
+                NodeSpec::new("AXCheckBox")
+                    .title("Remember me")
+                    .frame(900.0, 220.0, 30.0, 30.0),
+            ),
+        );
+        page.push(
+            tree.add(
+                NodeSpec::new("AXMenuItem")
+                    .title("Settings")
+                    .frame(1000.0, 220.0, 120.0, 30.0),
+            ),
+        );
+        for i in 0..links {
+            let link = tree.add(NodeSpec::new("AXLink").frame(
+                20.0 + 300.0 * (i % 6) as f64,
+                280.0 + 10.0 * (i / 6) as f64,
+                280.0,
+                8.0,
+            ));
+            let text = tree.add(
+                NodeSpec::new("AXStaticText")
+                    .value(&format!("Link {i}"))
+                    .frame(
+                        20.0 + 300.0 * (i % 6) as f64,
+                        280.0 + 10.0 * (i / 6) as f64,
+                        280.0,
+                        8.0,
+                    ),
+            );
+            tree.set_children(link, &[text]);
+            page.push(link);
+        }
+        for i in 0..300 {
+            page.push(
+                tree.add(
+                    NodeSpec::new("AXStaticText")
+                        .value(&format!("Paragraph {i}"))
+                        .frame(20.0, 600.0 + i as f64, 900.0, 2.0),
+                ),
+            );
+        }
+        tree.set_children(doc, &page);
+        tree.set_children(web, &[doc]);
+        tree.set_children(win, &[toolbar, web]);
+        let app_node = tree.node(app);
+        (tree, app_node, address, web)
+    }
+
+    fn names(t: &ElementTable) -> Vec<String> {
+        t.elements
+            .iter()
+            .map(|e| format!("{} {}", e.role, e.name.as_deref().unwrap_or("-")))
+            .collect()
+    }
+
+    #[test]
+    fn browser_page_content_is_listed_with_names_and_clipped_to_the_viewport() {
+        let (tree, app, _, web) = browser(10);
+        tree.set_focused(Some(web));
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let Some(t) = core.read(mapping(), 1) else {
+            panic!("no table");
+        };
+        let all = names(&t);
+        for want in [
+            "AXButton Create",
+            "AXTextField Search mail",
+            "AXCheckBox Remember me",
+            "AXMenuItem Settings",
+            "AXLink Link 0",
+            "AXLink Link 9",
+            "AXButton Back",
+            "AXTextField Address and search bar",
+        ] {
+            assert!(all.iter().any(|n| n == want), "{want} missing: {all:?}");
+        }
+        // The scrolled-away link is not listed, and link text is not listed
+        // twice.
+        assert!(!all.iter().any(|n| n.contains("Scrolled away")), "{all:?}");
+        assert!(
+            !t.elements
+                .iter()
+                .any(|e| e.role == "AXStaticText" && e.value.as_deref() == Some("Link 3")),
+            "{all:?}"
+        );
+        // With the page focused, page content comes first.
+        assert_eq!(all.first().map(String::as_str), Some("AXButton Create"));
+    }
+
+    #[test]
+    fn page_links_survive_the_cap_ahead_of_toolbar_chrome_and_text() {
+        // 43 toolbar controls + 4 page controls + 150 links > 150.
+        let (tree, app, _, web) = browser(150);
+        tree.set_focused(Some(web));
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let Some(t) = core.read(mapping(), 1) else {
+            panic!("no table");
+        };
+        assert_eq!(t.elements.len(), MAX_ELEMENTS);
+        assert!(t.truncated);
+        let all = names(&t);
+        assert!(all.iter().any(|n| n == "AXLink Link 140"), "{all:?}");
+        assert!(all.iter().any(|n| n == "AXTextField Search mail"));
+        // The page filled the table: the bookmarks bar did not make it, and
+        // no paragraph took a link's place.
+        assert!(!all.iter().any(|n| n.starts_with("AXButton Bookmark")));
+        assert!(!all.iter().any(|n| n.starts_with("AXStaticText")));
+    }
+
+    #[test]
+    fn with_the_address_field_focused_the_toolbar_keeps_reading_order() {
+        let (tree, app, address, _) = browser(10);
+        tree.set_focused(Some(address));
+        let core = SourceCore::new(Some(app), WalkLimits::default());
+        let Some(t) = core.read(mapping(), 1) else {
+            panic!("no table");
+        };
+        let all = names(&t);
+        assert_eq!(all.first().map(String::as_str), Some("AXButton Back"));
+        let address_at = all
+            .iter()
+            .position(|n| n == "AXTextField Address and search bar");
+        let create_at = all.iter().position(|n| n == "AXButton Create");
+        assert!(address_at < create_at, "{all:?}");
+    }
+
+    #[test]
+    fn a_page_full_of_text_does_not_stop_the_walk_before_its_links() {
+        // 300 paragraphs come after the links in this page; put a link
+        // after them too, with a small candidate bound.
+        let (tree, app, _, web) = browser(2);
+        tree.set_focused(Some(web));
+        let limits = WalkLimits {
+            max_candidates: 60,
+            ..WalkLimits::default()
+        };
+        let (roots, focused) = app_roots(&app);
+        let r = walk_focused(roots, focused.as_ref(), &mapping(), &limits, far());
+        assert!(r.web_focused);
+        let text = r.candidates.iter().filter(|c| !c.actionable).count();
+        assert_eq!(text, 60, "text has a bound of its own");
+        let links = r.candidates.iter().filter(|c| c.role == "AXLink").count();
+        assert_eq!(links, 2);
+        drop(tree);
+    }
+
+    #[test]
+    fn order_puts_the_front_window_and_named_elements_first() {
+        let mut back = cand("AXButton", 0, 0, true, true, 1);
+        back.window = 1;
+        back.name = Some("Other window".into());
+        let unnamed = cand("AXButton", 0, 10, true, true, 2);
+        let mut named = cand("AXButton", 0, 20, true, true, 3);
+        named.name = Some("OK".into());
+        let mut web = cand("AXLink", 0, 30, true, true, 4);
+        web.in_web = true;
+        web.name = Some("Docs".into());
+        let items = vec![back, unnamed, named, web];
+        let order = |web_first| {
+            order_and_cap(items.clone(), 150, web_first)
+                .0
+                .iter()
+                .map(|c| c.node)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(false), vec![3, 4, 2, 1]);
+        assert_eq!(order(true), vec![4, 3, 2, 1]);
     }
 }

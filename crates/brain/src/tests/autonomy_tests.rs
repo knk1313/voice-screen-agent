@@ -1,0 +1,214 @@
+//! `Autonomy::Auto`: lines dispatch the moment they parse, nothing is
+//! judged again on a later frame, no early `step_done` and no replan watch;
+//! `done` is verified once. `Autonomy::Ask` (the default) keeps every check.
+
+use tokio::time::{Instant, sleep};
+use vsa_types::{Autonomy, Mode};
+
+use super::fakes::{Harness, Reply, lock, ms};
+use crate::{BrainConfig, RunStatus};
+
+fn assessed_on(h: &Harness, line: &str) -> Vec<Option<u64>> {
+    lock(&h.gate.assessed)
+        .iter()
+        .filter(|a| a.line == line)
+        .map(|a| a.frame_seq)
+        .collect()
+}
+
+/// A live drive reply whose lines arrive 100 ms apart; the stream ends at
+/// 1500 ms.
+fn streamed() -> Reply {
+    Reply::chunks(&[
+        (0, "click 1 1\n"),
+        (100, "click 2 2\n"),
+        (100, "press return\n"),
+        (100, "done \"ok\"\n"),
+        (1200, "\n"),
+    ])
+}
+
+#[test]
+fn ask_is_the_library_default() {
+    let c = BrainConfig::default();
+    assert_eq!(c.autonomy, Autonomy::Ask);
+    assert!(c.asks());
+    let live = BrainConfig {
+        live: true,
+        ..c.clone()
+    };
+    assert!(live.replan_enabled());
+    let auto = BrainConfig {
+        autonomy: Autonomy::Auto,
+        ..live
+    };
+    assert!(!auto.replan_enabled(), "no replan watch in auto");
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_dispatches_every_line_as_it_parses_before_the_stream_ends() {
+    let mut h = Harness::new(Mode::Drive, vec![streamed()]).decide("step_done", &[Some(0.9)]);
+    h.cfg.autonomy = Autonomy::Auto;
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let ex = h.executed();
+    let lines: Vec<&str> = ex.iter().map(|e| e.line.as_str()).collect();
+    assert_eq!(lines, ["click 1 1 left", "click 2 2 left", "press return"]);
+    // Each line runs when its newline arrives: no settle, no second look.
+    assert_eq!(ex[0].start - t0, ms(0));
+    assert_eq!(ex[1].start - t0, ms(100));
+    assert_eq!(ex[2].start - t0, ms(200));
+    let stream_end = h
+        .call(0)
+        .first()
+        .and_then(|c| c.chunks.lock().ok().and_then(|c| c.last().map(|x| x.0)))
+        .expect("chunks");
+    assert!(ex.iter().all(|e| e.start < stream_end));
+    // Every command was judged once, on the turn's frame, while streaming.
+    assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(1)]);
+    assert_eq!(assessed_on(&h, "press return"), [Some(1)]);
+    // `done` is verified once; nothing else asks the decider.
+    assert_eq!(h.decider.calls_for("step_done").len(), 1);
+    assert_eq!(lock(&h.decider.calls).len(), 1, "only the done check");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_judges_the_same_reply_again_after_each_action() {
+    let mut h = Harness::new(Mode::Drive, vec![streamed()]).decide("step_done", &[Some(0.9)]);
+    h.cfg.autonomy = Autonomy::Ask;
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    // The sink pushes a changed frame after each action: the second click
+    // and the key press are judged on the frames after the earlier ones.
+    assert_eq!(assessed_on(&h, "click 2 2 left"), [Some(2)]);
+    assert_eq!(assessed_on(&h, "press return"), [Some(3)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_has_no_early_done_and_no_replan_watch() {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::chunks(&[(0, "click 1 1\n"), (800, "wait 5\n")]),
+            Reply::text("click 3 3\n"),
+            Reply::text("done \"x\"\n"),
+        ],
+    )
+    .decide("step_done", &[Some(0.95)])
+    .decide("needs_replan", &[Some(0.95)]);
+    h.cfg.autonomy = Autonomy::Auto;
+    let mut brain = h.brain();
+    let feed = h.feed.clone();
+    let (r, ()) = tokio::join!(brain.run("t"), async move {
+        // An unexpected screen change while the first reply streams.
+        sleep(ms(300)).await;
+        feed.push(true, None);
+    });
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(r.turns, 3, "no early step_done cut the run short");
+    assert_eq!(h.lines(), ["click 1 1 left", "wait 5", "click 3 3 left"]);
+    assert!(h.decider.calls_for("needs_replan").is_empty());
+    assert_eq!(h.decider.calls_for("step_done").len(), 1);
+    assert!(h.log.of("early_done_check").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_still_overlaps_an_early_step_done() {
+    let h = Harness::new(
+        Mode::Drive,
+        vec![Reply::text("click 1 1\n"), Reply::text("click 3 3\n")],
+    )
+    .decide("step_done", &[Some(0.95)]);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(r.turns, 1);
+    assert_eq!(h.lines(), ["click 1 1 left"]);
+}
+
+// ------------------------------------------------------------ auto pause
+
+/// A live Auto run whose gate marks `press cmd+delete` as a rule pause.
+fn pausing(replies: Vec<Reply>) -> Harness {
+    let mut h = Harness::new(Mode::Drive, replies);
+    h.cfg.autonomy = Autonomy::Auto;
+    h.cfg.verify_done = false;
+    h.gate.rule(
+        "press cmd+delete",
+        vsa_types::Assessment {
+            pause: true,
+            ..vsa_types::Assessment::allow()
+        },
+    );
+    h
+}
+
+fn pauses(h: &Harness) -> Vec<(String, f64)> {
+    lock(&h.presenter.shown)
+        .iter()
+        .filter_map(|s| match s {
+            super::fakes::Shown::Pausing(line, _, secs) => Some((line.clone(), *secs)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_pauses_before_a_rule_command_then_runs_it() {
+    let h = pausing(vec![Reply::text(
+        "click 1 1\npress cmd+delete\ndone \"x\"\n",
+    )]);
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let ex = h.executed();
+    assert_eq!(ex.len(), 2);
+    assert_eq!(ex[0].start - t0, ms(0), "ordinary commands are not delayed");
+    assert_eq!(ex[1].line, "press cmd+delete");
+    assert_eq!(ex[1].start - t0, ms(3000));
+    assert_eq!(pauses(&h), [("press cmd+delete".to_owned(), 3.0)]);
+    assert_eq!(h.log.of("auto_pause").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_auto_pause_skips_the_command() {
+    let h = pausing(vec![Reply::text("press cmd+delete\ndone \"x\"\n")]);
+    let mut brain = h.brain();
+    let stop = h.stop.clone();
+    let (r, ()) = tokio::join!(brain.run("t"), async move {
+        sleep(ms(1000)).await;
+        stop.trigger("Esc pressed");
+    });
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert!(h.executed().is_empty(), "{:?}", h.lines());
+    assert_eq!(pauses(&h).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_during_the_auto_pause_skips_the_command() {
+    let h = pausing(vec![
+        Reply::text("press cmd+delete\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    let mut brain = h.brain();
+    let interrupt = h.interrupt.clone();
+    let (r, ()) = tokio::join!(brain.run("t"), async move {
+        sleep(ms(1000)).await;
+        interrupt.set();
+    });
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(h.executed().is_empty(), "{:?}", h.lines());
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_pause_zero_runs_the_command_at_once() {
+    let mut h = pausing(vec![Reply::text("press cmd+delete\ndone \"x\"\n")]);
+    h.cfg.auto_pause = std::time::Duration::ZERO;
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let ex = h.executed();
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].start - t0, ms(0));
+    assert!(pauses(&h).is_empty());
+}

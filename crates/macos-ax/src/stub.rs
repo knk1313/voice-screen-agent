@@ -76,6 +76,62 @@ impl CommandSink for BackgroundExecutor {
     }
 }
 
+/// Reads nothing on this OS.
+pub struct DriveElementSource;
+
+impl DriveElementSource {
+    pub fn new(_front: Arc<dyn Fn() -> Option<i32> + Send + Sync>) -> Self {
+        Self
+    }
+
+    pub fn pid(&self) -> Option<i32> {
+        None
+    }
+}
+
+#[async_trait]
+impl ElementSource for DriveElementSource {
+    async fn table_for(&self, _frame: &Frame) -> Option<Arc<ElementTable>> {
+        None
+    }
+}
+
+/// Element commands fail (there is never a table on this OS); everything
+/// else goes to `fallback`, so a dry run plans pixel commands as usual.
+pub struct DriveExecutor {
+    fallback: Box<dyn CommandSink>,
+}
+
+impl DriveExecutor {
+    pub fn new(
+        fallback: Box<dyn CommandSink>,
+        _source: Arc<DriveElementSource>,
+        _clock: SessionClock,
+        _stop: StopFlag,
+        _live: bool,
+    ) -> Self {
+        Self { fallback }
+    }
+}
+
+#[async_trait]
+impl CommandSink for DriveExecutor {
+    async fn execute(&mut self, cmd: &ParsedCommand, frame: Option<&Frame>) -> ExecOutcome {
+        if cmd.command.element_id().is_some() {
+            return ExecOutcome::failed(ExecError::NoElementTable);
+        }
+        self.fallback.execute(cmd, frame).await
+    }
+
+    fn held(&self) -> HeldState {
+        self.fallback.held()
+    }
+
+    fn release_all(&mut self) -> Vec<OsEvent> {
+        self.fallback.release_all()
+    }
+}
+
 /// Accessibility is a macOS permission; elsewhere it is never granted.
 pub fn is_trusted(_prompt: bool) -> bool {
     false

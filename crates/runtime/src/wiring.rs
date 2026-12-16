@@ -1,6 +1,6 @@
-//! Building the parts of a session from the command line: models, the frame
-//! source, the command sink, the safety gate and the brain's settings. No
-//! agent logic lives here, only choices between library types.
+//! Building the parts of a session: models, the frame source, the command
+//! sink, the safety gate and the brain's settings. No agent logic lives
+//! here, only choices between library types.
 //!
 //! [`plan_session`] is the one place that turns `(mode, live)` into the
 //! brain's config, the gate's config, the sink and the takeover policy, so
@@ -17,19 +17,41 @@ use vsa_macos::{
     AppInfo, CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener,
     ScreenshotGrabber,
 };
-use vsa_macos_ax::{AxElementSource, BackgroundExecutor};
+use vsa_macos_ax::{AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor};
 use vsa_models::{
     FakeProvider, LocalDecider, ModelConfig, default_decider_for, is_fake_spec, required_key_env,
 };
 use vsa_safety::{GateConfig, RuleGate, Takeover};
 use vsa_types::decide::Decider;
 use vsa_types::{
-    AppOpener, AppRef, CommandSink, Confirmer, CoordinateSpace, InterruptFlag, Mode, PostTarget,
-    Provider, ScreenGrabber, SessionClock, StopFlag, Stt,
+    AppOpener, AppRef, Autonomy, CommandSink, Confirmer, CoordinateSpace, ElementSource,
+    InterruptFlag, Mode, PostTarget, Provider, ScreenGrabber, SessionClock, StopFlag, Stt,
 };
 
-use crate::args::{CaptureKind, ModelArgs, parse_base_url, parse_key_env};
 use crate::input::SharedInput;
+
+/// How screenshots are taken on macOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// ScreenCaptureKit one-shot screenshots.
+    #[default]
+    Sck,
+    /// `/usr/sbin/screencapture` (slower fallback; cannot hide the overlay).
+    Cli,
+}
+
+/// The model specs of a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub provider: String,
+    /// `None`: the planner's own model (`default_decider_for`).
+    pub decider: Option<String>,
+    /// Speech to text, for voice input only.
+    pub stt: Option<String>,
+}
+
+/// Resolves an environment variable name to its value (`None`: unset).
+pub type KeyLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// How long each replayed image stays "on screen".
 const REPLAY_PERIOD: Duration = Duration::from_secs(1);
@@ -59,6 +81,8 @@ pub struct SessionPlan {
     pub gate: GateConfig,
     pub sink: SinkKind,
     pub takeover: Takeover,
+    /// Drive mode with the front app's element table.
+    pub drive_elements: bool,
 }
 
 impl SessionPlan {
@@ -74,11 +98,35 @@ impl SessionPlan {
 }
 
 /// Options that do not depend on the mode.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct PlanOptions {
-    pub no_confirm: bool,
+    pub autonomy: Autonomy,
     pub coords: Option<CoordinateSpace>,
+    pub max_turns: u32,
+    pub max_seconds: f64,
+    pub auto_pause: Duration,
+    /// Drive mode reads the front app's element table (not with replayed
+    /// frames: the table would describe another screen).
+    pub drive_elements: bool,
 }
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        let brain = BrainConfig::default();
+        Self {
+            autonomy: Autonomy::Ask,
+            coords: None,
+            max_turns: brain.max_turns,
+            max_seconds: brain.max_seconds,
+            auto_pause: brain.auto_pause,
+            drive_elements: false,
+        }
+    }
+}
+
+/// How long a turn waits for the front app's table in Drive mode (the walk
+/// itself stops after about 0.8 s).
+const DRIVE_ELEMENT_WAIT: Duration = Duration::from_millis(1000);
 
 /// The one function that derives every liveness-dependent setting. Guide
 /// never acts, so `live` with Guide is an error.
@@ -91,42 +139,69 @@ pub fn plan_session(mode: Mode, live: bool, opts: PlanOptions) -> Result<Session
         (Mode::Drive, true) => SinkKind::Hid,
         (Mode::Background, _) => SinkKind::App,
     };
+    let defaults = BrainConfig::default();
     let brain = BrainConfig {
         mode,
         live,
         coordinate_space: opts.coords,
-        ..BrainConfig::default()
+        autonomy: opts.autonomy,
+        max_turns: opts.max_turns,
+        max_seconds: opts.max_seconds,
+        auto_pause: opts.auto_pause,
+        element_wait: if mode == Mode::Drive && opts.drive_elements {
+            DRIVE_ELEMENT_WAIT
+        } else {
+            defaults.element_wait
+        },
+        ..defaults
     };
     let gate = GateConfig {
-        confirmations: !opts.no_confirm,
         can_ask: brain.acts(),
+        autonomy: opts.autonomy,
         ..GateConfig::default()
     };
     Ok(SessionPlan {
         gate,
         sink,
         takeover: Takeover::for_mode(mode, live),
+        drive_elements: opts.drive_elements && mode == Mode::Drive,
         brain,
     })
 }
 
-/// The model config with every `--key-env` and `--base-url` applied.
-pub fn model_config(m: &ModelArgs) -> Result<ModelConfig, String> {
+/// The model config with every key variable override (`vendor`, `ENV`),
+/// base URL (`vendor`, `URL`) and key lookup applied.
+pub fn model_config(
+    key_envs: &[(String, String)],
+    base_urls: &[(String, String)],
+    lookup: Option<&KeyLookup>,
+) -> ModelConfig {
     let mut cfg = ModelConfig::default();
-    for pair in &m.key_env {
-        let (vendor, env) = parse_key_env(pair)?;
-        cfg = cfg.with_key_env(&vendor, &env);
+    for (vendor, env) in key_envs {
+        cfg = cfg.with_key_env(vendor, env);
     }
-    for pair in &m.base_url {
-        let (vendor, url) = parse_base_url(pair)?;
-        cfg = cfg.with_base_url(&vendor, &url);
+    for (vendor, url) in base_urls {
+        cfg = cfg.with_base_url(vendor, url);
     }
-    Ok(cfg)
+    if let Some(f) = lookup {
+        let f = Arc::clone(f);
+        cfg = cfg.with_key_lookup(move |name| f(name));
+    }
+    cfg
 }
 
 /// True when the variable is set and not blank. Never reads it further.
 pub fn env_is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+/// Whether a key variable is set, through `lookup` when given, else in the
+/// process environment. Never keeps the value.
+pub fn key_is_set(lookup: Option<&KeyLookup>, name: &str) -> bool {
+    match lookup {
+        Some(f) => f(name).is_some_and(|v| !v.trim().is_empty()),
+        None => env_is_set(name),
+    }
 }
 
 /// The variable `spec` needs that is not set, if any. `present` says
@@ -143,7 +218,7 @@ pub fn missing_key_env(
 /// `--decider`, else the planner's own model (`default_decider_for`); when
 /// that needs a key that is not set, the offline `local` decider.
 pub fn decider_choice(
-    m: &ModelArgs,
+    m: &ModelChoice,
     cfg: &ModelConfig,
     present: &dyn Fn(&str) -> bool,
 ) -> (String, Option<String>) {
@@ -162,30 +237,26 @@ pub fn decider_choice(
     }
 }
 
-/// What a live session means when the decider cannot see the screen
-/// (`!Decider::sees_screen()`, e.g. the offline `local` one). It describes
-/// the gate: commands whose risk depends on the screen are unjudged, so
-/// they ask, or with `--no-confirm` are refused.
-pub fn blind_decider_warning(decider: &str, no_confirm: bool) -> String {
-    let judged = if no_confirm {
-        "are refused (nothing can judge them from the screen, and --no-confirm turns \
-         asking off)"
-    } else {
-        "ask you every time (nothing can judge them from the screen)"
-    };
+/// What a live `Autonomy::Ask` session means when the decider cannot see
+/// the screen (`!Decider::sees_screen()`, e.g. the offline `local` one):
+/// commands whose risk depends on the screen are unjudged, so they ask.
+pub fn blind_decider_warning(decider: &str) -> String {
     format!(
         "WARNING: live run with a decider that cannot see the screen ({}): risk checks are \
          keyword-only (send, delete, pay, password...). Clicks, drags, double clicks, holding \
          the mouse, element presses and every key press except arrows, Tab, Escape and a few \
-         safe shortcuts {judged}. Typing and open run unless a keyword or a fixed rule flags \
-         them. Set the decider's API key (see vsa doctor) for screen-aware risk checks.",
-        crate::term::shown(decider)
+         safe shortcuts ask you every time (nothing can judge them from the screen). Typing \
+         and open run unless a keyword or a fixed rule flags them. Set the decider's API key \
+         for screen-aware risk checks, or use --autonomy auto.",
+        vsa_types::text::escape_hidden(decider)
     )
 }
 
-/// The start-up line of a live run with `--no-confirm`.
-pub const NO_CONFIRM_LINE: &str = "--no-confirm: risky commands run without asking when a \
-     model judged them; commands nobody could judge are refused. Deny rules still hold.";
+/// The start-up line of a live run in `Autonomy::Auto`.
+pub const AUTO_LINE: &str = "autonomy auto: the agent acts without asking. It still never \
+     types dangerous shell commands or into the app that runs it, pauses a few seconds before \
+     the cmd+delete family and text that presses Return (stop it then), and your own mouse or \
+     keyboard input takes over in drive mode.";
 
 /// Test doubles never judge a live run: a fake decider scores everything 0.
 pub fn check_live_decider(acts: bool, decider_spec: &str) -> Result<(), String> {
@@ -193,7 +264,7 @@ pub fn check_live_decider(acts: bool, decider_spec: &str) -> Result<(), String> 
         return Err(format!(
             "the decider {} is a test double (it scores every command as safe): a live run \
              needs a real decider, or leave out --decider.",
-            crate::term::shown(decider_spec)
+            vsa_types::text::escape_hidden(decider_spec)
         ));
     }
     Ok(())
@@ -206,12 +277,6 @@ pub fn planner(
     cfg: &ModelConfig,
     fake_replies: &[String],
 ) -> Result<Arc<dyn Provider>, String> {
-    if let Some(env) = missing_key_env(spec, cfg, &env_is_set) {
-        return Err(format!(
-            "the planner {spec} needs {env}, which is not set. Set it (export {env}=...), \
-             pick another model with --provider, or try the offline demo: --provider fake:demo"
-        ));
-    }
     if !fake_replies.is_empty() {
         let model = spec.trim().strip_prefix("fake:").unwrap_or("script");
         return Ok(Arc::new(
@@ -226,14 +291,8 @@ pub fn decider(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Decider>, String
     vsa_models::decider(spec, cfg).map_err(|e| format!("decider {spec}: {e}"))
 }
 
-/// Speech to text. A missing key is an error, as for the planner.
+/// Speech to text (a missing key is checked by the caller).
 pub fn stt(spec: &str, cfg: &ModelConfig) -> Result<Arc<dyn Stt>, String> {
-    if let Some(env) = missing_key_env(spec, cfg, &env_is_set) {
-        return Err(format!(
-            "speech-to-text {spec} needs {env}, which is not set. Set it, or pick another \
-             --stt (command:<local whisper> needs no key)"
-        ));
-    }
     vsa_models::stt(spec, cfg).map_err(|e| format!("speech-to-text {spec}: {e}"))
 }
 
@@ -378,27 +437,34 @@ impl InvalidatorSlot {
 /// The app background mode acts in: `--target-app` (a running app), else
 /// the frontmost app that is not the terminal running vsa
 /// (`vsa_macos::default_target_app`).
-pub fn target_app(name: Option<&str>) -> Result<AppInfo, String> {
+pub fn target_app(name: Option<&str>, skip: &[i32]) -> Result<AppInfo, String> {
     match name {
         Some(n) => vsa_macos::find_app(n).ok_or_else(|| {
             format!(
                 "{} is not running. Open it first, or leave out --target-app to use the app in \
                  front.",
-                crate::term::shown(n)
+                vsa_types::text::escape_hidden(n)
             )
         }),
-        None => vsa_macos::default_target_app().ok_or_else(|| {
-            "no app other than this terminal is in front; name one with --target-app".to_owned()
-        }),
+        None => vsa_macos::default_target_app()
+            .filter(|a| !skip.contains(&a.pid))
+            .ok_or_else(|| {
+                "no app other than this terminal is in front; name one with --target-app".to_owned()
+            }),
     }
 }
 
 /// The pieces of the command sink.
 pub struct SinkParts {
     pub sink: Box<dyn CommandSink>,
-    /// Background mode reads the target app's accessibility tree.
-    pub elements: Option<Arc<AxElementSource>>,
+    /// The element tables the brain reads: the target app's (Background),
+    /// the front app's (Drive with elements).
+    pub elements: Option<Arc<dyn ElementSource>>,
 }
+
+/// The pid of the app in front, or `None` when it must not be read (the
+/// app hosting the agent) or is unknown.
+pub type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
 
 /// Everything a sink needs besides the plan.
 pub struct SinkDeps<'a> {
@@ -406,20 +472,47 @@ pub struct SinkDeps<'a> {
     pub clock: SessionClock,
     pub stop: &'a StopFlag,
     pub interrupt: &'a InterruptFlag,
-    /// Live backends are installed here, so the kill switch can release
-    /// what they hold.
+    /// The live backend, installed once per session: the kill switch can
+    /// release what it holds.
     pub input: &'a SharedInput,
+    /// Drive mode with elements: the app whose table is read.
+    pub front: Option<FrontPid>,
 }
 
 /// The command sink the plan asks for. Live sinks post through `input`.
 pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
     let opener: Arc<dyn AppOpener> = Arc::new(MacOpener::new());
     let backend = |live: bool| -> Result<Box<dyn vsa_types::InputBackend>, String> {
-        if live {
+        if !live {
+            return Ok(Box::new(RecordingBackend::new()));
+        }
+        if !d.input.is_installed() {
             let b = CgEventBackend::new().map_err(|e| format!("cannot post input: {e}"))?;
-            Ok(d.input.install(Box::new(b)))
-        } else {
-            Ok(Box::new(RecordingBackend::new()))
+            drop(d.input.install(Box::new(b)));
+        }
+        Ok(d.input.handle())
+    };
+    // Drive mode: `#N` on the front app's table, with the real pointer.
+    let drive = |exec: EventExecutor| -> SinkParts {
+        match (&d.front, plan.drive_elements) {
+            (Some(front), true) => {
+                let source = Arc::new(DriveElementSource::new(Arc::clone(front)));
+                let sink = DriveExecutor::new(
+                    Box::new(exec),
+                    Arc::clone(&source),
+                    d.clock,
+                    d.stop.clone(),
+                    plan.acts(),
+                );
+                SinkParts {
+                    sink: Box::new(sink),
+                    elements: Some(source as Arc<dyn ElementSource>),
+                }
+            }
+            _ => SinkParts {
+                sink: Box::new(exec),
+                elements: None,
+            },
         }
     };
     let executor = |target: PostTarget, live: bool| -> Result<EventExecutor, String> {
@@ -430,14 +523,12 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
         )
     };
     match plan.sink {
-        SinkKind::Plan => Ok(SinkParts {
+        SinkKind::Plan if plan.brain.mode == Mode::Guide => Ok(SinkParts {
             sink: Box::new(executor(PostTarget::Hid, false)?),
             elements: None,
         }),
-        SinkKind::Hid => Ok(SinkParts {
-            sink: Box::new(executor(PostTarget::Hid, true)?),
-            elements: None,
-        }),
+        SinkKind::Plan => Ok(drive(executor(PostTarget::Hid, false)?)),
+        SinkKind::Hid => Ok(drive(executor(PostTarget::Hid, true)?)),
         SinkKind::App => {
             let app = d.target.ok_or("background mode needs a target app")?;
             let fallback = executor(PostTarget::Process(app.pid), plan.acts())?;
@@ -456,7 +547,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
             .with_front_check(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.pid)));
             Ok(SinkParts {
                 sink: Box::new(exec),
-                elements: Some(source),
+                elements: Some(source as Arc<dyn ElementSource>),
             })
         }
     }
@@ -509,6 +600,8 @@ mod tests {
             };
             assert_eq!(plan.sink, want_sink, "{mode} live={live}");
             assert!(plan.gate.confirmations);
+            assert_eq!(plan.gate.autonomy, Autonomy::Ask);
+            assert!(!plan.drive_elements);
         }
     }
 
@@ -518,24 +611,31 @@ mod tests {
             Mode::Drive,
             true,
             PlanOptions {
-                no_confirm: true,
+                autonomy: Autonomy::Auto,
                 coords: Some(CoordinateSpace::Norm1000),
+                max_turns: 30,
+                max_seconds: 300.0,
+                auto_pause: Duration::from_secs(2),
+                drive_elements: true,
             },
         )
         .expect("plan");
-        assert!(!plan.gate.confirmations);
+        assert_eq!(plan.gate.autonomy, Autonomy::Auto);
+        assert_eq!(plan.brain.autonomy, Autonomy::Auto);
+        assert_eq!((plan.brain.max_turns, plan.brain.max_seconds), (30, 300.0));
+        assert_eq!(plan.brain.auto_pause, Duration::from_secs(2));
+        assert!(plan.drive_elements);
+        assert_eq!(plan.brain.element_wait, DRIVE_ELEMENT_WAIT);
         assert_eq!(plan.brain.coordinate_space, Some(CoordinateSpace::Norm1000));
         let dry = plan_session(Mode::Drive, false, PlanOptions::default()).expect("plan");
         assert_eq!(dry.brain.coordinate_space, None);
     }
 
-    fn models(provider: &str, decider: Option<&str>) -> ModelArgs {
-        ModelArgs {
+    fn models(provider: &str, decider: Option<&str>) -> ModelChoice {
+        ModelChoice {
             provider: provider.into(),
             decider: decider.map(str::to_owned),
             stt: None,
-            key_env: Vec::new(),
-            base_url: Vec::new(),
         }
     }
 
@@ -584,29 +684,27 @@ mod tests {
     }
 
     #[test]
-    fn model_config_applies_and_checks_pairs() {
-        let mut m = models("fake:demo", None);
-        m.key_env = vec!["anthropic".into()];
-        assert!(model_config(&m).is_err());
-        m.key_env = vec!["anthropic=OTHER".into()];
-        m.base_url = vec!["ollama=gpu-box".into()];
-        assert!(model_config(&m).is_err());
-        m.base_url = vec!["ollama=http://gpu-box:11434/v1".into()];
-        let cfg = model_config(&m).expect("valid");
+    fn model_config_applies_overrides_and_the_key_lookup() {
+        let lookup: KeyLookup =
+            Arc::new(|name: &str| (name == "OTHER").then(|| "sk-from-keychain".to_owned()));
+        let cfg = model_config(
+            &[("anthropic".into(), "OTHER".into())],
+            &[("ollama".into(), "http://gpu-box:11434/v1".into())],
+            Some(&lookup),
+        );
         assert_eq!(
             required_key_env("anthropic:m", &cfg).as_deref(),
             Some("OTHER")
         );
+        assert!(key_is_set(Some(&lookup), "OTHER"));
+        assert!(!key_is_set(Some(&lookup), "ANTHROPIC_API_KEY"));
+        let blank: KeyLookup = Arc::new(|_| Some("  ".to_owned()));
+        assert!(!key_is_set(Some(&blank), "OTHER"));
     }
 
     #[test]
-    fn planner_without_key_names_the_variable_and_the_demo() {
-        let cfg = ModelConfig::default().with_key_env("anthropic", "VSA_TEST_SURELY_UNSET_KEY");
-        let err = planner("anthropic:claude-haiku-5-5", &cfg, &[])
-            .err()
-            .expect("missing key");
-        assert!(err.contains("VSA_TEST_SURELY_UNSET_KEY"), "{err}");
-        assert!(err.contains("--provider fake:demo"), "{err}");
+    fn planner_builds_fakes_with_scripted_replies() {
+        let cfg = ModelConfig::default();
         assert!(planner("fake:demo", &cfg, &[]).is_ok());
         let p = planner("fake:t", &cfg, &["done \"x\"".to_owned()]).expect("fake");
         assert_eq!(p.name(), "fake:t");
@@ -650,30 +748,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_no_confirm_an_unjudged_click_is_refused_not_run() {
+    async fn auto_judges_nothing_with_the_decider_and_still_refuses_the_host() {
         use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
         let plan = plan_session(
             Mode::Drive,
             true,
             PlanOptions {
-                no_confirm: true,
-                coords: None,
+                autonomy: Autonomy::Auto,
+                ..PlanOptions::default()
             },
         )
         .expect("plan");
         let local = decider("local", &ModelConfig::default()).expect("local");
-        let g = gate(&plan, local, None, Vec::new(), false);
+        let g = gate(&plan, local, None, vec![300], true);
         let held = HeldState::default();
+        let app = AppRef {
+            pid: 400,
+            name: "TextEdit".into(),
+            bundle_id: Some("com.apple.TextEdit".into()),
+        };
+        let now = Situation {
+            held: &held,
+            receiver: Some(&app),
+        };
         let v = g.assess(&click(), None, "").await;
-        let v = g.finalize(&click(), v, &Situation::held(&held)).await;
-        assert_eq!(v.verdict, Verdict::Deny);
-        let warning = blind_decider_warning("local", true);
-        assert!(
-            warning.contains("are refused") && !warning.contains("ask you"),
-            "{warning}"
-        );
-        assert!(blind_decider_warning("local", false).contains("ask you every time"));
-        assert!(NO_CONFIRM_LINE.contains("refused"));
+        assert!(v.risk.is_none());
+        let v = g.finalize(&click(), v, &now).await;
+        assert_eq!(v.verdict, Verdict::Allow, "{}", v.reason);
+        let host = AppRef { pid: 300, ..app };
+        let now = Situation {
+            held: &held,
+            receiver: Some(&host),
+        };
+        let v = g.assess(&click(), None, "").await;
+        assert_eq!(g.finalize(&click(), v, &now).await.verdict, Verdict::Deny);
+        assert!(blind_decider_warning("local").contains("ask you every time"));
+        assert!(AUTO_LINE.contains("takes over"));
     }
 
     #[tokio::test]
@@ -798,6 +908,7 @@ mod tests {
             stop: &stop,
             interrupt: &interrupt,
             input: &input,
+            front: None,
         };
         for mode in [Mode::Drive, Mode::Guide] {
             let plan = plan_session(mode, false, PlanOptions::default()).expect("plan");

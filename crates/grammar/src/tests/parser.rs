@@ -802,3 +802,45 @@ fn norm1000_without_a_size_rejects_spatial_lines() {
     assert!(reason_with("click 1 1", &bad).contains("norm1000"));
     assert_eq!(cmd_with("press enter", &bad), cmd("press enter"));
 }
+
+#[test]
+fn open_takes_http_and_https_urls_with_a_longer_cap() {
+    let cal = "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Team%20lunch\
+               &dates=20261218T120000/20261218T130000&details=Bring%20notes&location=Room%201";
+    assert!(cal.chars().count() > 60);
+    assert_eq!(
+        cmd(&format!("open \"{cal}\"")),
+        Command::Open {
+            name: cal.to_owned()
+        }
+    );
+    assert_eq!(
+        cmd("open \"http://example.com\""),
+        Command::Open {
+            name: "http://example.com".to_owned()
+        }
+    );
+    // The canonical line round-trips.
+    let line = cmd(&format!("open \"{cal}\"")).to_string();
+    assert_eq!(cmd(&line).to_string(), line);
+    let long = format!("open \"https://example.com/{}\"", "a".repeat(2100));
+    assert!(reason(&long).contains("2048"), "{}", reason(&long));
+    for (bad, why) in [
+        ("open \"file:///etc/passwd\"", "http"),
+        ("open \"javascript:alert(1)\"", "http"),
+        ("open \"mailto:someone@example.com\"", "http"),
+        ("open \"https://exa mple.com\"", "space"),
+        ("open \"https://example.com/\\t\"", "control"),
+        ("open \"https://\"", "host"),
+    ] {
+        let r = reason(bad);
+        assert!(r.contains(why), "{bad}: {r}");
+    }
+    // App and folder names are unchanged.
+    assert_eq!(
+        cmd(r#"open "Google Chrome""#),
+        Command::Open {
+            name: "Google Chrome".to_owned()
+        }
+    );
+}

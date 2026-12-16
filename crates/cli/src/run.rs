@@ -3,19 +3,14 @@
 //! [`Session`] and runs it. Runs on the worker thread (see `threads.rs`);
 //! the main thread services macOS meanwhile.
 
-use std::sync::Arc;
-
-use tokio::sync::mpsc;
-use vsa_brain::{Brain, RunResult, RunStatus, VoiceNotice, run_voice, timing_table};
-use vsa_capture::Capturer;
 use vsa_overlay::OverlayHandle;
-use vsa_types::{Decider, Mode, StopFlag, Stt, VoiceEvent};
-use vsa_voice::{MuteGate, VoiceConfig, VoicePipeline};
+use vsa_runtime::{InvalidatorSlot, RunResult, RunStatus, Runtime, VoiceNotice, timing_table};
+use vsa_types::{Autonomy, Mode, StopKey, VoiceEvent};
+use vsa_voice::MuteGate;
 
 use crate::args::{InputSource, RunArgs};
 use crate::session::Session;
 use crate::term::{Printer, errln, shown};
-use crate::wiring::{InvalidatorSlot, SessionPlan};
 
 /// Exit codes.
 pub const EXIT_DONE: u8 = 0;
@@ -37,18 +32,42 @@ pub fn exit_code(status: Option<RunStatus>, stopped: bool) -> u8 {
     }
 }
 
+/// How the stop key reads in a sentence.
+pub fn stop_words(key: StopKey) -> &'static str {
+    match key {
+        StopKey::EscTwice => "Esc twice",
+        StopKey::Esc => "Esc",
+    }
+}
+
 /// What to say before a live run starts; the user must answer "yes".
-pub fn live_warning(mode: Mode, app: Option<&str>) -> Option<String> {
-    let stop = "Esc twice stops it (Ctrl-C here too). While a password field or Secure \
-                Keyboard Entry hides keys from the Esc watch, the agent posts nothing.";
+pub fn live_warning(
+    mode: Mode,
+    app: Option<&str>,
+    autonomy: Autonomy,
+    key: StopKey,
+) -> Option<String> {
+    let stop = format!(
+        "{} stops it (Ctrl-C here too). While a password field or Secure Keyboard Entry hides \
+         keys from the {} watch, the agent posts nothing.",
+        stop_words(key),
+        stop_words(key)
+    );
+    let how = match autonomy {
+        Autonomy::Auto => {
+            " It acts without asking (--autonomy auto); your own mouse or keyboard input takes \
+             over."
+        }
+        Autonomy::Ask => " It asks here before risky actions (--autonomy ask).",
+    };
     match mode {
         Mode::Drive => Some(format!(
             "LIVE drive mode: the agent will move your real pointer and type on your \
-             keyboard into whatever app is in front. {stop}"
+             keyboard into whatever app is in front.{how} {stop}"
         )),
         Mode::Background => Some(format!(
             "LIVE background mode: the agent will press, type and post input inside {} \
-             without moving your pointer. {stop}",
+             without moving your pointer.{how} {stop}",
             app.map_or_else(
                 || "the app in front after the countdown (never this terminal)".to_owned(),
                 shown
@@ -59,14 +78,15 @@ pub fn live_warning(mode: Mode, app: Option<&str>) -> Option<String> {
 }
 
 /// The header's description of what reaches the OS.
-pub fn mode_line(plan: &SessionPlan) -> String {
-    let mode = plan.brain.mode;
-    if plan.acts() {
-        format!("mode {mode}, LIVE (input reaches your apps)")
+pub fn mode_line(mode: Mode, live: bool, autonomy: Autonomy) -> String {
+    if live && mode != Mode::Guide {
+        format!("mode {mode}, LIVE (input reaches your apps), autonomy {autonomy}")
     } else if mode == Mode::Guide {
         "mode guide (only points and draws; never acts)".to_owned()
     } else {
-        format!("mode {mode}, dry run (nothing reaches the OS; add --live to act)")
+        format!(
+            "mode {mode}, dry run (nothing reaches the OS; add --live to act), autonomy {autonomy}"
+        )
     }
 }
 
@@ -128,31 +148,14 @@ pub async fn run(
 }
 
 /// One typed task.
-pub async fn text_once(
-    brain: &mut Brain,
-    capturer: &Capturer,
-    printer: &Printer,
-    text: &str,
-) -> RunStatus {
+pub async fn text_once(rt: &Runtime, printer: &Printer, text: &str) -> RunStatus {
     printer.line(&format!("task: {}", shown(text)));
-    if brain.is_instant(text) {
+    if rt.is_instant(text) {
         printer.line("instant command: runs without the model");
     }
-    capturer.set_active(true);
-    let result = brain.run_request(text).await;
-    capturer.set_active(false);
+    let result = rt.run(text).await;
     report(printer, &result);
     result.status
-}
-
-/// What a voice session needs besides the brain.
-pub struct Voice {
-    pub stt: Option<Arc<dyn Stt>>,
-    pub decider: Arc<dyn Decider>,
-    pub mute: MuteGate,
-    /// The audio is the microphone (it should only end on a stop), with the
-    /// run's stop flag.
-    pub microphone: Option<StopFlag>,
 }
 
 /// What to print when the audio stream ended: the microphone ends only on
@@ -165,43 +168,30 @@ pub fn audio_end_line(microphone: bool, stopped: bool) -> Option<&'static str> {
     )
 }
 
-/// A voice session: route what is heard to the brain until the audio ends.
+/// A voice session: route what is heard to the runtime until the audio
+/// ends.
 pub async fn voice(
-    brain: &mut Brain,
-    capturer: &Capturer,
+    rt: &Runtime,
     printer: &Printer,
     audio: vsa_types::AudioStream,
     name: &str,
-    v: Voice,
+    mute: MuteGate,
+    microphone: bool,
 ) -> Result<Option<RunStatus>, String> {
-    let Voice {
-        stt,
-        decider,
-        mute,
-        microphone,
-    } = v;
-    let stt = stt.ok_or("voice input needs --stt SPEC")?;
-    let (tx, rx) = mpsc::channel(32);
-    let pipeline =
-        VoicePipeline::new(Arc::clone(&stt), Some(decider), VoiceConfig::default()).with_mute(mute);
-    let task = tokio::spawn(pipeline.run(audio, tx));
-    printer.line(&format!("listening: {name} -> {}", stt.name()));
-    let last = run_voice(brain, rx, |n| match n {
-        VoiceNotice::Heard(ev) => printer.line(&voice_line(ev)),
-        VoiceNotice::Started { text, from_partial } => {
-            let early = if from_partial { " (early)" } else { "" };
-            printer.line(&format!("task{early}: {}", shown(text)));
-            capturer.set_active(true);
-        }
-        VoiceNotice::Finished(r) => {
-            capturer.set_active(false);
-            report(printer, r);
-        }
-    })
-    .await;
-    task.abort();
-    let stopped = microphone.as_ref().is_some_and(StopFlag::is_stopped);
-    if let Some(line) = audio_end_line(microphone.is_some(), stopped) {
+    printer.line(&format!("listening: {name}"));
+    let last = rt
+        .run_voice(audio, mute, |n| match n {
+            VoiceNotice::Heard(ev) => printer.line(&voice_line(ev)),
+            VoiceNotice::Started { text, from_partial } => {
+                let early = if from_partial { " (early)" } else { "" };
+                printer.line(&format!("task{early}: {}", shown(text)));
+            }
+            VoiceNotice::Finished(r) => report(printer, r),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let stopped = rt.stop_handle().flag().is_stopped();
+    if let Some(line) = audio_end_line(microphone, stopped) {
         printer.line(line);
     }
     if last.is_none() {
@@ -241,26 +231,29 @@ mod tests {
 
     #[test]
     fn live_runs_warn_and_say_the_default_target_is_never_this_terminal() {
-        assert!(
-            live_warning(Mode::Drive, None)
-                .expect("drive warns")
-                .contains("real pointer")
-        );
-        let bg = live_warning(Mode::Background, Some("No\u{1b}tes")).expect("warns");
+        let (auto, twice) = (Autonomy::Auto, StopKey::EscTwice);
+        let drive = live_warning(Mode::Drive, None, auto, twice).expect("drive warns");
+        assert!(drive.contains("real pointer"), "{drive}");
+        assert!(drive.contains("without asking") && drive.contains("takes over"));
+        assert!(drive.contains("Esc twice stops it"), "{drive}");
+        let bg = live_warning(Mode::Background, Some("No\u{1b}tes"), auto, twice).expect("warns");
         assert!(bg.contains("No\\u{1b}tes"), "{bg}");
-        let default = live_warning(Mode::Background, None).expect("warns");
+        let default =
+            live_warning(Mode::Background, None, Autonomy::Ask, StopKey::Esc).expect("warns");
         assert!(default.contains("never this terminal"), "{default}");
         assert!(default.contains("posts nothing"), "{default}");
-        assert!(live_warning(Mode::Guide, None).is_none());
+        assert!(default.contains("asks here") && default.contains("Esc stops it"));
+        assert!(live_warning(Mode::Guide, None, auto, twice).is_none());
     }
 
     #[test]
     fn header_says_what_reaches_the_os() {
-        use crate::wiring::{PlanOptions, plan_session};
-        let p = |m, live| plan_session(m, live, PlanOptions::default()).expect("plan");
-        assert!(mode_line(&p(Mode::Drive, false)).contains("dry run"));
-        assert!(mode_line(&p(Mode::Background, false)).contains("mode background, dry run"));
-        assert!(mode_line(&p(Mode::Drive, true)).contains("LIVE"));
-        assert!(mode_line(&p(Mode::Guide, false)).contains("never acts"));
+        let a = Autonomy::Auto;
+        assert!(mode_line(Mode::Drive, false, a).contains("dry run"));
+        assert!(mode_line(Mode::Background, false, a).contains("mode background, dry run"));
+        assert!(mode_line(Mode::Drive, true, a).contains("LIVE"));
+        assert!(mode_line(Mode::Drive, true, Autonomy::Ask).contains("autonomy ask"));
+        assert!(mode_line(Mode::Guide, false, a).contains("never acts"));
+        assert!(mode_line(Mode::Guide, true, a).contains("never acts"));
     }
 }

@@ -8,7 +8,6 @@ use vsa_models::{ModelConfig, key_envs};
 
 use crate::args::{self, DoctorArgs};
 use crate::term::{errln, outln};
-use crate::wiring;
 
 /// How long `--request` waits for the microphone prompt to be answered:
 /// the prompt goes away when the process that asked has exited.
@@ -174,7 +173,7 @@ fn maybe(v: Option<bool>) -> &'static str {
 }
 
 fn gather(args: &DoctorArgs, cfg: &ModelConfig) -> Findings {
-    let present = |n: &str| wiring::env_is_set(n);
+    let present = |n: &str| vsa_runtime::wiring::env_is_set(n);
     let keys = key_envs(cfg)
         .into_iter()
         .map(|(vendor, env)| {
@@ -194,19 +193,36 @@ fn gather(args: &DoctorArgs, cfg: &ModelConfig) -> Findings {
         displays: vsa_macos::displays().len(),
         keys,
         provider: m.provider.clone(),
-        provider_missing: wiring::missing_key_env(&m.provider, cfg, &present),
-        decider_missing: wiring::missing_key_env(&decider, cfg, &present),
+        provider_missing: vsa_runtime::wiring::missing_key_env(&m.provider, cfg, &present),
+        decider_missing: vsa_runtime::wiring::missing_key_env(&decider, cfg, &present),
         decider,
         stt: m.stt.clone(),
         stt_missing: m
             .stt
             .as_deref()
-            .and_then(|s| wiring::missing_key_env(s, cfg, &present)),
+            .and_then(|s| vsa_runtime::wiring::missing_key_env(s, cfg, &present)),
     }
 }
 
+/// The model config with every `--key-env` and `--base-url` applied.
+pub fn model_config(m: &crate::args::ModelArgs) -> Result<ModelConfig, String> {
+    let key_envs = m
+        .key_env
+        .iter()
+        .map(|p| crate::args::parse_key_env(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base_urls = m
+        .base_url
+        .iter()
+        .map(|p| crate::args::parse_base_url(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(vsa_runtime::wiring::model_config(
+        &key_envs, &base_urls, None,
+    ))
+}
+
 pub fn run(args: &DoctorArgs) -> u8 {
-    let cfg = match wiring::model_config(&args.models) {
+    let cfg = match model_config(&args.models) {
         Ok(c) => c,
         Err(e) => {
             errln!("vsa: {e}");

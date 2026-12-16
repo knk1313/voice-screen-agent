@@ -861,7 +861,7 @@ async fn context_and_system_prompt_of_a_turn() {
     assert_eq!(lines[4], "Held modifiers: none");
     assert_eq!(lines[5], "Confirmed commands: none");
     assert!(lines[6].starts_with("Mode: dry-run."));
-    assert_eq!(lines[7], "Turn 1 of 6. Reply with command lines only.");
+    assert_eq!(lines[7], "Turn 1 of 30. Reply with command lines only.");
     assert_eq!(lines.len(), 8);
     let turn = h.log.of("turn");
     assert_eq!(turn[0]["context"], req.user.as_str());
@@ -1167,8 +1167,8 @@ fn the_run_future_is_send() {
 #[test]
 fn config_defaults_match_the_design() {
     let c = BrainConfig::default();
-    assert_eq!((c.max_turns, c.max_tokens), (6, 600));
-    assert_eq!(c.max_seconds, 120.0);
+    assert_eq!((c.max_turns, c.max_tokens), (30, 600));
+    assert_eq!(c.max_seconds, 300.0);
     assert_eq!(c.app_response_timeout, ms(1500));
     assert_eq!((c.mode, c.live), (Mode::Drive, false));
     assert!(!c.acts());

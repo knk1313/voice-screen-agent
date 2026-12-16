@@ -12,7 +12,6 @@ use vsa_types::{FrameFeed, SessionClock, SharedFrame};
 
 use crate::args::CaptureArgs;
 use crate::term::{errln, outln};
-use crate::wiring;
 
 /// How often new kept frames are looked for when saving.
 const SAVE_POLL: Duration = Duration::from_millis(100);
@@ -150,7 +149,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
             return 1;
         }
     };
-    let grabber = match wiring::grabber(&args.frames, args.capture) {
+    let grabber = match vsa_runtime::wiring::grabber(&args.frames, args.capture.runtime()) {
         Ok(g) => g.grabber,
         Err(e) => {
             errln!("vsa: {e}");
@@ -168,7 +167,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
         args.seconds
     );
     let clock = SessionClock::new();
-    let (ring, capturer) = wiring::start_capture(grabber, clock);
+    let (ring, capturer) = vsa_runtime::wiring::start_capture(grabber, clock);
     capturer.set_active(true);
     let end = Duration::from_secs_f64(args.seconds);
     let start = tokio::time::Instant::now();

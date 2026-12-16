@@ -421,7 +421,10 @@ impl Producer<'_> {
         // Once a command that acts is queued, a command judged on the screen
         // is assessed by the dispatcher on a frame taken after that action
         // ran: starting it now, on the turn's frame, would be wasted.
-        let after_action = self.acted && self.sh.cfg.acts() && cmd.command.judged_on_screen();
+        let after_action = self.acted
+            && self.sh.cfg.acts()
+            && self.sh.cfg.asks()
+            && cmd.command.judged_on_screen();
         if !refused && cmd.command.is_mutating() {
             self.acted = true;
         }
@@ -656,11 +659,12 @@ pub(crate) async fn step_turn(
     };
     sh.presenter.turn(n, frame.seq);
     let table = read_table(sh, &frame).await;
-    // A decider that cannot see the screen cannot say the task is done.
+    // A decider that cannot see the screen cannot say the task is done. In
+    // `Autonomy::Auto` there is no overlapped call: `done` is verified once.
     let threshold = sh
         .cfg
         .early_done_threshold
-        .filter(|_| run.turn_mutated && sh.decider_sees_screen() && sh.cfg.acts());
+        .filter(|_| run.turn_mutated && sh.decider_sees_screen() && sh.cfg.acts() && sh.cfg.asks());
     run.turn_mutated = false;
     let seen = Observed {
         frame: Arc::clone(&frame),

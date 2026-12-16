@@ -14,8 +14,8 @@ use vsa_models::{FakeProvider, FakeReply, LocalDecider};
 use vsa_safety::{GateConfig, RuleGate};
 use vsa_types::decide::Decider;
 use vsa_types::{
-    Answer, AnswerValue, Assessment, Confirmer, Frame, InputBackend, InputError, ModelError,
-    OsEvent, ParsedCommand, PostTarget, Question, SessionClock, SharedFrame, StopFlag,
+    Answer, AnswerValue, Assessment, Autonomy, Confirmer, Frame, InputBackend, InputError,
+    ModelError, OsEvent, ParsedCommand, PostTarget, Question, SessionClock, SharedFrame, StopFlag,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -161,6 +161,16 @@ impl Rig {
 }
 
 fn rig(replies: Vec<FakeReply>, decider: Arc<dyn Decider>, yes: Arc<SlowYes>, turns: u32) -> Rig {
+    rig_with(replies, decider, yes, turns, Autonomy::Ask)
+}
+
+fn rig_with(
+    replies: Vec<FakeReply>,
+    decider: Arc<dyn Decider>,
+    yes: Arc<SlowYes>,
+    turns: u32,
+    autonomy: Autonomy,
+) -> Rig {
     let ring = Arc::new(FrameRing::new(8));
     let clock = SessionClock::new();
     ring.push(frame(clock.now()));
@@ -179,7 +189,10 @@ fn rig(replies: Vec<FakeReply>, decider: Arc<dyn Decider>, yes: Arc<SlowYes>, tu
         true,
     );
     let gate = Arc::new(RuleGate::new(
-        GateConfig::default(),
+        GateConfig {
+            autonomy,
+            ..GateConfig::default()
+        },
         Some(decider),
         Some(Arc::new(LocalDecider::new())),
         Some(yes),
@@ -196,6 +209,7 @@ fn rig(replies: Vec<FakeReply>, decider: Arc<dyn Decider>, yes: Arc<SlowYes>, tu
         replan_check: Some(false),
         app_response_timeout: Duration::from_millis(100),
         max_seconds: 30.0,
+        autonomy,
         ..BrainConfig::default()
     };
     Rig {
@@ -313,4 +327,24 @@ async fn an_approval_asked_by_a_finalize_rule_is_not_run_on_a_changed_screen() {
     capture.abort();
     assert_eq!(yes.asked.load(Ordering::SeqCst), 1);
     assert_eq!(rig.clicks(), 0, "{:?}", lock(&rig.posted));
+}
+
+#[tokio::test]
+async fn auto_runs_risky_clicks_with_the_real_gate_and_never_asks_the_decider() {
+    // A decider that scores everything at the top: in Ask every click
+    // would be asked about; in Auto it is never even consulted.
+    let d = Arc::new(ByFrame::default());
+    let yes = yes_after(0);
+    let mut rig = rig_with(
+        vec!["click 100 100\nclick 640 360\npress cmd+a\ndone \"x\"\n".into()],
+        d.clone(),
+        yes.clone(),
+        2,
+        Autonomy::Auto,
+    );
+    let r = rig.brain.run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(rig.clicks(), 2);
+    assert!(lock(&d.seen).is_empty(), "no risk call in auto");
+    assert_eq!(yes.asked.load(Ordering::SeqCst), 0, "nobody was asked");
 }

@@ -8,10 +8,11 @@ use vsa_types::decide::{self, Decider};
 use vsa_types::limits::MAX_TYPE_CHARS;
 use vsa_types::text::escape_hidden;
 use vsa_types::{
-    Assessment, Command, Confirmer, ParsedCommand, SafetyGate, SharedFrame, Situation, Verdict,
+    Assessment, Autonomy, Command, Confirmer, ParsedCommand, SafetyGate, SharedFrame, Situation,
+    Verdict,
 };
 
-use crate::keys::held_check;
+use crate::keys::{confirm_combo, held_check};
 use crate::rules::{Receiver, needs_risk_check, receiver_check, rule_check, sends_image};
 use crate::shell::{shell_assessment, shell_text};
 
@@ -49,6 +50,12 @@ pub struct GateConfig {
     /// ([`Situation::receiver`] is `None`), every command that sends input
     /// is refused: the receiver could be a terminal.
     pub receiver_expected: bool,
+    /// `Ask` (the default here): every rule and risk check, asking when
+    /// they say `Confirm`. `Auto`: no risk calls to the decider and no
+    /// prompts; only verdicts of `Deny` stand (dangerous shell text, input
+    /// to the host terminal or app, an unknown receiver, holding a
+    /// non-modifier), every `Confirm` runs.
+    pub autonomy: Autonomy,
 }
 
 impl Default for GateConfig {
@@ -61,6 +68,7 @@ impl Default for GateConfig {
             can_ask: true,
             own_terminal: Vec::new(),
             receiver_expected: false,
+            autonomy: Autonomy::Ask,
         }
     }
 }
@@ -157,6 +165,13 @@ impl RuleGate {
     async fn resolve(&self, cmd: &ParsedCommand, assessment: Assessment) -> Assessment {
         if assessment.verdict != Verdict::Confirm {
             return assessment;
+        }
+        if self.cfg.autonomy == Autonomy::Auto {
+            // Only deny rules stand in Auto; nothing is asked.
+            let mut a = assessment;
+            a.verdict = Verdict::Allow;
+            a.reason.push_str(" (autonomy auto: not asked)");
+            return a;
         }
         if !self.cfg.confirmations {
             let mut a = assessment;
@@ -312,6 +327,17 @@ impl RuleGate {
     }
 }
 
+/// A press that, with the keys held, is one of the always-confirm combos
+/// (the cmd+delete family).
+fn held_combo_confirms(cmd: &Command, held: &vsa_types::HeldState) -> bool {
+    let Command::Press { keys } = cmd else {
+        return false;
+    };
+    let mut all = held.keys.clone();
+    all.extend(keys.iter().cloned());
+    confirm_combo(&all).is_some()
+}
+
 /// Commands after which the caret may be somewhere else, so typed text
 /// before and after them is not one shell line.
 fn ends_typing(cmd: &Command) -> bool {
@@ -354,8 +380,15 @@ impl SafetyGate for RuleGate {
     ) -> Assessment {
         // Rules come first, and a low risk score never overrides them.
         let mut out = match rule_check(&cmd.command) {
+            // Auto asks nobody: an always-confirm rule becomes a pause.
+            Some(mut rule) if self.cfg.autonomy == Autonomy::Auto => {
+                rule.pause = rule.verdict == Verdict::Confirm;
+                rule
+            }
             Some(rule) => rule,
-            None if needs_risk_check(&cmd.command) => self.risk(cmd, frame, context).await,
+            None if needs_risk_check(&cmd.command) && self.cfg.autonomy == Autonomy::Ask => {
+                self.risk(cmd, frame, context).await
+            }
             None => Assessment::allow(),
         };
         // The user is asked about an element they cannot see in the line
@@ -392,7 +425,11 @@ impl SafetyGate for RuleGate {
         if let Some(rule) = receiver_check(&cmd.command, receiver, &self.cfg.own_terminal) {
             a = escalate(a, rule);
         }
-        if let Some(rule) = held_check(&cmd.command, now.held) {
+        if let Some(mut rule) = held_check(&cmd.command, now.held) {
+            // With held keys a press may be the cmd+delete family too.
+            rule.pause = self.cfg.autonomy == Autonomy::Auto
+                && rule.verdict == Verdict::Confirm
+                && held_combo_confirms(&cmd.command, now.held);
             a = escalate(a, rule);
         }
         if let Some(rule) = self.sequence_check(&cmd.command) {
@@ -422,6 +459,7 @@ fn escalate(a: Assessment, rule: Assessment) -> Assessment {
         risk: a.risk,
         decision_ms: a.decision_ms,
         unjudged: a.unjudged || rule.unjudged,
+        pause: a.pause || rule.pause,
         ..rule
     }
 }

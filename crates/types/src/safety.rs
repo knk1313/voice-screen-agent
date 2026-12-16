@@ -45,6 +45,10 @@ pub struct Assessment {
     /// was called), whatever the answer. The screen may have changed while
     /// the question was open.
     pub asked: bool,
+    /// `Autonomy::Auto` only: a fixed rule (no decider) would have asked
+    /// about this command. It is allowed, and the brain pauses before it
+    /// runs (`BrainConfig::auto_pause`) so the user can stop it.
+    pub pause: bool,
 }
 
 impl Assessment {
@@ -57,6 +61,7 @@ impl Assessment {
             backend: String::new(),
             unjudged: false,
             asked: false,
+            pause: false,
         }
     }
 

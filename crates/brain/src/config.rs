@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vsa_types::{
-    Activity, AppRef, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog, FrameFeed,
-    GlobalPoint, InterruptFlag, Mode, NullLog, NullPresenter, Presenter, Provider, SafetyGate,
-    SessionClock, StopFlag,
+    Activity, AppRef, Autonomy, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
+    FrameFeed, GlobalPoint, InterruptFlag, Mode, NullLog, NullPresenter, Presenter, Provider,
+    SafetyGate, SessionClock, StopFlag,
 };
 
 /// Where the pointer is now, in global points (`None`: unknown).
@@ -43,7 +43,8 @@ pub struct BrainConfig {
     /// the next planner turn starts; at or above this the run ends verified
     /// and that turn's commands never run. `None` disables it.
     pub early_done_threshold: Option<f64>,
-    /// Mid-stream stale-plan check. `None`: on only when the run acts.
+    /// Mid-stream stale-plan check. `None`: on only when the run acts with
+    /// `Autonomy::Ask`.
     pub replan_check: Option<bool>,
     /// Screen changes smaller than this share of the frame never ask
     /// `needs_replan`.
@@ -71,13 +72,24 @@ pub struct BrainConfig {
     /// Screen changes this soon after our own mutating dispatch are the
     /// app reacting to us, not a stale plan.
     pub own_dispatch_window: Duration,
+    /// `Ask` (the default here): every check of decision 2 in DESIGN.md
+    /// (commands judged on the screen are judged again on a frame after
+    /// the reply's last action, and run only while that screen holds), the
+    /// early `step_done` and the replan watch. `Auto`: none of them; lines
+    /// dispatch the moment they parse and `done` is verified once.
+    pub autonomy: Autonomy,
+    /// `Autonomy::Auto`, in a run that acts: how long to wait before a
+    /// command a fixed rule would have asked about (`Assessment::pause`),
+    /// shown through `Presenter::pausing`. A stop or a takeover during the
+    /// wait skips the command. Zero runs it at once.
+    pub auto_pause: Duration,
 }
 
 impl Default for BrainConfig {
     fn default() -> Self {
         Self {
-            max_turns: 6,
-            max_seconds: 120.0,
+            max_turns: 30,
+            max_seconds: 300.0,
             max_tokens: 600,
             app_response_timeout: Duration::from_millis(1500),
             mode: Mode::Drive,
@@ -96,6 +108,8 @@ impl Default for BrainConfig {
             stale_frame_limit: Duration::from_secs(5),
             replan_threshold: 0.6,
             own_dispatch_window: Duration::from_secs(1),
+            autonomy: Autonomy::Ask,
+            auto_pause: Duration::from_secs(3),
         }
     }
 }
@@ -106,9 +120,16 @@ impl BrainConfig {
         self.live && self.mode != Mode::Guide
     }
 
-    /// Whether the mid-stream stale-plan check runs (never in Guide mode).
+    /// Whether the mid-stream stale-plan check runs (never in Guide mode;
+    /// by default only when the run acts with `Autonomy::Ask`).
     pub fn replan_enabled(&self) -> bool {
-        self.mode != Mode::Guide && self.replan_check.unwrap_or(self.acts())
+        self.mode != Mode::Guide && self.replan_check.unwrap_or(self.acts() && self.asks())
+    }
+
+    /// `Autonomy::Ask`: the screen checks, the early `step_done` and the
+    /// replan watch are on.
+    pub fn asks(&self) -> bool {
+        self.autonomy == Autonomy::Ask
     }
 }
 

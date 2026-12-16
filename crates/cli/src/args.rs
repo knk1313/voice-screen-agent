@@ -4,11 +4,12 @@
 //! only read the validated values. Facts about the running process (is
 //! stdin a terminal, is this macOS) come in through [`Env`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use vsa_models::{DEFAULT_PROVIDER, is_fake_spec};
-use vsa_types::{CoordinateSpace, Mode};
+use vsa_runtime::{DEFAULT_AUTO_PAUSE, DEFAULT_MAX_SECONDS, DEFAULT_MAX_TURNS};
+use vsa_types::{Autonomy, CoordinateSpace, Mode, StopKey};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,6 +56,15 @@ pub enum CoordsArg {
     Pixels,
     /// A 0-1000 grid over the screenshot.
     Norm1000,
+}
+
+impl CaptureKind {
+    pub fn runtime(self) -> vsa_runtime::CaptureKind {
+        match self {
+            Self::Sck => vsa_runtime::CaptureKind::Sck,
+            Self::Cli => vsa_runtime::CaptureKind::Cli,
+        }
+    }
 }
 
 impl CoordsArg {
@@ -129,9 +139,26 @@ pub struct RunArgs {
     /// muted while the agent speaks.
     #[arg(long)]
     pub speak: bool,
-    /// Do not ask before risky actions (deny rules still hold).
-    #[arg(long)]
-    pub no_confirm: bool,
+    /// auto (default): act without asking; only the hard deny rules, the
+    /// never-into-this-terminal rule and the kill switch hold. ask: judge
+    /// every risky command with the decider and ask y/N first.
+    #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
+    pub autonomy: Autonomy,
+    /// What stops a running task: esc-twice (default: Esc twice within 1 s)
+    /// or esc (one Esc).
+    #[arg(long, default_value = "esc-twice", value_parser = parse_stop_key, value_name = "esc|esc-twice")]
+    pub stop_key: StopKey,
+    /// Planner turns per task.
+    #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_parser = clap::value_parser!(u32).range(1..=200), value_name = "N")]
+    pub max_turns: u32,
+    /// Seconds per task.
+    #[arg(long, default_value_t = DEFAULT_MAX_SECONDS, value_parser = parse_seconds, value_name = "SECONDS")]
+    pub max_seconds: f64,
+    /// With --autonomy auto: seconds to wait (and show) before the cmd+delete
+    /// family and text that presses Return; stop or take over to skip it.
+    /// 0 turns the pause off.
+    #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
+    pub auto_pause: f64,
     /// Let a live run send input to the terminal that runs vsa (the agent's
     /// keystrokes would land in your shell).
     #[arg(long)]
@@ -198,37 +225,7 @@ pub struct ReplayArgs {
     pub log_dir: Option<PathBuf>,
 }
 
-/// The default run-log folder: `~/Library/Logs/vsa` on macOS,
-/// `$XDG_STATE_HOME/vsa` (an absolute path) or `~/.local/state/vsa`
-/// elsewhere, and `./runs` only when there is no home folder. Not the
-/// current folder: it is often a git repository or a synced folder, and the
-/// logs hold typed text.
-pub fn default_log_dir(macos: bool, home: Option<&Path>, xdg_state: Option<&Path>) -> PathBuf {
-    let home = home.filter(|h| h.is_absolute());
-    if macos {
-        return home.map_or_else(
-            || PathBuf::from("runs"),
-            |h| h.join("Library").join("Logs").join("vsa"),
-        );
-    }
-    if let Some(state) = xdg_state.filter(|p| p.is_absolute()) {
-        return state.join("vsa");
-    }
-    home.map_or_else(
-        || PathBuf::from("runs"),
-        |h| h.join(".local").join("state").join("vsa"),
-    )
-}
-
-/// `--log-dir`, else [`default_log_dir`] for this process.
-pub fn log_dir(given: Option<&Path>) -> PathBuf {
-    if let Some(dir) = given {
-        return dir.to_path_buf();
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
-    default_log_dir(cfg!(target_os = "macos"), home.as_deref(), xdg.as_deref())
-}
+pub use vsa_runtime::log_dir;
 
 /// `--mode` as written. `dry-run` is a hidden, deprecated spelling of
 /// "drive without --live".
@@ -244,6 +241,32 @@ impl ModeArg {
             mode,
             deprecated_dry_run: false,
         }
+    }
+}
+
+fn parse_autonomy(s: &str) -> Result<Autonomy, String> {
+    s.parse()
+}
+
+fn parse_stop_key(s: &str) -> Result<StopKey, String> {
+    s.parse()
+}
+
+/// Seconds per task: more than 0, at most an hour.
+fn parse_seconds(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 && v <= 3600.0 => Ok(v),
+        _ => Err(format!(
+            "{s:?} is not a number of seconds between 0 and 3600"
+        )),
+    }
+}
+
+/// The auto pause: 0 (off) to 60 seconds.
+fn parse_pause(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=60.0).contains(&v) => Ok(v),
+        _ => Err(format!("{s:?} is not a number of seconds between 0 and 60")),
     }
 }
 
@@ -435,6 +458,8 @@ pub fn parse_base_url(text: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use vsa_runtime::default_log_dir;
 
     const TTY_MAC: Env = Env {
         stdin_tty: true,
@@ -471,6 +496,45 @@ mod tests {
         assert_eq!(a.capture, CaptureKind::Sck);
         assert_eq!(a.log_dir, None);
         assert!(!a.allow_terminal_focus);
+        assert_eq!(a.autonomy, Autonomy::Auto);
+        assert_eq!(a.stop_key, StopKey::EscTwice);
+        assert_eq!((a.max_turns, a.max_seconds), (30, 300.0));
+        assert_eq!(a.auto_pause, 3.0);
+    }
+
+    #[test]
+    fn autonomy_stop_key_and_limits() {
+        let a = run_args(&[
+            "--text",
+            "x",
+            "--autonomy",
+            "ask",
+            "--stop-key",
+            "esc",
+            "--max-turns",
+            "50",
+            "--max-seconds",
+            "600",
+            "--auto-pause",
+            "0",
+        ])
+        .expect("parses");
+        assert_eq!(a.autonomy, Autonomy::Ask);
+        assert_eq!(a.stop_key, StopKey::Esc);
+        assert_eq!((a.max_turns, a.max_seconds, a.auto_pause), (50, 600.0, 0.0));
+        for bad in [
+            &["--autonomy", "yolo"][..],
+            &["--stop-key", "space"],
+            &["--max-turns", "0"],
+            &["--max-seconds", "-1"],
+            &["--max-seconds", "nan"],
+            &["--auto-pause", "61"],
+            &["--no-confirm"],
+        ] {
+            let mut argv = vec!["--text", "x"];
+            argv.extend_from_slice(bad);
+            assert!(run_args(&argv).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -58,6 +58,34 @@ pub fn escape_hidden(text: &str) -> String {
     out
 }
 
+/// Terminal columns of `c`: 2 for East Asian wide and fullwidth
+/// characters (CJK, kana, hangul, fullwidth forms, most emoji), else 1.
+/// A small range check, close enough for aligning tables.
+pub fn char_width(c: char) -> usize {
+    let wide = matches!(u32::from(c),
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD);
+    if wide { 2 } else { 1 }
+}
+
+/// Terminal columns of `text` (see [`char_width`]).
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +120,15 @@ mod tests {
         for c in ['a', 'é', '日', ' ', '😀', '\u{fe0f}'] {
             assert!(!is_hidden_or_control(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn display_width_counts_east_asian_wide_characters_twice() {
+        assert_eq!(display_width("type \"hi\""), 9);
+        assert_eq!(display_width("日本語"), 6);
+        assert_eq!(display_width("ｶ"), 1, "halfwidth katakana");
+        assert_eq!(display_width("Ａ"), 2, "fullwidth A");
+        assert_eq!(display_width("한글"), 4);
+        assert_eq!(char_width('é'), 1);
     }
 }

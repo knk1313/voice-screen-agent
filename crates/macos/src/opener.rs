@@ -17,6 +17,9 @@ pub enum OpenTarget {
     App(PathBuf),
     /// A plain folder, shown in Finder.
     Folder(PathBuf),
+    /// An http or https URL ([`vsa_types::url::check_web_url`]), opened in
+    /// the default browser.
+    Url(String),
 }
 
 /// Spoken folder names -> path under the home folder ("" = home itself), or
@@ -74,6 +77,11 @@ pub fn resolve(
     is_folder: &dyn Fn(&Path) -> bool,
     list: &dyn Fn(&Path) -> Vec<String>,
 ) -> Option<OpenTarget> {
+    if vsa_types::url::looks_like_url(name) {
+        // Exactly as written: a URL with surrounding spaces is refused.
+        return (vsa_types::url::check_web_url(name).is_ok() && !name.starts_with('-'))
+            .then(|| OpenTarget::Url(name.to_owned()));
+    }
     let n = name.trim();
     if n.is_empty()
         || n.chars().count() > MAX_NAME_CHARS
@@ -136,6 +144,9 @@ pub fn open_args(target: &OpenTarget, activate: bool) -> Vec<OsString> {
             args.push("Finder".into());
             args.push(path.as_os_str().to_owned());
         }
+        // One argument, never through a shell; it starts with "http", so
+        // `open` cannot read it as an option.
+        OpenTarget::Url(url) => args.push(url.into()),
     }
     args
 }
@@ -169,6 +180,9 @@ impl MacOpener {
                 .unwrap_or_default()
         };
         resolve(name, &home, &is_folder, &list).or_else(|| {
+            if vsa_types::url::looks_like_url(name) {
+                return None;
+            }
             let n = name.trim();
             if n.is_empty()
                 || n.contains('/')
@@ -372,6 +386,37 @@ mod tests {
                 "/Users/u/My Stuff; rm -rf".into()
             ]
         );
+    }
+
+    #[test]
+    fn web_urls_open_as_one_argument_and_other_schemes_never() {
+        let (home, is_folder, list) = fake_fs();
+        let url = "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Lunch";
+        let target = resolve(url, &home, &is_folder, &list);
+        assert_eq!(target, Some(OpenTarget::Url(url.to_owned())));
+        let Some(target) = target else {
+            panic!("url");
+        };
+        assert_eq!(open_args(&target, true), vec![OsString::from(url)]);
+        assert_eq!(
+            open_args(&target, false),
+            vec![OsString::from("-g"), OsString::from(url)]
+        );
+        for bad in [
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "x-apple.systempreferences:com.apple.preference.security",
+            "https://exa mple.com",
+            " https://example.com",
+            "https://example.com/\u{1b}",
+            "-https://example.com",
+        ] {
+            assert_eq!(resolve(bad, &home, &is_folder, &list), None, "{bad}");
+        }
+        // The real opener refuses them before any process starts, also
+        // when it only checks (a dry run).
+        assert!(MacOpener::new().open("file:///tmp", true, true).is_err());
+        assert!(MacOpener::new().open(url, true, true).is_ok());
     }
 
     #[test]

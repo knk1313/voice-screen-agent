@@ -87,10 +87,15 @@ fn events_instant(dir: &Path) -> bool {
 }
 
 fn dry_run_demo(dir: &Path) -> Output {
+    dry_run_demo_with(dir, &[])
+}
+
+fn dry_run_demo_with(dir: &Path, extra: &[&str]) -> Output {
     let (a, b) = frames(dir);
     // No --decider: a fake planner gets the offline `local` decider.
     vsa()
         .args(["run", "--text", "search for Jev", "--provider", "fake:demo"])
+        .args(extra)
         .arg("--frames")
         .arg(&a)
         .arg(&b)
@@ -118,12 +123,14 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     assert!(stdout.contains("mode drive, dry run"), "{stdout}");
     assert!(stdout.contains("decider local"), "{stdout}");
     assert!(stdout.contains("> click 640 360 left"), "{stdout}");
-    // The offline decider cannot see the screen: the click is unjudged and
-    // would ask, in a dry run as in a live one.
+    // Autonomy auto (the default): nothing is judged by a model and
+    // nothing would ask.
     assert!(
-        stdout.contains("> click 640 360 left  [confirm]") && stdout.contains("would ask user"),
+        stdout.contains("> click 640 360 left  [allow] ok, simulated"),
         "{stdout}"
     );
+    assert!(!stdout.contains("would ask user"), "{stdout}");
+    assert!(!stdout.contains("(risk "), "{stdout}");
     assert!(
         stdout.contains("> type \"hello from the demo\""),
         "{stdout}"
@@ -173,6 +180,70 @@ fn dry_run_demo_plans_events_logs_jsonl_and_replays() {
     );
     assert!(stdout.contains("click 640 360"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ask_mode_dry_run_shows_what_would_ask() {
+    let dir = temp_dir("demo-ask");
+    let out = dry_run_demo_with(&dir, &["--autonomy", "ask"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("autonomy ask"), "{stdout}");
+    // The offline decider cannot see the screen: the click is unjudged and
+    // would ask, in a dry run as in a live one.
+    assert!(
+        stdout.contains("> click 640 360 left  [confirm]") && stdout.contains("would ask user"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("(risk "),
+        "a risk score was taken: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_dry_run_with_the_local_decider_asks_nothing_and_scores_nothing() {
+    let dir = temp_dir("demo-auto-local");
+    let out = dry_run_demo_with(&dir, &["--autonomy", "auto", "--decider", "local"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("autonomy auto"), "{stdout}");
+    assert!(stdout.contains("decider local"), "{stdout}");
+    assert!(!stdout.contains("[confirm]"), "{stdout}");
+    assert!(!stdout.contains("would ask"), "{stdout}");
+    assert!(!stdout.contains("(risk "), "{stdout}");
+    let events = log_events(&dir.join("runs"));
+    let commands: Vec<_> = events.iter().filter(|e| e["type"] == "command").collect();
+    assert!(!commands.is_empty());
+    assert!(
+        commands
+            .iter()
+            .all(|e| e["risk"].is_null() && e["verdict"] == "allow"),
+        "no risk call was made: {commands:?}"
+    );
+    assert!(!kinds(&events).iter().any(|k| k == "would_ask"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removed_and_new_flags() {
+    let out = vsa()
+        .args(["run", "--text", "x", "--no-confirm"])
+        .output()
+        .expect("run vsa");
+    assert_eq!(out.status.code(), Some(2), "clap refuses --no-confirm");
+    let out = vsa().args(["run", "--help"]).output().expect("help");
+    let (stdout, _) = text(&out);
+    for flag in [
+        "--autonomy",
+        "--stop-key",
+        "--max-turns",
+        "--max-seconds",
+        "--auto-pause",
+    ] {
+        assert!(stdout.contains(flag), "{flag}: {stdout}");
+    }
 }
 
 #[test]

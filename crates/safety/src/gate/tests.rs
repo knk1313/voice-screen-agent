@@ -1579,3 +1579,159 @@ async fn an_assessment_says_whether_the_user_was_asked() {
     assert!(!unasked.asked);
     assert_eq!(c.asked(), 2);
 }
+
+fn auto_gate(decider: Arc<FakeDecider>, confirmer: Arc<FakeConfirmer>) -> RuleGate {
+    RuleGate::new(
+        GateConfig {
+            autonomy: Autonomy::Auto,
+            own_terminal: vec![300],
+            receiver_expected: true,
+            ..GateConfig::default()
+        },
+        Some(decider as Arc<dyn Decider>),
+        Some(FakeDecider::new("fallback", Behaviour::Score(4.0)) as Arc<dyn Decider>),
+        Some(confirmer as Arc<dyn Confirmer>),
+    )
+}
+
+fn text_edit() -> AppRef {
+    AppRef {
+        pid: 400,
+        name: "TextEdit".into(),
+        bundle_id: Some("com.apple.TextEdit".into()),
+    }
+}
+
+#[tokio::test]
+async fn auto_makes_no_risk_calls_and_never_asks() {
+    let d = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let c = FakeConfirmer::new(false);
+    let g = auto_gate(d.clone(), c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let now = Situation {
+        held: &held,
+        receiver: Some(&app),
+    };
+    for cmd in [
+        click(),
+        typed("hello"),
+        press(&["return"]),
+        press(&["cmd", "a"]),
+    ] {
+        let a = g.assess(&cmd, Some(frame()), "").await;
+        assert_eq!(a.verdict, Verdict::Allow, "{}", cmd.line);
+        assert!(a.risk.is_none(), "{}", cmd.line);
+        let f = g.finalize(&cmd, a, &now).await;
+        assert_eq!(f.verdict, Verdict::Allow, "{}: {}", cmd.line, f.reason);
+        assert!(!f.asked);
+    }
+    // A rule that would ask in Ask mode (a line break) runs without a prompt.
+    let multi = typed("a\nb");
+    let a = g.assess(&multi, None, "").await;
+    let f = g.finalize(&multi, a, &now).await;
+    assert_eq!(f.verdict, Verdict::Allow, "{}", f.reason);
+    assert!(f.reason.contains("autonomy auto"), "{}", f.reason);
+    assert!(d.calls().is_empty(), "no decider call in auto");
+    assert_eq!(c.asked(), 0, "nobody is asked in auto");
+}
+
+#[tokio::test]
+async fn auto_keeps_the_hard_deny_rules() {
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
+    let c = FakeConfirmer::new(true);
+    let g = auto_gate(d.clone(), c.clone());
+    let held = HeldState::default();
+    let app = text_edit();
+    let into_app = Situation {
+        held: &held,
+        receiver: Some(&app),
+    };
+    // Dangerous shell text.
+    let cmd = typed("sudo rm -rf /");
+    let a = g.assess(&cmd, None, "").await;
+    assert_eq!(g.finalize(&cmd, a, &into_app).await.verdict, Verdict::Deny);
+    // Split over two type commands.
+    let first = typed("su");
+    let a = g.assess(&first, None, "").await;
+    assert_eq!(
+        g.finalize(&first, a, &into_app).await.verdict,
+        Verdict::Allow
+    );
+    let rest = typed("do reboot");
+    let a = g.assess(&rest, None, "").await;
+    assert_eq!(g.finalize(&rest, a, &into_app).await.verdict, Verdict::Deny);
+    // Input to the host terminal (or app) and to an app nobody can name.
+    let own = AppRef {
+        pid: 300,
+        name: "VoiceScreenAgent".into(),
+        bundle_id: None,
+    };
+    let into_host = Situation {
+        held: &held,
+        receiver: Some(&own),
+    };
+    let unknown = Situation::held(&held);
+    for now in [into_host, unknown] {
+        let a = g.assess(&click(), None, "").await;
+        assert_eq!(g.finalize(&click(), a, &now).await.verdict, Verdict::Deny);
+    }
+    // Holding a key that is not a modifier.
+    let hold = parsed(
+        Command::Hold(vsa_types::HoldTarget::Key(key("a"))),
+        "hold a",
+    );
+    let a = g.assess(&hold, None, "").await;
+    assert_eq!(g.finalize(&hold, a, &into_app).await.verdict, Verdict::Deny);
+    assert!(d.calls().is_empty());
+    assert_eq!(c.asked(), 0);
+}
+
+#[tokio::test]
+async fn ask_is_the_default_and_still_calls_the_decider() {
+    assert_eq!(GateConfig::default().autonomy, Autonomy::Ask);
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
+    let g = gate(Some(d.clone()), None);
+    let a = g.assess(&click(), Some(frame()), "").await;
+    assert_eq!(a.verdict, Verdict::Allow);
+    assert_eq!(d.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
+    let d = FakeDecider::new("primary", Behaviour::Score(0.0));
+    let c = FakeConfirmer::new(false);
+    let g = auto_gate(d.clone(), c.clone());
+    let app = text_edit();
+    let none = HeldState::default();
+    let now = Situation {
+        held: &none,
+        receiver: Some(&app),
+    };
+    for cmd in [press(&["cmd", "delete"]), typed("hi\n")] {
+        let a = g.assess(&cmd, None, "").await;
+        let f = g.finalize(&cmd, a, &now).await;
+        assert_eq!(f.verdict, Verdict::Allow, "{}", cmd.line);
+        assert!(f.pause, "{}", cmd.line);
+        assert!(!f.asked);
+    }
+    // Held cmd plus a pressed delete is the same combo.
+    let cmd_held = holding(&["cmd"]);
+    let with_cmd = Situation {
+        held: &cmd_held,
+        receiver: Some(&app),
+    };
+    let del = press(&["delete"]);
+    let a = g.assess(&del, None, "").await;
+    let f = g.finalize(&del, a, &with_cmd).await;
+    assert!(f.pause && f.verdict == Verdict::Allow, "{f:?}");
+    // Ordinary commands carry no pause.
+    let a = g.assess(&click(), None, "").await;
+    assert!(!g.finalize(&click(), a, &now).await.pause);
+    assert_eq!(c.asked(), 0);
+    // Ask never sets it.
+    let ask = quiet_gate();
+    let cmd = press(&["cmd", "delete"]);
+    let a = ask.assess(&cmd, None, "").await;
+    assert!(!a.pause);
+}
