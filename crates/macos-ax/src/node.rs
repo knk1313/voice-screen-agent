@@ -8,6 +8,7 @@
 pub(crate) mod attr {
     pub const ROLE: &str = "AXRole";
     pub const SUBROLE: &str = "AXSubrole";
+    pub const ROLE_DESCRIPTION: &str = "AXRoleDescription";
     pub const TITLE: &str = "AXTitle";
     pub const DESCRIPTION: &str = "AXDescription";
     pub const PLACEHOLDER: &str = "AXPlaceholderValue";

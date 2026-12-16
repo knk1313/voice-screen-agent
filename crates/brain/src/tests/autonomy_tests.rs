@@ -216,6 +216,13 @@ async fn auto_pause_zero_runs_the_command_at_once() {
 #[tokio::test(start_paused = true)]
 async fn the_gate_gets_the_focused_field_read_just_before_each_command() {
     let mut h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.gate.rule(
+        "type",
+        vsa_types::Assessment {
+            pause: true,
+            ..vsa_types::Assessment::allow()
+        },
+    );
     h.focus = Some(vsa_types::FocusedField {
         role: "AXTextField".to_owned(),
         subrole: Some("AXSearchField".to_owned()),
@@ -242,4 +249,37 @@ async fn without_a_focus_reader_the_gate_gets_no_focus_even_if_the_table_names_o
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert!(lock(&h.gate.focuses).iter().all(Option::is_none));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_focus_reader_is_not_called_for_commands_that_do_not_pause() {
+    let mut h = pausing(vec![Reply::text(
+        "type \"rust\"\npress enter\ndone \"x\"\n",
+    )]);
+    h.focus = Some(vsa_types::FocusedField {
+        role: "AXTextField".to_owned(),
+        ..vsa_types::FocusedField::default()
+    });
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.focus_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_focus_reader_is_called_once_for_a_typed_command_that_would_pause() {
+    let mut h = pausing(vec![Reply::text("type \"rust\\n\"\ndone \"x\"\n")]);
+    h.gate.rule(
+        "type",
+        vsa_types::Assessment {
+            pause: true,
+            ..vsa_types::Assessment::allow()
+        },
+    );
+    h.focus = Some(vsa_types::FocusedField {
+        role: "AXTextField".to_owned(),
+        ..vsa_types::FocusedField::default()
+    });
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.focus_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

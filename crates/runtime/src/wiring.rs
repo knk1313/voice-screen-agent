@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vsa_act::{EventExecutor, RecordingBackend};
-use vsa_brain::{BrainConfig, ReceiverFn};
+use vsa_brain::{BrainConfig, FocusFn, ReceiverFn};
 use vsa_capture::{CaptureConfig, Capturer, FrameRing, ReplayGrabber};
 use vsa_macos::{
     AppInfo, CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener,
@@ -494,11 +494,20 @@ pub struct SinkParts {
     /// brain が読む要素テーブル: 対象のアプリのもの(Background)、前面のアプリのもの
     /// (要素つきの Drive)。
     pub elements: Option<Arc<dyn ElementSource>>,
+    /// 焦点の入力欄を読むフック(gate 用)。live の要素つき Drive だけ。
+    pub focus: Option<FocusFn>,
 }
 
 /// 最前面のアプリの pid。読んではならない場合(エージェントをホストしているアプリ)
 /// や不明な場合は `None`。
 pub type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
+
+/// 焦点の入力欄を読むフック。実際に入力する Drive の実行(`SinkKind::Hid`)だけに付ける。
+/// dry-run と background では `None`(gate は焦点を「不明」として扱い、一時停止を残す)。
+fn focus_hook(sink: SinkKind, source: &Arc<DriveElementSource>) -> Option<FocusFn> {
+    let source = Arc::clone(source);
+    (sink == SinkKind::Hid).then(|| -> FocusFn { Arc::new(move || source.focused_field()) })
+}
 
 /// plan のほかに、sink が必要とするすべて。
 pub struct SinkDeps<'a> {
@@ -538,14 +547,17 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
                     d.stop.clone(),
                     plan.acts(),
                 );
+                let focus = focus_hook(plan.sink, &source);
                 SinkParts {
                     sink: Box::new(sink),
                     elements: Some(source as Arc<dyn ElementSource>),
+                    focus,
                 }
             }
             _ => SinkParts {
                 sink: Box::new(exec),
                 elements: None,
+                focus: None,
             },
         }
     };
@@ -560,6 +572,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
         SinkKind::Plan if plan.brain.mode == Mode::Guide => Ok(SinkParts {
             sink: Box::new(executor(PostTarget::Hid, false)?),
             elements: None,
+            focus: None,
         }),
         SinkKind::Plan => Ok(drive(executor(PostTarget::Hid, false)?)),
         SinkKind::Hid => Ok(drive(executor(PostTarget::Hid, true)?)),
@@ -582,6 +595,7 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
             Ok(SinkParts {
                 sink: Box::new(exec),
                 elements: Some(source as Arc<dyn ElementSource>),
+                focus: None,
             })
         }
     }
@@ -977,6 +991,26 @@ mod tests {
     }
 
     #[test]
+    fn the_focus_hook_exists_only_for_live_drive_runs() {
+        let source = Arc::new(DriveElementSource::new(Arc::new(|| Some(1))));
+        assert!(focus_hook(SinkKind::Hid, &source).is_some());
+        assert!(focus_hook(SinkKind::Plan, &source).is_none());
+        assert!(focus_hook(SinkKind::App, &source).is_none());
+        let live = plan_session(Mode::Drive, true, PlanOptions::default()).expect("plan");
+        assert_eq!(live.sink, SinkKind::Hid);
+        let dry = plan_session(Mode::Drive, false, PlanOptions::default()).expect("plan");
+        assert_ne!(dry.sink, SinkKind::Hid);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_focus_hook_reads_nothing_off_macos() {
+        let source = Arc::new(DriveElementSource::new(Arc::new(|| Some(1))));
+        let hook = focus_hook(SinkKind::Hid, &source).expect("hook");
+        assert!(hook().is_none());
+    }
+
+    #[test]
     fn capture_without_frames_off_macos_is_a_clear_error() {
         if cfg!(target_os = "macos") {
             return;
@@ -1018,6 +1052,7 @@ mod tests {
                 panic!("dry sink");
             };
             assert!(parts.elements.is_none());
+            assert!(parts.focus.is_none());
         }
         let plan = plan_session(Mode::Background, false, PlanOptions::default()).expect("plan");
         assert!(sink(&plan, deps()).is_err());

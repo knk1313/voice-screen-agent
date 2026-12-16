@@ -430,7 +430,9 @@ impl<'a> Dispatcher<'a> {
         // ターミナルへの入力を拒否する。
         let receiver = sh.receiver.as_ref().and_then(|f| f());
         let keyboard = sh.keyboard.as_ref().and_then(|f| f());
-        let focus = sh.focus.as_ref().and_then(|f| f());
+        let focus = (assessment.pause && cmd.command.typed_text().is_some())
+            .then(|| sh.focus.as_ref().and_then(|f| f()))
+            .flatten();
         let now = Situation {
             held: &held,
             receiver: receiver.as_ref(),

@@ -726,6 +726,7 @@ impl Runtime {
         deps.frontmost_app = Some(Arc::new(|| vsa_macos::frontmost_app().map(|a| a.name)));
         deps.receiver = receiver;
         deps.keyboard = keyboard;
+        deps.focus = parts.focus;
         deps.wrap_up = wrap_up;
         if let (true, Some(tap)) = (plan.acts(), &self.tap) {
             deps.can_act = Some(killswitch::can_act_now(Arc::clone(tap)));
