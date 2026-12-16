@@ -74,8 +74,9 @@ Design decisions that everything else follows from:
 ## 2. Crates and layering
 
 ```
-vsa-cli  (bin `vsa`: flags, terminal I/O, the start-up "yes", signals)
-vsa-app  (bin `vsa-menubar`: the menu bar app; see PHASE2.md)
+vsa-cli  (bin `vsa`: flags, terminal I/O, the start-up "yes", signals, `vsa serve`)
+  |
+vsa-server  (the local HTTP API, docs/API.md)
   |
 vsa-runtime  (one session: models, capture, tap, arbiter, gate, sink, brain per task)
   |
@@ -97,7 +98,7 @@ Rules:
 
 - Every crate depends on `vsa-types`. Only `vsa-brain` has one more internal
   dependency (`vsa-grammar`). Only `vsa-runtime` and the front ends on top
-  of it (`vsa-cli`, `vsa-app`) depend on everything. No other
+  of it (`vsa-server`, `vsa-cli`) depend on everything. No other
   sideways dependencies: if two crates need to share something, it belongs in
   `vsa-types`.
 - Contracts in `vsa-types` that several crates rely on:
@@ -944,22 +945,8 @@ See `docs/PHASE2.md` for the decisions.
 
 ### 5.1 vsa-runtime
 
-```rust
-pub struct RuntimeOptions { provider, decider, stt, mode, live, autonomy, stop_key, target_app,
-    max_turns /*30*/, max_seconds /*300*/, auto_pause /*3 s*/, key_lookup, key_envs, base_urls,
-    log_dir, confirmer, host_app_pid, coords, frames, capture, fake_replies, allow_fake_live,
-    microphone, notice, invalidator }                       // Default: auto, esc-twice, Haiku
-impl Runtime {
-    pub fn start(options: RuntimeOptions, presenter: Arc<dyn Presenter>) -> Result<Runtime, RuntimeError>;
-    pub async fn run(&self, text: &str) -> RunResult;        // one task, instant commands included
-    pub async fn run_voice(&self, audio, mute, on) -> Result<Option<RunStatus>, RuntimeError>;
-    pub fn stop(&self); pub fn stop_handle(&self) -> StopHandle; pub fn is_running(&self) -> bool;
-    pub fn shutdown(self);                                   // also on drop
-    pub fn set_protected_pids(&self, Vec<i32>); pub fn set_target(&self, Option<AppInfo>);
-    pub fn set_confirmer(&self, Option<Arc<dyn Confirmer>>); pub fn arbiter(&self) -> Arc<InputArbiter>;
-}
-pub enum RuntimeError { MissingKey { env }, Permission { what, fix }, Unsupported(String), Other(String) }
-```
+The public API is `Runtime::{start, run, run_voice, steer, stop, shutdown}` and the setters in `crates/runtime/src/lib.rs`.
+
 
 - Lives for the session: the models, the frame ring and capture thread, the
   input tap, one `InputArbiter`, one interrupt flag and, live, one input
@@ -1054,3 +1041,15 @@ pub enum RuntimeError { MissingKey { env }, Permission { what, fix }, Unsupporte
 The timing table pads the command column by display width (East Asian
 wide characters count as two, `vsa_types::text::display_width`); the unused
 workspace `regex` entry is gone; `.gitignore` covers `.env*`.
+
+### 5.6 vsa-server(ローカルAPI)
+
+仕様は [API.md](API.md)。`vsa serve` が使い、メニューバーのアプリ(Swift)が子プロセスとして起動する。
+
+- tokio と hyper 1(HTTP/1.1のみ、TLSなし)。待ち受けは `127.0.0.1` だけで、変える手段はない
+- 規則は素の関数にして単体テストする。`guards`(5つの決まり、トークンの一定時間の比較、間違いが続く接続元を待たせる)、`token` と `state`(0600のファイルを一時ファイルと名前の変更で書く)、`tasks`(IDと直近20件)、`agent`(ランタイムの遅延起動、`if_busy`、`ready`)、`events`(`Presenter` からSSEへ)。`http` はつなぐだけ
+- ランタイムは最初の指示で起動し、以後は使い回す。起動に失敗したら `problems` に残し、次の指示でもう一度試す
+- 指示は受けた順に1つずつ動く。止めるときは、待っている指示も含めて取り消し、走っている指示のフラグを、その実行が終わるまで立て直し続ける(実行の始まりで新しいフラグに替わっても止まるように)
+- `steer` は `Runtime::steer` で、走っている指示の受け箱に文を入れる。プランナーには次のターンで「ユーザーの発言」として届く
+- イベントは上限つきの broadcast で配る。遅い購読者は古いイベントを失い、エージェントを待たせない
+- テスト用に `fake:slow`(終わらない台本)を足した。止めるまで走る指示が要るテストで使う

@@ -21,6 +21,7 @@ vsa-macos = { path = "crates/macos" }
 vsa-macos-ax = { path = "crates/macos-ax" }
 vsa-overlay = { path = "crates/overlay" }
 vsa-runtime = { path = "crates/runtime" }
+vsa-server = { path = "crates/server" }
 
 async-trait = "0.1"
 base64 = "0.22"
@@ -29,6 +30,10 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-core = "0.3"
 futures-util = "0.3"
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.12", default-features = false }
 serde_json = "1"

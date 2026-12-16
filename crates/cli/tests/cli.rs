@@ -700,3 +700,112 @@ fn run_saves_the_frames_the_planner_could_see() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Wait until `path` exists (or `secs` pass).
+fn wait_for_file(path: &Path, secs: u64) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Wait for the child to exit; kill it after `secs`.
+fn exit_within(child: &mut std::process::Child, secs: u64) -> Option<std::process::ExitStatus> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn serve(dir: &Path, extra: &[&str]) -> std::process::Child {
+    let (a, b) = frames(dir);
+    vsa()
+        .args(["serve", "--port", "0", "--provider", "fake:demo"])
+        .args(extra)
+        .arg("--frames")
+        .arg(&a)
+        .arg(&b)
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .arg("--log-dir")
+        .arg(dir.join("runs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vsa serve")
+}
+
+#[test]
+fn serve_with_keys_on_stdin_exits_cleanly_when_stdin_closes() {
+    let dir = temp_dir("serve-stdin");
+    let mut child = serve(&dir, &["--keys-stdin"]);
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(b"{\"ANTHROPIC_API_KEY\":\"sk-test-not-real\"}\n")
+        .expect("write keys");
+    let server_json = dir.join("state").join("server.json");
+    assert!(wait_for_file(&server_json, 20), "server.json appears");
+    let info: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&server_json).expect("read")).expect("json");
+    assert_eq!(info["pid"], child.id());
+    assert!(info["port"].as_u64().is_some_and(|p| p > 0));
+    // The parent app goes away.
+    drop(stdin);
+    let status = exit_within(&mut child, 20).expect("exits when stdin closes");
+    assert_eq!(status.code(), Some(0));
+    assert!(!server_json.exists(), "server.json removed");
+    let out = child.wait_with_output().expect("output");
+    let (stdout, stderr) = text(&out);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("127.0.0.1:"), "{stderr}");
+    assert!(stderr.contains("api-token"), "{stderr}");
+    assert!(!stderr.contains("sk-test-not-real"), "{stderr}");
+    let token = std::fs::read_to_string(dir.join("state").join("api-token")).expect("token");
+    assert!(!stderr.contains(token.trim()), "the token is never printed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_0_on_sigterm_and_removes_server_json() {
+    let dir = temp_dir("serve-term");
+    let mut child = serve(&dir, &[]);
+    let server_json = dir.join("state").join("server.json");
+    assert!(wait_for_file(&server_json, 20), "server.json appears");
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    let status = exit_within(&mut child, 20).expect("exits on SIGTERM");
+    assert_eq!(status.code(), Some(0));
+    assert!(!server_json.exists(), "server.json removed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_refuses_live_frames_and_a_missing_keys_line() {
+    let dir = temp_dir("serve-refuse");
+    let mut child = serve(&dir, &["--live"]);
+    let status = exit_within(&mut child, 20).expect("exits");
+    assert_eq!(status.code(), Some(1));
+    let out = child.wait_with_output().expect("output");
+    assert!(text(&out).1.contains("--frames"));
+    let mut child = serve(&dir, &["--keys-stdin"]);
+    drop(child.stdin.take());
+    let status = exit_within(&mut child, 20).expect("exits");
+    assert_eq!(status.code(), Some(1));
+    assert!(!dir.join("state").join("server.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

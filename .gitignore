@@ -2,3 +2,12 @@ target/
 .env
 .DS_Store
 .env*
+
+# Swiftのビルドの成果物
+.build/
+build/
+.swiftpm/
+
+# Claude Code の個人設定
+.claude/settings.local.json
+.claude/.credentials.json

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vsa_brain::{Brain, BrainDeps, JsonlLog};
+use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
 use vsa_macos::{AppInfo, InputTap, MissingPermission, PermissionNeeds};
 use vsa_safety::InputArbiter;
@@ -210,6 +210,8 @@ pub struct Runtime {
     target: Mutex<Option<AppInfo>>,
     confirmer: Mutex<Option<Arc<dyn Confirmer>>>,
     last_log: Mutex<Option<PathBuf>>,
+    /// The running task's inbox (further instructions); `None` between tasks.
+    inbox: Mutex<Option<Inbox>>,
     log_dir: PathBuf,
     background: Vec<JoinHandle<()>>,
     notice: Notice,
@@ -433,6 +435,7 @@ impl Runtime {
             target: Mutex::new(target),
             confirmer: Mutex::new(confirmer),
             last_log: Mutex::new(None),
+            inbox: Mutex::new(None),
             log_dir,
             background,
             notice,
@@ -451,15 +454,26 @@ impl Runtime {
         self.running.store(true, Ordering::SeqCst);
         let result = match self.brain(&stop) {
             Ok(mut brain) => {
+                *lock(&self.inbox) = Some(brain.inbox());
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
                 self.capturer.set_active(false);
+                *lock(&self.inbox) = None;
                 r
             }
             Err(e) => RunResult::failed(e),
         };
         self.running.store(false, Ordering::SeqCst);
         result
+    }
+
+    /// Hand `text` to the running task as a further instruction from the
+    /// user (it reaches the planner at its next turn). False when no task
+    /// is running or its inbox is full.
+    pub fn steer(&self, text: &str) -> bool {
+        lock(&self.inbox)
+            .as_ref()
+            .is_some_and(|inbox| inbox.push(text))
     }
 
     /// Listen to `audio` and run what is addressed to the agent, until the

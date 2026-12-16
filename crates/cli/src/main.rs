@@ -14,6 +14,7 @@ mod parse_cmd;
 mod presenters;
 mod replay_cmd;
 mod run;
+mod serve;
 mod session;
 mod term;
 mod threads;
@@ -36,6 +37,11 @@ fn main() -> ExitCode {
             || {},
         ),
         Cmd::Run(a) => run_cmd(a),
+        Cmd::Serve(a) => threads::on_worker(
+            None,
+            move || threads::with_runtime(|rt| rt.block_on(serve::run(a))),
+            || {},
+        ),
     };
     ExitCode::from(code)
 }

@@ -37,6 +37,9 @@ pub enum Cmd {
     Capture(CaptureArgs),
     /// Print the outcome and timing table of the newest run log in a folder.
     Replay(ReplayArgs),
+    /// Serve the local HTTP API of docs/API.md on 127.0.0.1 (for the menu bar
+    /// app and other local apps).
+    Serve(ServeArgs),
 }
 
 /// How screenshots are taken on macOS.
@@ -179,6 +182,134 @@ pub struct RunArgs {
     /// Test hook: planner replies for a `fake:` provider, one per turn.
     #[arg(long, hide = true, value_name = "TEXT")]
     pub fake_reply: Vec<String>,
+}
+
+/// `vsa serve`. Non-interactive: no typed "yes" and no countdown; `--live`
+/// is the switch.
+#[derive(Clone, Debug, Args)]
+pub struct ServeArgs {
+    /// Port on 127.0.0.1 (the only address it listens on). 0: any free port
+    /// (see server.json).
+    #[arg(long, default_value_t = 47821, value_name = "PORT")]
+    pub port: u16,
+    /// Let input reach the OS. Without it every task is a dry run.
+    #[arg(long)]
+    pub live: bool,
+    /// drive (default), background or guide.
+    #[arg(long, default_value = "drive", value_parser = parse_serve_mode, value_name = "MODE")]
+    pub mode: Mode,
+    /// auto (default): act without asking. ask: commands that would ask are
+    /// refused, because a server has nobody to ask.
+    #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
+    pub autonomy: Autonomy,
+    /// What stops a running task: esc (default for serve) or esc-twice.
+    #[arg(long, default_value = "esc", value_parser = parse_stop_key, value_name = "esc|esc-twice")]
+    pub stop_key: StopKey,
+    /// Planner model: one VENDOR:MODEL string.
+    #[arg(long, default_value = DEFAULT_PROVIDER, value_name = "SPEC")]
+    pub provider: String,
+    /// Decision model (default: the planner's model, `local` for fake planners).
+    #[arg(long, value_name = "SPEC")]
+    pub decider: Option<String>,
+    /// Read a vendor's key from another variable: VENDOR=ENV_NAME (repeatable).
+    #[arg(long = "key-env", value_name = "VENDOR=ENV")]
+    pub key_env: Vec<String>,
+    /// Send a vendor's requests to another endpoint: VENDOR=URL (repeatable).
+    #[arg(long = "base-url", value_name = "VENDOR=URL")]
+    pub base_url: Vec<String>,
+    /// Planner turns per task.
+    #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_parser = clap::value_parser!(u32).range(1..=200), value_name = "N")]
+    pub max_turns: u32,
+    /// Seconds per task.
+    #[arg(long, default_value_t = DEFAULT_MAX_SECONDS, value_parser = parse_seconds, value_name = "SECONDS")]
+    pub max_seconds: f64,
+    /// Seconds to wait before the cmd+delete family and text that presses
+    /// Return (0: off).
+    #[arg(long, default_value_t = DEFAULT_AUTO_PAUSE.as_secs_f64(), value_parser = parse_pause, value_name = "SECONDS")]
+    pub auto_pause: f64,
+    /// Background mode: the app to act in (default: the app in front when
+    /// a task starts).
+    #[arg(long, value_name = "NAME")]
+    pub target_app: Option<String>,
+    /// A process the agent must never type into or read (repeatable; the
+    /// menu bar app passes its own pid). This server is always protected.
+    #[arg(long = "protect-pid", value_name = "PID")]
+    pub protect_pid: Vec<i32>,
+    /// Read one line of JSON with API keys from stdin at start-up
+    /// ({"ANTHROPIC_API_KEY":"..."}), used before the environment. Then
+    /// stdin stays open: when it closes, the server stops the task,
+    /// releases input and exits.
+    #[arg(long)]
+    pub keys_stdin: bool,
+    /// Make a new API token at start.
+    #[arg(long)]
+    pub rotate_token: bool,
+    /// Folder for api-token and server.json (default:
+    /// ~/Library/Application Support/voice-screen-agent on macOS).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Folder for the JSONL run logs (default: a per-user folder).
+    #[arg(long, value_name = "DIR")]
+    pub log_dir: Option<PathBuf>,
+    /// Replay these images instead of capturing the screen (dry runs only).
+    #[arg(long, num_args = 1.., value_name = "IMAGE")]
+    pub frames: Vec<PathBuf>,
+    /// Screenshot backend on macOS.
+    #[arg(long, value_enum, default_value_t = CaptureKind::Sck)]
+    pub capture: CaptureKind,
+    /// Let a live server use a scripted (`fake:`) planner.
+    #[arg(long)]
+    pub allow_fake_live: bool,
+    /// Test hook: planner replies for a `fake:` provider, one per turn.
+    #[arg(long, hide = true, value_name = "TEXT")]
+    pub fake_reply: Vec<String>,
+}
+
+fn parse_serve_mode(s: &str) -> Result<Mode, String> {
+    s.trim()
+        .to_ascii_lowercase()
+        .parse()
+        .map_err(|_| format!("unknown mode {s:?}: use drive, background or guide"))
+}
+
+/// Check that the `serve` flags make sense together. The message is for
+/// people.
+pub fn validate_serve(a: &ServeArgs, macos: bool) -> Result<(), String> {
+    if a.live && a.mode == Mode::Guide {
+        return Err("guide mode never acts (it only points and draws): leave out --live.".into());
+    }
+    if a.live && !a.frames.is_empty() {
+        return Err(
+            "--frames replays saved images; they must never drive real input. Leave out --live."
+                .into(),
+        );
+    }
+    if a.target_app.is_some() && a.mode != Mode::Background {
+        return Err("--target-app only applies to --mode background.".into());
+    }
+    if a.mode == Mode::Background && !macos {
+        return Err(format!(
+            "--mode background needs macOS accessibility, which this system ({}) does not have.",
+            std::env::consts::OS
+        ));
+    }
+    if !a.fake_reply.is_empty() && !a.provider.trim().starts_with("fake:") {
+        return Err("--fake-reply only works with a fake: provider.".into());
+    }
+    if a.live && !a.allow_fake_live && (is_fake_spec(&a.provider) || !a.fake_reply.is_empty()) {
+        return Err(format!(
+            "the planner {} is a test double: a live server would post its scripted commands. \
+             Pick a real model, or add --allow-fake-live on purpose.",
+            crate::term::shown(a.provider.trim())
+        ));
+    }
+    for p in &a.key_env {
+        parse_key_env(p)?;
+    }
+    for p in &a.base_url {
+        parse_base_url(p)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Args)]
@@ -482,6 +613,78 @@ mod tests {
 
     fn check(extra: &[&str]) -> Result<InputSource, String> {
         check_in(TTY_MAC, extra)
+    }
+
+    fn serve_args(extra: &[&str]) -> Result<ServeArgs, clap::Error> {
+        let mut argv = vec!["vsa", "serve"];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv).map(|c| match c.command {
+            Cmd::Serve(a) => a,
+            other => panic!("not serve: {other:?}"),
+        })
+    }
+
+    #[test]
+    fn serve_defaults_are_a_drive_dry_run_on_47821_stopped_by_one_esc() {
+        let a = serve_args(&[]).expect("parses");
+        assert_eq!(a.port, 47821);
+        assert!(!a.live && !a.keys_stdin && !a.rotate_token);
+        assert_eq!(a.mode, Mode::Drive);
+        assert_eq!(a.autonomy, Autonomy::Auto);
+        assert_eq!(a.stop_key, StopKey::Esc);
+        assert_eq!(a.provider, DEFAULT_PROVIDER);
+        assert_eq!((a.max_turns, a.max_seconds, a.auto_pause), (30, 300.0, 3.0));
+        assert!(validate_serve(&a, true).is_ok());
+        let a = serve_args(&[
+            "--port",
+            "5000",
+            "--live",
+            "--mode",
+            "background",
+            "--autonomy",
+            "ask",
+            "--stop-key",
+            "esc-twice",
+            "--protect-pid",
+            "10",
+            "--protect-pid",
+            "11",
+            "--keys-stdin",
+            "--rotate-token",
+            "--state-dir",
+            "/s",
+            "--key-env",
+            "anthropic=MY_KEY",
+            "--target-app",
+            "Notes",
+        ])
+        .expect("parses");
+        assert_eq!(a.port, 5000);
+        assert_eq!(a.protect_pid, [10, 11]);
+        assert_eq!(a.stop_key, StopKey::EscTwice);
+        assert!(validate_serve(&a, true).is_ok());
+        assert!(validate_serve(&a, false).is_err(), "background needs macOS");
+    }
+
+    #[test]
+    fn serve_refuses_contradictions() {
+        for (argv, needle) in [
+            (&["--live", "--mode", "guide"][..], "guide mode never acts"),
+            (&["--live", "--frames", "a.png"], "--frames"),
+            (&["--target-app", "Notes"], "--target-app"),
+            (&["--live", "--provider", "fake:demo"], "test double"),
+            (&["--fake-reply", "done"], "--fake-reply"),
+            (&["--key-env", "anthropic=1BAD"], "--key-env"),
+        ] {
+            let a = serve_args(argv).expect("parses");
+            let e = validate_serve(&a, true).expect_err("refused");
+            assert!(e.contains(needle), "{argv:?}: {e}");
+        }
+        let ok = serve_args(&["--live", "--provider", "fake:demo", "--allow-fake-live"])
+            .expect("parses");
+        assert!(validate_serve(&ok, true).is_ok());
+        assert!(serve_args(&["--mode", "dry-run"]).is_err());
+        assert!(serve_args(&["--port", "70000"]).is_err());
     }
 
     #[test]

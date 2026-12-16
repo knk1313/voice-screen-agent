@@ -22,6 +22,7 @@ vsa-macos.workspace = true
 vsa-macos-ax.workspace = true
 vsa-overlay.workspace = true
 vsa-runtime.workspace = true
+vsa-server.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "time", "macros"] }

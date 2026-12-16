@@ -1,0 +1,277 @@
+import AppKit
+import Combine
+import MacSettingsUI
+import SwiftUI
+import VoiceScreenAgentCore
+
+/// 設定の画面。
+///
+/// モデル名・動作・ポートは下書きで、「保存」を押すまで反映しない。保存するとサーバーを起動し直す。
+/// APIキーは行の「保存」でキーチェーンに入れ、すぐに反映する。
+struct SettingsView: View {
+    @ObservedObject var controller: AgentController
+    @State private var draft = AppSettings()
+    @State private var message: String?
+    @State private var keyInput = ""
+    @State private var keyMessage: String?
+    @State private var grants: [String: Bool] = [:]
+
+    private let permissionTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SettingsPage {
+                modelSection
+                behaviorSection
+                permissionSection
+                apiSection
+                logSection
+            }
+
+            Divider()
+            footer
+                .padding(12)
+        }
+        .frame(minWidth: 560, minHeight: 520)
+        .onAppear {
+            draft = controller.settings
+            refreshGrants()
+        }
+        .onReceive(permissionTimer) { _ in
+            refreshGrants()
+        }
+    }
+
+    // MARK: - モデル
+
+    private var modelSection: some View {
+        SettingsSection("モデル", footer: "APIキーはキーチェーンに置く。ファイルにもログにも書かない") {
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("モデル", text: $draft.model)
+                Text("「提供元:モデル名」の形で書く。例：\(AppSettings.defaultModel)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let problem = AppSettings.modelProblem(draft.model) {
+                    Text(problem)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            SettingsDivider()
+            keyRows
+        }
+    }
+
+    @ViewBuilder
+    private var keyRows: some View {
+        if let name = ProviderKey.envName(for: draft.model) {
+            let saved = controller.savedKeyNames.contains(name)
+            SettingsRow(title: "APIキー", subtitle: name) {
+                if saved {
+                    Text("保存済み").foregroundStyle(.secondary)
+                    Button("削除") {
+                        keyMessage = controller.deleteKey(name: name)
+                    }
+                    .buttonStyle(.settingsDestructive)
+                } else {
+                    Text("未設定").foregroundStyle(.red)
+                }
+            }
+            SettingsDivider()
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    SecureField(saved ? "新しいキーで置き換える" : "キーを貼り付ける", text: $keyInput)
+                        .textFieldStyle(.roundedBorder)
+                    Button("キーを保存") {
+                        keyMessage = controller.saveKey(keyInput, name: name)
+                        if keyMessage == nil {
+                            keyInput = ""
+                        }
+                    }
+                    .buttonStyle(.settings)
+                    .disabled(keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let keyMessage {
+                    Text(keyMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+        } else {
+            SettingsRow(title: "APIキー", subtitle: "このモデルはAPIキーを使わない")
+        }
+    }
+
+    // MARK: - 動作
+
+    private var behaviorSection: some View {
+        SettingsSection("動作") {
+            SettingsToggleRow("自律モード",
+                              subtitle: "オンは確認なしで進む。破壊的な操作の前だけ数秒待つ。オフは危ない操作の前に確かめる",
+                              isOn: autonomyOn)
+            SettingsDivider()
+            stepperRow("最大ターン数", "\(draft.maxTurns) 回",
+                       value: $draft.maxTurns, in: AppSettings.maxTurnsRange, step: 1)
+            SettingsDivider()
+            stepperRow("制限時間", "\(draft.maxSeconds) 秒",
+                       value: $draft.maxSeconds, in: AppSettings.maxSecondsRange, step: 30)
+            SettingsDivider()
+            stepperRow("破壊的な操作の前の待ち", "\(draft.autoPauseSeconds) 秒",
+                       value: $draft.autoPauseSeconds, in: AppSettings.autoPauseRange, step: 1)
+        }
+    }
+
+    private var autonomyOn: Binding<Bool> {
+        Binding(
+            get: { draft.autonomy == .auto },
+            set: { draft.autonomy = $0 ? .auto : .ask }
+        )
+    }
+
+    private func stepperRow(_ title: String, _ value: String, value binding: Binding<Int>,
+                            in range: ClosedRange<Int>, step: Int) -> some View {
+        SettingsRow(title: title) {
+            Text(value).foregroundStyle(.secondary).monospacedDigit()
+            Stepper("", value: binding, in: range, step: step).labelsHidden()
+        }
+    }
+
+    // MARK: - 許可
+
+    private var permissionSection: some View {
+        SettingsSection("許可", footer: "許可したあとは、このアプリを終了して開き直す。許可はアプリ（中のサーバーを含む）に付く") {
+            ForEach(Permission.allCases) { permission in
+                if permission != Permission.allCases.first {
+                    SettingsDivider()
+                }
+                let granted = grants[permission.rawValue] ?? false
+                SettingsRow(title: permission.title, subtitle: permission.purpose) {
+                    Text(granted ? "許可済み" : "未許可")
+                        .foregroundStyle(granted ? Color.secondary : Color.red)
+                    if !granted {
+                        Button("許可を求める") {
+                            permission.request()
+                            refreshGrants()
+                        }
+                        .buttonStyle(.settings)
+                    }
+                    Button("システム設定を開く") { permission.openSystemSettings() }
+                        .buttonStyle(.settings)
+                }
+            }
+        }
+    }
+
+    private func refreshGrants() {
+        var next: [String: Bool] = [:]
+        for permission in Permission.allCases {
+            next[permission.rawValue] = permission.isGranted
+        }
+        if next != grants {
+            grants = next
+        }
+    }
+
+    // MARK: - ローカルAPI
+
+    private var apiSection: some View {
+        SettingsSection("ローカルAPI", footer: "音声入力アプリなどから、このMacの中でだけ指示を送れる。トークンを知っているプログラムだけが使える。呼び方は docs/API.md にある") {
+            SettingsRow(title: "ポート", subtitle: "\(AppSettings.portRange.lowerBound)〜\(AppSettings.portRange.upperBound)。既定は \(AppSettings.defaultPort)") {
+                TextField("", value: $draft.port, format: IntegerFormatStyle<Int>().grouping(.never))
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 90)
+            }
+            SettingsDivider()
+            SettingsRow(title: "トークンのファイル", subtitle: Self.tildePath(controller.paths.tokenFile.path), truncation: .middle) {
+                Button("パスをコピー") { Self.copy(controller.paths.tokenFile.path) }
+                    .buttonStyle(.settings)
+            }
+            SettingsDivider()
+            SettingsRow(title: "トークン", subtitle: "作り直すと、今までのトークンは使えなくなる") {
+                Button("トークンを作り直す") { controller.rotateToken() }
+                    .buttonStyle(.settings)
+            }
+            SettingsDivider()
+            SettingsRow(title: "呼び出しの例", subtitle: "ターミナルで指示を送る curl のコマンド") {
+                Button("curlの例をコピー") { Self.copy(controller.curlExample) }
+                    .buttonStyle(.settings)
+            }
+        }
+    }
+
+    // MARK: - ログ
+
+    private var logSection: some View {
+        SettingsSection("ログ", footer: "サーバーが出した直近の行。実行の記録（JSONL）はログのフォルダに残る") {
+            SettingsRow(title: "サーバー", subtitle: controller.state.statusLine) {
+                Button("起動し直す") { controller.restartServer() }
+                    .buttonStyle(.settings)
+            }
+            SettingsDivider()
+            ScrollView {
+                Text(controller.logLines.isEmpty ? "まだ何もない" : controller.logLines.joined(separator: "\n"))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+            }
+            .frame(height: 160)
+            SettingsDivider()
+            SettingsRow(title: "ログのフォルダ", subtitle: Self.tildePath(controller.paths.logsDirectory.path), truncation: .middle) {
+                Button("ログのフォルダを開く") { openLogsFolder() }
+                    .buttonStyle(.settings)
+            }
+        }
+    }
+
+    private func openLogsFolder() {
+        let url = controller.paths.logsDirectory
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - 保存
+
+    private var footer: some View {
+        HStack {
+            if let message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("元に戻す") {
+                draft = controller.settings
+                message = nil
+            }
+            .buttonStyle(.settings)
+            .disabled(draft == controller.settings)
+            Button("保存") {
+                controller.save(settings: draft)
+                draft = controller.settings
+                message = "保存した。サーバーを起動し直す"
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(draft == controller.settings || AppSettings.modelProblem(draft.model) != nil)
+        }
+    }
+
+    // MARK: - 補助
+
+    private static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// ホームディレクトリの下なら「~/」で始まる形にする
+    static func tildePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        guard path.hasPrefix(home) else { return path }
+        return "~" + path.dropFirst(home.count)
+    }
+}

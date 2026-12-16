@@ -26,6 +26,13 @@ click 640 360\n\
 type \"hello from the demo\"\n\
 done \"dry run finished, nothing was sent to your apps\"\n";
 
+/// The `fake:slow` script: never done, each reply after [`SLOW_FIRST_TOKEN`],
+/// so a task runs until it is stopped or hits its limits (tests of a busy
+/// agent).
+pub(crate) const SLOW_SCRIPT: &str = "wait 100\n";
+/// The pause before each `fake:slow` reply.
+pub(crate) const SLOW_FIRST_TOKEN: Duration = Duration::from_millis(250);
+
 /// One scripted reply of a [`FakeProvider`].
 #[derive(Debug, Clone)]
 pub enum FakeReply {
@@ -67,20 +74,21 @@ pub struct FakeProvider {
 }
 
 impl FakeProvider {
-    /// A fake named `fake:<model>`. The model `demo` plays [`DEMO_SCRIPT`];
-    /// anything else plays [`DEFAULT_SCRIPT`].
+    /// A fake named `fake:<model>`. The model `demo` plays [`DEMO_SCRIPT`],
+    /// `slow` plays [`SLOW_SCRIPT`] after a pause per reply; anything else
+    /// plays [`DEFAULT_SCRIPT`].
     pub fn new(model: &str) -> Self {
-        let script = if model == "demo" {
-            DEMO_SCRIPT
-        } else {
-            DEFAULT_SCRIPT
+        let (script, first_token_delay) = match model {
+            "demo" => (DEMO_SCRIPT, Duration::ZERO),
+            "slow" => (SLOW_SCRIPT, SLOW_FIRST_TOKEN),
+            _ => (DEFAULT_SCRIPT, Duration::ZERO),
         };
         Self {
             name: format!("fake:{model}"),
             replies: vec![FakeReply::Text(script.to_owned())],
             chunk_chars: 7,
             chunk_delay: Duration::ZERO,
-            first_token_delay: Duration::ZERO,
+            first_token_delay,
             requests: Arc::default(),
         }
     }
@@ -432,6 +440,16 @@ mod tests {
             .unwrap()
             .concat();
         assert_eq!(other, DEFAULT_SCRIPT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_slow_script_never_finishes_and_pauses_before_each_reply() {
+        let slow = FakeProvider::new("slow");
+        let start = tokio::time::Instant::now();
+        let text = collect(&slow, "x").await.unwrap().concat();
+        assert_eq!(text, SLOW_SCRIPT);
+        assert!(!text.contains("done"));
+        assert_eq!(start.elapsed(), SLOW_FIRST_TOKEN);
     }
 
     #[tokio::test]

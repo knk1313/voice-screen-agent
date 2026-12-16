@@ -16,12 +16,8 @@ default thresholds follow it. See [NOTICE](NOTICE). The design is in
 
 ## Status
 
-Be clear about what has been checked:
-
-- The logic is unit-tested on Linux (parser, event planning, safety gate,
-  planner loop with fake models, capture pipeline, voice routing, command
-  line rules) and the binary is tested end to end on Linux with replayed
-  screenshots.
+- The logic is unit-tested on Linux, and the binary and the local API are
+  tested end to end on Linux with replayed screenshots.
 - Phase 1 has run on a real Mac: the build, ScreenCaptureKit capture, the
   input tap, live clicks and typing in TextEdit with Claude Haiku, and the
   check of `done`. What phase 2 added (autonomy `auto`, element tables in
@@ -90,7 +86,9 @@ Other tools: `vsa parse` (command lines on stdin -> events),
 `vsa capture --seconds 10` (capture statistics; add `--save frames/` to
 keep every kept frame as a JPEG file and see what the model sees),
 `vsa replay` (outcome and timing table of the last run; pass a folder if
-you used `--log-dir`).
+you used `--log-dir`), `vsa serve` (the local HTTP API of
+[docs/API.md](docs/API.md), a dry run unless `--live`; try it with
+`--provider fake:demo --frames a.png b.png`).
 
 ## Picking models: one string each
 
@@ -139,8 +137,7 @@ makes it check and ask first.
 - `--autonomy ask`: the cautious mode of phase 1. Each click and key press
   is scored by the decider on a fresh screenshot and runs only while the
   screen still looks as it did; risky ones ask `[y/N]` in the terminal
-  (details under "Modes and `--live`"). `--no-confirm` is gone; use
-  `--autonomy auto`.
+  (details under "Modes and `--live`").
 - `--max-turns N` (default 30) and `--max-seconds S` (default 300) bound one
   task.
 - `--stop-key esc-twice` (the default: Esc twice within 1 s) or `esc` (one

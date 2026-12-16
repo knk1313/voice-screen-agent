@@ -1,0 +1,99 @@
+import AppKit
+import SwiftUI
+import VoiceScreenAgentCore
+
+/// 起動時に各部品を組み立てる。メニューバーのアイコン、パネル、設定の画面、サーバーを持つ。
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let controller = AgentController()
+    private let panelModel = PanelModel()
+    private var statusItem: NSStatusItem?
+    private var panel: PanelController?
+    private lazy var settingsWindow = SettingsWindowController(controller: controller)
+    /// パネルを開いたときに前面にあったアプリ。指示を送る前に前面へ戻す
+    private var targetApp: NSRunningApplication?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // ⌘ドラッグで動かした位置を、次の起動に引き継ぐ
+        item.autosaveName = "VoiceScreenAgent.status"
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePanel(_:))
+        }
+        statusItem = item
+
+        let view = PanelView(
+            controller: controller,
+            model: panelModel,
+            onSubmit: { [weak self] text in self?.submitFromPanel(text) },
+            onOpenSettings: { [weak self] in self?.openSettings() },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        panel = PanelController(content: view)
+
+        controller.onStateChange = { [weak self] state in
+            self?.updateIcon(state.phase)
+        }
+        updateIcon(controller.state.phase)
+        controller.launch()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.shutdown()
+    }
+
+    // MARK: - パネル
+
+    @objc private func togglePanel(_ sender: NSStatusBarButton) {
+        guard let panel else { return }
+        if !panel.isShown {
+            // パネルは前面のアプリを切り替えないので、ここで見えるのは操作したいアプリ
+            let front = NSWorkspace.shared.frontmostApplication
+            targetApp = front?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : front
+            panelModel.openCount += 1
+            controller.refreshStatusIfRunning()
+        }
+        panel.toggle(from: sender)
+    }
+
+    /// パネルを閉じ、元のアプリを前面に戻し、少し待ってから指示を送る（エージェントは前面のアプリを操作する）
+    private func submitFromPanel(_ text: String) {
+        panel?.close()
+        if let app = targetApp, !app.isTerminated {
+            _ = app.activate(options: [])
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self.controller.submit(text)
+        }
+    }
+
+    private func openSettings() {
+        panel?.close()
+        settingsWindow.show()
+    }
+
+    // MARK: - アイコン
+
+    private func updateIcon(_ phase: AgentPhase) {
+        guard let button = statusItem?.button else { return }
+        let symbol: String
+        let description: String
+        switch phase {
+        case .starting, .running:
+            symbol = "cursorarrow.motionlines"
+            description = "Voice Screen Agent：実行中"
+        case .serverDown, .notReady:
+            symbol = "exclamationmark.circle"
+            description = "Voice Screen Agent：準備ができていません"
+        case .idle, .finished:
+            symbol = "cursorarrow.rays"
+            description = "Voice Screen Agent"
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = description
+    }
+}

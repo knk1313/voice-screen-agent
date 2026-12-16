@@ -118,6 +118,54 @@ async fn a_stop_while_idle_does_not_carry_into_the_next_task() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_reaches_only_a_running_task() {
+    let dir = temp_dir("steer");
+    let o = RuntimeOptions {
+        provider: "fake:slow".into(),
+        max_turns: 200,
+        ..options(&dir, &[])
+    };
+    let rt = Arc::new(Runtime::start(o, Arc::new(vsa_types::NullPresenter)).expect("start"));
+    assert!(!rt.steer("too early"), "no task: nothing to steer");
+    let task = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move { rt.run("a long task").await }
+    });
+    let steered = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if rt.steer("also check the second tab") {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(steered, Ok(true));
+    // The planner sees it as something the user said, at its next turn.
+    let log = rt.last_log().expect("log");
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("also check the second tab") {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    rt.stop();
+    let r = task.await.expect("join");
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert!(!rt.steer("too late"), "the task is over");
+    assert_eq!(
+        seen,
+        Ok(true),
+        "the steered text reached the planner's context"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_missing_key_names_the_variable() {
     let dir = temp_dir("missing-key");
