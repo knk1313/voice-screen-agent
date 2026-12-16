@@ -626,6 +626,8 @@ pub(crate) struct ScriptedGate {
     pub finalized_verdicts: Mutex<Vec<Verdict>>,
     /// 呼び出しごとに、`finalize` に伝えられた受信先。
     pub receivers: Mutex<Vec<Option<AppRef>>>,
+    /// 呼び出しごとに、`finalize` に伝えられた焦点の入力欄。
+    pub focuses: Mutex<Vec<Option<vsa_types::FocusedField>>>,
 }
 
 impl ScriptedGate {
@@ -641,6 +643,7 @@ impl ScriptedGate {
             finalized: Mutex::new(Vec::new()),
             finalized_verdicts: Mutex::new(Vec::new()),
             receivers: Mutex::new(Vec::new()),
+            focuses: Mutex::new(Vec::new()),
         }
     }
 
@@ -689,6 +692,7 @@ impl SafetyGate for ScriptedGate {
         lock(&self.finalized).push(cmd.line.clone());
         lock(&self.finalized_verdicts).push(a.verdict);
         lock(&self.receivers).push(now.receiver.cloned());
+        lock(&self.focuses).push(now.focus.cloned());
         if let Some(hook) = lock(&self.on_finalize).as_ref() {
             hook();
         }
@@ -915,6 +919,8 @@ impl EventLog for MemLog {
 #[derive(Default)]
 pub(crate) struct FakeElements {
     pub reads: Mutex<u32>,
+    /// 読んだ表の `focused` に入れる id。
+    pub focused: Mutex<Option<u32>>,
     newest: Mutex<Option<Arc<ElementTable>>>,
 }
 
@@ -922,7 +928,9 @@ pub(crate) struct FakeElements {
 impl ElementSource for FakeElements {
     async fn table_for(&self, frame: &Frame) -> Option<Arc<ElementTable>> {
         *lock(&self.reads) += 1;
-        let t = Arc::new(table(frame.width, frame.height, frame.seq));
+        let mut t = table(frame.width, frame.height, frame.seq);
+        t.focused = *lock(&self.focused);
+        let t = Arc::new(t);
         *lock(&self.newest) = Some(Arc::clone(&t));
         Some(t)
     }
@@ -974,6 +982,8 @@ pub(crate) struct Harness {
     pub cursor: Option<GlobalPoint>,
     /// 受信先のフックが報告するもの（`None` はフックなし）。
     pub receiver: Option<AppRef>,
+    /// 焦点の入力欄のフックが報告するもの（`None` はフックなし）。
+    pub focus: Option<vsa_types::FocusedField>,
     /// `can_act` のフック（`None` はフックなし）。
     pub can_act: Option<crate::CanActFn>,
     /// 区切りフラグ(次の指示が来たときにサーバーが立てる)。
@@ -1037,6 +1047,7 @@ impl Harness {
             frontmost: None,
             cursor: None,
             receiver: None,
+            focus: None,
             can_act: None,
             wrap_up: InterruptFlag::new(),
             cfg: BrainConfig {
@@ -1092,6 +1103,9 @@ impl Harness {
         }
         if let Some(app) = self.receiver.clone() {
             deps.receiver = Some(Arc::new(move || Some(app.clone())));
+        }
+        if let Some(f) = self.focus.clone() {
+            deps.focus = Some(Arc::new(move || Some(f.clone())));
         }
         deps.can_act = self.can_act.clone();
         deps.wrap_up = self.wrap_up.clone();

@@ -805,6 +805,7 @@ mod tests {
             held: &held,
             receiver: Some(&app),
             keyboard: None,
+            focus: None,
         };
         let v = g.assess(&click(), None, "").await;
         assert!(v.risk.is_none());
@@ -815,6 +816,7 @@ mod tests {
             held: &held,
             receiver: Some(&host),
             keyboard: None,
+            focus: None,
         };
         let v = g.assess(&click(), None, "").await;
         assert_eq!(g.finalize(&click(), v, &now).await.verdict, Verdict::Deny);
@@ -838,6 +840,7 @@ mod tests {
             held: &held,
             receiver: Some(&terminal),
             keyboard: None,
+            focus: None,
         };
         let v = g.assess(&click(), None, "").await;
         let v = g.finalize(&click(), v, &now).await;
@@ -848,6 +851,7 @@ mod tests {
             held: &held,
             receiver: None,
             keyboard: None,
+            focus: None,
         };
         let v = g.assess(&click(), None, "").await;
         let v = g.finalize(&click(), v, &unknown).await;
@@ -892,6 +896,7 @@ mod tests {
             held: &held,
             receiver: Some(&front),
             keyboard: panel.as_ref(),
+            focus: None,
         };
         let typed = vsa_types::ParsedCommand::canonical(
             vsa_types::Command::Type {
@@ -910,6 +915,7 @@ mod tests {
         // パネルがキーを持っていなければ、文字は前面のアプリに入ってよい。
         let free = Situation {
             keyboard: None,
+            focus: None,
             ..now
         };
         let v = g.assess(&typed, None, "").await;

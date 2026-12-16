@@ -2,8 +2,8 @@
 
 use super::*;
 use std::sync::Mutex;
-use vsa_types::HeldState;
 use vsa_types::{Answer, AnswerValue, Command, ModelError, MouseButton, Point, Question};
+use vsa_types::{FocusedField, HeldState};
 
 enum Behaviour {
     Score(f64),
@@ -919,6 +919,7 @@ fn situation<'a>(held: &'a HeldState, app: Option<&'a AppRef>) -> Situation<'a> 
         held,
         receiver: app,
         keyboard: None,
+        focus: None,
     }
 }
 
@@ -1613,6 +1614,7 @@ async fn auto_makes_no_risk_calls_and_never_asks() {
         held: &held,
         receiver: Some(&app),
         keyboard: None,
+        focus: None,
     };
     for cmd in [
         click(),
@@ -1648,6 +1650,7 @@ async fn auto_keeps_the_hard_deny_rules() {
         held: &held,
         receiver: Some(&app),
         keyboard: None,
+        focus: None,
     };
     // 危険なシェル文字列。
     let cmd = typed("sudo rm -rf /");
@@ -1673,6 +1676,7 @@ async fn auto_keeps_the_hard_deny_rules() {
         held: &held,
         receiver: Some(&own),
         keyboard: None,
+        focus: None,
     };
     let unknown = Situation::held(&held);
     for now in [into_host, unknown] {
@@ -1711,6 +1715,7 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
         held: &none,
         receiver: Some(&app),
         keyboard: None,
+        focus: None,
     };
     for cmd in [press(&["cmd", "delete"]), typed("hi\n")] {
         let a = g.assess(&cmd, None, "").await;
@@ -1725,6 +1730,7 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
         held: &cmd_held,
         receiver: Some(&app),
         keyboard: None,
+        focus: None,
     };
     let del = press(&["delete"]);
     let a = g.assess(&del, None, "").await;
@@ -1739,4 +1745,202 @@ async fn auto_marks_always_confirm_rules_as_a_pause_not_a_prompt() {
     let cmd = press(&["cmd", "delete"]);
     let a = ask.assess(&cmd, None, "").await;
     assert!(!a.pause);
+}
+
+fn field(role: &str, subrole: Option<&str>, label: Option<&str>) -> FocusedField {
+    FocusedField {
+        role: role.to_owned(),
+        subrole: subrole.map(str::to_owned),
+        label: label.map(str::to_owned),
+        ..FocusedField::default()
+    }
+}
+
+fn app(bundle: &str) -> AppRef {
+    AppRef {
+        pid: 500,
+        name: "App".into(),
+        bundle_id: Some(bundle.to_owned()),
+    }
+}
+
+async fn auto_finalize(text: &str, focus: Option<&FocusedField>, receiver: &AppRef) -> Assessment {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(false),
+    );
+    let none = HeldState::default();
+    let now = Situation {
+        held: &none,
+        receiver: Some(receiver),
+        keyboard: None,
+        focus,
+    };
+    let cmd = typed(text);
+    let a = g.assess(&cmd, None, "").await;
+    g.finalize(&cmd, a, &now).await
+}
+
+#[tokio::test]
+async fn auto_does_not_pause_for_one_line_and_return_in_a_search_field() {
+    let edit = text_edit();
+    let chrome = app("com.google.Chrome");
+    let safari = app("com.apple.Safari");
+    let mut id_only = field("AXTextField", None, None);
+    id_only.identifier = Some("search-input".into());
+    let mut desc_only = field("AXTextField", None, None);
+    desc_only.role_description = Some("search text field".into());
+    let cases: Vec<(FocusedField, &AppRef)> = vec![
+        (field("AXTextField", Some("AXSearchField"), None), &edit),
+        (field("AXSearchField", None, None), &edit),
+        (field("AXTextField", None, Some("Search")), &chrome),
+        (field("AXTextField", None, Some("検索")), &chrome),
+        (
+            field("AXComboBox", None, Some("Search or enter address")),
+            &chrome,
+        ),
+        (id_only, &chrome),
+        (desc_only, &chrome),
+        (
+            field("AXTextField", None, Some("Address and search bar")),
+            &chrome,
+        ),
+        (
+            field("AXTextField", None, Some("アドレスと検索バー")),
+            &chrome,
+        ),
+        (
+            field("AXTextField", None, Some("Smart Search field")),
+            &safari,
+        ),
+    ];
+    for (focus, receiver) in &cases {
+        for text in ["rust lifetimes\n", "rust lifetimes\r\n"] {
+            let a = auto_finalize(text, Some(focus), receiver).await;
+            assert_eq!(a.verdict, Verdict::Allow, "{focus:?} {text:?}");
+            assert!(!a.pause, "{focus:?} {text:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn auto_keeps_the_pause_when_the_focus_is_unknown_or_not_a_search_field() {
+    let edit = text_edit();
+    let chrome = app("com.google.Chrome");
+    let a = auto_finalize("rust\n", None, &chrome).await;
+    assert!(a.pause, "unknown focus");
+    let mut address_id = field("AXTextField", None, None);
+    address_id.identifier = Some("WEB_BROWSER_ADDRESS_FIELD".into());
+    let cases: Vec<(FocusedField, &AppRef)> = vec![
+        (field("AXTextArea", None, Some("Search")), &chrome),
+        (field("AXTextArea", Some("AXSearchField"), None), &chrome),
+        (
+            field("AXTextField", None, Some("Message #general")),
+            &chrome,
+        ),
+        (
+            field("AXTextField", None, Some("Search or message")),
+            &chrome,
+        ),
+        (field("AXTextField", None, Some("Add a comment")), &chrome),
+        (field("AXTextField", None, Some("Write a reply")), &chrome),
+        (field("AXTextField", None, Some("Compose")), &chrome),
+        (field("AXTextField", None, Some("Name")), &chrome),
+        (field("AXTextField", None, None), &chrome),
+        (field("AXWebArea", None, Some("Search")), &chrome),
+        (field("AXTextField", None, Some("Address")), &chrome),
+        (field("AXTextField", None, Some("Address bar")), &edit),
+        (address_id, &edit),
+    ];
+    for (focus, receiver) in &cases {
+        let a = auto_finalize("rust\n", Some(focus), receiver).await;
+        assert!(a.pause, "{focus:?} in {:?}", receiver.bundle_id);
+        assert_eq!(a.verdict, Verdict::Allow);
+    }
+}
+
+#[tokio::test]
+async fn auto_keeps_the_pause_for_anything_but_one_line_and_one_return() {
+    let chrome = app("com.google.Chrome");
+    let search = field("AXTextField", Some("AXSearchField"), None);
+    for text in [
+        "a\nb\n",
+        "a\nb",
+        "a\n\n",
+        "\n",
+        "\r\n",
+        "a\rb\n",
+        "a\n\r\n",
+        "a\tb\n",
+        "a\u{2028}b\n",
+        "a\u{3}\n",
+    ] {
+        let a = auto_finalize(text, Some(&search), &chrome).await;
+        assert!(a.pause, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_search_exemption_does_not_touch_deny_shortcuts_or_other_rules() {
+    let chrome = app("com.google.Chrome");
+    let search = field("AXTextField", Some("AXSearchField"), None);
+    let a = auto_finalize("sudo rm -rf /\n", Some(&search), &chrome).await;
+    assert_eq!(a.verdict, Verdict::Deny);
+
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(false),
+    );
+    let none = HeldState::default();
+    let now = Situation {
+        held: &none,
+        receiver: Some(&chrome),
+        keyboard: None,
+        focus: Some(&search),
+    };
+    let del = press(&["cmd", "delete"]);
+    let a = g.assess(&del, None, "").await;
+    assert!(g.finalize(&del, a, &now).await.pause);
+
+    let cmd_held = holding(&["cmd"]);
+    let held_now = Situation {
+        held: &cmd_held,
+        ..now
+    };
+    let cmd = typed("a\n");
+    let a = g.assess(&cmd, None, "").await;
+    let f = g.finalize(&cmd, a, &held_now).await;
+    assert!(
+        f.pause,
+        "a held modifier turns the text into a shortcut: {f:?}"
+    );
+
+    let terminal = AppRef {
+        pid: 300,
+        name: "Terminal".into(),
+        bundle_id: Some("com.apple.Terminal".into()),
+    };
+    let own = Situation {
+        receiver: Some(&terminal),
+        ..now
+    };
+    let a = g.assess(&cmd, None, "").await;
+    assert_eq!(g.finalize(&cmd, a, &own).await.verdict, Verdict::Deny);
+}
+
+#[tokio::test]
+async fn ask_still_asks_for_return_in_a_search_field() {
+    let chrome = app("com.google.Chrome");
+    let search = field("AXTextField", Some("AXSearchField"), None);
+    let g = quiet_gate();
+    let none = HeldState::default();
+    let now = Situation {
+        held: &none,
+        receiver: Some(&chrome),
+        keyboard: None,
+        focus: Some(&search),
+    };
+    let cmd = typed("rust\n");
+    let a = g.assess(&cmd, None, "").await;
+    assert_eq!(g.finalize(&cmd, a, &now).await.verdict, Verdict::Confirm);
 }

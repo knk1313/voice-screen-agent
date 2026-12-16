@@ -15,6 +15,8 @@ pub type CursorFn = Arc<dyn Fn() -> Option<GlobalPoint> + Send + Sync>;
 pub type FrontmostAppFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// いま入力が届くアプリ。Drive では最前面のアプリ、Background では
 /// 対象アプリ（`None` は不明）。
+/// いま、キーボードの焦点を持つ入力欄を読む。読めない、焦点がないときは `None`。
+pub type FocusFn = Arc<dyn Fn() -> Option<vsa_types::FocusedField> + Send + Sync>;
 pub type ReceiverFn = Arc<dyn Fn() -> Option<AppRef> + Send + Sync>;
 /// エージェントがいま入力を投稿してよいか。だめなときは `Err` が理由を
 /// 伝える（例: "Secure Input hides keys from the kill switch"）。
@@ -162,6 +164,10 @@ pub struct BrainDeps {
     /// コマンドを確定する直前ごとに読む。キー入力が届くウィンドウの持ち主が、入力しては
     /// いけないプロセスなら、そのアプリ(gate がキーを拒否する)。
     pub keyboard: Option<ReceiverFn>,
+    /// コマンドを確定する直前ごとに読む。gate が、検索欄とアドレスバーへの1行の入力に
+    /// 自律モードの一時停止を省けるようにするため。ターン冒頭の要素表の `focused` は、
+    /// モデルの応答を待つ間に古くなるので、代わりには使わない。
+    pub focus: Option<FocusFn>,
     /// 区切りフラグ。立つと、まだ始めていないコマンドを始めず、実行中のコマンドと
     /// `done` の確認を終えてから、実行を `Stopped`(要約 `superseded`)で終える。
     /// 次の指示が来たときにサーバーが立てる。既定は立たないフラグ。
@@ -195,6 +201,7 @@ impl BrainDeps {
             receiver: None,
             can_act: None,
             keyboard: None,
+            focus: None,
             wrap_up: InterruptFlag::new(),
         }
     }

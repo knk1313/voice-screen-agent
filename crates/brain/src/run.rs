@@ -27,6 +27,17 @@ pub(crate) struct View {
 
 const VIEW_RECENT: usize = 6;
 
+/// 確かめ終えた `done` の主張。同じ主張が、変わらない画面でもう一度来たら、答えを使い回す。
+#[derive(Clone, Debug)]
+pub(crate) struct DoneChecked {
+    pub claim: String,
+    /// 確かめたフレームのセッション時刻。これより後に変化したフレームがあれば、画面は変わっている。
+    pub frame_t: f64,
+    /// 確かめを始めたセッション時刻。これより後に操作していれば、画面は変わっているかもしれない。
+    pub started_t: f64,
+    pub p: f64,
+}
+
 pub(crate) struct Run {
     pub task: String,
     /// タスクは途中までの書き起こしから始まった。異なる最初の final の
@@ -69,6 +80,10 @@ pub(crate) struct Run {
     pub typed_before_takeover: Vec<String>,
     /// 引き継ぎのあと、打ち終えたテキストをもう一度打とうとした行。実行を終える。
     pub repeat_refused: Option<String>,
+    /// 直近の `done` の確認。
+    pub done_checked: Option<DoneChecked>,
+    /// `done` の確認にかかった時間の合計（ミリ秒）。確認がなければ `None`。
+    pub done_check_ms: Option<f64>,
 }
 
 impl Run {
@@ -95,6 +110,8 @@ impl Run {
             typed: Vec::new(),
             typed_before_takeover: Vec::new(),
             repeat_refused: None,
+            done_checked: None,
+            done_check_ms: None,
         }
     }
 

@@ -1207,3 +1207,162 @@ fn config_defaults_match_the_design() {
     assert_eq!(c.replan_threshold, 0.6);
     assert_eq!(c.own_dispatch_window, ms(1000));
 }
+
+// ------------------------------------------------- done の確認を安くする
+
+fn done_harness(replies: Vec<Reply>, p: &[Option<f64>]) -> Harness {
+    let mut h = Harness::new(Mode::Drive, replies).decide("step_done", p);
+    h.cfg.early_done_threshold = None;
+    h.elements = true;
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_check_uses_the_done_turns_frame_and_table_when_nothing_was_done_after_it() {
+    let h = done_harness(
+        vec![
+            Reply::text("click 1 1\n"),
+            Reply::text("done \"clicked\"\n"),
+        ],
+        &[Some(0.9)],
+    );
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(
+        *lock(&h.element_src.reads),
+        2,
+        "one walk per turn, none for the check"
+    );
+    let call = &h.decider.calls_for("step_done")[0];
+    assert!(call.text.contains("App state"), "{}", call.text);
+    assert!(call.at - t0 < ms(2000), "no extra wait before the check");
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_check_reads_fresh_when_the_done_turn_acted_first() {
+    let h = done_harness(
+        vec![Reply::text("click 1 1\ndone \"clicked\"\n")],
+        &[Some(0.9)],
+    );
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(
+        *lock(&h.element_src.reads),
+        2,
+        "turn walk + fresh check walk"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_check_reads_fresh_when_the_screen_changed_during_the_done_turn() {
+    let h = done_harness(
+        vec![
+            Reply::text("click 1 1\n"),
+            Reply::text("done \"x\"\n").after(500),
+        ],
+        &[Some(0.9)],
+    );
+    let feed = Arc::clone(&h.feed);
+    let mut brain = h.brain();
+    let (r, ()) = tokio::join!(brain.run("t"), async move {
+        sleep(ms(300)).await;
+        feed.push(true, None);
+    });
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(
+        *lock(&h.element_src.reads),
+        3,
+        "the old frame is not trusted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_claim_on_an_unchanged_screen_is_not_checked_twice() {
+    let mut h = done_harness(
+        vec![
+            Reply::text("done \"x\"\n"),
+            Reply::text("done \"x\"\n"),
+            Reply::text("done \"x\"\n"),
+        ],
+        &[Some(0.2), Some(0.9)],
+    );
+    h.cfg.max_turns = 3;
+    let r = h.brain().run("t").await;
+    assert_eq!(h.decider.calls_for("step_done").len(), 1, "{r:?}");
+    assert_eq!(r.status, RunStatus::Unverified);
+    assert_eq!(r.verified_p, Some(0.2));
+    assert!(r.error.unwrap_or_default().contains("p=0.20"));
+    let reused = h
+        .log
+        .of("done_check_timing")
+        .iter()
+        .filter(|e| e["cached"] == true)
+        .count();
+    assert_eq!(reused, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_claim_is_checked_again_after_an_action_or_a_screen_change() {
+    let h = done_harness(
+        vec![
+            Reply::text("done \"x\"\n"),
+            Reply::text("click 1 1\n"),
+            Reply::text("done \"x\"\n"),
+        ],
+        &[Some(0.2), Some(0.9)],
+    );
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.decider.calls_for("step_done").len(), 2);
+
+    let h = done_harness(
+        vec![
+            Reply::text("done \"x\"\n"),
+            Reply::text("done \"x\"\n").after(500),
+        ],
+        &[Some(0.2), Some(0.9)],
+    );
+    let feed = Arc::clone(&h.feed);
+    let mut brain = h.brain();
+    let (r, ()) = tokio::join!(brain.run("t"), async move {
+        sleep(ms(300)).await;
+        feed.push(true, None);
+    });
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.decider.calls_for("step_done").len(), 2);
+
+    let h = done_harness(
+        vec![Reply::text("done \"x\"\n"), Reply::text("done \"y\"\n")],
+        &[Some(0.2), Some(0.9)],
+    );
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.decider.calls_for("step_done").len(), 2, "another claim");
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_check_latency_is_recorded_apart_in_the_result_and_the_log() {
+    let h = done_harness(vec![Reply::text("done \"x\"\n")], &[Some(0.9)]);
+    *lock(&h.decider.delay) = ms(700);
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let ms_taken = r.done_check_ms.expect("latency");
+    assert!((700.0..760.0).contains(&ms_taken), "{ms_taken}");
+    let events = h.log.of("done_check_timing");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["cached"], false);
+    assert_eq!(events[0]["reused_frame"], true);
+    assert_eq!(events[0]["latency_ms"].as_f64(), Some(ms_taken));
+    let done = &h.log.of("run_done")[0];
+    assert_eq!(done["done_check_ms"].as_f64(), Some(ms_taken));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_without_a_done_check_has_no_done_check_latency() {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
+    h.cfg.verify_done = false;
+    let r = h.brain().run("t").await;
+    assert_eq!(r.done_check_ms, None);
+    assert!(h.log.of("done_check_timing").is_empty());
+}

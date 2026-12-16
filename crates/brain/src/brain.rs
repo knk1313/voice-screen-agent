@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -14,17 +15,21 @@ use vsa_types::{
     SafetyGate, SessionClock, SharedFrame, StopFlag, Verdict,
 };
 
-use crate::config::{BrainConfig, BrainDeps, CanActFn, CursorFn, FrontmostAppFn, ReceiverFn};
+use crate::config::{
+    BrainConfig, BrainDeps, CanActFn, CursorFn, FocusFn, FrontmostAppFn, ReceiverFn,
+};
 use crate::decide::{app_check, step_done};
 use crate::dispatch::Dispatcher;
 use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
 use crate::prompt::{Earlier, earlier_lines, follow_up_of};
 use crate::result::{RunResult, RunStatus};
-use crate::run::{Run, fill_app_responses, settle, settle_after_input, shows_screen_after};
+use crate::run::{
+    DoneChecked, Run, fill_app_responses, settle, settle_after_input, shows_screen_after,
+};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
-use crate::turn::{Queued, Step, Turn, TurnEnd, read_table, step_turn};
+use crate::turn::{Observed, Queued, Step, Turn, TurnEnd, read_table, step_turn};
 use crate::util::{
     Pauses, ReleaseReport, SinkGuard, cut, deadline_after, halted, one_line, push_capped, secs,
     until_deadline,
@@ -48,6 +53,7 @@ pub(crate) struct Shared {
     pub receiver: Option<ReceiverFn>,
     pub can_act: Option<CanActFn>,
     pub keyboard: Option<ReceiverFn>,
+    pub focus: Option<FocusFn>,
     /// 区切りフラグ([`BrainDeps::wrap_up`])。
     pub wrap_up: InterruptFlag,
     pub cfg: BrainConfig,
@@ -201,6 +207,7 @@ impl Brain {
             receiver,
             can_act,
             keyboard,
+            focus,
             wrap_up,
         } = deps;
         let space = cfg
@@ -225,6 +232,7 @@ impl Brain {
                 receiver,
                 can_act,
                 keyboard,
+                focus,
                 wrap_up,
                 cfg,
                 space,
@@ -867,7 +875,7 @@ async fn conclude(
         result.set(RunStatus::Done, summary);
         return Next::Finish;
     }
-    let Some(summary) = end.done_summary else {
+    let Some(summary) = end.done_summary.clone() else {
         if end.asked {
             let said = run.said.last().cloned().unwrap_or_default();
             sh.log(kinds::ASKED, json!({ "turn": turn, "said": said }));
@@ -893,7 +901,11 @@ async fn conclude(
     }
     let verified = unless_halted(
         sh,
-        until_deadline(&sh.pauses, deadline, verify_done(sh, run, &summary)),
+        until_deadline(
+            &sh.pauses,
+            deadline,
+            verify_done(sh, run, &summary, &end.observed, turn),
+        ),
     )
     .await;
     let p = match verified {
@@ -1004,12 +1016,27 @@ const RECENT_LINES: usize = 8;
 /// decider が画面を見られないとき、`done` を検証しない理由。
 const NO_SEEING_DECIDER: &str = "no model that can see the screen checked it";
 
-/// 画面が落ち着くのを待ち、`step_done` に、`summary` が画面の内容かどうかを尋ねる。
-/// ターンは終わっているので、新しい要素テーブルを読んでよい
-/// （その `#N` が保留中のことはない）。
-async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
-    // done のターンが操作していたかもしれない。その結果が写っているフレームを判定する。
-    settle(sh, run.last_dispatch_t).await;
+/// `summary` が画面の内容かどうかを、`step_done` に尋ねる。
+///
+/// - `done` のターンが見たフレームが、最後の操作のあとに撮られ、そのあと画面が変化して
+///   いないなら、そのフレームと表で、待たずにすぐ尋ねる（そうでなければ、画面が落ち着く
+///   のを待ち、新しいフレームと表を読む。ターンは終わっているので、新しい表を読んでよい）
+/// - 同じ主張を、変わらない画面で確かめ済みなら、尋ねずにその答えを使い回す
+/// - かかった時間は、`Run::done_check_ms` とログ（`done_check_timing`）に別に残す
+async fn verify_done(
+    sh: &Shared,
+    run: &mut Run,
+    summary: &str,
+    observed: &Observed,
+    turn: u32,
+) -> Option<f64> {
+    let started = Instant::now();
+    let started_t = sh.clock.now();
+    let reuse = turn_frame_is_current(sh, run, &observed.frame).await;
+    if !reuse {
+        // done のターンが操作していたかもしれない。その結果が写っているフレームを判定する。
+        settle(sh, run.last_dispatch_t).await;
+    }
     if let Some(why) = app_check(sh, run.opened.as_deref()) {
         sh.log(kinds::DONE_CHECK, json!({ "ok": false, "reason": why }));
         run.feedback(format!(
@@ -1017,10 +1044,77 @@ async fn verify_done(sh: &Shared, run: &mut Run, summary: &str) -> Option<f64> {
         ));
         return Some(0.0);
     }
-    let frame = sh.feed.newest()?;
-    let table = read_table(sh, &frame).await;
+    if let Some(p) = checked_before(sh, run, summary).await {
+        record_done_check(sh, run, turn, started, Some(p), reuse, true);
+        return Some(p);
+    }
+    let (frame, table) = if reuse {
+        (Arc::clone(&observed.frame), observed.table.clone())
+    } else {
+        let frame = sh.feed.newest()?;
+        let table = read_table(sh, &frame).await;
+        (frame, table)
+    };
     let task = run.judged_task();
-    step_done(sh, &task, summary, &run.said, &frame, table.as_deref()).await
+    let p = step_done(sh, &task, summary, &run.said, &frame, table.as_deref()).await;
+    if let Some(p) = p {
+        run.done_checked = Some(DoneChecked {
+            claim: summary.to_owned(),
+            frame_t: frame.t,
+            started_t,
+            p,
+        });
+    }
+    record_done_check(sh, run, turn, started, p, reuse, false);
+    p
+}
+
+/// `done` のターンのフレームを、そのまま確認に使ってよいか。そのフレームが最後の操作の
+/// あとに撮られ（ターンの前に画面が落ち着くのを待った）、そのあとに画面が変化していない。
+async fn turn_frame_is_current(sh: &Shared, run: &Run, frame: &vsa_types::Frame) -> bool {
+    run.last_dispatch_t.is_none_or(|d| frame.t > d)
+        && sh
+            .feed
+            .wait_change_after(frame.t, Duration::ZERO)
+            .await
+            .is_none()
+}
+
+/// 同じ主張を、変わらない画面で確かめ済みなら、そのときの答え。確かめを始めたあとに
+/// 操作したか、確かめたフレームのあとに画面が変化していれば `None`。
+async fn checked_before(sh: &Shared, run: &Run, summary: &str) -> Option<f64> {
+    let before = run.done_checked.as_ref().filter(|c| c.claim == summary)?;
+    if run.last_dispatch_t.is_some_and(|d| d > before.started_t) {
+        return None;
+    }
+    sh.feed
+        .wait_change_after(before.frame_t, Duration::ZERO)
+        .await
+        .is_none()
+        .then_some(before.p)
+}
+
+fn record_done_check(
+    sh: &Shared,
+    run: &mut Run,
+    turn: u32,
+    started: Instant,
+    p: Option<f64>,
+    reused_frame: bool,
+    cached: bool,
+) {
+    let latency_ms = (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+    run.done_check_ms = Some(run.done_check_ms.unwrap_or(0.0) + latency_ms);
+    sh.log(
+        kinds::DONE_CHECK_TIMING,
+        json!({
+            "turn": turn,
+            "latency_ms": latency_ms,
+            "p": p,
+            "reused_frame": reused_frame,
+            "cached": cached,
+        }),
+    );
 }
 
 fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunResult {
@@ -1029,6 +1123,7 @@ fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunRe
         sh.log(kinds::TIMING, t.to_json());
     }
     result.turns = turns;
+    result.done_check_ms = run.done_check_ms;
     let start = run.confirmed.len().saturating_sub(RECENT_LINES);
     result.recent = run.confirmed.get(start..).unwrap_or(&[]).to_vec();
     sh.log(
@@ -1040,6 +1135,7 @@ fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunRe
             "commands": result.commands,
             "error": result.error,
             "verified_p": result.verified_p,
+            "done_check_ms": result.done_check_ms,
         }),
     );
     let state = match result.status {

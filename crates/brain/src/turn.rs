@@ -126,6 +126,8 @@ pub(crate) struct TurnEnd {
     pub done_summary: Option<String>,
     /// 再計画の監視がターンを中断した（ユーザーではない）。
     pub replanned: bool,
+    /// このターンが見たフレームと表。`done` の確認が、画面が変わっていなければ使う。
+    pub observed: Observed,
 }
 
 pub(crate) enum Step {
@@ -459,6 +461,7 @@ impl Producer<'_> {
 
 /// ターンが計画に使うフレームと、その要素テーブル。ターンごとに 1 度だけ読む。
 /// プランナー、早期の `step_done`、すべての `#N` が、同じ組を使う。
+#[derive(Debug)]
 pub(crate) struct Observed {
     pub frame: SharedFrame,
     pub table: Option<Arc<ElementTable>>,
@@ -478,6 +481,10 @@ pub(crate) async fn play_turn(
     seen: Observed,
     hold: watch::Receiver<bool>,
 ) -> Result<TurnEnd, String> {
+    let observed = Observed {
+        frame: Arc::clone(&seen.frame),
+        table: seen.table.clone(),
+    };
     let Observed { frame, table } = seen;
     let request_t = sh.clock.now();
     let obs_t = frame
@@ -659,6 +666,7 @@ pub(crate) async fn play_turn(
         asked: turn.asked(),
         done_summary: turn.done_summary,
         replanned,
+        observed,
     })
 }
 

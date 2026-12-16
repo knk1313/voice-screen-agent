@@ -12,9 +12,11 @@ use vsa_types::{
     Verdict,
 };
 
+use crate::focus::{is_one_line_then_return, is_search_or_address_bar};
 use crate::keys::{confirm_combo, held_check};
 use crate::rules::{
-    Receiver, keyboard_check, needs_risk_check, receiver_check, rule_check, sends_image,
+    MULTILINE_REASON, Receiver, keyboard_check, needs_risk_check, receiver_check, rule_check,
+    sends_image,
 };
 use crate::shell::{shell_assessment, shell_text};
 
@@ -134,6 +136,20 @@ impl RuleGate {
             a.reason.push_str(" (across type commands)");
             a
         })
+    }
+
+    /// 自律モードの一時停止のうち、検索欄かアドレスバーに1行と Return を1回打つだけの
+    /// ものは省く。焦点が不明なら省かない。ほかのルールは、このあとの `finalize` が足す。
+    fn pause_is_needless(&self, cmd: &Command, a: &Assessment, now: &Situation<'_>) -> bool {
+        self.cfg.autonomy == Autonomy::Auto
+            && a.pause
+            && a.verdict == Verdict::Confirm
+            && a.reason == MULTILINE_REASON
+            && now.held.is_empty()
+            && cmd.typed_text().is_some_and(is_one_line_then_return)
+            && now
+                .focus
+                .is_some_and(|f| is_search_or_address_bar(f, now.receiver))
     }
 
     /// 実行した内容を記録する。typed テキストは追記し、キャレットを別の場所へ動かしうる
@@ -413,6 +429,14 @@ impl SafetyGate for RuleGate {
         now: &Situation<'_>,
     ) -> Assessment {
         let mut a = assessment;
+        if self.pause_is_needless(&cmd.command, &a, now) {
+            a = Assessment {
+                verdict: Verdict::Allow,
+                reason: String::new(),
+                pause: false,
+                ..a
+            };
+        }
         let receiver = match now.receiver {
             Some(app) => Receiver::App(app),
             None if self.cfg.receiver_expected => Receiver::Unknown,
