@@ -391,6 +391,36 @@ pub(crate) fn same_app(opened: &str, front: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a) || b == "finder")
 }
 
+/// 今日の日付(ローカルの時刻、`2026-12-17 Thu`)。読めなければ `None`。
+pub(crate) fn local_date() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let secs = libc::time_t::try_from(now.as_secs()).ok()?;
+        // SAFETY: `tm` はゼロで初期化した値で、`localtime_r` は `secs` から埋める
+        // だけである。戻り値が null なら失敗として扱う。
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+        if !ok {
+            return None;
+        }
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let day = DAYS.get(usize::try_from(tm.tm_wday).ok()?)?;
+        Some(format!(
+            "{:04}-{:02}-{:02} {day}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

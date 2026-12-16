@@ -329,9 +329,9 @@ async fn an_approval_asked_by_a_finalize_rule_is_not_run_on_a_changed_screen() {
 }
 
 #[tokio::test]
-async fn auto_runs_risky_clicks_with_the_real_gate_and_never_asks_the_decider() {
-    // すべてに最高点を付ける decider: Ask ではすべてのクリックが確認される。Auto では
-    // 問い合わせすらされない。
+async fn auto_asks_before_each_irreversible_click_with_the_real_gate() {
+    // 最初のフレームのあとに最高点を付ける decider: Auto でも取り消せない操作は1行ずつ
+    // 尋ね、操作のあとのクリックとキーは新しい画面で判定する。
     let d = Arc::new(ByFrame::default());
     let yes = yes_after(0);
     let mut rig = rig_with(
@@ -341,9 +341,18 @@ async fn auto_runs_risky_clicks_with_the_real_gate_and_never_asks_the_decider() 
         2,
         Autonomy::Auto,
     );
+    let capture = rig.verify_continuously();
     let r = rig.brain.run("t").await;
+    capture.abort();
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(rig.clicks(), 2);
-    assert!(lock(&d.seen).is_empty(), "no risk call in auto");
-    assert_eq!(yes.asked.load(Ordering::SeqCst), 0, "nobody was asked");
+    // 1つ目は返信の前の画面(点数 0)で判定して尋ねず、2つ目と cmd+a は操作のあとの
+    // 画面(点数 4)で判定して尋ねた。
+    let seen = lock(&d.seen).clone();
+    assert!(
+        seen.iter()
+            .any(|(l, s)| l.contains("click 640 360") && s.iter().any(|x| *x > 1)),
+        "{seen:?}"
+    );
+    assert_eq!(yes.asked.load(Ordering::SeqCst), 2, "{seen:?}");
 }

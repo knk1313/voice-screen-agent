@@ -12,6 +12,10 @@ const TH: usize = 60;
 const CELLS: usize = TW * TH;
 /// サムネイルのセルは、輝度の変化がこの値を超えたときに変化したとみなす。
 const CELL_THRESHOLD: u8 = 6;
+/// 点数が閾値に届かなくても、変化したセルがこの数以上あれば変化とみなす。
+/// 入力欄に打った数文字は数セルしか変えず、画面全体の平均では閾値に届かない。
+/// 点滅する挿入カーソルは1〜2セルなので数えない。
+const MIN_CHANGED_CELLS: usize = 3;
 
 /// RGBA ピクセルの輝度(0..=255。重みの合計は256)。
 fn luma(&[r, g, b, _]: &[u8; 4]) -> u32 {
@@ -59,7 +63,8 @@ fn thumbnail_into(img: &RawImage, out: &mut [u8]) {
 pub struct GateDecision {
     /// このフレームをリングに push する。
     pub keep: bool,
-    /// スコアが閾値に達した(ハートビートだけで残した場合は false)。
+    /// スコアが閾値に達したか、変化したセルが [`MIN_CHANGED_CELLS`] 以上ある
+    /// (ハートビートだけで残した場合は false)。
     pub changed: bool,
     /// 直近に残したフレームとの輝度差の絶対値の平均(0..=255)。
     pub score: f32,
@@ -99,19 +104,21 @@ impl ChangeGate {
     /// セッション時刻 `t` に取得した `img` を判定する。
     pub fn check(&mut self, img: &RawImage, t: f64) -> GateDecision {
         thumbnail_into(img, &mut self.scratch);
-        let (score, changed_rect, heartbeat_due) = match &self.last {
-            None => (255.0, None, true),
+        let (score, changed_rect, cells, heartbeat_due) = match &self.last {
+            None => (255.0, None, CELLS, true),
             Some(last) if (last.width, last.height) != (img.width, img.height) => (
                 255.0,
                 Some(Rect::new(0, 0, img.width as i32, img.height as i32)),
+                CELLS,
                 true,
             ),
             Some(last) => {
-                let (score, rect) = compare(&last.thumb, &self.scratch, img.width, img.height);
-                (score, rect, t - last.t >= self.heartbeat)
+                let (score, rect, cells) =
+                    compare(&last.thumb, &self.scratch, img.width, img.height);
+                (score, rect, cells, t - last.t >= self.heartbeat)
             }
         };
-        let changed = score >= self.threshold;
+        let changed = score >= self.threshold || cells >= MIN_CHANGED_CELLS;
         let keep = changed || heartbeat_due;
         if keep {
             match &mut self.last {
@@ -140,15 +147,17 @@ impl ChangeGate {
     }
 }
 
-/// 差の絶対値の平均と、変化したセルの外接矩形。
-fn compare(prev: &[u8], cur: &[u8], width: u32, height: u32) -> (f32, Option<Rect>) {
+/// 差の絶対値の平均、変化したセルの外接矩形、変化したセルの数。
+fn compare(prev: &[u8], cur: &[u8], width: u32, height: u32) -> (f32, Option<Rect>, usize) {
     let mut total = 0u64;
+    let mut cells = 0usize;
     let (mut min_c, mut min_r, mut max_c, mut max_r) = (usize::MAX, usize::MAX, 0usize, 0usize);
     let mut any = false;
     for (i, (&a, &b)) in prev.iter().zip(cur).enumerate() {
         let d = a.abs_diff(b);
         total += u64::from(d);
         if d > CELL_THRESHOLD {
+            cells += 1;
             let (r, c) = (i / TW, i % TW);
             min_c = min_c.min(c);
             max_c = max_c.max(c);
@@ -159,7 +168,7 @@ fn compare(prev: &[u8], cur: &[u8], width: u32, height: u32) -> (f32, Option<Rec
     }
     let score = total as f32 / CELLS as f32;
     if !any {
-        return (score, None);
+        return (score, None, 0);
     }
     let (w, h) = (width as usize, height as usize);
     let x0 = min_c * w / TW;
@@ -167,7 +176,7 @@ fn compare(prev: &[u8], cur: &[u8], width: u32, height: u32) -> (f32, Option<Rec
     let x1 = ((max_c + 1) * w / TW).max(x0 + 1).min(w);
     let y1 = ((max_r + 1) * h / TH).max(y0 + 1).min(h);
     let rect = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
-    (score, Some(rect))
+    (score, Some(rect), cells)
 }
 
 #[cfg(test)]
@@ -291,6 +300,30 @@ mod tests {
         assert!(d.keep && d.changed);
         assert_eq!(d.changed_rect, Some(Rect::new(90, 100, 10, 10)));
         assert!(!g.check(&img, 0.3).keep, "baseline moved to the kept frame");
+    }
+
+    #[test]
+    fn a_few_typed_characters_count_as_a_change() {
+        let mut g = gate();
+        g.check(&gray(240), 0.0);
+        let mut img = gray(240);
+        // 入力欄に打った文字ほどの、3セルにまたがる横長の変化。平均では閾値に届かない。
+        paint(&mut img, 200, 100, 30, 8, 30);
+        let d = g.check(&img, 0.1);
+        assert!(d.score < 1.5, "{}", d.score);
+        assert!(d.keep && d.changed);
+    }
+
+    #[test]
+    fn a_blinking_caret_is_not_a_change() {
+        let mut g = gate();
+        g.check(&gray(240), 0.0);
+        let mut img = gray(240);
+        // セルの境にまたがる細い縦線(2セル)。
+        paint(&mut img, 209, 100, 2, 10, 30);
+        let d = g.check(&img, 0.1);
+        assert!(d.changed_rect.is_some());
+        assert!(!d.keep && !d.changed);
     }
 
     #[test]

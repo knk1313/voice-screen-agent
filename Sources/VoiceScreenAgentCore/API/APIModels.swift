@@ -127,6 +127,8 @@ public struct StatusResponse: Decodable, Equatable, Sendable {
     public let problems: [Problem]
     /// 前の指示が終わるのを待っている次の指示
     public let next: QueuedTask?
+    /// 答えを待っている、取り消せない操作の確認（つなぎ直したときに出し直す）
+    public let confirm: PendingConfirm?
 
     /// 実行中か。知らない `state` でも、実行中の指示があれば実行中とみなす（停止ボタンを残すため）
     public var isRunning: Bool {
@@ -134,7 +136,7 @@ public struct StatusResponse: Decodable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case state, task, last, model, mode, live, autonomy, ready, problems, next
+        case state, task, last, model, mode, live, autonomy, ready, problems, next, confirm
     }
 
     public init(from decoder: Decoder) throws {
@@ -151,7 +153,17 @@ public struct StatusResponse: Decodable, Equatable, Sendable {
         ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? problems.isEmpty
         // 新しい項目なので、形が違っても状態全体は読めるようにする
         next = try? c.decodeIfPresent(QueuedTask.self, forKey: .next)
+        confirm = try? c.decodeIfPresent(PendingConfirm.self, forKey: .confirm)
     }
+}
+
+/// `/v1/status` の `confirm`。答えを待っている確認
+public struct PendingConfirm: Decodable, Equatable, Sendable {
+    public let id: Int
+    public let line: String
+    public let reason: String?
+    /// 残りの秒数
+    public let seconds: Double?
 }
 
 /// `POST /v1/tasks` の本文。
@@ -246,6 +258,31 @@ public struct StartTaskResponse: Decodable, Equatable, Sendable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         summary = try? c.decodeIfPresent(String.self, forKey: .summary)
         error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// `POST /v1/confirm` の本文
+public struct ConfirmRequest: Encodable, Equatable, Sendable {
+    public let id: Int
+    public let approve: Bool
+
+    public init(id: Int, approve: Bool) {
+        self.id = id
+        self.approve = approve
+    }
+}
+
+/// `POST /v1/confirm`。待っている確認がなければ（時間切れのあとなど）`answered` は false
+public struct ConfirmResponse: Decodable, Equatable, Sendable {
+    public let answered: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case answered
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        answered = (try? c.decodeIfPresent(Bool.self, forKey: .answered)) ?? false
     }
 }
 

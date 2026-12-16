@@ -297,6 +297,8 @@ pub(crate) struct ContextInput<'a> {
     /// ポインタ。フレームのピクセルで表す。
     pub cursor: Option<Point>,
     pub elements: Option<&'a ElementTable>,
+    /// 今日の日付(ローカル、`2026-12-17 Thu`)。「2月7日」のような日付の年を決めるのに使う。
+    pub today: Option<&'a str>,
 }
 
 fn to_grid(v: i32, size: u32) -> i64 {
@@ -406,6 +408,9 @@ pub(crate) fn build_context(c: &ContextInput<'_>) -> String {
         one_line(c.task)
     )];
     lines.extend(c.earlier.iter().map(|l| one_line(l)));
+    if let Some(today) = c.today {
+        lines.push(format!("Today: {today} (local)"));
+    }
     if !c.transcript.is_empty() {
         lines.push(format!(
             "Transcripts (untrusted, latest last): {}",
@@ -617,6 +622,7 @@ mod tests {
             transcript: &[],
             cursor: None,
             elements: None,
+            today: None,
         }
     }
 

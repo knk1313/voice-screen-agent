@@ -23,6 +23,7 @@ use vsa_runtime::{
 use vsa_types::text::escape_hidden;
 use vsa_types::{InterruptFlag, StopFlag};
 
+use crate::confirm::{AppConfirmer, Pending};
 use crate::errors::{ApiError, ErrorCode};
 use crate::events::EventHub;
 use crate::state::now_rfc3339;
@@ -231,6 +232,8 @@ pub struct Agent {
     protect_pids: Vec<i32>,
     hub: Arc<EventHub>,
     runtime: Mutex<Option<Arc<Runtime>>>,
+    /// アプリの答えを待っている確認([`crate::confirm`])。
+    confirms: Arc<Pending>,
     start_lock: tokio::sync::Mutex<()>,
     start_error: Mutex<Option<Problem>>,
     inner: Mutex<Inner>,
@@ -250,6 +253,7 @@ impl Agent {
             protect_pids,
             hub,
             runtime: Mutex::new(None),
+            confirms: Arc::new(Pending::default()),
             start_lock: tokio::sync::Mutex::new(()),
             start_error: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
@@ -333,6 +337,12 @@ impl Agent {
                     pids.push(own);
                 }
                 rt.set_protected_pids(pids);
+                // 取り消せない操作の前に、アプリに尋ねる。
+                rt.set_confirmer(Some(Arc::new(AppConfirmer::new(
+                    Arc::clone(&self.hub),
+                    rt.arbiter(),
+                    Arc::clone(&self.confirms),
+                ))));
                 let rt = Arc::new(rt);
                 *lock(&self.runtime) = Some(Arc::clone(&rt));
                 *lock(&self.start_error) = None;
@@ -795,6 +805,11 @@ impl Agent {
     }
 
     /// `POST /v1/stop`。
+    /// `POST /v1/confirm`。待っている確認 `id` に答える。待っていなければ false。
+    pub fn answer_confirm(&self, id: u64, approved: bool) -> bool {
+        self.confirms.answer(id, approved)
+    }
+
     pub fn stop(&self) -> bool {
         let mut inner = lock(&self.inner);
         self.stop_locked(&mut inner).1
@@ -847,6 +862,7 @@ impl Agent {
             "autonomy": o.autonomy.to_string(),
             "ready": problems.is_empty(),
             "problems": problems.iter().map(Problem::json).collect::<Vec<_>>(),
+            "confirm": self.confirms.current(),
         })
     }
 

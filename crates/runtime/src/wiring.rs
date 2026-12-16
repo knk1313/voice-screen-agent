@@ -259,10 +259,11 @@ pub fn blind_decider_warning(decider: &str) -> String {
 }
 
 /// `Autonomy::Auto` の live の実行を開始するときの行。
-pub const AUTO_LINE: &str = "autonomy auto: the agent acts without asking. It still never \
-     types dangerous shell commands or into the app that runs it, pauses a few seconds before \
-     the cmd+delete family and text that presses Return (stop it then), and your own mouse or \
-     keyboard input takes over in drive mode.";
+pub const AUTO_LINE: &str = "autonomy auto: the agent acts without asking, except before \
+     what cannot be undone (send, post, delete, pay, credentials): that needs your OK, and \
+     without anyone to ask it is not run. It never types dangerous shell commands or into the \
+     app that runs it, pauses a few seconds before the cmd+delete family and text that presses \
+     Return (stop it then), and your own mouse or keyboard input takes over in drive mode.";
 
 /// テスト用の代役は、live の実行を判定してはならない: fake の decider はすべてを
 /// 0 と採点する。
@@ -806,7 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_judges_nothing_with_the_decider_and_still_refuses_the_host() {
+    async fn auto_runs_what_no_one_could_judge_and_still_refuses_the_host() {
         use vsa_types::{HeldState, SafetyGate, Situation, Verdict};
         let plan = plan_session(
             Mode::Drive,
@@ -831,8 +832,9 @@ mod tests {
             keyboard: None,
             focus: None,
         };
+        // 画面を見られない `local` だけでは、クリックは誰も判定できない。Auto は止めない。
         let v = g.assess(&click(), None, "").await;
-        assert!(v.risk.is_none());
+        assert!(v.unjudged, "{}", v.reason);
         let v = g.finalize(&click(), v, &now).await;
         assert_eq!(v.verdict, Verdict::Allow, "{}", v.reason);
         let host = AppRef { pid: 300, ..app };

@@ -17,6 +17,10 @@ final class AgentController: ObservableObject {
     var onStateChange: ((AgentState) -> Void)?
     /// 「作業中の表示」の設定が変わったとき
     var onActivityDisplayChange: ((ActivityDisplaySettings) -> Void)?
+    /// 取り消せない操作の確認が来たとき（`id`、行、理由、待つ秒数）
+    var onConfirm: ((Int, String, String?, Double?) -> Void)?
+    /// 確認が終わったとき（`id`。nil はどの確認も）
+    var onConfirmClosed: ((Int?) -> Void)?
 
     let paths = AppPaths()
     private let defaults = UserDefaults.standard
@@ -282,6 +286,10 @@ final class AgentController: ObservableObject {
         do {
             let status = try await client.status()
             dispatch(.statusLoaded(status))
+            // イベントを見落としても、待っている確認は出す
+            if let c = status.confirm {
+                onConfirm?(c.id, c.line, c.reason, c.seconds)
+            }
         } catch {
             // 一時的に読めないときは、状態を変えない。サーバーが終わったときは onUnexpectedExit が知らせる
         }
@@ -298,6 +306,16 @@ final class AgentController: ObservableObject {
                 case .connected:
                     await self.refreshStatus()
                 case let .event(event):
+                    switch event {
+                    case let .confirm(_, id, line, reason, seconds):
+                        self.onConfirm?(id, line, reason, seconds)
+                    case let .confirmed(_, id, _):
+                        self.onConfirmClosed?(id)
+                    case .result:
+                        self.onConfirmClosed?(nil)
+                    default:
+                        break
+                    }
                     self.dispatch(.event(event))
                 case .disconnected:
                     break
@@ -309,6 +327,15 @@ final class AgentController: ObservableObject {
     private func stopEvents() {
         eventsTask?.cancel()
         eventsTask = nil
+        onConfirmClosed?(nil)
+    }
+
+    /// 確認に答える。届かなければ、サーバーは時間切れで「いいえ」にする
+    func answerConfirm(id: Int, approve: Bool) {
+        guard let client else { return }
+        Task {
+            _ = try? await client.confirm(id: id, approve: approve)
+        }
     }
 
     private func dispatch(_ action: AgentAction) {

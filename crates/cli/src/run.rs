@@ -55,8 +55,8 @@ pub fn live_warning(
     );
     let how = match autonomy {
         Autonomy::Auto => {
-            " It acts without asking (--autonomy auto); your own mouse or keyboard input takes \
-             over."
+            " It acts without asking (--autonomy auto), except before what cannot be undone, \
+             which it does not run without a yes; your own mouse or keyboard input takes over."
         }
         Autonomy::Ask => " It asks here before risky actions (--autonomy ask).",
     };

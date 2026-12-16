@@ -12,6 +12,8 @@ workspace = true
 vsa-types.workspace = true
 vsa-macos.workspace = true
 vsa-runtime.workspace = true
+vsa-safety.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -26,5 +28,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sy
 [dev-dependencies]
 image.workspace = true
 vsa-models.workspace = true
-async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

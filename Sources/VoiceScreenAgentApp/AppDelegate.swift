@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var settingsWindow = SettingsWindowController(controller: controller)
     /// ポインタの横のラベル
     private var activityOverlay: ActivityOverlayController?
+    private var confirmPanel: ConfirmPanelController?
     /// パネルを開いたときに前面にあったアプリ。指示を送る前に前面へ戻す
     private var targetApp: NSRunningApplication?
 
@@ -45,6 +46,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onActivityDisplayChange = { [weak self] settings in
             self?.activityOverlay?.apply(settings)
+        }
+        let confirm = ConfirmPanelController()
+        confirm.blockedSourcePID = { [weak self] in self?.controller.serverPID }
+        confirm.onAnswer = { [weak self] id, approve in
+            self?.controller.answerConfirm(id: id, approve: approve)
+        }
+        confirmPanel = confirm
+        controller.onConfirm = { [weak self] id, line, reason, seconds in
+            self?.confirmPanel?.show(id: id, line: line, reason: reason, seconds: seconds)
+        }
+        controller.onConfirmClosed = { [weak self] id in
+            self?.confirmPanel?.close(id: id)
         }
         updateIcon(controller.state.phase)
         overlay.update(controller.state.activity)

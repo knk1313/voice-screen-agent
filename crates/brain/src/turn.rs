@@ -77,6 +77,10 @@ pub(crate) struct Turn {
     /// このターンでディスパッチした動詞（拒否された行と deny された行を含む）。
     pub verbs: Vec<&'static str>,
     pub mutated: bool,
+    /// このターンで実行した操作の行（[`crate::repeat`] が比べる）。
+    pub acts: Vec<String>,
+    /// 繰り返しとして実行しなかった操作の行の数。
+    pub repeat_skipped: u32,
     pub inspected: bool,
     /// 拒否されなかった行が実行された。
     pub showed: bool,
@@ -96,6 +100,8 @@ impl Turn {
             table,
             verbs: Vec::new(),
             mutated: false,
+            acts: Vec::new(),
+            repeat_skipped: 0,
             inspected: false,
             showed: false,
             refused: false,
@@ -121,6 +127,10 @@ pub(crate) struct TurnEnd {
     /// stop フラグか割り込みで、途中で止まった。
     pub stopped: bool,
     pub mutated: bool,
+    /// このターンで実行した操作の行。
+    pub acts: Vec<String>,
+    /// 繰り返しとして実行しなかった操作の行の数。
+    pub repeat_skipped: u32,
     pub showed: bool,
     pub inspected: bool,
     pub asked: bool,
@@ -151,11 +161,15 @@ pub(crate) async fn read_table(sh: &Shared, frame: &SharedFrame) -> Option<Arc<E
     table.fits(frame).then_some(table)
 }
 
-/// gate のコンテキスト。要素コマンドなら対象の要素（信頼しないアプリの
-/// テキストとして）、タスク、そして直近 4 つの確定済みコマンド。
+/// gate のコンテキスト。対象の要素（信頼しないアプリのテキストとして）、タスク、
+/// そして直近 4 つの確定済みコマンド。対象は、要素コマンドならその要素、ポインターを
+/// 押すコマンドなら、その点の下で最小の名前のある要素（Freefall の `_hit`。名前の下限が
+/// 使う）。`table_is_current` が false（表を読んだあとに画面が変わったフレームで判定
+/// する）なら、点の下の要素は渡さない。古い表の名前は、いまその点にあるものではない。
 pub(crate) fn assess_context(
     cmd: &ParsedCommand,
     table: Option<&ElementTable>,
+    table_is_current: bool,
     task: &str,
     recent: &str,
 ) -> String {
@@ -169,12 +183,38 @@ pub(crate) fn assess_context(
             "Target element (untrusted app text): {}\n",
             describe_element(el, 80)
         ));
+    } else if let Some(el) = pressed_point(&cmd.command)
+        .filter(|_| table_is_current)
+        .and_then(|p| under(table?, p))
+    {
+        ctx.push_str(&format!(
+            "Target element (untrusted app text): {} (under the point)\n",
+            describe_element(el, 80)
+        ));
     }
     ctx.push_str(&format!("Task: {task}"));
     if !recent.is_empty() {
         ctx.push_str(&format!("\nRecent: {recent}"));
     }
     ctx
+}
+
+/// ポインターを押すコマンドが押す点（ドラッグは落とす点）。
+fn pressed_point(cmd: &Command) -> Option<vsa_types::Point> {
+    match cmd {
+        Command::Click { at, .. } | Command::Double { at } => Some(*at),
+        Command::Drag { to, .. } => Some(*to),
+        _ => None,
+    }
+}
+
+/// 点の下で最小の、名前のある要素(アイコンだけのボタンの、名前のない中の画像は選ばない)。
+fn under(table: &ElementTable, p: vsa_types::Point) -> Option<&vsa_types::Element> {
+    table
+        .elements
+        .iter()
+        .filter(|e| e.rect.contains(p) && crate::util::element_name(e).is_some())
+        .min_by_key(|e| (e.rect.area(), e.id))
 }
 
 /// gate の評価を、いま始める。モデルが書き続けている間に進む。
@@ -444,7 +484,7 @@ impl Producer<'_> {
             None
         } else {
             let recent = crate::run::Run::recent(&self.view.borrow(), 4);
-            let ctx = assess_context(&cmd, self.table.as_deref(), &self.task, &recent);
+            let ctx = assess_context(&cmd, self.table.as_deref(), true, &self.task, &recent);
             Some(spawn_assess(self.sh, &cmd, &self.frame, ctx))
         };
         let is_done = matches!(cmd.command, Command::Done { .. });
@@ -598,6 +638,7 @@ pub(crate) async fn play_turn(
     let tasks_summary = tasks.summary();
     let held = sink.held().describe();
     let effort = check_progress(sh, run, n, &frame, table.as_ref()).await;
+    let today = crate::util::local_date();
     let context = build_context(&ContextInput {
         task: &run.task,
         earlier: &run.earlier,
@@ -615,6 +656,7 @@ pub(crate) async fn play_turn(
         transcript,
         cursor,
         elements: table.as_deref(),
+        today: today.as_deref(),
     });
     run.feedback.clear();
     let mut images = vec![Arc::clone(&frame)];
@@ -762,6 +804,8 @@ pub(crate) async fn play_turn(
         commands: produced.commands,
         stopped: produced.stopped,
         mutated: turn.mutated,
+        acts: std::mem::take(&mut turn.acts),
+        repeat_skipped: turn.repeat_skipped,
         showed: turn.showed,
         inspected: turn.inspected,
         asked: turn.asked(),

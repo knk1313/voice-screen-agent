@@ -1818,6 +1818,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "image",
+ "libc",
  "serde_json",
  "tokio",
  "vsa-grammar",
@@ -1976,6 +1977,7 @@ dependencies = [
  "vsa-macos",
  "vsa-models",
  "vsa-runtime",
+ "vsa-safety",
  "vsa-types",
 ]
 

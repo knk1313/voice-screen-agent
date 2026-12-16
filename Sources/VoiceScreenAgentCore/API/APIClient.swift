@@ -107,6 +107,17 @@ public struct APIClient: Sendable {
         try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self)
     }
 
+    /// 取り消せない操作の確認 `id` に答える。`approve` が true のときだけ実行される
+    public func confirm(id: Int, approve: Bool) async throws -> ConfirmResponse {
+        let body: Data
+        do {
+            body = try JSONEncoder().encode(ConfirmRequest(id: id, approve: approve))
+        } catch {
+            throw APIError.decoding(String(describing: error))
+        }
+        return try await send("POST", "/v1/confirm", body: body, timeout: Self.defaultTimeout, as: ConfirmResponse.self)
+    }
+
     /// `/v1/events` を読み続ける。切れたら1秒おいてつなぎ直す。受け取る側のタスクを止めると読み取りも止まる
     public func events() -> AsyncStream<EventStreamItem> {
         let client = self

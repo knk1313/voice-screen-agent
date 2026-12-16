@@ -139,6 +139,16 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 
 止めるものがなければ `"stopped": false`。
 
+### `POST /v1/confirm`
+
+取り消せない操作（送信、投稿、削除、支払いなど）の確認に答える。本文は`{ "id": 1, "approve": true }`で、`id`はイベント`confirm`のもの。`approve`が`true`のときだけ、その1行を実行する。答えずに30秒たつか、止めたときは「いいえ」になる。
+
+```json
+{ "answered": true }
+```
+
+待っている確認がなければ（時間切れのあとなど）`"answered": false`。答えを待っている確認は、`GET /v1/status`の`confirm`（`id`、`line`、`reason`、残りの`seconds`。なければ`null`）にも出る。つなぎ直したクライアントが、見落とした確認を出せるようにするためである。
+
 ### `GET /v1/events`
 
 進み具合を Server-Sent Events で流す。接続している間、動きがあるたびに1件届く。つないだ直後と15秒ごとにコメント行(`: ping`)を送る。同時に8本までつなげる(超えたら `429`)。読むのが遅い接続では古いイベントが抜ける。
@@ -151,6 +161,8 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 | `command` | `{ "task": "t_4", "line": "click #12", "verdict": "allow", "error": null }` 実行し終えた（判定で断ったものも含む） |
 | `refused` | `{ "task": "t_4", "line": "...", "reason": "..." }` |
 | `pausing` | `{ "task": "t_4", "line": "press cmd+delete", "seconds": 3 }` 破壊的な操作の前の待ち |
+| `confirm` | `{ "task": "t_4", "id": 1, "line": "click 920 590", "reason": "...", "seconds": 30 }` 取り消せない操作の前の確認。`POST /v1/confirm`で答えるまで実行しない |
+| `confirmed` | `{ "task": "t_4", "id": 1, "approved": false, "why": "no answer" }` 確認が終わった（`why`は`approved`、`declined`、`no answer`、`stopped`など） |
 | `result` | `GET /v1/tasks/{id}` と同じ形 |
 | `task` | `{ "task": "t_5", "phase": "queued", "replaces": "t_4" }`。`phase` は `queued`、`started`(`replaces` は `null` のこともある)、`duplicate`(`{ "task", "phase" }` だけ)、`dropped`(始まる前に次の指示 `replaces` が来た) |
 

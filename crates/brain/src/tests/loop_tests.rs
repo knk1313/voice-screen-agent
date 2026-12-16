@@ -706,13 +706,15 @@ async fn a_live_confirmation_the_user_declines_is_denied() {
         .rule("click 3 3", Assessment::confirm("sends a message"));
     h.gate.user_says_yes.store(false, Ordering::SeqCst);
     let r = h.brain().run("t").await;
-    assert_eq!(r.status, RunStatus::Done);
-    assert_eq!(h.lines(), ["click 4 4 left"]);
+    // 断られた行のあとは、その行が実行された前提で書かれている。残りも実行せず、実行を終える。
+    assert_eq!(r.status, RunStatus::Stopped);
+    assert!(h.lines().is_empty(), "{:?}", h.lines());
     assert!(
-        h.provider
-            .user(1)
-            .contains("click 3 3 (denied: the user said no)")
+        r.summary.contains("you did not approve click 3 3"),
+        "{}",
+        r.summary
     );
+    assert_eq!(h.provider.count(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -858,10 +860,12 @@ async fn context_and_system_prompt_of_a_turn() {
     assert_eq!(req.images.len(), 1);
     let lines: Vec<&str> = req.user.lines().collect();
     assert_eq!(lines[0], "Task: open the report");
-    assert_eq!(lines[1], "Screen: 800x600 px");
-    assert!(lines[2].starts_with("Mode: dry-run"));
-    assert_eq!(lines[3], "Turn 1/30. Commands only.");
-    assert_eq!(lines.len(), 4);
+    assert!(lines[1].starts_with("Today: "), "{}", lines[1]);
+    assert!(lines[1].ends_with(" (local)"), "{}", lines[1]);
+    assert_eq!(lines[2], "Screen: 800x600 px");
+    assert!(lines[3].starts_with("Mode: dry-run"));
+    assert_eq!(lines[4], "Turn 1/30. Commands only.");
+    assert_eq!(lines.len(), 5);
     let turn = h.log.of("turn");
     assert_eq!(turn[0]["context"], req.user.as_str());
 }
@@ -1522,4 +1526,27 @@ async fn a_second_run_in_the_same_session_does_not_inherit_the_first_runs_number
     let all = h.log.of("run_summary");
     assert_eq!(all.len(), 2);
     assert_eq!(all[1]["input_tokens"], 31);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_tells_the_gate_which_element_is_under_the_point() {
+    // 座標のクリックでも、名前の下限が使えるように、点の下の要素を渡す(Freefall の `_hit`)。
+    let mut h = Harness::new(
+        Mode::Background,
+        vec![Reply::text("click 700 500\nclick 10 590\ndone \"x\"\n")],
+    )
+    .decide("step_done", &[Some(0.9)]);
+    h.elements = true;
+    let r = h.brain().run("delete it").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let assessed = lock(&h.gate.assessed).clone();
+    assert_eq!(
+        assessed[0].context,
+        "Target element (untrusted app text): button \"Delete\" (under the point)\nTask: delete it"
+    );
+    assert!(
+        assessed[1].context.starts_with("Task: delete it"),
+        "{}",
+        assessed[1].context
+    );
 }

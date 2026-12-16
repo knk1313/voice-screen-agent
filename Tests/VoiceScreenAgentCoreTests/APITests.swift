@@ -88,6 +88,35 @@ struct APITests {
         ])
     }
 
+    @Test func 取り消せない操作の確認のイベントを読む() {
+        let all = messages("""
+        event: confirm
+        data: { "task": "t_4", "id": 3, "line": "click 920 590", "reason": "risk 0.75 >= 0.6", "seconds": 30 }
+
+        event: confirmed
+        data: { "task": "t_4", "id": 3, "approved": false, "why": "no answer" }
+
+
+        """).compactMap { ServerEvent.decode($0) }
+
+        #expect(all == [
+            .confirm(task: "t_4", id: 3, line: "click 920 590", reason: "risk 0.75 >= 0.6", seconds: 30),
+            .confirmed(task: "t_4", id: 3, approved: false),
+        ])
+        #expect(all.map(\.taskID) == ["t_4", "t_4"])
+        // id のない確認は、答えようがないので捨てる
+        #expect(ServerEvent.decode(SSEMessage(event: "confirm", data: #"{ "line": "x" }"#)) == nil)
+    }
+
+    @Test func 確認の答えの本文を作る() throws {
+        let body = try JSONEncoder().encode(ConfirmRequest(id: 3, approve: true))
+        let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        #expect(object?["id"] as? Int == 3)
+        #expect(object?["approve"] as? Bool == true)
+        let answered = try JSONDecoder().decode(ConfirmResponse.self, from: Data(#"{ "answered": false }"#.utf8))
+        #expect(answered.answered == false)
+    }
+
     @Test func 形の違うdataは捨てる() {
         #expect(ServerEvent.decode(SSEMessage(event: "state", data: "not json")) == nil)
         #expect(ServerEvent.decode(SSEMessage(event: "say", data: "{}")) == nil)
