@@ -60,6 +60,7 @@ Freefallの対応箇所：`act/quartz.py`、`act/interrupt.py`、`capture/backen
 ## スクリーンショット（ScreenCaptureKit）
 
 - ScreenCaptureKitの1枚取りのAPI（`SCScreenshotManager`）を使う。取得の設定で`max_edge`に縮め、RGBAに変える。`CliGrabber`（`/usr/sbin/screencapture`）は、選べる遅い予備として残す
+- 撮るのは1つのディスプレイである。起動時はポインタの下の画面で、指示の始めに、前面のアプリ（守るアプリを除く。Backgroundでは対象のアプリ）のいちばん手前のウィンドウがある画面を選び直す（`Runtime::follow_window`）。そのアプリにウィンドウがなければ今の画面を続ける。画面が変わったら`DisplaySwitch`で切り替え、リングは前の画面のフレームを捨てる（`FrameRing::expect_display`）。指示の途中では追わない。調べるのは1〜3ミリ秒で、切り替えた最初の1枚もふだんの取得と同じ約50ミリ秒である（実機、`mac_probe -- displays`）
 - 自分のオーバーレイのウィンドウと、守るプロセス（`GrabOptions::exclude_pids`。`vsa serve --protect-pid`のメニューバーのアプリの作業中の表示とパネル）のウィンドウは決して写さない。モデルがそれを読んで押そうとし、その動きで変化の検出も起きるためである。フィルタは、除くプロセスごとに、ScreenCaptureKitが列挙するウィンドウの数で形を選ぶ（`exclusion.rs`）。どのプロセスもすべて列挙されていればウィンドウごとに除き、ウィンドウのあるどのプロセスもアプリとして列挙されていればアプリごと除く。どちらでも覆えなければ、キャッシュせずに数え、3回に達したら取得を断る
 - `sharingType = none`だけでは外れない。macOS 15.4以降のScreenCaptureKitは、そのウィンドウも写すためである
 - オーバーレイのウィンドウが変わったら、`FilterInvalidator`でフィルタを作り直させる

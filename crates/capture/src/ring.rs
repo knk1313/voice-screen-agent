@@ -14,6 +14,15 @@ struct State {
     last_seq: u64,
     verified_t: Option<f64>,
     last_error: Option<String>,
+    /// このディスプレイのフレームだけを受け取る。`None` なら、どれでも受け取る。
+    display_id: Option<u32>,
+}
+
+/// `display_id` のディスプレイを待っているときに、`frame` がそれ以外を写したものか。
+/// ディスプレイの情報がないフレーム（画像の再生）は、どれとも矛盾しない。
+fn from_another(frame: &Frame, display_id: Option<u32>) -> bool {
+    let of = frame.display.as_ref().map(|d| d.display_id);
+    of.is_some() && display_id.is_some() && of != display_id
 }
 
 /// 最新の残したフレーム群。キャプチャスレッド(書き込み側)とプランナー(読み取り側)で
@@ -36,6 +45,7 @@ impl FrameRing {
                 last_seq: 0,
                 verified_t: None,
                 last_error: None,
+                display_id: None,
             }),
             pushed: watch::Sender::new(0),
         }
@@ -46,10 +56,14 @@ impl FrameRing {
     }
 
     /// フレームを保存し、次のシーケンス番号(1, 2, ...)を割り当てる。満杯のときは
-    /// 最古のものを捨てる。フレーム自身の `seq` は上書きされる。
+    /// 最古のものを捨てる。フレーム自身の `seq` は上書きされる。ほかのディスプレイの
+    /// フレーム([`FrameRing::expect_display`])は保存せず、番号も割り当てない。
     pub fn push(&self, mut frame: Frame) -> SharedFrame {
         let shared = {
             let mut st = self.lock();
+            if from_another(&frame, st.display_id) {
+                return Arc::new(frame);
+            }
             st.last_seq += 1;
             frame.seq = st.last_seq;
             // 新しいフレームは、`t` の時点で画面がこの見た目だったことの証拠でもある。
@@ -63,6 +77,18 @@ impl FrameRing {
         };
         self.pushed.send_replace(shared.seq);
         shared
+    }
+
+    /// これからは `id` のディスプレイを撮る。ほかのディスプレイのフレームを捨て、切り替えの
+    /// 途中で届くものも受け取らない。読む側が、前の画面を今の画面と取り違えないようにする。
+    pub fn expect_display(&self, id: u32) {
+        let mut st = self.lock();
+        st.display_id = Some(id);
+        st.frames.retain(|f| !from_another(f, Some(id)));
+        if st.frames.is_empty() {
+            st.verified_t = None;
+            st.last_error = None;
+        }
     }
 
     /// セッション時刻 `t` でも画面が最新フレームと一致していた(ゲートが grab を
@@ -79,6 +105,11 @@ impl FrameRing {
     /// [`FrameFeed::last_error`] 経由で見える。
     pub fn set_error(&self, error: Option<String>) {
         self.lock().last_error = error;
+    }
+
+    /// 残しているフレームがないか。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().frames.is_empty()
     }
 
     fn find(&self, pred: &impl Fn(&Frame) -> bool) -> Option<SharedFrame> {
@@ -311,5 +342,38 @@ mod tests {
             assert_eq!(got.map(|f| f.seq), Some(1), "iteration {i}");
             pusher.join().unwrap();
         }
+    }
+
+    fn on_display(t: f64, display_id: u32) -> Frame {
+        Frame {
+            display: Some(vsa_types::DisplayGeometry {
+                display_id,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 10.0,
+                height_pt: 10.0,
+                scale: 1.0,
+            }),
+            ..frame(t, true)
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_display_change_only_its_own_frames_are_seen() {
+        let ring = FrameRing::new(4);
+        ring.push(on_display(1.0, 1));
+        ring.expect_display(2);
+        assert!(ring.newest().is_none());
+        assert_eq!(ring.verified_t(), None);
+        // 切り替えの前に始まった grab が、あとから届く
+        ring.push(on_display(2.0, 1));
+        ring.mark_verified(2.5);
+        assert!(ring.wait_first(Duration::from_millis(5)).await.is_none());
+        assert_eq!(ring.verified_t(), None);
+        assert_eq!(ring.push(on_display(3.0, 2)).seq, 2);
+        assert_eq!(ring.newest().map(|f| f.t), Some(3.0));
+        // 同じディスプレイなら、何も捨てない
+        ring.expect_display(2);
+        assert_eq!(ring.newest().map(|f| f.t), Some(3.0));
     }
 }

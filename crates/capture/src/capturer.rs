@@ -174,9 +174,14 @@ impl Capturer {
     pub fn set_active(&self, active: bool) {
         let was_idle = self.shared.idle.swap(!active, Ordering::SeqCst);
         if active && was_idle {
-            lock(&self.shared.ctl.0).wake = true;
-            self.shared.ctl.1.notify_all();
+            self.wake();
         }
+    }
+
+    /// 次の grab を待たずに、すぐ撮らせる。撮っている最中なら、その次を待たせない。
+    pub fn wake(&self) {
+        lock(&self.shared.ctl.0).wake = true;
+        self.shared.ctl.1.notify_all();
     }
 
     /// セッション中で最新のキャプチャ失敗。セッションのサマリー向け
@@ -262,7 +267,15 @@ impl Pipeline<'_> {
         grabber.grab_into(self.cfg.max_edge, &mut self.buf)?;
         // grabber は解像度や配置の変更に追従していることがある。
         // フレームには、取得元の grab のジオメトリを持たせる。
-        self.display = grabber.display();
+        let display = grabber.display();
+        if display.display_id != self.display.display_id || self.ring.is_empty() {
+            // 別のディスプレイの絵とは比べない。同じ大きさで似た画面だと「変化なし」になり、
+            // 前のディスプレイの JPEG を使い回してしまう。リングが空なら（ディスプレイを
+            // 変えて戻したときも）、読む側は次の1枚を待っているので、必ず残す。
+            self.gate = ChangeGate::new(self.cfg.threshold, self.cfg.heartbeat);
+            self.prev_jpeg = None;
+        }
+        self.display = display;
         let grab_ms = started.elapsed().as_secs_f64() * 1000.0;
         // 通常は `None`。grabber がすでに `max_edge` に合わせて縮小しているため。
         let img = if resize_into(&self.buf, self.cfg.max_edge, &mut self.scaled) {
@@ -896,5 +909,83 @@ mod tests {
             cap.last_failure().unwrap().contains("display asleep"),
             "the capturer's own error stays sticky"
         );
+    }
+
+    /// 2回目の grab から別のディスプレイを写す。絵はどちらも同じ。
+    struct SwitchingGrabber(u32);
+
+    impl ScreenGrabber for SwitchingGrabber {
+        fn name(&self) -> &str {
+            "moving"
+        }
+        fn display(&self) -> DisplayGeometry {
+            DisplayGeometry {
+                display_id: self.0.min(2),
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 96.0,
+                height_pt: 60.0,
+                scale: 2.0,
+            }
+        }
+        fn grab_into(&mut self, _max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
+            self.0 += 1;
+            *out = solid(80);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_frame_of_another_display_is_kept_even_if_it_looks_the_same() {
+        let ring = Arc::new(FrameRing::new(8));
+        let cfg = CaptureConfig {
+            fps: 200.0,
+            heartbeat: Duration::from_secs(60),
+            ..CaptureConfig::default()
+        };
+        let _c = Capturer::start(
+            Box::new(SwitchingGrabber(0)),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            cfg,
+        );
+        let on = |id| move |f: &Frame| f.display.as_ref().is_some_and(|d| d.display_id == id);
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && !ring.latest(8).iter().any(|f| on(2)(f)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let frames = ring.latest(8);
+        assert_eq!(frames.iter().filter(|f| on(1)(f)).count(), 1);
+        let second = frames.iter().find(|f| on(2)(f)).expect("kept");
+        assert!(second.changed);
+    }
+
+    /// 別のディスプレイに変えて、撮る前に元へ戻しても、ハートビートを待たずに1枚残す。
+    #[tokio::test]
+    async fn a_cleared_ring_gets_the_next_grab_even_if_nothing_changed() {
+        let ring = Arc::new(FrameRing::new(8));
+        let cfg = CaptureConfig {
+            fps: 0.1,
+            heartbeat: Duration::from_secs(60),
+            ..CaptureConfig::default()
+        };
+        let script: Script = Arc::default();
+        let c = Capturer::start(
+            Box::new(FakeGrabber {
+                script,
+                fallback: 80,
+                panic_once: false,
+            }),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            cfg,
+        );
+        assert!(ring.wait_first(Duration::from_secs(2)).await.is_some());
+        ring.expect_display(99);
+        assert!(ring.newest().is_none());
+        ring.expect_display(7);
+        // 起こせば、10秒の間隔も待たない
+        c.wake();
+        assert!(ring.wait_first(Duration::from_secs(2)).await.is_some());
     }
 }

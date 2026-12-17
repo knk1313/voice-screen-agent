@@ -74,6 +74,37 @@ pub fn display_at(displays: &[DisplayGeometry], p: GlobalPoint) -> Option<&Displ
     })
 }
 
+/// `w` がいちばん広く重なるディスプレイ。どれにも重ならなければ `None`。
+fn display_of<'a>(displays: &'a [DisplayGeometry], w: &WinInfo) -> Option<&'a DisplayGeometry> {
+    let overlap = |d: &DisplayGeometry| {
+        let x = (w.x + w.w).min(d.origin_x + d.width_pt) - w.x.max(d.origin_x);
+        let y = (w.y + w.h).min(d.origin_y + d.height_pt) - w.y.max(d.origin_y);
+        x.max(0.0) * y.max(0.0)
+    };
+    displays
+        .iter()
+        .filter(|d| overlap(d) > 0.0)
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+}
+
+/// 操作するウィンドウがあるディスプレイ。`pid` のアプリの、いちばん手前の通常ウィンドウで
+/// 決める。そのアプリにウィンドウがなければ `None` で、ほかのアプリの画面は選ばない。`pid` が
+/// 不明なら、`skip_pids` を除く最前面のウィンドウで決める。
+pub fn working_display<'a>(
+    windows: &[WinInfo],
+    displays: &'a [DisplayGeometry],
+    pid: Option<i32>,
+    skip_pids: &[i32],
+) -> Option<&'a DisplayGeometry> {
+    let window = match pid {
+        Some(p) => windows
+            .iter()
+            .find(|w| w.pid == p && w.layer == 0 && w.is_visible()),
+        None => frontmost(windows, skip_pids),
+    };
+    display_of(displays, window?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +205,47 @@ mod tests {
             Some(1)
         );
         assert_eq!(display_at(&ds, GlobalPoint::new(1440.0, 5.0)), None);
+    }
+
+    fn two_displays() -> Vec<DisplayGeometry> {
+        let d = |display_id, origin_x, width_pt| DisplayGeometry {
+            display_id,
+            origin_x,
+            origin_y: 0.0,
+            width_pt,
+            height_pt: 1000.0,
+            scale: 2.0,
+        };
+        vec![d(1, 0.0, 1500.0), d(2, 1500.0, 1900.0)]
+    }
+
+    #[test]
+    fn the_working_display_is_where_the_apps_front_window_is() {
+        let displays = two_displays();
+        let id = |windows: &[WinInfo], pid| {
+            working_display(windows, &displays, pid, &[9]).map(|d| d.display_id)
+        };
+        let windows = [
+            win(1, 9, 0, 0.0, 0.0, 400.0, 400.0),
+            win(2, 5, 25, 0.0, 0.0, 400.0, 30.0),
+            win(3, 5, 0, 1600.0, 100.0, 800.0, 600.0),
+            win(4, 5, 0, 10.0, 10.0, 800.0, 600.0),
+            win(5, 6, 0, 10.0, 10.0, 800.0, 600.0),
+        ];
+        assert_eq!(id(&windows, Some(5)), Some(2), "the front normal window");
+        assert_eq!(id(&windows, Some(6)), Some(1));
+        assert_eq!(id(&windows, Some(7)), None, "no window: not another app's");
+        assert_eq!(id(&windows, None), Some(2));
+        assert_eq!(id(&[], Some(5)), None);
+    }
+
+    #[test]
+    fn a_window_across_two_displays_belongs_to_the_larger_part() {
+        let displays = two_displays();
+        for (x, want) in [(1000.0, 1), (1300.0, 2), (-5000.0, 0)] {
+            let w = [win(1, 5, 0, x, 0.0, 800.0, 600.0)];
+            let got = working_display(&w, &displays, Some(5), &[]).map_or(0, |d| d.display_id);
+            assert_eq!(got, want, "x = {x}");
+        }
     }
 }

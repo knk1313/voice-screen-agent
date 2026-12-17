@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LoopCheck};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
-use vsa_macos::{AppInfo, InputTap, MissingPermission, PermissionNeeds};
+use vsa_macos::{AppInfo, DisplaySwitch, InputTap, MissingPermission, PermissionNeeds};
 use vsa_safety::InputArbiter;
 use vsa_types::{
     Activity, AudioStream, Confirmer, Decider, Effort, ElementSource, EventLog, FrameFeed,
@@ -241,6 +241,9 @@ pub struct Runtime {
     models: Models,
     ring: Arc<FrameRing>,
     capturer: Capturer,
+    /// 撮るディスプレイを変えるハンドルと、今のディスプレイ([`Runtime::follow_window`])。
+    switch: Option<DisplaySwitch>,
+    display_id: Mutex<u32>,
     tap: Option<Arc<InputTap>>,
     arbiter: Arc<InputArbiter>,
     interrupt: InterruptFlag,
@@ -436,6 +439,7 @@ impl Runtime {
         if let Some(slot) = &options.invalidator {
             slot.set(grab.invalidator);
         }
+        let switch = grab.switch;
         let display = grab.grabber.display();
         let grabber_name = grab.grabber.name().to_owned();
         let (ring, capturer) = wiring::start_capture(grab.grabber, clock);
@@ -484,6 +488,8 @@ impl Runtime {
             models,
             ring,
             capturer,
+            switch,
+            display_id: Mutex::new(display.display_id),
             tap,
             arbiter,
             interrupt,
@@ -524,9 +530,10 @@ impl Runtime {
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
         let result = match self.brain(&stop, ctx.wrap_up) {
-            Ok(mut brain) => {
+            Ok((mut brain, target)) => {
                 brain.set_earlier(ctx.earlier);
                 *lock(&self.inbox) = Some(brain.inbox());
+                self.follow_window(target);
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
                 *lock(&self.last_input) = brain.last_input_t();
@@ -538,6 +545,35 @@ impl Runtime {
         };
         self.running.store(false, Ordering::SeqCst);
         result
+    }
+
+    /// 指示の始めに、操作するウィンドウがある画面を撮るようにする。`target` は、その指示が
+    /// 操作するアプリ(Background)で、なければ最前面のアプリで決める。画面が同じなら何も
+    /// 変えないので、足されるのはウィンドウの一覧を1回読む時間だけである。変わったときは、
+    /// 前の画面のフレームを捨てる(brain は、新しい画面の最初のフレームを待つ)。
+    fn follow_window(&self, target: Option<i32>) {
+        let Some(switch) = &self.switch else {
+            return;
+        };
+        // 守るアプリ(CLI を動かすターミナルなど)は操作しないので、その画面は選ばない。
+        let mut skip = hidden_pids(&self.opts);
+        skip.extend(lock(&self.protected).iter().copied());
+        let pid = target.or_else(|| vsa_macos::frontmost_app_excluding(&skip).map(|a| a.pid));
+        let mut current = lock(&self.display_id);
+        let Some(display) = wiring::display_to_capture(pid, &skip, *current) else {
+            return;
+        };
+        if display.display_id == *current {
+            return;
+        }
+        *current = display.display_id;
+        self.notice(&format!(
+            "capture: moved to another display, {:.0}x{:.0} pt @{}x",
+            display.width_pt, display.height_pt, display.scale
+        ));
+        self.ring.expect_display(display.display_id);
+        switch.set(display);
+        self.capturer.wake();
     }
 
     /// `text` を、ユーザーからの追加の指示として、実行中のタスクに渡す(planner には
@@ -563,7 +599,7 @@ impl Runtime {
         let _one = self.run_lock.lock().await;
         let stop = self.stop.begin_task();
         self.arbiter.set_stop(stop.clone());
-        let mut brain = self
+        let (mut brain, target) = self
             .brain(&stop, InterruptFlag::new())
             .map_err(RuntimeError::Other)?;
         self.running.store(true, Ordering::SeqCst);
@@ -578,7 +614,10 @@ impl Runtime {
         let capturer = &self.capturer;
         let last = vsa_brain::run_voice(&mut brain, rx, |n| {
             match &n {
-                VoiceNotice::Started { .. } => capturer.set_active(true),
+                VoiceNotice::Started { .. } => {
+                    self.follow_window(target);
+                    capturer.set_active(true);
+                }
                 VoiceNotice::Finished(_) => capturer.set_active(false),
                 VoiceNotice::Heard(_) => {}
             }
@@ -684,8 +723,13 @@ impl Runtime {
         vsa_grammar_free_is_instant(text)
     }
 
-    /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。
-    fn brain(&self, stop: &StopFlag, wrap_up: InterruptFlag) -> Result<Brain, String> {
+    /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。Background では、
+    /// 操作する対象のアプリの pid も返す。
+    fn brain(
+        &self,
+        stop: &StopFlag,
+        wrap_up: InterruptFlag,
+    ) -> Result<(Brain, Option<i32>), String> {
         let plan = &self.plan;
         let protected = lock(&self.protected).clone();
         let target = match (plan.brain.mode, lock(&self.target).clone()) {
@@ -745,7 +789,7 @@ impl Runtime {
         }
         let mut brain = Brain::new(deps, plan.brain.clone());
         brain.set_after_input(*lock(&self.last_input));
-        Ok(brain)
+        Ok((brain, target.map(|t| t.pid)))
     }
 
     /// セッションの notice コールバックを通して、人に向けた1行を出す。

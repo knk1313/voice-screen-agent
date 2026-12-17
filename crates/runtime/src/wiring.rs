@@ -14,7 +14,7 @@ use vsa_act::{EventExecutor, RecordingBackend};
 use vsa_brain::{BrainConfig, FocusFn, LoopCheck, ReceiverFn};
 use vsa_capture::{CaptureConfig, Capturer, FrameRing, ReplayGrabber};
 use vsa_macos::{
-    AppInfo, CgEventBackend, CliGrabber, FilterInvalidator, GrabOptions, MacOpener,
+    AppInfo, CgEventBackend, CliGrabber, DisplaySwitch, FilterInvalidator, GrabOptions, MacOpener,
     ScreenshotGrabber,
 };
 use vsa_macos_ax::{AxElementSource, BackgroundExecutor, DriveElementSource, DriveExecutor};
@@ -24,8 +24,9 @@ use vsa_models::{
 use vsa_safety::{GateConfig, RuleGate, Takeover};
 use vsa_types::decide::Decider;
 use vsa_types::{
-    AppOpener, AppRef, Autonomy, CommandSink, Confirmer, CoordinateSpace, Effort, ElementSource,
-    InterruptFlag, Mode, PostTarget, Provider, ScreenGrabber, SessionClock, StopFlag, Stt,
+    AppOpener, AppRef, Autonomy, CommandSink, Confirmer, CoordinateSpace, DisplayGeometry, Effort,
+    ElementSource, InterruptFlag, Mode, PostTarget, Provider, ScreenGrabber, SessionClock,
+    StopFlag, Stt,
 };
 
 use crate::input::SharedInput;
@@ -377,6 +378,8 @@ pub fn keyboard_owner(focused: Option<i32>, protected: &[i32]) -> Option<AppRef>
 pub struct Grabber {
     pub grabber: Box<dyn ScreenGrabber>,
     pub invalidator: Option<FilterInvalidator>,
+    /// 撮るディスプレイを変えるハンドル。画像の再生にはない。
+    pub switch: Option<DisplaySwitch>,
 }
 
 /// ScreenCaptureKit から見た Screen Recording: preflight
@@ -395,7 +398,25 @@ pub fn screen_recording_by_capture(
     missing
 }
 
-/// 再生する画像、または macOS ではポインタの下の画面。`hide_pids` のプロセスのウィンドウは、
+/// 撮るディスプレイ: `pid` のアプリ(不明なら最前面)のウィンドウがある画面。そのアプリに
+/// ウィンドウがなければ、まだつながっている `current`、ポインタの下の画面、メインの画面の順に選ぶ。
+pub fn display_to_capture(
+    pid: Option<i32>,
+    skip_pids: &[i32],
+    current: u32,
+) -> Option<DisplayGeometry> {
+    vsa_macos::working_display(pid, skip_pids)
+        .or_else(|| {
+            vsa_macos::displays()
+                .into_iter()
+                .find(|d| d.display_id == current)
+        })
+        .or_else(vsa_macos::display_under_cursor)
+        .or_else(|| vsa_macos::displays().into_iter().next())
+}
+
+/// 再生する画像、または macOS ではポインタの下の画面(ランタイムは、指示の始めに
+/// [`display_to_capture`] の画面へ切り替える)。`hide_pids` のプロセスのウィンドウは、
 /// ScreenCaptureKit の画像に写さない(自分自身のウィンドウはいつも写さない)。
 pub fn grabber(
     frames: &[PathBuf],
@@ -408,6 +429,7 @@ pub fn grabber(
         return Ok(Grabber {
             grabber: Box::new(g),
             invalidator: None,
+            switch: None,
         });
     }
     if !cfg!(target_os = "macos") {
@@ -428,17 +450,22 @@ pub fn grabber(
             let g = ScreenshotGrabber::new(display, options)
                 .map_err(|e| format!("screen capture: {e}"))?;
             let invalidator = Some(g.invalidator());
+            let switch = Some(g.display_switch());
             Ok(Grabber {
                 grabber: Box::new(g),
                 invalidator,
+                switch,
             })
         }
-        CaptureKind::Cli => Ok(Grabber {
-            grabber: Box::new(
-                CliGrabber::new(display).map_err(|e| format!("screen capture: {e}"))?,
-            ),
-            invalidator: None,
-        }),
+        CaptureKind::Cli => {
+            let g = CliGrabber::new(display).map_err(|e| format!("screen capture: {e}"))?;
+            let switch = Some(g.display_switch());
+            Ok(Grabber {
+                grabber: Box::new(g),
+                invalidator: None,
+                switch,
+            })
+        }
     }
 }
 

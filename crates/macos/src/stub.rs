@@ -10,7 +10,7 @@ use vsa_types::event::{InputBackend, InputError, OsEvent, PostTarget};
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 use vsa_types::geometry::GlobalPoint;
 
-use crate::{AppInfo, FilterInvalidator, GrabOptions, Permissions};
+use crate::{AppInfo, DisplaySwitch, FilterInvalidator, GrabOptions, Permissions};
 
 const UNSUPPORTED: &str = "unsupported: vsa-macos needs macOS";
 
@@ -76,6 +76,10 @@ pub fn secure_input_active() -> bool {
     false
 }
 
+pub fn on_screen_windows() -> Vec<crate::windows::WinInfo> {
+    Vec::new()
+}
+
 pub fn screen_recording_allowed() -> bool {
     false
 }
@@ -92,6 +96,7 @@ pub fn run_main_queue(until: impl Fn() -> bool) {
 pub struct ScreenshotGrabber {
     display: DisplayGeometry,
     invalidator: FilterInvalidator,
+    switch: DisplaySwitch,
 }
 
 impl ScreenshotGrabber {
@@ -106,6 +111,10 @@ impl ScreenshotGrabber {
 
     pub fn invalidator(&self) -> FilterInvalidator {
         self.invalidator.clone()
+    }
+
+    pub fn display_switch(&self) -> DisplaySwitch {
+        self.switch.clone()
     }
 }
 

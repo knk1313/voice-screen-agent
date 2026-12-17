@@ -46,7 +46,7 @@ use crate::exclusion::{
 };
 use crate::pixels::{layout_from_bitmap_info, to_rgba_into};
 use crate::windows::window_count;
-use crate::{FilterInvalidator, GrabOptions};
+use crate::{DisplaySwitch, FilterInvalidator, GrabOptions};
 
 /// ScreenCaptureKit の completion handler を待つ時間。filter を作り直す grab は2回
 /// 待つので、キャプチャスレッドが止まるのは最大でも約4秒になる。
@@ -91,6 +91,7 @@ pub struct ScreenshotGrabber {
     options: GrabOptions,
     filter: Option<CachedFilter>,
     invalidator: FilterInvalidator,
+    switch: DisplaySwitch,
     /// 自分たちのウィンドウをカバーできなかった filter の連続回数。
     unsure: UnsureCount,
     /// grabber を作ったときに Screen Recording の事前チェックが否定だった。その場合の
@@ -213,6 +214,7 @@ impl ScreenshotGrabber {
             options: exclude,
             filter: None,
             invalidator: FilterInvalidator::default(),
+            switch: DisplaySwitch::default(),
             unsure: UnsureCount::default(),
             preflight_denied,
         })
@@ -227,6 +229,11 @@ impl ScreenshotGrabber {
     /// スレッドに移った後でも使える。
     pub fn invalidator(&self) -> FilterInvalidator {
         self.invalidator.clone()
+    }
+
+    /// 撮るディスプレイを変えるハンドル。
+    pub fn display_switch(&self) -> DisplaySwitch {
+        self.switch.clone()
     }
 
     /// 画像から除くプロセス。自分自身(除くとき)と、守るプロセス。
@@ -469,6 +476,11 @@ fn image_to_rgba(img: &CGImage, out: &mut RawImage) -> Result<(), CaptureError> 
 
 impl ScreenshotGrabber {
     fn grab_once(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
+        if let Some(display) = self.switch.take() {
+            // filter はディスプレイごとのものなので、作り直す。
+            self.display = display;
+            self.filter = None;
+        }
         let filter = self.filter()?;
         let px_w = (self.display.width_pt * self.display.scale)
             .round()
