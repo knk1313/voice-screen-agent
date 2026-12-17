@@ -186,6 +186,7 @@ mod tests {
             changed: true,
             diff: 0.0,
             changed_rect: None,
+            changed_in_focus: true,
             label: String::new(),
         };
         assert!(source.table_for(&frame).await.is_none());

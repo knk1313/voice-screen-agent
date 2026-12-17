@@ -504,6 +504,7 @@ fn frame() -> SharedFrame {
         changed: true,
         diff: 0.0,
         changed_rect: None,
+        changed_in_focus: true,
         label: String::new(),
     })
 }
@@ -2278,4 +2279,80 @@ async fn the_fast_path_covers_typing_into_a_numbered_field_with_the_same_rules()
     for text in ["hello\n", "sudo reboot", "hunter2-Secret!"] {
         assert!(!g.may_take_fast_path(&into(text)), "{text:?}");
     }
+}
+
+#[tokio::test]
+async fn session_shortcuts_are_never_sent_even_when_split_with_hold() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(true),
+    );
+    let edit = text_edit();
+    let key = |k: &str| vsa_types::Key::canonical(k).expect("key");
+    let press = |keys: &[&str]| {
+        let mut c = typed("x");
+        c.command = Command::Press {
+            keys: keys.iter().map(|k| key(k)).collect(),
+        };
+        c
+    };
+    for (held, cmd, want) in [
+        (vec![], press(&["cmd", "shift", "q"]), Verdict::Deny),
+        (vec![], press(&["control", "cmd", "q"]), Verdict::Deny),
+        (vec![], press(&["cmd", "option", "escape"]), Verdict::Deny),
+        (vec!["cmd", "shift"], press(&["q"]), Verdict::Deny),
+        (vec!["control", "cmd"], typed("q"), Verdict::Deny),
+        (vec![], press(&["cmd", "q"]), Verdict::Allow),
+        (vec![], press(&["escape"]), Verdict::Allow),
+    ] {
+        let held = HeldState {
+            keys: held.iter().map(|k| key(k)).collect(),
+            button: None,
+        };
+        let now = fast_now(&held, Some(&edit), None);
+        let a = g.assess(&cmd, None, "").await;
+        let a = g.finalize(&cmd, a, &now).await;
+        assert_eq!(a.verdict, want, "{:?} held {held:?}", cmd.command);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_sent_into_a_macos_security_prompt() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(true),
+    );
+    let none = HeldState::default();
+    for bundle in ["com.apple.SecurityAgent", "com.apple.coreservices.uiagent"] {
+        let prompt = app(bundle);
+        let now = fast_now(&none, Some(&prompt), None);
+        let mut click = typed("x");
+        click.command = Command::Click {
+            at: vsa_types::Point { x: 5, y: 5 },
+            button: vsa_types::MouseButton::Left,
+            count: 1,
+        };
+        for cmd in [typed("hello"), click] {
+            let a = g.finalize(&cmd, Assessment::allow(), &now).await;
+            assert_eq!(a.verdict, Verdict::Deny, "{bundle} {:?}", cmd.command);
+        }
+    }
+}
+
+/// 待つ間に認証の画面が出ていれば、判定が `Allow` でも送らない。
+#[tokio::test]
+async fn a_security_prompt_that_opens_while_waiting_is_denied_at_the_last_moment() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(true),
+    );
+    let none = HeldState::default();
+    let cmd = typed("hello\n");
+    let (edit, prompt) = (text_edit(), app("com.apple.SecurityAgent"));
+    assert!(
+        g.denied_now(&cmd, &fast_now(&none, Some(&edit), None))
+            .is_none()
+    );
+    let a = g.denied_now(&cmd, &fast_now(&none, Some(&prompt), None));
+    assert_eq!(a.map(|a| a.verdict), Some(Verdict::Deny));
 }

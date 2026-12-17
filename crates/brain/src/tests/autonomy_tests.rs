@@ -664,3 +664,80 @@ async fn quick_turns_think_after_a_skipped_repeat() {
     assert!(skipped, "the repeat guard ran");
     assert!(h.call(0).iter().all(|c| !c.request.no_thinking));
 }
+
+/// 250ミリ秒ごとに、操作中のウィンドウの外だけを動かし続ける。
+fn motion_elsewhere(h: &Harness) -> tokio::task::JoinHandle<()> {
+    let (feed, clock) = (std::sync::Arc::clone(&h.feed), h.clock);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(ms(250)).await;
+            feed.push_elsewhere(clock.now());
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_early_while_only_something_else_moves() {
+    let h = pausing(vec![
+        Reply::text("type \"a\"\nwait 5000\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    let motion = motion_elsewhere(&h);
+    let r = h.brain().run("t").await;
+    motion.abort();
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let waited = h
+        .log
+        .of("command")
+        .iter()
+        .find_map(|c| c["wait_actual_ms"].as_u64())
+        .expect("a wait");
+    assert!((600..1500).contains(&waited), "{waited}");
+}
+
+/// 外だけが動いていて中が変わらない `wait` は早く終わるが、読み込みの途中かもしれないので、
+/// 続きの操作は実行しない。動きのない画面と同じ扱いにする。
+#[tokio::test(start_paused = true)]
+async fn after_a_wait_with_motion_only_elsewhere_the_rest_is_not_run() {
+    let mut h = pausing(vec![
+        Reply::text("wait 5000\nclick 5 5\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    h.sink_cfg.react = None;
+    let motion = motion_elsewhere(&h);
+    let r = h.brain().run("t").await;
+    motion.abort();
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(
+        !h.lines().iter().any(|l| l.starts_with("click")),
+        "{:?}",
+        h.lines()
+    );
+    assert!(
+        h.provider
+            .user(1)
+            .contains("returned with no screen change")
+    );
+}
+
+/// 一時停止の間に届き先が認証の画面に変わったら、送らない。
+#[tokio::test(start_paused = true)]
+async fn the_receiver_is_checked_again_after_the_pause() {
+    for opens in [false, true] {
+        let mut h = pausing(vec![
+            Reply::text("press cmd+delete\n"),
+            Reply::text("done \"x\"\n"),
+        ]);
+        *lock(&h.gate.never_into) = Some("Prompt".to_owned());
+        let app = |name: &str| vsa_types::AppRef {
+            pid: 1,
+            name: name.to_owned(),
+            bundle_id: None,
+        };
+        h.receiver = Some(app("Editor"));
+        h.receiver_later = opens.then(|| (ms(1000), app("Prompt")));
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(h.executed().is_empty(), opens, "opens = {opens}");
+    }
+}

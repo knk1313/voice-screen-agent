@@ -167,7 +167,7 @@ pub async fn run(args: &CaptureArgs) -> u8 {
         args.seconds
     );
     let clock = SessionClock::new();
-    let (ring, capturer) = vsa_runtime::wiring::start_capture(grabber, clock);
+    let (ring, capturer) = vsa_runtime::wiring::start_capture(grabber, clock, None);
     capturer.set_active(true);
     let end = Duration::from_secs_f64(args.seconds);
     let start = tokio::time::Instant::now();
@@ -236,6 +236,7 @@ mod tests {
             changed: true,
             diff: 0.0,
             changed_rect: None,
+            changed_in_focus: true,
             label: String::new(),
         })
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use vsa_types::{CaptureError, DisplayGeometry, Frame, RawImage, ScreenGrabber, SessionClock};
 
-use crate::gate::ChangeGate;
+use crate::gate::{ChangeGate, FocusArea};
 use crate::ring::FrameRing;
 use crate::scale::{encode_jpeg_with, resize_into};
 
@@ -129,6 +129,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 撮った画面(ディスプレイと、画像の幅と高さ)のうち、操作中のアプリの範囲を返すフック。
+/// 分からなければ `None`。grab のたびにキャプチャスレッドで呼ぶ。
+pub type FocusAreaFn = Box<dyn FnMut(&DisplayGeometry, u32, u32) -> Option<FocusArea> + Send>;
+
 /// 専用スレッドでキャプチャのループを動かす。drop すると停止して join する。
 pub struct Capturer {
     shared: Arc<Shared>,
@@ -145,12 +149,24 @@ impl Capturer {
         clock: SessionClock,
         cfg: CaptureConfig,
     ) -> Capturer {
+        Self::start_with_focus(grabber, ring, clock, cfg, None)
+    }
+
+    /// [`Capturer::start`] に、操作中のアプリの範囲を返すフックを渡す
+    /// ([`vsa_types::Frame::changed_in_focus`])。
+    pub fn start_with_focus(
+        grabber: Box<dyn ScreenGrabber>,
+        ring: Arc<FrameRing>,
+        clock: SessionClock,
+        cfg: CaptureConfig,
+        focus: Option<FocusAreaFn>,
+    ) -> Capturer {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
         let join_wait = cfg.join_wait;
         let spawned = std::thread::Builder::new()
             .name("vsa-capture".into())
-            .spawn(move || run(grabber, &ring, clock, &cfg, &worker));
+            .spawn(move || run(grabber, &ring, clock, &cfg, &worker, focus));
         let thread = match spawned {
             Ok(h) => Some(h),
             Err(e) => {
@@ -254,6 +270,7 @@ struct Pipeline<'a> {
     rgb: Vec<u8>,
     /// 直近にエンコードしたフレームの JPEG とサイズ。変化のないハートビートで共有する。
     prev_jpeg: Option<(Bytes, u32, u32)>,
+    focus: Option<FocusAreaFn>,
 }
 
 impl Pipeline<'_> {
@@ -283,7 +300,11 @@ impl Pipeline<'_> {
         } else {
             &self.buf
         };
-        let d = self.gate.check(img, t);
+        let area = self
+            .focus
+            .as_mut()
+            .and_then(|f| f(&self.display, img.width, img.height));
+        let d = self.gate.check_in(img, t, area.as_ref());
         {
             let mut s = lock(&shared.stats);
             s.grabs += 1;
@@ -327,6 +348,7 @@ impl Pipeline<'_> {
             changed: d.changed,
             diff: d.score,
             changed_rect: d.changed_rect,
+            changed_in_focus: d.changed_in_focus,
             label: String::new(),
         });
         let mut s = lock(&shared.stats);
@@ -352,6 +374,7 @@ fn run(
     clock: SessionClock,
     cfg: &CaptureConfig,
     shared: &Shared,
+    focus: Option<FocusAreaFn>,
 ) {
     let fps = sanitized_fps(cfg.fps, 4.0);
     let period = Duration::from_secs_f64(1.0 / fps);
@@ -366,6 +389,7 @@ fn run(
         scaled: RawImage::empty(),
         rgb: Vec::new(),
         prev_jpeg: None,
+        focus,
     };
     let mut reported_permission = false;
     while !is_stopped(shared) {

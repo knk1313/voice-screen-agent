@@ -105,6 +105,81 @@ pub fn working_display<'a>(
     display_of(displays, window?)
 }
 
+/// 飾りとして浮いているウィンドウの層（`kCGFloatingWindowLevel` の 3 の前後）。Spotlight、
+/// メニュー、ステータス項目のポップオーバー、通知はもっと上の層にあり、エージェントが操作
+/// することもあるので除かない。
+const FLOATING_LAYERS: std::ops::RangeInclusive<i64> = 1..=5;
+/// 除くのは、ディスプレイのこの割合までの大きさのもの。
+const FLOATING_MAX_SHARE: f64 = 0.25;
+/// 飾りより上の層のウィンドウ（Spotlight、ポップオーバー、通知）を、操作中の範囲に入れる条件。
+/// メニューバーとその項目（時計など）は低すぎ、Dock や注釈のツールは画面全体を覆うので、
+/// どちらも入れない。
+const PANEL_MIN_HEIGHT: f64 = 40.0;
+const PANEL_MAX_SHARE: f64 = 0.9;
+
+/// グローバルポイントの矩形 `(x, y, w, h)`。
+pub type Area = (f64, f64, f64, f64);
+
+/// 操作中のアプリ `pid` のウィンドウ（と、上の層に出ている Spotlight などのパネル）と、その上に
+/// 浮いている、ほかのアプリの小さな飾りのウィンドウ。
+/// `skip_pids` のウィンドウは画像に写らないので、どちらにも入れない。`pid` の通常のウィンドウ
+/// が `display` になければ `None`(どこを操作しているかわからない)。
+pub fn working_area(
+    windows: &[WinInfo],
+    display: &DisplayGeometry,
+    pid: i32,
+    skip_pids: &[i32],
+) -> Option<(Vec<Area>, Vec<Area>)> {
+    let here =
+        |w: &&WinInfo| w.is_visible() && display_of(std::slice::from_ref(display), w).is_some();
+    let area = |w: &WinInfo| (w.x, w.y, w.w, w.h);
+    let front = windows
+        .iter()
+        .filter(here)
+        .find(|w| w.pid == pid && w.layer == 0)?;
+    let screen = display.width_pt * display.height_pt;
+    let panel = |w: &WinInfo| {
+        w.layer > *FLOATING_LAYERS.end()
+            && !skip_pids.contains(&w.pid)
+            && w.h > PANEL_MIN_HEIGHT
+            && w.w * w.h < screen * PANEL_MAX_SHARE
+    };
+    let app = windows
+        .iter()
+        .filter(here)
+        .filter(|w| w.pid == pid || panel(w))
+        .map(area)
+        .collect();
+    let max = screen * FLOATING_MAX_SHARE;
+    let floating = windows
+        .iter()
+        .take_while(|w| w.id != front.id)
+        .filter(here)
+        .filter(|w| w.pid != pid && !skip_pids.contains(&w.pid))
+        .filter(|w| FLOATING_LAYERS.contains(&w.layer) && w.w * w.h <= max)
+        .map(area)
+        .collect();
+    Some((app, floating))
+}
+
+/// macOS の認証と Gatekeeper の画面を出すプロセスの名前と、その bundle identifier。
+const AUTH_OWNERS: &[(&str, &str)] = &[
+    ("SecurityAgent", "com.apple.SecurityAgent"),
+    ("coreautha", "com.apple.LocalAuthentication.UIAgent"),
+    ("CoreServicesUIAgent", "com.apple.coreservices.uiagent"),
+];
+
+/// 見えている認証の画面の `(pid, 名前, bundle identifier)`。最前面のアプリにならずに出る
+/// ことがあるので、ウィンドウの一覧から探す。
+pub fn auth_prompt(windows: &[WinInfo]) -> Option<(i32, &'static str, &'static str)> {
+    windows.iter().filter(|w| w.is_visible()).find_map(|w| {
+        AUTH_OWNERS
+            .iter()
+            .find(|(owner, _)| *owner == w.owner)
+            .map(|(owner, bundle)| (w.pid, *owner, *bundle))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +322,49 @@ mod tests {
             let got = working_display(&w, &displays, Some(5), &[]).map_or(0, |d| d.display_id);
             assert_eq!(got, want, "x = {x}");
         }
+    }
+
+    #[test]
+    fn the_working_area_is_the_app_minus_small_floating_windows() {
+        let d = two_displays().remove(0);
+        let windows = [
+            win(1, 20, 20, 0.0, 0.0, 1500.0, 1000.0),
+            win(8, 21, 24, 0.0, 0.0, 1500.0, 33.0),
+            win(6, 40, 23, 400.0, 200.0, 600.0, 60.0),
+            win(2, 30, 3, 15.0, 726.0, 120.0, 120.0),
+            win(7, 9, 3, 50.0, 50.0, 100.0, 30.0),
+            win(3, 5, 101, 300.0, 30.0, 200.0, 300.0),
+            win(4, 5, 0, 0.0, 33.0, 1500.0, 900.0),
+            win(5, 6, 0, 0.0, 0.0, 800.0, 600.0),
+        ];
+        let (app, floating) = working_area(&windows, &d, 5, &[9]).expect("a window");
+        assert_eq!(
+            app,
+            [
+                (400.0, 200.0, 600.0, 60.0),
+                (300.0, 30.0, 200.0, 300.0),
+                (0.0, 33.0, 1500.0, 900.0)
+            ],
+            "with Spotlight, without the menu bar and the Dock's overlay"
+        );
+        // 画像に写らない自分の窓は、どちらにも入れない
+        assert_eq!(floating, [(15.0, 726.0, 120.0, 120.0)]);
+        assert!(working_area(&windows, &d, 77, &[9]).is_none(), "no window");
+        let other = two_displays().remove(1);
+        assert!(working_area(&windows, &other, 5, &[9]).is_none());
+    }
+
+    #[test]
+    fn a_visible_auth_window_is_found_wherever_it_is() {
+        let mut windows = [
+            win(1, 5, 0, 0.0, 0.0, 800.0, 600.0),
+            win(2, 88, 8, 300.0, 200.0, 260.0, 300.0),
+        ];
+        assert_eq!(auth_prompt(&windows), None);
+        windows[1].owner = "SecurityAgent".to_owned();
+        let found = auth_prompt(&windows).map(|(pid, _, bundle)| (pid, bundle));
+        assert_eq!(found, Some((88, "com.apple.SecurityAgent")));
+        windows[1].alpha = 0.0;
+        assert_eq!(auth_prompt(&windows), None);
     }
 }

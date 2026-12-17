@@ -5,7 +5,7 @@
 
 use vsa_types::{AppRef, Assessment, Command, HoldTarget};
 
-use crate::keys::confirm_combo;
+use crate::keys::{confirm_combo, session_combo};
 use crate::shell::{shell_assessment, shell_text};
 
 /// タイプすると、キー押下と同じ働きをする文字: 改行は Return を押す。ほかの
@@ -41,7 +41,7 @@ pub(crate) fn rule_check(cmd: &Command) -> Option<Assessment> {
         Command::Hold(HoldTarget::Key(k)) if !k.is_modifier() => Some(backend(Assessment::deny(
             format!("hold takes modifier keys only, not {}", k.name()),
         ))),
-        Command::Press { keys } => confirm_combo(keys),
+        Command::Press { keys } => session_combo(keys).or_else(|| confirm_combo(keys)),
         _ => None,
     }
 }
@@ -71,6 +71,21 @@ const TERMINAL_BUNDLE_IDS: &[&str] = &[
     "net.sourceforge.xterm",
     "org.xquartz.X11",
 ];
+
+/// macOS の認証と Gatekeeper の画面を出すプロセス。パスワードや指紋、開いてよいかの判断は、
+/// 利用者本人がする。Freefallの対応箇所：`brain/loop.py` の `ADOPT_NEVER`。
+const AUTH_BUNDLE_IDS: &[&str] = &[
+    "com.apple.SecurityAgent",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.coreservices.uiagent",
+    "com.apple.CoreServicesUIAgent",
+];
+
+fn is_auth_prompt(app: &AppRef) -> bool {
+    app.bundle_id
+        .as_deref()
+        .is_some_and(|id| AUTH_BUNDLE_IDS.iter().any(|a| a.eq_ignore_ascii_case(id)))
+}
 
 /// `app` が端末エミュレータ(bundle identifier で判定)かどうか。
 pub fn is_terminal_app(app: &AppRef) -> bool {
@@ -139,6 +154,11 @@ pub(crate) fn receiver_check(
     if own_terminal.contains(&app.pid) && sends_input(cmd) {
         return Some(backend(Assessment::deny(
             "this would go into the terminal that runs vsa",
+        )));
+    }
+    if is_auth_prompt(app) && sends_input(cmd) {
+        return Some(backend(Assessment::deny(
+            "this is a macOS security prompt: the user must answer it",
         )));
     }
     if !is_terminal_app(app) || !asks_in_terminal(cmd) {
@@ -555,7 +575,6 @@ mod tests {
     fn type_while_cmd_held_confirms() {
         for (h, text) in [
             (&["cmd"][..], "qw"),
-            (&["cmd"], "Q"),
             (&["control"], "a"),
             (&["option"], "x"),
             (&["cmd"], "c\u{3}"),
@@ -566,6 +585,9 @@ mod tests {
                 assert_eq!(a.verdict, Verdict::Confirm, "{h:?} {text:?}");
             }
         }
+        // cmd+shift+q はログアウトなので、拒否する。
+        let a = held_check(&ty("Q"), &held(&["cmd"])).expect("rule");
+        assert_eq!(a.verdict, Verdict::Deny);
         // どの文字も、押さえているキーとの safe combo になるか、chord を押さえていない。
         assert!(held_check(&ty("cl"), &held(&["cmd"])).is_none());
         assert!(held_check(&ty("hello"), &held(&["shift"])).is_none());

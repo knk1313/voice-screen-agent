@@ -33,6 +33,7 @@ fn frame(t: f64) -> Frame {
         changed: true,
         diff: 9.0,
         changed_rect: None,
+        changed_in_focus: true,
         label: String::new(),
     }
 }

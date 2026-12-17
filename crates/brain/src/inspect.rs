@@ -57,6 +57,7 @@ pub(crate) fn crop(frame: &Frame, rect: Rect) -> Result<Frame, String> {
         changed: false,
         diff: 0.0,
         changed_rect: None,
+        changed_in_focus: false,
         label: format!("inspect {cx},{cy} {cw}x{ch}"),
     })
 }

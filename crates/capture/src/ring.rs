@@ -200,6 +200,7 @@ mod tests {
             changed,
             diff: 0.0,
             changed_rect: None,
+            changed_in_focus: changed,
             label: String::new(),
         }
     }

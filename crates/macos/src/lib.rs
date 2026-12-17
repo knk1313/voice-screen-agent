@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vsa_types::frame::DisplayGeometry;
-use vsa_types::geometry::GlobalPoint;
+use vsa_types::geometry::{GlobalPoint, Rect};
 
 pub use cli_grab::CliGrabber;
 pub use ime::take_restore_failure;
@@ -201,6 +201,45 @@ pub fn display_under_cursor() -> Option<DisplayGeometry> {
 pub fn working_display(pid: Option<i32>, skip_pids: &[i32]) -> Option<DisplayGeometry> {
     let all = displays();
     windows::working_display(&platform::on_screen_windows(), &all, pid, skip_pids).cloned()
+}
+
+/// 見えている、macOS の認証か Gatekeeper の画面([`windows::auth_prompt`])。
+pub fn auth_prompt() -> Option<AppInfo> {
+    windows::auth_prompt(&platform::on_screen_windows()).map(|(pid, name, bundle)| AppInfo {
+        pid,
+        name: name.to_owned(),
+        bundle_id: Some(bundle.to_owned()),
+    })
+}
+
+/// `display` を `width`x`height` に写した画像の中での、操作中のアプリのウィンドウと、その上に
+/// 浮いているほかのアプリの小さなウィンドウ([`windows::working_area`])。
+pub fn working_area(
+    display: &DisplayGeometry,
+    width: u32,
+    height: u32,
+    skip_pids: &[i32],
+) -> Option<(Vec<Rect>, Vec<Rect>)> {
+    let pid = frontmost_app_excluding(skip_pids)?.pid;
+    let (app, floating) =
+        windows::working_area(&platform::on_screen_windows(), display, pid, skip_pids)?;
+    let (sx, sy) = (
+        f64::from(width) / display.width_pt,
+        f64::from(height) / display.height_pt,
+    );
+    let to_px = |(x, y, w, h): windows::Area| {
+        let (x, y) = ((x - display.origin_x) * sx, (y - display.origin_y) * sy);
+        Rect::new(
+            x.floor() as i32,
+            y.floor() as i32,
+            (w * sx).ceil() as i32,
+            (h * sy).ceil() as i32,
+        )
+    };
+    Some((
+        app.into_iter().map(to_px).collect(),
+        floating.into_iter().map(to_px).collect(),
+    ))
 }
 
 /// ポインタの位置(グローバルポイント)。
