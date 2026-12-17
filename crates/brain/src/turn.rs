@@ -658,6 +658,16 @@ pub(crate) async fn play_turn(
         elements: table.as_deref(),
         today: today.as_deref(),
     });
+    // うまくいった入力の続きは、考えさせずに次の行を書かせる。つまずいたターン、ループで
+    // 考える量を上げたターン、入力のあとに画面を進めたターン、声で話しかけられている実行は、
+    // ふだんどおり考えさせる。
+    let quick = sh.cfg.quick_turns
+        && effort == sh.cfg.effort
+        && transcript.is_empty()
+        && run.last_was_plain_type
+        && !run.refused
+        && crate::run::only_typed_ok(&run.feedback);
+    run.refused = false;
     run.feedback.clear();
     let mut images = vec![Arc::clone(&frame)];
     images.append(&mut run.extra_images);
@@ -672,6 +682,7 @@ pub(crate) async fn play_turn(
             "observation_ms": ((request_t - obs_t) * 10_000.0).round() / 10.0,
             "context": context,
             "images": images.len(),
+            "quick": quick,
             "elements": table.as_ref().map_or(0, |t| t.elements.len()),
         }),
     );
@@ -694,7 +705,7 @@ pub(crate) async fn play_turn(
             sh.cfg.max_tokens.max(ESCALATED_MAX_TOKENS)
         },
         effort,
-        no_thinking: false,
+        no_thinking: quick,
         usage: Some(usage.clone()),
     };
 

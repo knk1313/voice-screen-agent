@@ -644,6 +644,8 @@ pub(crate) struct ScriptedGate {
     pub receivers: Mutex<Vec<Option<AppRef>>>,
     /// 呼び出しごとに、`finalize` に伝えられた焦点の入力欄。
     pub focuses: Mutex<Vec<Option<vsa_types::FocusedField>>>,
+    /// `type` を近道で通すか（焦点がわかったとき）。
+    pub fast: AtomicBool,
 }
 
 impl ScriptedGate {
@@ -660,6 +662,7 @@ impl ScriptedGate {
             finalized_verdicts: Mutex::new(Vec::new()),
             receivers: Mutex::new(Vec::new()),
             focuses: Mutex::new(Vec::new()),
+            fast: AtomicBool::new(false),
         }
     }
 
@@ -697,6 +700,22 @@ impl SafetyGate for ScriptedGate {
             .iter()
             .find(|(prefix, _)| cmd.line.starts_with(prefix.as_str()))
             .map_or_else(Assessment::allow, |(_, a)| a.clone())
+    }
+
+    fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
+        self.fast.load(Ordering::SeqCst) && cmd.line.starts_with("type \"")
+    }
+
+    fn fast_path(
+        &self,
+        _cmd: &ParsedCommand,
+        _task: &str,
+        now: &Situation<'_>,
+    ) -> Option<Assessment> {
+        now.focus.map(|_| Assessment {
+            backend: "fast path".to_owned(),
+            ..Assessment::allow()
+        })
     }
 
     async fn finalize(

@@ -167,6 +167,10 @@ pub struct RunArgs {
     /// （Haiku 5.5 は medium）。対応しないモデルでは無視する。
     #[arg(long, default_value = "low", value_parser = parse_effort, value_name = "low|medium|high|default")]
     pub effort: EffortArg,
+    /// 文字入力がうまくいった直後のターンだけ、プランナーに考えさせない。速くなるが、
+    /// 画面の読み違いが増えうる。思考を切れないモデルでは無視する。
+    #[arg(long, env = "VSA_QUICK_TURNS", value_parser = clap::builder::FalseyValueParser::new())]
+    pub quick_turns: bool,
     /// 同じ画面に戻るループの扱い。off: 調べない。log(既定): ログに書くだけ。feedback: 次のターンに
     /// 伝える。escalate: 伝えたうえで、2 回目からはそのターンだけ考える量を上げる。
     #[arg(long, env = "VSA_LOOP_CHECK", default_value = "log", value_parser = parse_loop_check, value_name = "off|log|feedback|escalate")]
@@ -239,6 +243,10 @@ pub struct ServeArgs {
     /// （Haiku 5.5 は medium）。対応しないモデルでは無視する。
     #[arg(long, default_value = "low", value_parser = parse_effort, value_name = "low|medium|high|default")]
     pub effort: EffortArg,
+    /// 文字入力がうまくいった直後のターンだけ、プランナーに考えさせない。速くなるが、
+    /// 画面の読み違いが増えうる。思考を切れないモデルでは無視する。
+    #[arg(long, env = "VSA_QUICK_TURNS", value_parser = clap::builder::FalseyValueParser::new())]
+    pub quick_turns: bool,
     /// 同じ画面に戻るループの扱い。off: 調べない。log(既定): ログに書くだけ。feedback: 次のターンに
     /// 伝える。escalate: 伝えたうえで、2 回目からはそのターンだけ考える量を上げる。
     #[arg(long, env = "VSA_LOOP_CHECK", default_value = "log", value_parser = parse_loop_check, value_name = "off|log|feedback|escalate")]

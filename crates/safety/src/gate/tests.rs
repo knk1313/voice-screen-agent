@@ -1837,6 +1837,8 @@ fn field(role: &str, subrole: Option<&str>, label: Option<&str>) -> FocusedField
         role: role.to_owned(),
         subrole: subrole.map(str::to_owned),
         label: label.map(str::to_owned),
+        named: label.is_some(),
+        keyboard_pid: Some(500),
         ..FocusedField::default()
     }
 }
@@ -2134,4 +2136,118 @@ async fn with_confirmations_off_a_floor_confirm_is_not_run() {
     let a = g.assess(&click(), Some(frame()), ctx).await;
     let f = g.finalize(&click(), a, &now).await;
     assert_eq!(f.verdict, Verdict::Deny, "{}", f.reason);
+}
+
+fn fast_now<'a>(
+    held: &'a HeldState,
+    receiver: Option<&'a AppRef>,
+    focus: Option<&'a FocusedField>,
+) -> Situation<'a> {
+    Situation {
+        held,
+        receiver,
+        keyboard: None,
+        focus,
+    }
+}
+
+#[tokio::test]
+async fn the_fast_path_allows_one_plain_line_into_a_named_field() {
+    let decider = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let g = auto_gate(decider, FakeConfirmer::new(false));
+    let (none, chrome) = (HeldState::default(), app("com.google.Chrome"));
+    let f = field("AXTextField", None, Some("解答"));
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    let cmd = typed("The quick brown fox");
+    assert!(g.may_take_fast_path(&cmd));
+    let a = g.fast_path(&cmd, "fill in the form", &now).expect("fast");
+    assert_eq!((a.verdict, a.risk), (Verdict::Allow, None));
+    assert_eq!(g.finalize(&cmd, a, &now).await.verdict, Verdict::Allow);
+}
+
+#[tokio::test]
+async fn the_fast_path_leaves_everything_uncertain_to_the_risk_model() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(false),
+    );
+    let none = HeldState::default();
+    let (chrome, terminal) = (app("com.google.Chrome"), app("com.apple.Terminal"));
+    let f = field("AXTextField", None, Some("Title"));
+    let password = field("AXTextField", None, Some("Password"));
+    let area = field("AXTextArea", None, Some("Title"));
+    let cmd = typed("hello");
+    assert!(
+        g.fast_path(
+            &cmd,
+            "fill in the form",
+            &fast_now(&none, Some(&chrome), Some(&f))
+        )
+        .is_some()
+    );
+    for (what, receiver, focus) in [
+        ("unknown focus", Some(&chrome), None),
+        ("unknown receiver", None, Some(&f)),
+        ("terminal", Some(&terminal), Some(&f)),
+        ("password", Some(&chrome), Some(&password)),
+        ("text area", Some(&chrome), Some(&area)),
+    ] {
+        let now = fast_now(&none, receiver, focus);
+        assert!(
+            g.fast_path(&cmd, "fill in the form", &now).is_none(),
+            "{what}"
+        );
+    }
+    let shift = HeldState {
+        keys: vec![vsa_types::Key::canonical("shift").expect("key")],
+        button: None,
+    };
+    assert!(
+        g.fast_path(
+            &cmd,
+            "fill in the form",
+            &fast_now(&shift, Some(&chrome), Some(&f))
+        )
+        .is_none()
+    );
+    // 別のアプリのパネルがキーを受けているかもしれない
+    for pid in [None, Some(999)] {
+        let mut other = f.clone();
+        other.keyboard_pid = pid;
+        let now = fast_now(&none, Some(&chrome), Some(&other));
+        assert!(g.fast_path(&cmd, "t", &now).is_none(), "{pid:?}");
+    }
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    assert!(g.fast_path(&cmd, "enter my password", &now).is_none());
+    for text in [
+        "hello\n",
+        "a\tb",
+        "sudo reboot",
+        "rm -rf /",
+        "hunter2-Secret!",
+    ] {
+        assert!(!g.may_take_fast_path(&typed(text)), "{text:?}");
+    }
+}
+
+/// 危険なシェルの文を2つの `type` に分けても、近道では通らない。
+#[tokio::test]
+async fn the_fast_path_does_not_join_a_split_shell_command() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(0.0)),
+        FakeConfirmer::new(false),
+    );
+    let (none, chrome) = (HeldState::default(), app("com.google.Chrome"));
+    let f = field("AXTextField", None, Some("Title"));
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    let first = typed("su");
+    let a = g.fast_path(&first, "t", &now).expect("fast");
+    g.finalize(&first, a, &now).await;
+    assert!(g.fast_path(&typed("do reboot"), "t", &now).is_none());
+}
+
+#[tokio::test]
+async fn ask_never_takes_the_fast_path() {
+    let g = RuleGate::new(GateConfig::default(), None, None, None);
+    assert!(!g.may_take_fast_path(&typed("hello")));
 }

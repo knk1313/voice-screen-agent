@@ -112,8 +112,13 @@ pub struct FocusedField {
     pub role_description: Option<String>,
     /// 名前、タイトル、プレースホルダーのうち、人が読める最良のもの。
     pub label: Option<String>,
+    /// `label` に、プレースホルダー以外の名前（タイトル、説明、ラベルの要素）があるか。
+    pub named: bool,
     /// `AXIdentifier`。
     pub identifier: Option<String>,
+    /// この欄を読んだアプリのプロセスID。別のアプリがキー入力を受けているとわかったとき
+    /// （`AXFocusedApplication` が別のアプリを返したとき）は `None`。
+    pub keyboard_pid: Option<i32>,
     /// 欄の位置と大きさ（`AXPosition`、`AXSize`）。直前のクリックの点を含むかの確認に使う。
     pub frame: Option<FieldFrame>,
 }
@@ -174,6 +179,23 @@ pub trait SafetyGate: Send + Sync {
         frame: Option<SharedFrame>,
         context: &str,
     ) -> Assessment;
+
+    /// 焦点の入力欄がわかれば、判定モデルの答えを待たずに通せるかもしれないコマンドか。
+    /// true のときだけ、呼び出し側は焦点を読んで [`Self::fast_path`] を呼ぶ。
+    fn may_take_fast_path(&self, _cmd: &ParsedCommand) -> bool {
+        false
+    }
+
+    /// 判定モデルの答えを待たずに通してよければ、その判定。`None` は通常の判定に回す。
+    /// 呼び出し側は、返った判定も [`Self::finalize`] に渡す。`task` は利用者の指示。
+    fn fast_path(
+        &self,
+        _cmd: &ParsedCommand,
+        _task: &str,
+        _now: &Situation<'_>,
+    ) -> Option<Assessment> {
+        None
+    }
 
     /// 評価を最終的な判定にする。`Confirm` のときは、ユーザーに尋ねる。
     /// コマンドの順に、実行の直前で呼ばれる。そのため `now` は、その時点の状況を

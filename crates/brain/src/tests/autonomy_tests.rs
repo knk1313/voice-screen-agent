@@ -431,3 +431,143 @@ async fn the_menu_bar_does_not_show_confirm_for_a_line_that_auto_does_not_ask_ab
             .contains(&vsa_types::AgentState::Paused)
     );
 }
+
+/// 判定モデルの答えに800ミリ秒かかる、近道つきの実行。
+fn fast(replies: Vec<Reply>) -> Harness {
+    let mut h = pausing(replies);
+    h.gate.fast.store(true, std::sync::atomic::Ordering::SeqCst);
+    *lock(&h.gate.delay) = ms(800);
+    h.focus = Some(search_field());
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_fast_path_types_without_waiting_for_the_risk_model_and_still_finalizes() {
+    let h = fast(vec![Reply::text("type \"rust\"\ndone \"x\"\n")]);
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let ex = h.executed();
+    assert_eq!(ex.len(), 1);
+    assert!(ex[0].start - t0 < ms(300), "{:?}", ex[0].start - t0);
+    assert_eq!(lock(&h.gate.finalized)[0], "type \"rust\"");
+    assert_eq!(r.timings[0].risk_backend.as_deref(), Some("fast path"));
+    assert_eq!(r.timings[0].risk, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_focus_waits_for_the_risk_model() {
+    let mut h = fast(vec![Reply::text("type \"rust\"\ndone \"x\"\n")]);
+    h.focus = None;
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(h.executed()[0].start - t0 >= ms(800));
+    assert_ne!(r.timings[0].risk_backend.as_deref(), Some("fast path"));
+}
+
+/// 実時間で測る。焦点を読めないままでも、判定モデルの答えが届いたらすぐ進む。
+#[tokio::test]
+async fn a_focus_read_that_blocks_does_not_delay_the_risk_model() {
+    let mut h = fast(vec![Reply::text("type \"rust\"\ndone \"x\"\n")]);
+    h.focus_block = ms(1500);
+    let t0 = std::time::Instant::now();
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_ne!(r.timings[0].risk_backend.as_deref(), Some("fast path"));
+    let spent = t0.elapsed();
+    assert!(spent >= ms(800) && spent < ms(1300), "{spent:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_at_finalize_still_stops_a_fast_command() {
+    let h = fast(vec![
+        Reply::text("type \"rust\"\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    let stop = h.stop.clone();
+    *lock(&h.gate.on_finalize) = Some(Box::new(move || stop.trigger("test")));
+    let _ = h.brain().run("t").await;
+    assert!(h.executed().is_empty(), "stopped before the input was sent");
+}
+
+/// 考えさせないのは、設定が入っていて、直前の入力がうまくいっただけのターンに限る。
+#[tokio::test(start_paused = true)]
+async fn quick_turns_skip_thinking_only_after_a_clean_type() {
+    for on in [false, true] {
+        let mut h = pausing(vec![
+            Reply::text("type \"one\"\n"),
+            Reply::text("type \"two\"\nclick 99999 5\n"),
+            Reply::text("done \"x\"\n"),
+        ]);
+        h.cfg.quick_turns = on;
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        let sent: Vec<bool> = h.call(0).iter().map(|c| c.request.no_thinking).collect();
+        assert_eq!(sent, [false, on, false], "quick_turns = {on}");
+    }
+}
+
+/// 判定がすでに「危険」と答えていれば、近道は使わない。
+#[tokio::test(start_paused = true)]
+async fn a_finished_risk_answer_is_never_replaced_by_the_fast_path() {
+    let h = fast(vec![
+        Reply::text("wait 2000\ntype \"rust\"\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    h.gate.rule("type", vsa_types::Assessment::deny("risky"));
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(
+        !h.lines().iter().any(|l| l.starts_with("type")),
+        "{:?}",
+        h.lines()
+    );
+}
+
+/// 時間がたっても、クリックした点を含まない欄は、その欄とみなさない。
+#[tokio::test(start_paused = true)]
+async fn the_fast_path_keeps_the_click_check_after_the_settle_time() {
+    for (at, fast_expected) in [("10 10", true), ("700 500", false)] {
+        let h = fast(vec![
+            Reply::text(&format!("click {at}\n")),
+            Reply::text("wait 3000\n"),
+            Reply::text("type \"rust\"\ndone \"x\"\n"),
+        ]);
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        let t = r
+            .timings
+            .iter()
+            .find(|t| t.command.starts_with("type"))
+            .expect("typed");
+        let got = t.risk_backend.as_deref() == Some("fast path");
+        assert_eq!(got, fast_expected, "click {at}");
+    }
+}
+
+/// 入力のあとに画面を進めたら、次のターンは考えさせる。
+#[tokio::test(start_paused = true)]
+async fn quick_turns_think_after_a_key_that_follows_the_text() {
+    let mut h = pausing(vec![
+        Reply::text("type \"one\"\npress return\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    h.cfg.quick_turns = true;
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(h.call(0).iter().all(|c| !c.request.no_thinking));
+}
+
+/// 拒否された行があれば、その前の入力がうまくいっていても、次のターンは考えさせる。
+#[tokio::test(start_paused = true)]
+async fn quick_turns_think_after_a_denied_command() {
+    for reply in ["type \"one\"\nclick 10 10\n", "click 10 10\ntype \"one\"\n"] {
+        let mut h = pausing(vec![Reply::text(reply), Reply::text("done \"x\"\n")]);
+        h.cfg.quick_turns = true;
+        h.gate.rule("click", vsa_types::Assessment::deny("no"));
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert!(h.call(0).iter().all(|c| !c.request.no_thinking));
+    }
+}

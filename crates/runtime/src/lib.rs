@@ -89,6 +89,8 @@ pub struct RuntimeOptions {
     pub auto_pause: Duration,
     /// プランナーが返信の前に考える量。`None` ならモデルの既定。
     pub effort: Option<Effort>,
+    /// 文字入力がうまくいった直後のターンだけ、考えさせない。
+    pub quick_turns: bool,
     /// 同じ画面に戻るループの扱い。
     pub loop_check: LoopCheck,
     /// 環境変数名 -> 値。`None` ならプロセスの環境。
@@ -165,6 +167,7 @@ impl Default for RuntimeOptions {
             max_seconds: DEFAULT_MAX_SECONDS,
             auto_pause: DEFAULT_AUTO_PAUSE,
             effort: vsa_brain::BrainConfig::default().effort,
+            quick_turns: false,
             loop_check: vsa_brain::BrainConfig::default().loop_check,
             key_lookup: None,
             key_envs: Vec::new(),
@@ -368,6 +371,7 @@ impl Runtime {
                 max_seconds: options.max_seconds,
                 auto_pause: options.auto_pause,
                 effort: options.effort,
+                quick_turns: options.quick_turns,
                 loop_check: options.loop_check,
                 drive_elements: options.frames.is_empty(),
             },

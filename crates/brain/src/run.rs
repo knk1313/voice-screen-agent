@@ -67,6 +67,11 @@ pub(crate) struct Run {
     pub last_dispatch_t: Option<f64>,
     /// 最後に、キーボードの焦点を動かしうるコマンド（[`vsa_types::Command::may_move_focus`]）を
     /// ディスパッチした時刻と、それがクリックなら押した点。
+    /// 状態を変えた最後のコマンドが、Return や Tab を含まない文字入力だったか。
+    pub last_was_plain_type: bool,
+    /// 前のリクエストのあとに、断られたか飛ばされた行がある。次のターンは考えさせる
+    /// （`quick_turns`）。あとの行がうまくいっても消さない。
+    pub refused: bool,
     pub focus_move: Option<FocusMove>,
     /// 前のターンが何かを変えた（早期の `step_done` が意味を持つ）。
     pub turn_mutated: bool,
@@ -125,6 +130,8 @@ impl Run {
             scrolled: None,
             last_dispatch_t: None,
             focus_move: None,
+            last_was_plain_type: false,
+            refused: false,
             turn_mutated: false,
             view: watch::Sender::new(View::default()),
             earlier: Vec::new(),
@@ -229,6 +236,15 @@ pub(crate) fn fill_app_responses(timings: &mut [ActionTiming], sh: &Shared) {
     }
 }
 
+/// 打った文が画面に出たときのフィードバックの終わり。
+const TYPED_OK: &str = ": screen changed; verify text.";
+
+/// 前のターンの文字入力がうまくいっただけで、ほかに伝えることがないか。エラー、拒否、
+/// 割り込み、「まだ終わっていない」などは、どれもフィードバックを足すので false になる。
+pub(crate) fn only_typed_ok(feedback: &[String]) -> bool {
+    !feedback.is_empty() && feedback.iter().all(|f| f.ends_with(TYPED_OK))
+}
+
 /// 実行した `type` のあと、画面が変わったかをフィードバックにする。モデルは、打った
 /// 文が画面で見えないと、同じ文をもう一度打つためである。判断は `app_response_t`
 /// ([`fill_app_responses`] で埋めたもの)による。呼ぶ前に埋めておく。
@@ -239,7 +255,7 @@ pub(crate) fn typed_feedback(run: &mut Run, limit: std::time::Duration) {
         };
         let line = cut(&one_line(&t.command), 80);
         let text = if t.app_response_t.is_some() {
-            format!("{line}: screen changed; verify text.")
+            format!("{line}{TYPED_OK}")
         } else {
             format!(
                 "{line}: no screen change in {:.1}s; check field before re-typing.",
