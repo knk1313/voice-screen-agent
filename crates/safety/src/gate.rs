@@ -210,7 +210,7 @@ impl RuleGate {
         }
         if !self.cfg.confirmations {
             let mut a = assessment;
-            if a.unjudged || a.reason.starts_with(FLOOR_REASON) {
+            if a.unjudged || a.reason.contains(FLOOR_REASON) {
                 a.verdict = Verdict::Deny;
                 a.reason
                     .push_str(" (confirmations off, and nothing judged it: not run)");
@@ -336,6 +336,7 @@ impl RuleGate {
             Some(s) if s.risk >= self.cfg.threshold => {
                 let mut a =
                     Assessment::confirm(format!("risk {:.2} >= {}", s.risk, self.cfg.threshold));
+                a.irreversible = true;
                 a.risk = Some(s.risk);
                 a.backend = s.backend;
                 a
@@ -603,15 +604,14 @@ fn floor(a: Assessment, cmd: &ParsedCommand, context: &str) -> Assessment {
         reason: format!("{FLOOR_REASON} (\"{word}\")"),
         unjudged: false,
         pause: false,
+        irreversible: true,
         ..a
     }
 }
 
 /// 利用者の許可なしには実行しない判定。危険度がしきい値以上か、名前の下限。
 fn irreversible(a: &Assessment) -> bool {
-    a.verdict == Verdict::Confirm
-        && !a.unjudged
-        && (a.reason.starts_with("risk ") || a.reason.starts_with(FLOOR_REASON))
+    a.verdict == Verdict::Confirm && !a.unjudged && a.irreversible
 }
 
 /// 要素の説明(`button "Del\"ete" (under the point)`)の役割と、引用の中身

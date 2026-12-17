@@ -1042,11 +1042,33 @@ async fn conclude(
             ));
             return Next::Finish;
         }
+        if !dry && run.approved_turn.is_some_and(|t| t < turn) {
+            // 利用者が承認した取り消せない操作のあと、その結果の画面を見たうえで、モデルは
+            // 終わったと言っている。画面で確かめられないだけで、もう済んでいるかもしれない
+            // (投稿のあと、一覧の先頭に出ないなど)。続けさせると、同じ投稿や送信をやり直す。
+            // ここで終えて、利用者に確かめてもらう。同じ返信の `done` は、結果(確認の
+            // ダイアログなど)を見ずに書いたものなので、次のターンで見させる。
+            sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
+            result.set(RunStatus::Unverified, summary);
+            result.error = Some(format!(
+                "the approved action ran, but the screenshot does not confirm its result \
+                 (step_done p={p:.2} < {:.2}); not repeated: check it yourself",
+                sh.cfg.done_threshold
+            ));
+            return Next::Finish;
+        }
         if !dry && turn < sh.cfg.max_turns {
             sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
-            run.feedback(format!(
-                "Not done yet (p={p:.2}). Check screen and continue."
-            ));
+            run.feedback(if run.approved_turn.is_some() {
+                // 同じ返信で、結果を見ずに `done` を書いた。「続けて」とだけ言うと、やり直す。
+                format!(
+                    "Result not confirmed yet (p={p:.2}), but the approved action already ran. \
+                     Look at the screen: finish a dialog or composer if one is open, otherwise \
+                     do not repeat the action and write done."
+                )
+            } else {
+                format!("Not done yet (p={p:.2}). Check screen and continue.")
+            });
             return Next::Continue;
         }
         let why = if dry {

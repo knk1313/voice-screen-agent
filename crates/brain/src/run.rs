@@ -89,6 +89,14 @@ pub(crate) struct Run {
     pub acted: Vec<String>,
     /// まだ画面の変化を伝えていない `type` の、`timings` の添字。
     pub typed_checks: Vec<usize>,
+    /// 利用者が承認して実行した（中断の前に送られたかもしれない）、取り消せない操作（送信、投稿、
+    /// 削除、支払いなど）。結果が画面で
+    /// 確かめられなくても、同じものを繰り返してはならない。打った文は入れない。パスワードの
+    /// ことがあり、次の確認の窓とログに出るため。
+    pub approved: Vec<String>,
+    /// 最後にそれを実行したターン。そのあとに新しい文を打ったら `None` に戻す。結果を探す
+    /// ためのクリックやスクロールでは戻さない。
+    pub approved_turn: Option<u32>,
     /// この指示で打ち終えたテキスト。古い順。
     pub typed: Vec<String>,
     /// 利用者が操作を引き継いだ時点までに打ち終えたテキスト。引き継ぎのあと、同じ
@@ -140,6 +148,8 @@ impl Run {
             retype: RetypeGuard::default(),
             acted: Vec::new(),
             typed_checks: Vec::new(),
+            approved: Vec::new(),
+            approved_turn: None,
             typed: Vec::new(),
             typed_before_takeover: Vec::new(),
             repeat_refused: None,

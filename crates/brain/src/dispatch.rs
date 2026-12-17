@@ -34,7 +34,7 @@ use crate::run::{
 };
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
-use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode};
+use crate::turn::{Item, Queued, Turn, assess_context, refused_by_mode, target_name};
 use crate::util::{
     Abort, AbortOnDrop, corner, describe_element, halted, point_label, pointer_target, push_capped,
     release, same_app,
@@ -579,6 +579,17 @@ impl<'a> Dispatcher<'a> {
             keyboard: keyboard.as_ref(),
             focus: focus.as_ref(),
         };
+        let mut assessment = assessment;
+        if assessment.verdict == Verdict::Confirm
+            && assessment.irreversible
+            && !self.run.approved.is_empty()
+        {
+            // 確認の窓に出る。利用者が、二重の投稿や送信に気づけるようにする。窓は長い理由の
+            // 途中を省くので、先頭に書く。
+            let start = self.run.approved.len().saturating_sub(3);
+            let done = self.run.approved.get(start..).unwrap_or(&[]).join("、");
+            assessment.reason = format!("この指示で実行済み：{done}／{}", assessment.reason);
+        }
         // プロンプトで過ごした時間は、実行の時間に数えない。操作する実行の
         // `finalize` はすべて尋ねることがある。操作しない実行は、すぐに返る。
         let pause = acts.then(|| sh.pauses.begin());
@@ -756,6 +767,52 @@ impl<'a> Dispatcher<'a> {
             Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
             _ => Some(field),
         }
+    }
+
+    /// 利用者が承認した取り消せない操作を実行したら、繰り返さないように覚える。`ran` は入力が
+    /// 送られたか、`cut_short` は途中で止められて、送られたかわからないか。
+    fn note_approval(
+        &mut self,
+        cmd: &ParsedCommand,
+        written: &str,
+        verdict: &Assessment,
+        ran: bool,
+        cut_short: bool,
+    ) {
+        if !self.sh.cfg.acts() || !(ran || cut_short) {
+            return;
+        }
+        if !(verdict.asked && verdict.irreversible) {
+            // 新しい文を打ったら、次の送信や投稿の準備とみなす。結果を探すためのクリックや
+            // スクロールでは、守りを外さない。
+            if ran && cmd.command.typed_text().is_some() {
+                self.run.approved_turn = None;
+            }
+            return;
+        }
+        // この返信で先に何か操作していたら、ターンの表は古いかもしれない。番号で指す要素は
+        // 実行の直前に照合しているので、名前を信じてよい。
+        let current = cmd.command.element_id().is_some() || self.turn.acts.len() <= 1;
+        let name = target_name(&cmd.command, self.turn.table.as_deref())
+            .filter(|_| current)
+            .map(|n| format!(" [untrusted: {}]", vsa_grammar::quote(&n)))
+            .unwrap_or_default();
+        let what = if cmd.command.typed_text().is_some() {
+            format!("{} (text hidden)", cmd.command.verb())
+        } else {
+            crate::util::cut(written, 80)
+        };
+        let unsure = if ran {
+            ""
+        } else {
+            " (interrupted: may have run)"
+        };
+        push_capped(
+            &mut self.run.approved,
+            format!("{what}{name}{unsure}"),
+            MAX_CONFIRMED,
+        );
+        self.run.approved_turn = Some(self.turn.n);
     }
 
     /// 一時停止か確認の質問で待つ間に、届き先が変わって（認証の画面が出た、別のアプリが前に
@@ -974,6 +1031,7 @@ impl<'a> Dispatcher<'a> {
         if acted {
             self.run.acted_at = self.run.confirmed_total;
         }
+        self.note_approval(cmd, written, verdict, acted || outcome.injected, cut_short);
         let events: Vec<String> = outcome
             .events
             .iter()

@@ -291,6 +291,8 @@ pub(crate) struct ContextInput<'a> {
     pub held: &'a str,
     /// 実行した（または拒否した）コマンドと、その結果。
     pub confirmed: &'a [String],
+    /// 利用者が承認して実行した操作。毎ターン出す。
+    pub approved: &'a [String],
     pub feedback: &'a [String],
     /// `TaskStore::summary()`。
     pub tasks_summary: &'a str,
@@ -468,6 +470,18 @@ pub(crate) fn build_context(c: &ContextInput<'_>) -> String {
                 .join("; ")
         ));
     }
+    if !c.approved.is_empty() {
+        lines.push(format!(
+            "Approved by the user and already run: {}. If one only opened a composer or dialog, \
+             finish that step. Otherwise never do it again for the same item, even if the result \
+             is not visible: write done or say what you could not confirm.",
+            last(c.approved, 6)
+                .iter()
+                .map(|l| one_line(l))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
     if !c.feedback.is_empty() {
         let feedback: Vec<String> = last(c.feedback, 6).iter().map(|f| one_line(f)).collect();
         lines.push(format!("Feedback: {}", feedback.join(" | ")));
@@ -630,6 +644,7 @@ mod tests {
             max_turns: 6,
             held: "none",
             confirmed: &[],
+            approved: &[],
             feedback: &[],
             tasks_summary: "none",
             notes: &[],

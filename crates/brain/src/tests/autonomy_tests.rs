@@ -741,3 +741,166 @@ async fn the_receiver_is_checked_again_after_the_pause() {
         assert_eq!(h.executed().is_empty(), opens, "opens = {opens}");
     }
 }
+
+/// 「ポストする」のクリックに承認が要る実行。`step_done` は `p` と答える。
+fn posting(replies: Vec<Reply>, p: &[Option<f64>]) -> Harness {
+    let mut h = pausing(replies);
+    h.cfg.verify_done = true;
+    h.with_decider = true;
+    h.decider.answer("step_done", p);
+    // 質問のあとも、画面が変わっていないことを確かめられる
+    h.feed
+        .verify_now
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.gate.rule(
+        "click 700 500",
+        vsa_types::Assessment {
+            irreversible: true,
+            ..vsa_types::Assessment::confirm("risk 1.00 >= 0.6")
+        },
+    );
+    h
+}
+
+/// 承認された投稿のあと、結果を画面で確かめられなくても、やり直させずに終える。
+#[tokio::test(start_paused = true)]
+async fn an_approved_action_that_cannot_be_confirmed_ends_the_run_without_a_retry() {
+    let h = posting(
+        vec![
+            Reply::text("click 700 500\n"),
+            Reply::text("done \"posted\"\n"),
+            Reply::text("type \"hello\"\nclick 700 500\n"),
+        ],
+        &[Some(0.05)],
+    );
+    let r = h.brain().run("post hello").await;
+    assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
+    assert_eq!(h.lines(), ["click 700 500 left"], "posted once");
+    assert!(h.provider.user(1).contains("already run: click 700 500"));
+    assert!(r.error.is_some_and(|e| e.contains("not repeated")));
+}
+
+/// 承認のあとも別の作業が続いていたら、繰り返さないよう伝えて続ける。次の確認には、
+/// 承認済みの操作があることを出す。
+#[tokio::test(start_paused = true)]
+async fn work_after_an_approved_action_continues_with_a_warning() {
+    let h = posting(
+        vec![
+            Reply::text("click 700 500\n"),
+            Reply::text("type \"second\"\ndone \"all sent\"\n"),
+            Reply::text("click 700 500\n"),
+            Reply::text("done \"all sent\"\n"),
+        ],
+        &[Some(0.05), Some(0.9)],
+    );
+    let r = h.brain().run("send both").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let after = h.provider.user(2);
+    assert!(after.contains("Not done yet") && after.contains("already run: click 700 500"));
+    let reasons = lock(&h.gate.finalized_reasons).clone();
+    let asked: Vec<&String> = reasons.iter().filter(|r| r.contains("risk")).collect();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked[0].contains("実行済み"));
+    assert!(asked[1].starts_with("この指示で実行済み：click 700 500"));
+}
+
+/// 承認が要っても、やり直せる操作(確認ありのモードの、検索欄の Return など)なら、これまで
+/// どおり続ける。
+#[tokio::test(start_paused = true)]
+async fn an_approved_reversible_action_does_not_end_the_run() {
+    let h = posting(
+        vec![
+            Reply::text("click 600 400\n"),
+            Reply::text("done \"x\"\n"),
+            Reply::text("click 10 10\ndone \"x\"\n"),
+        ],
+        &[Some(0.05), Some(0.9)],
+    );
+    h.gate.rule(
+        "click 600 400",
+        vsa_types::Assessment::confirm("presses Return"),
+    );
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+}
+
+/// 承認のあと、結果を探してスクロールしただけなら、守りは外れない。
+#[tokio::test(start_paused = true)]
+async fn looking_for_the_result_keeps_the_guard() {
+    let h = posting(
+        vec![
+            Reply::text("click 700 500\n"),
+            Reply::text("scroll 400 300 0 300\nclick 10 10\n"),
+            Reply::text("done \"posted\"\n"),
+        ],
+        &[Some(0.05)],
+    );
+    let r = h.brain().run("post hello").await;
+    assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
+    assert_eq!(r.turns, 3);
+    assert!(h.provider.user(2).contains("already run: click 700 500"));
+}
+
+/// 結果の画面を見ずに書いた `done` では終えない。押した先が確認のダイアログや入力欄なら、
+/// 続きが要る。
+#[tokio::test(start_paused = true)]
+async fn a_done_written_before_seeing_the_result_gets_another_look() {
+    let h = posting(
+        vec![
+            Reply::text("click 700 500\ndone \"deleted\"\n"),
+            Reply::text("click 10 10\n"),
+            Reply::text("done \"deleted\"\n"),
+        ],
+        &[Some(0.05), Some(0.9)],
+    );
+    let r = h.brain().run("delete it").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let next = h.provider.user(1);
+    assert!(next.contains("already ran. Look at the screen") && !next.contains("Not done yet"));
+}
+
+/// 承認して打った文(パスワードのことがある)は、次の確認の窓にもモデルへの注意にも出さない。
+#[tokio::test(start_paused = true)]
+async fn approved_text_is_not_shown_again() {
+    let h = posting(
+        vec![
+            Reply::text("type \"hunter2\"\n"),
+            Reply::text("click 700 500\n"),
+            Reply::text("done \"signed in\"\n"),
+        ],
+        &[Some(0.9)],
+    );
+    h.gate.rule(
+        "type",
+        vsa_types::Assessment {
+            irreversible: true,
+            ..vsa_types::Assessment::confirm("risk 1.00 >= 0.6")
+        },
+    );
+    let r = h.brain().run("sign in").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let reasons = lock(&h.gate.finalized_reasons).join("\n");
+    assert!(reasons.contains("type (text hidden)") && !reasons.contains("hunter2"));
+    let told = h.provider.user(1);
+    let line = told
+        .lines()
+        .find(|l| l.starts_with("Approved by the user"))
+        .expect("the approved line");
+    assert!(!line.contains("hunter2"), "{line}");
+}
+
+/// やり直せる操作の承認は、「繰り返すな」の対象にしない(テストのコマンドを打ち直すなど)。
+#[tokio::test(start_paused = true)]
+async fn an_approved_reversible_action_may_be_repeated() {
+    let h = posting(
+        vec![Reply::text("click 600 400\n"), Reply::text("done \"x\"\n")],
+        &[Some(0.9)],
+    );
+    h.gate.rule(
+        "click 600 400",
+        vsa_types::Assessment::confirm("this runs as shell"),
+    );
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert!(!h.provider.user(1).contains("Approved by the user"));
+}
