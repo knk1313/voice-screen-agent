@@ -11,6 +11,8 @@
 //!   settle する(ユーザーの入力ソースを返す)。
 //! - `cargo run -p vsa-macos --example mac_probe -- type-to PID "text"`: 同じことを、
 //!   1つのプロセスに post して行う(Background モードのフォールバック)。
+//! - `cargo run -p vsa-macos --example mac_probe -- displays`: つながっているディスプレイ、
+//!   操作するウィンドウがあるディスプレイ、切り替えて撮る時間(画像は保存しない)
 //! - `cargo run -p vsa-macos --example mac_probe -- perms`: 音声つきの drive 実行に、
 //!   まだ何が足りないか。
 //! - `cargo run -p vsa-macos --example mac_probe -- grab FILE.png`: ポインタの下にある
@@ -132,6 +134,52 @@ fn grab(path: &str) {
     }
 }
 
+/// 操作するウィンドウがあるディスプレイと、それを調べる時間、別のディスプレイに切り替えて
+/// 撮る時間。画像は保存しない。
+fn displays() {
+    let all = vsa_macos::displays();
+    for d in &all {
+        println!(
+            "display {}: {:.0}x{:.0} pt @{}x at {:.0},{:.0}",
+            d.display_id, d.width_pt, d.height_pt, d.scale, d.origin_x, d.origin_y
+        );
+    }
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let front = vsa_macos::frontmost_app_excluding(&[]).map(|a| a.pid);
+        let found = vsa_macos::working_display(front, &[]).map(|d| d.display_id);
+        println!("working display {found:?} in {:?}", started.elapsed());
+    }
+    let Some(first) = all.first() else {
+        return;
+    };
+    let mut grabber = match ScreenshotGrabber::new(first.clone(), GrabOptions::default()) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("no grabber: {e}");
+            return;
+        }
+    };
+    let switch = grabber.display_switch();
+    let mut out = RawImage::empty();
+    for d in all.iter().chain(all.iter()) {
+        switch.set(d.clone());
+        for what in ["first", "next"] {
+            let started = std::time::Instant::now();
+            match grabber.grab_into(1008, &mut out) {
+                Ok(()) => println!(
+                    "display {} {what} grab: {}x{} in {:?}",
+                    grabber.display().display_id,
+                    out.width,
+                    out.height,
+                    started.elapsed()
+                ),
+                Err(e) => println!("display {} failed: {e}", d.display_id),
+            }
+        }
+    }
+}
+
 fn run(args: Vec<String>) {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(1) {
@@ -147,8 +195,9 @@ fn run(args: Vec<String>) {
         },
         "perms" => perms(),
         "grab" => grab(arg(2)),
+        "displays" => displays(),
         _ => println!(
-            "usage: mac_probe apps [SECONDS] | activate PID | type TEXT | type-to PID TEXT | perms | grab FILE.png"
+            "usage: mac_probe apps [SECONDS] | activate PID | type TEXT | type-to PID TEXT | perms | grab FILE.png | displays"
         ),
     }
 }

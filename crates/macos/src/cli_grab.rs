@@ -15,6 +15,8 @@ use image::imageops::FilterType;
 use vsa_types::fit_size;
 use vsa_types::frame::{CaptureError, DisplayGeometry, RawImage, ScreenGrabber};
 
+use crate::DisplaySwitch;
+
 const SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
 const GRAB_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -129,6 +131,7 @@ impl Drop for PrivateDir {
 #[derive(Debug)]
 pub struct CliGrabber {
     display: DisplayGeometry,
+    switch: DisplaySwitch,
     dir: PrivateDir,
     next: AtomicU64,
 }
@@ -153,6 +156,7 @@ impl CliGrabber {
         })?;
         Ok(Self {
             display,
+            switch: DisplaySwitch::default(),
             dir,
             next: AtomicU64::new(0),
         })
@@ -167,6 +171,13 @@ impl CliGrabber {
 const PERMISSION_HELP: &str = "grant Screen Recording to this app (System Settings > Privacy & \
      Security > Screen & System Audio Recording), then restart it";
 
+impl CliGrabber {
+    /// 撮るディスプレイを変えるハンドル。
+    pub fn display_switch(&self) -> DisplaySwitch {
+        self.switch.clone()
+    }
+}
+
 impl ScreenGrabber for CliGrabber {
     fn name(&self) -> &str {
         "screencapture"
@@ -178,6 +189,9 @@ impl ScreenGrabber for CliGrabber {
 
     fn grab_into(&mut self, max_edge: u32, out: &mut RawImage) -> Result<(), CaptureError> {
         let path = self.temp_path();
+        if let Some(display) = self.switch.take() {
+            self.display = display;
+        }
         let result = run_and_read(&screencapture_args(&self.display, &path), &path);
         let _ = std::fs::remove_file(&path);
         *out = decode_and_fit(&result?, max_edge)?;

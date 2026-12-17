@@ -66,8 +66,8 @@ use imp as platform;
 use stub as platform;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vsa_types::frame::DisplayGeometry;
@@ -133,6 +133,22 @@ impl FilterInvalidator {
     }
 }
 
+/// [`ScreenshotGrabber`] と [`CliGrabber`] に、次の grab から別のディスプレイを撮らせる
+/// ハンドル。clone が軽く、grabber がキャプチャスレッドに移った後も使える。
+#[derive(Clone, Debug, Default)]
+pub struct DisplaySwitch(Arc<Mutex<Option<DisplayGeometry>>>);
+
+impl DisplaySwitch {
+    pub fn set(&self, display: DisplayGeometry) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(display);
+    }
+
+    /// 頼まれたディスプレイ。1回だけ返す。
+    pub(crate) fn take(&self) -> Option<DisplayGeometry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 /// [`ScreenshotGrabber`] が画像から除外するもの。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrabOptions {
@@ -178,6 +194,13 @@ pub fn display_under_cursor() -> Option<DisplayGeometry> {
     let p = cursor_position()?;
     let all = displays();
     windows::display_at(&all, p).cloned()
+}
+
+/// 操作するウィンドウがあるディスプレイ([`windows::working_display`])。ウィンドウの一覧を
+/// 1回読むだけである。
+pub fn working_display(pid: Option<i32>, skip_pids: &[i32]) -> Option<DisplayGeometry> {
+    let all = displays();
+    windows::working_display(&platform::on_screen_windows(), &all, pid, skip_pids).cloned()
 }
 
 /// ポインタの位置(グローバルポイント)。
