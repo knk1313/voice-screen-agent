@@ -26,6 +26,7 @@ use vsa_types::{
 
 use crate::brain::Shared;
 use crate::chain;
+use crate::config::FocusFn;
 use crate::inspect;
 use crate::log::kinds;
 use crate::run::{
@@ -41,6 +42,12 @@ use crate::util::{
 
 const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 const FOCUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+/// 近道（[`Dispatcher::fast_path`]）で、焦点を調べるのにかける時間の上限。判定モデルの答え
+/// （ふつう500ミリ秒以上）を裏で待っている間に終わる長さにし、外れても遅くしない。
+const FAST_FOCUS_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+/// 焦点を動かしうる操作からこの秒数がたてば、画面の変化を待たずに焦点を読む（近道だけ）。
+/// クリックした点を欄が含むかは、時間がたっても確かめる。
+const FOCUS_SETTLED_S: f64 = 1.0;
 
 /// executor に渡したコマンド（dry-run なら渡すはずだったコマンド）がどうなったか。
 /// ログ、モデルのコンテキスト、ターミナルが使う言葉で表す。`ok`、
@@ -85,6 +92,8 @@ pub(crate) struct Dispatcher<'a> {
     waited: Option<(u32, u64)>,
     /// 直前の `open` のあとの自動の待ちのミリ秒。ログ用。
     settled: Option<u64>,
+    /// 今の `type #N` は近道で通した。欄にはもう焦点があるので、クリックせずにその場で打つ。
+    in_place: bool,
 }
 
 /// このターンで成功した `open` の行と、そのあとにキー入力を続けてよいか。
@@ -132,6 +141,7 @@ impl<'a> Dispatcher<'a> {
             defer: None,
             waited: None,
             settled: None,
+            in_place: false,
         }
     }
 
@@ -408,6 +418,15 @@ impl<'a> Dispatcher<'a> {
         assess: Option<AbortOnDrop<Assessment>>,
         timing: &mut ActionTiming,
     ) -> Result<Assessment, NotRun> {
+        self.in_place = false;
+        let (assess, fast) = self.fast_or_assessed(cmd, assess).await?;
+        if let Some(fast) = fast {
+            self.in_place = matches!(cmd.command, Command::TypeElement { .. });
+            let (verdict, _) = self.finalize(cmd, fast).await?;
+            timing.verdict = Some(verdict.verdict);
+            timing.risk_backend = Some(verdict.backend.clone());
+            return Ok(verdict);
+        }
         // この返信がすでに操作を行ったあとは、画面で判定するコマンドは、
         // その結果が写っているフレームで判定する。モデルが書いている間に
         // （ターンのフレームで）始めた評価は捨てる。
@@ -583,10 +602,103 @@ impl<'a> Dispatcher<'a> {
         Ok((verdict, answered_t))
     }
 
+    /// 近道と、裏で進んでいる判定を競わせる。判定が先に（またはすでに）終わっていれば、
+    /// 必ずそれを使う。出ている「危険」を近道で捨てず、答えがあるのに焦点を待つこともない。
+    async fn fast_or_assessed(
+        &mut self,
+        cmd: &ParsedCommand,
+        assess: Option<AbortOnDrop<Assessment>>,
+    ) -> Result<(Option<AbortOnDrop<Assessment>>, Option<Assessment>), NotRun> {
+        let Some(mut handle) = assess else {
+            return Ok((None, self.fast_path(cmd).await?));
+        };
+        let judged = tokio::select! {
+            biased;
+            a = handle.wait() => a,
+            fast = self.fast_path(cmd) => {
+                // 通せたら、判定モデルの答えは要らない。ハンドルを捨てて問い合わせをやめる。
+                return Ok(match fast? {
+                    Some(fast) => (None, Some(fast)),
+                    None => (Some(handle), None),
+                });
+            }
+        };
+        let judged =
+            judged.unwrap_or_else(|e| Assessment::deny(format!("the safety check failed: {e}")));
+        Ok((Some(AbortOnDrop::spawn(std::future::ready(judged))), None))
+    }
+
+    /// 判定モデルの答えを待たずに通せるなら、その判定。焦点の入力欄を読み、gate が決める。
+    /// 読めない、間に合わない、gate が通さないときは `None`（通常の判定に回す）。
+    async fn fast_path(&mut self, cmd: &ParsedCommand) -> Result<Option<Assessment>, NotRun> {
+        let sh = self.sh;
+        let (true, true, Some(read)) = (
+            sh.cfg.acts(),
+            sh.gate.may_take_fast_path(cmd),
+            sh.focus.clone(),
+        ) else {
+            return Ok(None);
+        };
+        let now = sh.clock.now();
+        let moved = self.run.focus_move;
+        let settled = moved.is_none_or(|m| now - m.t >= FOCUS_SETTLED_S);
+        let field = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => return Err(NotRun::Halted),
+            f = tokio::time::timeout(FAST_FOCUS_BUDGET, Self::read_focus(sh, moved, !settled, read)) => {
+                f.ok().flatten()
+            }
+        };
+        let Some(field) = field.filter(|f| self.types_into(&cmd.command, f)) else {
+            return Ok(None);
+        };
+        if moved.is_some_and(|m| m.click.is_some()) {
+            // 焦点がクリックした欄にあると確かめた。このあと欄の位置がずれても、もう比べない。
+            self.run.focus_move = None;
+        }
+        let held = self.sink.held();
+        let receiver = sh.receiver.as_ref().and_then(|f| f());
+        let keyboard = sh.keyboard.as_ref().and_then(|f| f());
+        Ok(sh.gate.fast_path(
+            cmd,
+            &self.run.judged_task(),
+            &Situation {
+                held: &held,
+                receiver: receiver.as_ref(),
+                keyboard: keyboard.as_ref(),
+                focus: Some(&field),
+            },
+        ))
+    }
+
+    /// `cmd` の文が、クリックしなくても、焦点のある欄 `field` に入るか。`type` はいつも焦点に
+    /// 打つ。`type #N` は、ターンの表で #N が空で焦点があり、いま読んだ欄が、名前も位置も #N と
+    /// 合うときだけ。
+    fn types_into(&self, cmd: &Command, field: &FocusedField) -> bool {
+        let Command::TypeElement { id, .. } = cmd else {
+            return true;
+        };
+        let Some(table) = self
+            .turn
+            .table
+            .as_deref()
+            .filter(|t| t.focused == Some(*id))
+        else {
+            return false;
+        };
+        // 文の入っている欄は、クリックで選択を解いて位置を決めてから打つ。その場で打つと、
+        // 選択中の文を置き換えてしまう。
+        let empty = |e: &&vsa_types::Element| e.value.as_deref().is_none_or(str::is_empty);
+        let Some(el) = table.get(*id).filter(|e| e.enabled).filter(empty) else {
+            return false;
+        };
+        let center = self.turn.mapping.to_global(el.rect.center());
+        let same_name = crate::util::element_name(el)
+            .is_some_and(|n| field.label.as_deref().is_some_and(|l| l.contains(n)));
+        same_name && field.role == el.role && field.frame.is_some_and(|f| f.contains(center))
+    }
+
     /// 一時停止を省いてよいかの判断に使う、焦点の入力欄。`type`（要素の指定なし）だけが読む。
-    /// 直前に焦点を動かしうるコマンドがあれば、そのあとに変化したフレームを
-    /// [`FOCUS_FRAME_WAIT`] まで待つ。来なければ不明。クリックなら、欄がその点を含むことも
-    /// 確かめる。読み取りは別のスレッドで、[`FOCUS_READ_TIMEOUT`] で打ち切る。
     async fn focus_for(
         sh: &Shared,
         moved: Option<FocusMove>,
@@ -598,31 +710,33 @@ impl<'a> Dispatcher<'a> {
         else {
             return Ok(None);
         };
-        let work = async move {
-            if let Some(m) = moved
-                && sh
-                    .feed
-                    .wait_change_after(m.t, FOCUS_FRAME_WAIT)
-                    .await
-                    .is_none()
-            {
-                return None;
-            }
-            let read = tokio::task::spawn_blocking(move || read());
-            let field = tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
-                .await
-                .ok()?
-                .ok()??;
-            let clicked = moved.and_then(|m| m.click);
-            match clicked {
-                Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
-                _ => Some(field),
-            }
-        };
         tokio::select! {
             biased;
             () = halted(&sh.stop, &sh.interrupt) => Err(NotRun::Halted),
-            f = work => Ok(f),
+            f = Self::read_focus(sh, moved, true, read) => Ok(f),
+        }
+    }
+
+    /// 焦点の入力欄を読む。直前に焦点を動かしうるコマンドがあれば、そのあとに変化したフレームを
+    /// [`FOCUS_FRAME_WAIT`] まで待つ。来なければ不明。クリックなら、欄がその点を含むことも
+    /// 確かめる。読み取りは別のスレッドで、[`FOCUS_READ_TIMEOUT`] で打ち切る。
+    async fn read_focus(
+        sh: &Shared,
+        moved: Option<FocusMove>,
+        wait_frame: bool,
+        read: FocusFn,
+    ) -> Option<FocusedField> {
+        if let Some(m) = moved.filter(|_| wait_frame) {
+            sh.feed.wait_change_after(m.t, FOCUS_FRAME_WAIT).await?;
+        }
+        let read = tokio::task::spawn_blocking(move || read());
+        let field = tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
+            .await
+            .ok()?
+            .ok()??;
+        match moved.and_then(|m| m.click) {
+            Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
+            _ => Some(field),
         }
     }
 
@@ -744,7 +858,8 @@ impl<'a> Dispatcher<'a> {
             .max(timing.line_done_t);
         timing.dispatched_t = Some(dispatched);
         timing.via = Some(outcome.via);
-        if cmd.command.may_move_focus() {
+        // その場で打った文は、Tab も Return も含まないので、焦点を動かさない。
+        if cmd.command.may_move_focus() && !self.in_place {
             let click = match &cmd.command {
                 Command::Click { at, .. } | Command::Double { at } => Some(*at),
                 Command::Drag { to, .. } => Some(*to),
@@ -757,6 +872,10 @@ impl<'a> Dispatcher<'a> {
         }
         if cmd.command.is_mutating() {
             self.run.last_dispatch_t = Some(dispatched);
+            self.run.last_was_plain_type = cmd
+                .command
+                .typed_text()
+                .is_some_and(|t| !vsa_types::text_presses_keys(t));
             self.turn.mutated = true;
             self.turn.acts.push(cmd.as_written().to_owned());
         }
@@ -954,6 +1073,7 @@ impl<'a> Dispatcher<'a> {
         let reason = "not run: already typed before the user took over";
         self.run.confirm(format!("{written} ({reason})"));
         self.run.repeat_refused = Some(written.to_owned());
+        self.run.refused = true;
         self.sh.log(
             kinds::SKIPPED,
             json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
@@ -985,6 +1105,7 @@ impl<'a> Dispatcher<'a> {
     /// 直前の2ターンで、画面を変えずに同じ操作が走った([`crate::repeat`])。
     /// この行も、返信の残りも実行しない。
     fn repeated(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        self.run.refused = true;
         // 返信の残りは、この行が実行された前提で書かれている。
         self.abort.set();
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
@@ -1007,6 +1128,7 @@ impl<'a> Dispatcher<'a> {
         verdict: &Assessment,
         mut timing: ActionTiming,
     ) {
+        self.run.refused = true;
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
         if verdict.asked {
             // 利用者が許可しなかった。返信の残りは、この行が実行された前提で書かれて
@@ -1234,10 +1356,16 @@ impl<'a> Dispatcher<'a> {
                 }
                 let sh = self.sh;
                 let frame = Arc::clone(&self.turn.frame);
+                let mut cmd = cmd.clone();
+                if self.in_place
+                    && let Command::TypeElement { text, .. } = cmd.command
+                {
+                    cmd.command = Command::Type { text };
+                }
                 return tokio::select! {
                     biased;
                     () = halted(&sh.stop, &sh.interrupt) => None,
-                    o = self.sink.execute(cmd, Some(&frame)) => Some(o),
+                    o = self.sink.execute(&cmd, Some(&frame)) => Some(o),
                 };
             }
         };

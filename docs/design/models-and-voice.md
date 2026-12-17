@@ -30,7 +30,7 @@ Freefallの対応箇所：`providers/base.py`、`anthropic.py`、`openai_compati
 Claude Haiku 5.5は、何も指定しないと返信の前に考える（思考は既定でオン、量は`medium`）。思考は画面に出ないが、出力トークンとして`max_tokens`に数えられ、最初のコマンド行が届くまでの時間をそのまま延ばす（[公式の文書](https://platform.claude.com/docs/en/build-with-claude/effort)）。そこで、プランナーと判定モデルのリクエストに`output_config: {"effort": "low"}`を付ける。プランナーの量は`--effort`で変えられる（`default`ならモデルの既定）。判定モデルは短い分類なので、常に`low`にし、思考も切る（`thinking: {"type": "disabled"}`）。
 
 - `effort`を受け付けないモデル（Haiku 4.5など）に送ると400になるため、Anthropicの接続は、名前が対応する系統（`claude-haiku-5`、`claude-sonnet-5`、`claude-opus-5`、`claude-opus-4-5`〜`4-8`、`claude-sonnet-4-6`、`claude-fable-5`、`claude-mythos-5`）のときだけ送る。OpenAI系には送らない
-- プランナーには`thinking`を送らない（適応的な思考のまま）。判定モデルの思考を切る指定は、名前が`claude-haiku-5`のときだけ送る。Opus 5.5などでは400になり、Haiku 5.5でも`effort`が`high`以下のときしか効かないため
+- プランナーには`thinking`を送らない（適応的な思考のまま）。`--quick-turns`（既定はオフ）を付けると、直前の操作が`type`で、うまくいっただけのターンに限り、思考を切る。エラー、拒否、割り込み、完了の差し戻しのあとと、音声の入力がある実行では考えさせる。判定モデルの思考を切る指定は、名前が`claude-haiku-5`のときだけ送る。Opus 5.5などでは400になり、Haiku 5.5でも`effort`が`high`以下のときしか効かないため
 - プランナーの`max_tokens`は1500にする。600では、思考だけで上限に達し、コマンドのない返信になることがあった
 
 ### キャッシュの効き方

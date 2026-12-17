@@ -14,6 +14,10 @@ pub(crate) struct RawFocus {
     pub subrole: Option<String>,
     pub role_description: Option<String>,
     pub title: Option<String>,
+    /// 欄の名前を示す別の要素（`AXTitleUIElement`）の文字。
+    pub title_element: Option<String>,
+    /// ラベルの要素はあるが、文字を読めなかった。何の欄かわからない。
+    pub label_unreadable: bool,
     pub description: Option<String>,
     pub placeholder: Option<String>,
     pub identifier: Option<String>,
@@ -28,10 +32,9 @@ fn clean(v: Option<String>) -> Option<String> {
 pub(crate) fn map_focus(raw: RawFocus) -> Option<FocusedField> {
     let role = clean(raw.role)?;
     let mut parts: Vec<String> = Vec::new();
-    for part in [raw.title, raw.description, raw.placeholder]
-        .into_iter()
-        .filter_map(clean)
-    {
+    let names = [raw.title, raw.title_element, raw.description].map(clean);
+    let named = !raw.label_unreadable && names.iter().any(Option::is_some);
+    for part in names.into_iter().chain([clean(raw.placeholder)]).flatten() {
         if !parts.contains(&part) {
             parts.push(part);
         }
@@ -41,7 +44,9 @@ pub(crate) fn map_focus(raw: RawFocus) -> Option<FocusedField> {
         subrole: clean(raw.subrole),
         role_description: clean(raw.role_description),
         label: (!parts.is_empty()).then(|| parts.join(" / ")),
+        named,
         identifier: clean(raw.identifier),
+        keyboard_pid: None,
         frame: raw.frame,
     })
 }
@@ -61,6 +66,7 @@ pub(crate) fn read_focused_field<N: AxNode>(app: &N) -> Option<FocusedField> {
             attr::IDENTIFIER,
             attr::POSITION,
             attr::SIZE,
+            attr::TITLE_UI_ELEMENT,
         ])
         .ok()?
         .into_iter();
@@ -70,6 +76,8 @@ pub(crate) fn read_focused_field<N: AxNode>(app: &N) -> Option<FocusedField> {
         subrole: next(),
         role_description: next(),
         title: next(),
+        title_element: None,
+        label_unreadable: false,
         description: next(),
         placeholder: next(),
         identifier: next(),
@@ -80,7 +88,33 @@ pub(crate) fn read_focused_field<N: AxNode>(app: &N) -> Option<FocusedField> {
         (Some(p), Some(s)) => frame_of(&p, &s),
         _ => None,
     };
+    if let Some(label) = v.next().and_then(AttrValue::into_node) {
+        raw.title_element = label_text(&label);
+        raw.label_unreadable = raw.title_element.is_none();
+    }
     map_focus(raw)
+}
+
+/// ラベルの要素の文字。値を読むのは、打ち込めない静的な文字のときだけ。
+fn label_text<N: AxNode>(label: &N) -> Option<String> {
+    let mut v = label
+        .read_attrs(&[attr::ROLE, attr::TITLE, attr::DESCRIPTION])
+        .ok()?
+        .into_iter()
+        .map(|a| a.text());
+    let role = v.next().flatten();
+    let filled = |t: &String| !t.trim().is_empty();
+    let name = v.flatten().find(filled);
+    if name.is_some() || role.as_deref() != Some("AXStaticText") {
+        return name;
+    }
+    label
+        .read_attrs(&[attr::VALUE])
+        .ok()?
+        .into_iter()
+        .next()?
+        .text()
+        .filter(filled)
 }
 
 fn frame_of<N>(pos: &AttrValue<N>, size: &AttrValue<N>) -> Option<FieldFrame> {
@@ -227,5 +261,33 @@ mod tests {
         );
         assert_eq!(tree.calls_for(field).len(), 1);
         assert!(!tree.value_requested(field));
+    }
+
+    #[test]
+    fn a_separate_label_element_names_the_field_and_a_placeholder_alone_does_not() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let field = tree.add(NodeSpec::new("AXTextField").placeholder("Enter here"));
+        tree.set_focused(Some(field));
+        let f = read_focused_field(&tree.node(app)).expect("field");
+        assert!(!f.named);
+        let label = tree.add(NodeSpec::new("AXStaticText").value("Password"));
+        tree.set_node_attr(field, "AXTitleUIElement", label);
+        let f = read_focused_field(&tree.node(app)).expect("field");
+        assert!(f.named);
+        assert_eq!(f.label.as_deref(), Some("Password / Enter here"));
+    }
+
+    #[test]
+    fn a_label_element_without_readable_text_leaves_the_field_unnamed() {
+        let tree = FakeTree::new();
+        let app = tree.add(NodeSpec::new("AXApplication"));
+        let field = tree.add(NodeSpec::new("AXTextField"));
+        tree.set_string(field, "AXDescription", "Enter value");
+        tree.set_focused(Some(field));
+        assert!(read_focused_field(&tree.node(app)).expect("field").named);
+        let label = tree.add(NodeSpec::new("AXGroup"));
+        tree.set_node_attr(field, "AXTitleUIElement", label);
+        assert!(!read_focused_field(&tree.node(app)).expect("field").named);
     }
 }

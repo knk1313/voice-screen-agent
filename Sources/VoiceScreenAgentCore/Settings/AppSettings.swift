@@ -36,6 +36,8 @@ public struct AppSettings: Equatable, Sendable {
     public var maxSeconds: Int = AppSettings.defaultMaxSeconds
     /// 破壊的な操作の前に待つ秒数（auto のとき）。0 で待たない
     public var autoPauseSeconds: Int = AppSettings.defaultAutoPauseSeconds
+    /// 文字入力がうまくいった直後のターンだけ、モデルに考えさせない
+    public var quickTurns: Bool = false
     /// ローカルAPIのポート
     public var port: Int = AppSettings.defaultPort
 
@@ -82,6 +84,7 @@ public struct AppSettings: Equatable, Sendable {
         static let maxTurns = "maxTurns"
         static let maxSeconds = "maxSeconds"
         static let autoPauseSeconds = "autoPauseSeconds"
+        static let quickTurns = "quickTurns"
         static let port = "port"
     }
 
@@ -103,6 +106,9 @@ public struct AppSettings: Equatable, Sendable {
         if let value = defaults.object(forKey: Key.autoPauseSeconds) as? Int {
             s.autoPauseSeconds = value
         }
+        if let value = defaults.object(forKey: Key.quickTurns) as? Bool {
+            s.quickTurns = value
+        }
         if let value = defaults.object(forKey: Key.port) as? Int {
             s.port = value
         }
@@ -117,6 +123,7 @@ public struct AppSettings: Equatable, Sendable {
         defaults.set(s.maxTurns, forKey: Key.maxTurns)
         defaults.set(s.maxSeconds, forKey: Key.maxSeconds)
         defaults.set(s.autoPauseSeconds, forKey: Key.autoPauseSeconds)
+        defaults.set(s.quickTurns, forKey: Key.quickTurns)
         defaults.set(s.port, forKey: Key.port)
     }
 }

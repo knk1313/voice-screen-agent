@@ -91,7 +91,7 @@ VSA_MAX_EDGE=1280 vsa run --provider fake:demo --text "search for Jev" --frames 
 
 `--autonomy ask`は、慎重なモードである。クリックとキー入力は、新しいスクリーンショットをもとに判定モデルが危険度を判断する。判定したときと画面が同じように見える間だけ実行し、危険なものはターミナルで`[y/N]`と尋ねる。詳しい動きは次の「モードと`--live`」にある。
 
-1つの作業の上限は、`--max-turns N`（既定30）と`--max-seconds S`（既定300）で決める。モデルが返信の前に考える量は`--effort low|medium|high|default`（既定`low`。`default`はモデルの既定）で変えられる。高いほど1ターンが遅くなる（[考える量](design/models-and-voice.md#考える量)）。同じ画面に戻るループの扱いは`--loop-check off|log|feedback|escalate`（既定`log`。環境変数`VSA_LOOP_CHECK`）で変えられる（[ループ](design/turn-loop.md#同じ画面に戻るループ)）。
+1つの作業の上限は、`--max-turns N`（既定30）と`--max-seconds S`（既定300）で決める。モデルが返信の前に考える量は`--effort low|medium|high|default`（既定`low`。`default`はモデルの既定）で変えられる。高いほど1ターンが遅くなる。`--quick-turns`（`VSA_QUICK_TURNS=1`でも同じ）は、文字入力がうまくいった直後のターンだけ考えさせない（[考える量](design/models-and-voice.md#考える量)）。同じ画面に戻るループの扱いは`--loop-check off|log|feedback|escalate`（既定`log`。環境変数`VSA_LOOP_CHECK`）で変えられる（[ループ](design/turn-loop.md#同じ画面に戻るループ)）。
 
 ## Webのページ
 

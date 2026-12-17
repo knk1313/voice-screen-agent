@@ -19,6 +19,7 @@ struct SettingsTests {
         #expect(s.maxTurns == 30)
         #expect(s.maxSeconds == 300)
         #expect(s.autoPauseSeconds == 3)
+        #expect(!s.quickTurns)
         #expect(s.port == 47821)
     }
 
@@ -30,6 +31,7 @@ struct SettingsTests {
         s.maxTurns = 50
         s.maxSeconds = 600
         s.autoPauseSeconds = 0
+        s.quickTurns = true
         s.port = 50000
         s.save(to: defaults)
         #expect(AppSettings.load(from: defaults) == s)
@@ -113,6 +115,13 @@ struct SettingsTests {
         let args = ServerArguments.build(settings: AppSettings(), protectPID: 1, rotateToken: true)
         #expect(args.last == "--rotate-token")
         #expect(!ServerArguments.build(settings: AppSettings(), protectPID: 1).contains("--rotate-token"))
+    }
+
+    @Test func 連続入力を速くする設定は選んだときだけ渡す() {
+        var s = AppSettings()
+        #expect(!ServerArguments.build(settings: s, protectPID: 1).contains("--quick-turns"))
+        s.quickTurns = true
+        #expect(ServerArguments.build(settings: s, protectPID: 1).contains("--quick-turns"))
     }
 
     @Test func 引数は範囲に収めた値を使う() {

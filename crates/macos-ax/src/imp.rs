@@ -606,7 +606,16 @@ impl DriveElementSource {
     /// 最前面のアプリの、キーボードの焦点を持つ入力欄(役割と名前だけで、値は読まない)。
     /// 読めないときは `None`。ブロックする呼び出しである。
     pub fn focused_field(&self) -> Option<vsa_types::FocusedField> {
-        self.core.focused_field()
+        let mut field = self.core.focused_field()?;
+        // 読んだあとに確かめる。前面のアプリを切り替えないパネルがキーを受けていれば、
+        // 読んだ欄には届かない。macOS が答えないことがあり（kAXErrorCannotComplete）、
+        // そのときは前面のアプリに届くとみなす。
+        let read_from = self.core.pid();
+        field.keyboard_pid = match focused_app_pid() {
+            Some(p) if Some(p) != read_from => None,
+            _ => read_from,
+        };
+        Some(field)
     }
 }
 

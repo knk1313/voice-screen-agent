@@ -22,6 +22,9 @@ public enum ServerArguments {
             "--auto-pause", String(s.autoPauseSeconds),
             "--stop-key", "esc",
         ]
+        if s.quickTurns {
+            args.append("--quick-turns")
+        }
         if rotateToken {
             args.append("--rotate-token")
         }

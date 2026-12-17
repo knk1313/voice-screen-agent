@@ -121,6 +121,10 @@ struct SettingsView: View {
             SettingsDivider()
             stepperRow("破壊的な操作の前の待ち", "\(draft.autoPauseSeconds) 秒",
                        value: $draft.autoPauseSeconds, in: AppSettings.autoPauseRange, step: 1)
+            SettingsDivider()
+            SettingsToggleRow("連続入力を速くする",
+                              subtitle: "文字入力がうまくいった直後は、モデルに考えさせずに次へ進む。画面の読み違いが増えることがある",
+                              isOn: $draft.quickTurns)
         }
     }
 

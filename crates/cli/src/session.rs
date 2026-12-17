@@ -175,6 +175,7 @@ pub fn options(
         max_seconds: a.max_seconds,
         auto_pause: Duration::from_secs_f64(a.auto_pause),
         effort: a.effort.0,
+        quick_turns: a.quick_turns,
         loop_check: a.loop_check,
         key_lookup: None,
         key_envs,

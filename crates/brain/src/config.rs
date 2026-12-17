@@ -47,6 +47,9 @@ pub struct BrainConfig {
     pub max_tokens: u32,
     /// プランナーが返信の前に考える量。`None` ならモデルの既定（Haiku 5.5 は medium）。
     pub effort: Option<Effort>,
+    /// 文字入力がうまくいった直後のターンだけ、モデルに考えさせない。最初のターンと、
+    /// エラー、割り込み、完了の差し戻しのあとは考えさせる。思考を切れないモデルでは無視する。
+    pub quick_turns: bool,
     /// 同じ画面に戻るループの扱い。
     pub loop_check: LoopCheck,
     /// 操作のあと、画面が反応するのを待つ時間。
@@ -112,6 +115,7 @@ impl Default for BrainConfig {
             max_seconds: 300.0,
             max_tokens: 1500,
             effort: Some(Effort::Low),
+            quick_turns: false,
             loop_check: LoopCheck::Log,
             app_response_timeout: Duration::from_millis(1500),
             mode: Mode::Drive,

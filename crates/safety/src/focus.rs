@@ -55,7 +55,7 @@ fn splits_camel(prev: char, c: char) -> bool {
     prev.is_lowercase() && c.is_uppercase()
 }
 
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut prev: Option<char> = None;

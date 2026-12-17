@@ -12,15 +12,18 @@ use vsa_types::{
     Verdict,
 };
 
+use crate::fast::{is_plain_field, is_plain_line, looks_secret, mentions_secret};
 use crate::focus::{is_one_line_then_return, is_search_or_address_bar};
 use crate::keys::{confirm_combo, held_check};
 use crate::rules::{
-    MULTILINE_REASON, Receiver, keyboard_check, needs_risk_check, receiver_check, rule_check,
-    sends_image,
+    MULTILINE_REASON, Receiver, is_terminal_app, keyboard_check, needs_risk_check, receiver_check,
+    rule_check, sends_image,
 };
 use crate::shell::{shell_assessment, shell_text};
 use crate::words::{backs_out, risky_word};
 
+/// 近道で通した判定の `backend`。
+const FAST_BACKEND: &str = "fast path";
 /// 理由に含める decider のエラーの最大文字数。
 const MAX_ERROR_CHARS: usize = 120;
 /// リスクのコンテキストの中で、brain が要素の行に付ける目印。
@@ -439,6 +442,46 @@ impl SafetyGate for RuleGate {
             out.reason.push_str(&target);
         }
         out
+    }
+
+    /// `Auto` の、固定のルールに当たらない1行の `type` と `type #N` だけ。`type #N` は、
+    /// 呼び出し側が、その要素にすでに焦点があると確かめたときだけ [`Self::fast_path`] に回す。
+    fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
+        self.cfg.autonomy == Autonomy::Auto
+            && cmd
+                .command
+                .typed_text()
+                .is_some_and(|t| is_plain_line(t) && !looks_secret(t))
+            && rule_check(&cmd.command).is_none()
+    }
+
+    /// 名前のある普通の1行の入力欄に打つだけなら、判定モデルに尋ねない([`crate::fast`])。
+    /// 届き先がわからないかターミナルのとき、欄のアプリがキーの届くアプリと違うとき、
+    /// 指示か文が秘密の情報に見えるとき、キーかボタンを押さえているとき、前の `type` と
+    /// つなげると危険なシェルの文になるときは、通常の判定に回す。
+    fn fast_path(
+        &self,
+        cmd: &ParsedCommand,
+        task: &str,
+        now: &Situation<'_>,
+    ) -> Option<Assessment> {
+        let ok = self.may_take_fast_path(cmd)
+            && now.held.is_empty()
+            && now.keyboard.is_none()
+            && now.receiver.is_some_and(|app| !is_terminal_app(app))
+            && now.focus.is_some_and(|f| {
+                is_plain_field(f)
+                    && f.keyboard_pid.is_some()
+                    && f.keyboard_pid == now.receiver.map(|app| app.pid)
+            })
+            && !mentions_secret(task)
+            && self.sequence_check(&cmd.command).is_none();
+        ok.then(|| {
+            let mut a = Assessment::allow();
+            a.backend = FAST_BACKEND.to_owned();
+            a.reason = "one plain line into an ordinary text field".to_owned();
+            a
+        })
     }
 
     /// コマンドを実行する瞬間にしか分からないルールを加え、結果が `Confirm` なら

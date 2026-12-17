@@ -184,6 +184,8 @@ impl Command {
             | Self::PressElement { .. }
             | Self::TypeElement { .. }
             | Self::FocusElement { .. } => true,
+            // 文の中の Tab と Return は、キーとして送る
+            Self::Type { text } => crate::key::text_presses_keys(text),
             Self::Press { keys } => keys.iter().any(|k| {
                 matches!(
                     k.base_name(),

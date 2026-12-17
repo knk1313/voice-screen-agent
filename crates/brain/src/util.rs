@@ -29,6 +29,11 @@ impl<T: Send + 'static> AbortOnDrop<T> {
     }
 
     pub(crate) async fn join(mut self) -> Result<T, JoinError> {
+        self.wait().await
+    }
+
+    /// 終わるまで待つ。結果を受け取ったあとに、もう一度呼んではならない。
+    pub(crate) async fn wait(&mut self) -> Result<T, JoinError> {
         (&mut self.0).await
     }
 }
