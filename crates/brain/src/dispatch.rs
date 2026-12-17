@@ -92,6 +92,8 @@ pub(crate) struct Dispatcher<'a> {
     waited: Option<(u32, u64)>,
     /// 直前の `open` のあとの自動の待ちのミリ秒。ログ用。
     settled: Option<u64>,
+    /// 今の `type #N` は近道で通した。欄にはもう焦点があるので、クリックせずにその場で打つ。
+    in_place: bool,
 }
 
 /// このターンで成功した `open` の行と、そのあとにキー入力を続けてよいか。
@@ -139,6 +141,7 @@ impl<'a> Dispatcher<'a> {
             defer: None,
             waited: None,
             settled: None,
+            in_place: false,
         }
     }
 
@@ -415,8 +418,10 @@ impl<'a> Dispatcher<'a> {
         assess: Option<AbortOnDrop<Assessment>>,
         timing: &mut ActionTiming,
     ) -> Result<Assessment, NotRun> {
+        self.in_place = false;
         let (assess, fast) = self.fast_or_assessed(cmd, assess).await?;
         if let Some(fast) = fast {
+            self.in_place = matches!(cmd.command, Command::TypeElement { .. });
             let (verdict, _) = self.finalize(cmd, fast).await?;
             timing.verdict = Some(verdict.verdict);
             timing.risk_backend = Some(verdict.backend.clone());
@@ -644,7 +649,7 @@ impl<'a> Dispatcher<'a> {
                 f.ok().flatten()
             }
         };
-        let Some(field) = field else {
+        let Some(field) = field.filter(|f| self.types_into(&cmd.command, f)) else {
             return Ok(None);
         };
         if moved.is_some_and(|m| m.click.is_some()) {
@@ -664,6 +669,33 @@ impl<'a> Dispatcher<'a> {
                 focus: Some(&field),
             },
         ))
+    }
+
+    /// `cmd` の文が、クリックしなくても、焦点のある欄 `field` に入るか。`type` はいつも焦点に
+    /// 打つ。`type #N` は、ターンの表で #N が空で焦点があり、いま読んだ欄が、名前も位置も #N と
+    /// 合うときだけ。
+    fn types_into(&self, cmd: &Command, field: &FocusedField) -> bool {
+        let Command::TypeElement { id, .. } = cmd else {
+            return true;
+        };
+        let Some(table) = self
+            .turn
+            .table
+            .as_deref()
+            .filter(|t| t.focused == Some(*id))
+        else {
+            return false;
+        };
+        // 文の入っている欄は、クリックで選択を解いて位置を決めてから打つ。その場で打つと、
+        // 選択中の文を置き換えてしまう。
+        let empty = |e: &&vsa_types::Element| e.value.as_deref().is_none_or(str::is_empty);
+        let Some(el) = table.get(*id).filter(|e| e.enabled).filter(empty) else {
+            return false;
+        };
+        let center = self.turn.mapping.to_global(el.rect.center());
+        let same_name = crate::util::element_name(el)
+            .is_some_and(|n| field.label.as_deref().is_some_and(|l| l.contains(n)));
+        same_name && field.role == el.role && field.frame.is_some_and(|f| f.contains(center))
     }
 
     /// 一時停止を省いてよいかの判断に使う、焦点の入力欄。`type`（要素の指定なし）だけが読む。
@@ -826,7 +858,8 @@ impl<'a> Dispatcher<'a> {
             .max(timing.line_done_t);
         timing.dispatched_t = Some(dispatched);
         timing.via = Some(outcome.via);
-        if cmd.command.may_move_focus() {
+        // その場で打った文は、Tab も Return も含まないので、焦点を動かさない。
+        if cmd.command.may_move_focus() && !self.in_place {
             let click = match &cmd.command {
                 Command::Click { at, .. } | Command::Double { at } => Some(*at),
                 Command::Drag { to, .. } => Some(*to),
@@ -1040,6 +1073,7 @@ impl<'a> Dispatcher<'a> {
         let reason = "not run: already typed before the user took over";
         self.run.confirm(format!("{written} ({reason})"));
         self.run.repeat_refused = Some(written.to_owned());
+        self.run.refused = true;
         self.sh.log(
             kinds::SKIPPED,
             json!({ "turn": self.turn.n, "line": cmd.line, "reason": reason }),
@@ -1071,6 +1105,7 @@ impl<'a> Dispatcher<'a> {
     /// 直前の2ターンで、画面を変えずに同じ操作が走った([`crate::repeat`])。
     /// この行も、返信の残りも実行しない。
     fn repeated(&mut self, cmd: &ParsedCommand, written: &str, mut timing: ActionTiming) {
+        self.run.refused = true;
         // 返信の残りは、この行が実行された前提で書かれている。
         self.abort.set();
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
@@ -1095,7 +1130,6 @@ impl<'a> Dispatcher<'a> {
     ) {
         self.run.refused = true;
         timing.dispatched_t = Some(self.sh.clock.now().max(timing.line_done_t));
-        self.run.refused = true;
         if verdict.asked {
             // 利用者が許可しなかった。返信の残りは、この行が実行された前提で書かれて
             // いるので実行せず、実行も終える(Freefall の `stops_on_refused_line`)。
@@ -1322,10 +1356,16 @@ impl<'a> Dispatcher<'a> {
                 }
                 let sh = self.sh;
                 let frame = Arc::clone(&self.turn.frame);
+                let mut cmd = cmd.clone();
+                if self.in_place
+                    && let Command::TypeElement { text, .. } = cmd.command
+                {
+                    cmd.command = Command::Type { text };
+                }
                 return tokio::select! {
                     biased;
                     () = halted(&sh.stop, &sh.interrupt) => None,
-                    o = self.sink.execute(cmd, Some(&frame)) => Some(o),
+                    o = self.sink.execute(&cmd, Some(&frame)) => Some(o),
                 };
             }
         };

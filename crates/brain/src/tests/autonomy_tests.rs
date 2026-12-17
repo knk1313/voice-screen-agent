@@ -571,3 +571,96 @@ async fn quick_turns_think_after_a_denied_command() {
         assert!(h.call(0).iter().all(|c| !c.request.no_thinking));
     }
 }
+
+/// 表の #2（`Query`）と同じ名前と位置の、焦点のある欄。
+fn query_field() -> vsa_types::FocusedField {
+    vsa_types::FocusedField {
+        role: "AXTextField".to_owned(),
+        label: Some("Query".to_owned()),
+        named: true,
+        frame: Some(vsa_types::FieldFrame {
+            x: 300.0,
+            y: 25.0,
+            w: 200.0,
+            h: 30.0,
+        }),
+        ..vsa_types::FocusedField::default()
+    }
+}
+
+/// `type #N` は、#N に焦点があると確かめられたときだけ、クリックせずにその場で打つ。
+#[tokio::test(start_paused = true)]
+async fn a_numbered_type_is_fast_only_into_the_focused_element() {
+    let other_name = vsa_types::FocusedField {
+        label: Some("Title".to_owned()),
+        ..query_field()
+    };
+    let elsewhere = search_field();
+    for (what, in_table, live, value, fast_expected) in [
+        ("focused", Some(2), query_field(), None, true),
+        ("not focused in the table", None, query_field(), None, false),
+        (
+            "another element is focused",
+            Some(1),
+            query_field(),
+            None,
+            false,
+        ),
+        ("another name", Some(2), other_name, None, false),
+        ("another place", Some(2), elsewhere, None, false),
+        ("has text", Some(2), query_field(), Some("rust"), false),
+    ] {
+        let mut h = fast(vec![Reply::text("type #2 \"rust\"\ndone \"x\"\n")]);
+        h.elements = true;
+        *lock(&h.element_src.focused) = in_table;
+        *lock(&h.element_src.query) = Some(value.unwrap_or_default().to_owned());
+        h.focus = Some(live);
+        let r = h.brain().run("t").await;
+        assert_eq!(r.status, RunStatus::Done, "{what}: {r:?}");
+        let got = r.timings[0].risk_backend.as_deref() == Some("fast path");
+        assert_eq!(got, fast_expected, "{what}");
+        let sent = &h.executed()[0].command;
+        let in_place = matches!(sent, vsa_types::Command::Type { .. });
+        assert_eq!(in_place, fast_expected, "{what}: {sent:?}");
+    }
+}
+
+/// 繰り返しとして飛ばされた行があれば、その前の入力がうまくいっていても考えさせる。
+#[tokio::test(start_paused = true)]
+async fn quick_turns_think_after_a_skipped_repeat() {
+    let mut h = pausing(vec![
+        Reply::text("click 10 10\n"),
+        Reply::text("click 10 10\n"),
+        Reply::text("type \"one\"\nclick 10 10\n"),
+        Reply::text("done \"x\"\n"),
+    ]);
+    h.cfg.quick_turns = true;
+    h.sink_cfg.react = None;
+    // 画面が変わるのは `type` のあとだけにする
+    let (feed, clock, gate) = (
+        std::sync::Arc::clone(&h.feed),
+        h.clock,
+        std::sync::Arc::downgrade(&h.gate),
+    );
+    *lock(&h.gate.on_finalize) = Some(Box::new(move || {
+        let typed = gate.upgrade().is_some_and(|g| {
+            lock(&g.finalized)
+                .last()
+                .is_some_and(|l| l.starts_with("type"))
+        });
+        if typed {
+            let feed = std::sync::Arc::clone(&feed);
+            tokio::spawn(async move {
+                tokio::time::sleep(ms(50)).await;
+                feed.push_at(clock.now(), true, None);
+            });
+        }
+    }));
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let last = h.provider.user(3);
+    assert!(last.contains("screen changed; verify text."), "{last}");
+    let skipped = !h.log.of("skipped").is_empty();
+    assert!(skipped, "the repeat guard ran");
+    assert!(h.call(0).iter().all(|c| !c.request.no_thinking));
+}

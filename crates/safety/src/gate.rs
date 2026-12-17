@@ -444,10 +444,14 @@ impl SafetyGate for RuleGate {
         out
     }
 
-    /// `Auto` の、固定のルールに当たらない1行の `type` だけ。
+    /// `Auto` の、固定のルールに当たらない1行の `type` と `type #N` だけ。`type #N` は、
+    /// 呼び出し側が、その要素にすでに焦点があると確かめたときだけ [`Self::fast_path`] に回す。
     fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
         self.cfg.autonomy == Autonomy::Auto
-            && matches!(&cmd.command, Command::Type { text } if is_plain_line(text) && !looks_secret(text))
+            && cmd
+                .command
+                .typed_text()
+                .is_some_and(|t| is_plain_line(t) && !looks_secret(t))
             && rule_check(&cmd.command).is_none()
     }
 

@@ -494,6 +494,7 @@ pub(crate) type Journal = Arc<Mutex<Vec<String>>>;
 #[derive(Clone, Debug)]
 pub(crate) struct Executed {
     pub line: String,
+    pub command: Command,
     pub start: Instant,
     pub end: Instant,
     pub frame_seq: Option<u64>,
@@ -555,6 +556,7 @@ impl CommandSink for RecordingSink {
             }
             st.executed.push(Executed {
                 line: cmd.line.clone(),
+                command: cmd.command.clone(),
                 start,
                 end: Instant::now(),
                 frame_seq: frame.map(|f| f.seq),
@@ -703,7 +705,7 @@ impl SafetyGate for ScriptedGate {
     }
 
     fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
-        self.fast.load(Ordering::SeqCst) && cmd.line.starts_with("type \"")
+        self.fast.load(Ordering::SeqCst) && cmd.command.typed_text().is_some()
     }
 
     fn fast_path(
@@ -967,6 +969,8 @@ pub(crate) struct FakeElements {
     pub reads: Mutex<u32>,
     /// 読んだ表の `focused` に入れる id。
     pub focused: Mutex<Option<u32>>,
+    /// 読んだ表の #2（`Query`）の値。`None` なら [`table`] のまま。
+    pub query: Mutex<Option<String>>,
     newest: Mutex<Option<Arc<ElementTable>>>,
 }
 
@@ -976,6 +980,9 @@ impl ElementSource for FakeElements {
         *lock(&self.reads) += 1;
         let mut t = table(frame.width, frame.height, frame.seq);
         t.focused = *lock(&self.focused);
+        if let Some(v) = lock(&self.query).clone() {
+            t.elements[1].value = Some(v);
+        }
         let t = Arc::new(t);
         *lock(&self.newest) = Some(Arc::clone(&t));
         Some(t)

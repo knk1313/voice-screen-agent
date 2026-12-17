@@ -2251,3 +2251,31 @@ async fn ask_never_takes_the_fast_path() {
     let g = RuleGate::new(GateConfig::default(), None, None, None);
     assert!(!g.may_take_fast_path(&typed("hello")));
 }
+
+#[tokio::test]
+async fn the_fast_path_covers_typing_into_a_numbered_field_with_the_same_rules() {
+    let g = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(4.0)),
+        FakeConfirmer::new(false),
+    );
+    let (none, chrome) = (HeldState::default(), app("com.google.Chrome"));
+    let f = field("AXTextField", None, Some("解答"));
+    let password = field("AXTextField", None, Some("Password"));
+    let into = |text: &str| {
+        let mut c = typed(text);
+        c.command = Command::TypeElement {
+            id: 1,
+            text: text.to_owned(),
+        };
+        c
+    };
+    let cmd = into("arigatougozaimashita.");
+    assert!(g.may_take_fast_path(&cmd));
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    assert!(g.fast_path(&cmd, "t", &now).is_some());
+    let now = fast_now(&none, Some(&chrome), Some(&password));
+    assert!(g.fast_path(&cmd, "t", &now).is_none());
+    for text in ["hello\n", "sudo reboot", "hunter2-Secret!"] {
+        assert!(!g.may_take_fast_path(&into(text)), "{text:?}");
+    }
+}
