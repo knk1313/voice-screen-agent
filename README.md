@@ -70,6 +70,7 @@ APIキーや許可が足りないと、パネルにそのことが出る。「�
 | [docs/MODELS.md](docs/MODELS.md) | モデルの選び方、APIキーの環境変数、音声、マシンの外に出るもの、実行ログ |
 | [docs/DESIGN.md](docs/DESIGN.md) | エージェント本体の設計の入口。全体の方針、クレートの構成、各部の文書（[docs/design/](docs/design/)）の一覧 |
 | [docs/MAC-TESTPLAN.md](docs/MAC-TESTPLAN.md) | 実機のMacで確かめる手順 |
+| [evals/typing.html](evals/typing.html) | タイピングの評価ページ。ブラウザーで開き、10問の精度と速度を測る |
 | [docs/review/](docs/review/) | ローカルAPIと引き継ぎのレビューの記録（第5回、第6回）。それより前の記録はgitの履歴にある |
 | [LOG.md](LOG.md) | 作業ログと、実機で未確認のこと |
 | [AGENTS.md](AGENTS.md) | コーディングエージェント向けの決まりと、ビルド・テストのコマンド |

@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>タイピング評価 開始前</title>
+<!--
+  画面は @knk1313/plain-ui 0.5.1（MIT）の部品を静的なHTMLに描き出したもの。判定と進行は、下のスクリプトで行う。
+  次の style は、plain-ui の tokens.css と、このファイルで使うクラスだけを Tailwind CSS v4 で生成したもの。
+  新しいクラスを足したら、このファイルを @source にして作り直す。手で直さない。
+  書体だけは Google Fonts から読む。つながらないときは、OSの書体で表示する。
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400..700&display=swap" rel="stylesheet">
+<style>
+/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */
+@layer properties{@supports (((-webkit-hyphens:none)) and (not (margin-trim:block))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))){*,:before,:after,::backdrop{--tw-space-y-reverse:0;--tw-border-style:solid;--tw-leading:initial;--tw-font-weight:initial;--tw-ordinal:initial;--tw-slashed-zero:initial;--tw-numeric-figure:initial;--tw-numeric-spacing:initial;--tw-numeric-fraction:initial;--tw-gradient-position:initial;--tw-gradient-from:#0000;--tw-gradient-via:#0000;--tw-gradient-to:#0000;--tw-gradient-stops:initial;--tw-gradient-via-stops:initial;--tw-gradient-from-position:0%;--tw-gradient-via-position:50%;--tw-gradient-to-position:100%;--tw-shadow:0 0 #0000;--tw-shadow-color:initial;--tw-shadow-alpha:100%;--tw-inset-shadow:0 0 #0000;--tw-inset-shadow-color:initial;--tw-inset-shadow-alpha:100%;--tw-ring-color:initial;--tw-ring-shadow:0 0 #0000;--tw-inset-ring-color:initial;--tw-inset-ring-shadow:0 0 #0000;--tw-ring-inset:initial;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-offset-shadow:0 0 #0000}}}@layer theme{:root,:host{--font-sans:"Noto Sans JP Variable", "Noto Sans JP", ui-sans-serif, system-ui, sans-serif;--font-mono:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;--spacing:.25rem;--container-6xl:72rem;--text-xs:.75rem;--text-xs--line-height:calc(1 / .75);--text-sm:.875rem;--text-sm--line-height:calc(1.25 / .875);--text-base:1rem;--text-base--line-height:calc(1.5 / 1);--text-xl:1.25rem;--text-xl--line-height:calc(1.75 / 1.25);--text-2xl:1.5rem;--text-2xl--line-height:calc(2 / 1.5);--text-4xl:2.25rem;--text-4xl--line-height:calc(2.5 / 2.25);--font-weight-medium:500;--font-weight-semibold:600;--font-weight-bold:700;--leading-tight:1.25;--leading-normal:1.5;--leading-relaxed:1.625;--radius-sm:.25rem;--radius-md:.375rem;--radius-lg:.5rem;--animate-pulse:pulse 2s cubic-bezier(.4, 0, .6, 1) infinite;--default-font-family:var(--font-sans);--default-mono-font-family:var(--font-mono)}}@layer base{*,:after,:before,::backdrop{box-sizing:border-box;border:0 solid;margin:0;padding:0}::file-selector-button{box-sizing:border-box;border:0 solid;margin:0;padding:0}html,:host{-webkit-text-size-adjust:100%;tab-size:4;line-height:1.5;font-family:var(--default-font-family,-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji");font-feature-settings:var(--default-font-feature-settings,normal);font-variation-settings:var(--default-font-variation-settings,normal);-webkit-tap-highlight-color:transparent}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;-webkit-text-decoration:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,samp,pre{font-family:var(--default-mono-font-family,ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace);font-feature-settings:var(--default-mono-font-feature-settings,normal);font-variation-settings:var(--default-mono-font-variation-settings,normal);font-size:1em}small{font-size:80%}sub,sup{vertical-align:baseline;font-size:75%;line-height:0;position:relative}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}:-moz-focusring:where(:not(iframe)){outline:auto}progress{vertical-align:baseline}summary{display:list-item}ol,ul,menu{list-style:none}img,svg,video,canvas,audio,iframe,embed,object{vertical-align:middle;display:block}img,video{max-width:100%;height:auto}button,input,select,optgroup,textarea{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}::file-selector-button{font:inherit;font-feature-settings:inherit;font-variation-settings:inherit;letter-spacing:inherit;color:inherit;opacity:1;background-color:#0000;border-radius:0}:where(select:is([multiple],[size])) optgroup{font-weight:bolder}:where(select:is([multiple],[size])) optgroup option{padding-inline-start:20px}::file-selector-button{margin-inline-end:4px}::placeholder{opacity:1}@supports (not ((-webkit-appearance:-apple-pay-button))) or (contain-intrinsic-size:1px){::placeholder{color:currentColor}@supports (color:color-mix(in lab, red, red)){::placeholder{color:color-mix(in oklab, currentcolor 50%, transparent)}}}textarea{resize:vertical}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-date-and-time-value{min-height:1lh;text-align:inherit}::-webkit-datetime-edit{display:inline-flex}::-webkit-datetime-edit-fields-wrapper{padding:0}::-webkit-datetime-edit{padding-block:0}::-webkit-datetime-edit-year-field{padding-block:0}::-webkit-datetime-edit-month-field{padding-block:0}::-webkit-datetime-edit-day-field{padding-block:0}::-webkit-datetime-edit-hour-field{padding-block:0}::-webkit-datetime-edit-minute-field{padding-block:0}::-webkit-datetime-edit-second-field{padding-block:0}::-webkit-datetime-edit-millisecond-field{padding-block:0}::-webkit-datetime-edit-meridiem-field{padding-block:0}::-webkit-calendar-picker-indicator{line-height:1}:-moz-ui-invalid{box-shadow:none}button,input:where([type=button],[type=reset],[type=submit]){appearance:button}::file-selector-button{appearance:button}::-webkit-inner-spin-button{height:auto}::-webkit-outer-spin-button{height:auto}[hidden]:where(:not([hidden=until-found])){display:none!important}*,:before,:after,::backdrop{border-color:var(--border)}::file-selector-button{border-color:var(--border)}button:not(:disabled),[role=button]:not(:disabled){cursor:pointer}}@layer components;@layer utilities{.mx-auto{margin-inline:auto}.block{display:block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.inline-flex{display:inline-flex}.size-4{width:calc(var(--spacing) * 4);height:calc(var(--spacing) * 4)}.h-2{height:calc(var(--spacing) * 2)}.h-lh{height:1lh}.min-h-11{min-height:calc(var(--spacing) * 11)}.w-5{width:calc(var(--spacing) * 5)}.w-full{width:100%}.max-w-6xl{max-width:var(--container-6xl)}.max-w-prose{max-width:65ch}.min-w-0{min-width:0}.min-w-48{min-width:calc(var(--spacing) * 48)}.flex-1{flex:1}.shrink-0{flex-shrink:0}.border-collapse{border-collapse:collapse}.appearance-none{appearance:none}.items-center{align-items:center}.items-start{align-items:flex-start}.justify-center{justify-content:center}.justify-start{justify-content:flex-start}.gap-2{gap:calc(var(--spacing) * 2)}.gap-4{gap:calc(var(--spacing) * 4)}:where(.space-y-2>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing) * 2) * var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing) * 2) * calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-4>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing) * 4) * var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing) * 4) * calc(1 - var(--tw-space-y-reverse)))}:where(.space-y-8>:not(:last-child)){--tw-space-y-reverse:0;margin-block-start:calc(calc(var(--spacing) * 8) * var(--tw-space-y-reverse));margin-block-end:calc(calc(var(--spacing) * 8) * calc(1 - var(--tw-space-y-reverse)))}.overflow-hidden{overflow:hidden}.overflow-x-auto{overflow-x:auto}.rounded-full{border-radius:2147483647px}.rounded-lg{border-radius:var(--radius-lg)}.rounded-md{border-radius:var(--radius-md)}.rounded-sm{border-radius:var(--radius-sm)}.border{border-style:var(--tw-border-style);border-width:1px}.border-0{border-style:var(--tw-border-style);border-width:0}.border-b{border-bottom-style:var(--tw-border-style);border-bottom-width:1px}.border-input{border-color:var(--input)}.bg-background{background-color:var(--background)}.bg-card{background-color:var(--card)}.bg-danger-surface{background-color:var(--danger-surface)}.bg-muted{background-color:var(--muted)}.bg-primary{background-color:var(--primary)}.bg-secondary{background-color:var(--secondary)}.bg-success-surface{background-color:var(--success-surface)}.bg-warning-surface{background-color:var(--warning-surface)}.p-4{padding:calc(var(--spacing) * 4)}.px-2{padding-inline:calc(var(--spacing) * 2)}.px-4{padding-inline:calc(var(--spacing) * 4)}.py-1{padding-block:var(--spacing)}.py-2{padding-block:calc(var(--spacing) * 2)}.text-center{text-align:center}.text-left{text-align:left}.text-right{text-align:right}.font-mono{font-family:var(--font-mono)}.font-sans{font-family:var(--font-sans)}.text-2xl{font-size:var(--text-2xl);line-height:var(--tw-leading,var(--text-2xl--line-height))}.text-4xl{font-size:var(--text-4xl);line-height:var(--tw-leading,var(--text-4xl--line-height))}.text-base{font-size:var(--text-base);line-height:var(--tw-leading,var(--text-base--line-height))}.text-sm{font-size:var(--text-sm);line-height:var(--tw-leading,var(--text-sm--line-height))}.text-xl{font-size:var(--text-xl);line-height:var(--tw-leading,var(--text-xl--line-height))}.text-xs{font-size:var(--text-xs);line-height:var(--tw-leading,var(--text-xs--line-height))}.leading-none{--tw-leading:1;line-height:1}.leading-normal{--tw-leading:var(--leading-normal);line-height:var(--leading-normal)}.leading-relaxed{--tw-leading:var(--leading-relaxed);line-height:var(--leading-relaxed)}.leading-tight{--tw-leading:var(--leading-tight);line-height:var(--leading-tight)}.font-bold{--tw-font-weight:var(--font-weight-bold);font-weight:var(--font-weight-bold)}.font-medium{--tw-font-weight:var(--font-weight-medium);font-weight:var(--font-weight-medium)}.font-semibold{--tw-font-weight:var(--font-weight-semibold);font-weight:var(--font-weight-semibold)}.whitespace-nowrap{white-space:nowrap}.text-card-foreground{color:var(--card-foreground)}.text-danger-icon{color:var(--danger-icon)}.text-danger-surface-foreground{color:var(--danger-surface-foreground)}.text-danger-surface-icon{color:var(--danger-surface-icon)}.text-danger-text{color:var(--danger-text)}.text-foreground{color:var(--foreground)}.text-muted-foreground{color:var(--muted-foreground)}.text-primary-foreground{color:var(--primary-foreground)}.text-secondary-foreground{color:var(--secondary-foreground)}.text-success-surface-foreground{color:var(--success-surface-foreground)}.text-success-surface-icon{color:var(--success-surface-icon)}.text-warning-surface-foreground{color:var(--warning-surface-foreground)}.tabular-nums{--tw-numeric-spacing:tabular-nums;font-variant-numeric:var(--tw-ordinal, ) var(--tw-slashed-zero, ) var(--tw-numeric-figure, ) var(--tw-numeric-spacing, ) var(--tw-numeric-fraction, )}.outline-none{--tw-outline-style:none;outline-style:none}.text-trim{text-box:trim-both cap alphabetic}:is(.\*\:mt-2>*){margin-top:calc(var(--spacing) * 2)}.placeholder\:text-muted-foreground::placeholder{color:var(--muted-foreground)}.indeterminate\:animate-pulse:indeterminate{animation:var(--animate-pulse)}.indeterminate\:bg-linear-to-r:indeterminate{--tw-gradient-position:to right}@supports (background-image:linear-gradient(in lab, red, red)){.indeterminate\:bg-linear-to-r:indeterminate{--tw-gradient-position:to right in oklab}}.indeterminate\:bg-linear-to-r:indeterminate{background-image:linear-gradient(var(--tw-gradient-stops))}.indeterminate\:from-muted:indeterminate{--tw-gradient-from:var(--muted);--tw-gradient-stops:var(--tw-gradient-via-stops,var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))}.indeterminate\:via-primary:indeterminate{--tw-gradient-via:var(--primary);--tw-gradient-via-stops:var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-via) var(--tw-gradient-via-position), var(--tw-gradient-to) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-via-stops)}.indeterminate\:to-muted:indeterminate{--tw-gradient-to:var(--muted);--tw-gradient-stops:var(--tw-gradient-via-stops,var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position))}@media (hover:hover){.hover\:bg-muted:hover{background-color:var(--muted)}.hover\:bg-primary\/90:hover{background-color:var(--primary)}@supports (color:color-mix(in lab, red, red)){.hover\:bg-primary\/90:hover{background-color:color-mix(in oklab, var(--primary) 90%, transparent)}}}.focus-visible\:ring-2:focus-visible{--tw-ring-shadow:var(--tw-ring-inset, ) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color,currentcolor);box-shadow:var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow)}.focus-visible\:ring-ring:focus-visible{--tw-ring-color:var(--ring)}.disabled\:cursor-not-allowed:disabled{cursor:not-allowed}.disabled\:opacity-50:disabled{opacity:.5}.aria-disabled\:cursor-not-allowed[aria-disabled=true]{cursor:not-allowed}.aria-disabled\:opacity-50[aria-disabled=true]{opacity:.5}.aria-disabled\:focus-visible\:ring-offset-2[aria-disabled=true]:focus-visible{--tw-ring-offset-width:2px;--tw-ring-offset-shadow:var(--tw-ring-inset, ) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)}.aria-disabled\:focus-visible\:ring-offset-background[aria-disabled=true]:focus-visible{--tw-ring-offset-color:var(--background)}.aria-invalid\:border-danger-icon[aria-invalid=true]{border-color:var(--danger-icon)}@media (prefers-reduced-motion:reduce){.motion-reduce\:animate-none{animation:none}}@media (min-width:48rem){.md\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.md\:p-6{padding:calc(var(--spacing) * 6)}}@media (min-width:64rem){.lg\:grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}}.\[\&\:\:-moz-progress-bar\]\:bg-primary::-moz-progress-bar{background-color:var(--primary)}.indeterminate\:\[\&\:\:-moz-progress-bar\]\:bg-transparent:indeterminate::-moz-progress-bar{background-color:#0000}.\[\&\:\:-webkit-progress-bar\]\:bg-muted::-webkit-progress-bar{background-color:var(--muted)}.indeterminate\:\[\&\:\:-webkit-progress-bar\]\:bg-transparent:indeterminate::-webkit-progress-bar{background-color:#0000}.\[\&\:\:-webkit-progress-value\]\:bg-primary::-webkit-progress-value{background-color:var(--primary)}}:root{color-scheme:light;--background:#f5f5f5;--card:#fff;--popover:#fff;--muted:#e6e6e6;--primary:#1a1a1a;--secondary:#ededed;--accent:#dbdbdb;--foreground:#1a1a1a;--card-foreground:#1a1a1a;--popover-foreground:#1a1a1a;--muted-foreground:#666;--primary-foreground:#fff;--secondary-foreground:#1a1a1a;--accent-foreground:#1a1a1a;--icon:#828282;--primary-icon:#fff;--secondary-icon:#1a1a1a;--accent-icon:#1a1a1a;--border:#dbdbdb;--input:#8c8c8c;--ring:#1a1a1a;--overlay:#0a0a0a;--interactive-text:#0066be;--interactive-surface:#f0f9ff;--interactive-surface-foreground:#0066be;--interactive-surface-icon:#008bf2;--interactive-solid:#008bf2;--interactive-icon:#0877d7;--interactive-visited:#a0a;--danger-text:#ce0000;--danger-surface:#fdeeee;--danger-surface-foreground:#ce0000;--danger-surface-icon:#fe3939;--danger-solid:#ec0000;--danger-icon:#fa0000;--success-text:#115a36;--success-surface:#e6f5ec;--success-surface-foreground:#197a4b;--success-surface-icon:#259d63;--success-solid:#259d63;--success-icon:#1d8b56;--warning-text:#806300;--warning-surface:#fbf5e0;--warning-surface-foreground:#806300;--warning-surface-icon:#a58000;--warning-solid:#b78f00;--warning-icon:#927200;--info-text:#006f83;--info-surface:#e6fcff;--info-surface-foreground:#006f83;--info-surface-icon:#008da6;--info-solid:#008da6;--info-icon:#008da6;--inactive-text:#666;--inactive-surface:#e6e6e6;--inactive-surface-foreground:#666;--inactive-surface-icon:#7f7f7f;--inactive-solid:#949494;--inactive-icon:#7f7f7f;--chart-1:#404040;--chart-2:#325ee2;--chart-3:#d05d11;--chart-4:#7d4bd2;--chart-5:#287833;--heatmap-1:#d9d9d9;--heatmap-2:#b3b3b3;--heatmap-3:#8c8c8c;--heatmap-4:#666;--heatmap-5:#3d3d3d;--heatmap-1-foreground:#1a1a1a;--heatmap-2-foreground:#1a1a1a;--heatmap-3-foreground:#1a1a1a;--heatmap-4-foreground:#fff;--heatmap-5-foreground:#fff}@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--background:#121212;--card:#1c1c1c;--popover:#1c1c1c;--muted:#292929;--primary:#666;--secondary:#212121;--accent:#333;--foreground:#f5f5f5;--card-foreground:#f5f5f5;--popover-foreground:#f5f5f5;--muted-foreground:#919191;--primary-foreground:#fff;--secondary-foreground:#f5f5f5;--accent-foreground:#f5f5f5;--icon:#737373;--primary-icon:#fff;--secondary-icon:#f5f5f5;--accent-icon:#f5f5f5;--border:#333;--input:#696969;--ring:#f5f5f5;--overlay:#000;--interactive-text:#39abff;--interactive-surface:#00234b;--interactive-surface-foreground:#39abff;--interactive-surface-icon:#0877d7;--interactive-solid:#008bf2;--interactive-icon:#0877d7;--interactive-visited:#c695c6;--danger-text:#ff5454;--danger-surface:#620000;--danger-surface-foreground:#ff7171;--danger-surface-icon:#ec0000;--danger-solid:#ec0000;--danger-icon:#ec0000;--success-text:#2cac6e;--success-surface:#032213;--success-surface-foreground:#2cac6e;--success-surface-icon:#259d63;--success-solid:#259d63;--success-icon:#1d8b56;--warning-text:#b78f00;--warning-surface:#604b00;--warning-surface-foreground:#ebb700;--warning-surface-icon:#d2a400;--warning-solid:#b78f00;--warning-icon:#927200;--info-text:#00a3bf;--info-surface:#003741;--info-surface-foreground:#01b7d6;--info-surface-icon:#008da6;--info-solid:#008da6;--info-icon:#008299;--inactive-text:#949494;--inactive-surface:#333;--inactive-surface-foreground:#b3b3b3;--inactive-surface-icon:#7f7f7f;--inactive-solid:#949494;--inactive-icon:#767676;--chart-1:#ccc;--chart-2:#7391eb;--chart-3:#ed721f;--chart-4:#a684e0;--chart-5:#39aa48;--heatmap-1:#383838;--heatmap-2:#5c5c5c;--heatmap-3:#878787;--heatmap-4:#b0b0b0;--heatmap-5:#dbdbdb;--heatmap-1-foreground:#f5f5f5;--heatmap-2-foreground:#f5f5f5;--heatmap-3-foreground:#1a1a1a;--heatmap-4-foreground:#1a1a1a;--heatmap-5-foreground:#1a1a1a}}:root[data-theme=dark]{color-scheme:dark;--background:#121212;--card:#1c1c1c;--popover:#1c1c1c;--muted:#292929;--primary:#666;--secondary:#212121;--accent:#333;--foreground:#f5f5f5;--card-foreground:#f5f5f5;--popover-foreground:#f5f5f5;--muted-foreground:#919191;--primary-foreground:#fff;--secondary-foreground:#f5f5f5;--accent-foreground:#f5f5f5;--icon:#737373;--primary-icon:#fff;--secondary-icon:#f5f5f5;--accent-icon:#f5f5f5;--border:#333;--input:#696969;--ring:#f5f5f5;--overlay:#000;--interactive-text:#39abff;--interactive-surface:#00234b;--interactive-surface-foreground:#39abff;--interactive-surface-icon:#0877d7;--interactive-solid:#008bf2;--interactive-icon:#0877d7;--interactive-visited:#c695c6;--danger-text:#ff5454;--danger-surface:#620000;--danger-surface-foreground:#ff7171;--danger-surface-icon:#ec0000;--danger-solid:#ec0000;--danger-icon:#ec0000;--success-text:#2cac6e;--success-surface:#032213;--success-surface-foreground:#2cac6e;--success-surface-icon:#259d63;--success-solid:#259d63;--success-icon:#1d8b56;--warning-text:#b78f00;--warning-surface:#604b00;--warning-surface-foreground:#ebb700;--warning-surface-icon:#d2a400;--warning-solid:#b78f00;--warning-icon:#927200;--info-text:#00a3bf;--info-surface:#003741;--info-surface-foreground:#01b7d6;--info-surface-icon:#008da6;--info-solid:#008da6;--info-icon:#008299;--inactive-text:#949494;--inactive-surface:#333;--inactive-surface-foreground:#b3b3b3;--inactive-surface-icon:#7f7f7f;--inactive-solid:#949494;--inactive-icon:#767676;--chart-1:#ccc;--chart-2:#7391eb;--chart-3:#ed721f;--chart-4:#a684e0;--chart-5:#39aa48;--heatmap-1:#383838;--heatmap-2:#5c5c5c;--heatmap-3:#878787;--heatmap-4:#b0b0b0;--heatmap-5:#dbdbdb;--heatmap-1-foreground:#f5f5f5;--heatmap-2-foreground:#f5f5f5;--heatmap-3-foreground:#1a1a1a;--heatmap-4-foreground:#1a1a1a;--heatmap-5-foreground:#1a1a1a}:root[data-accent=blue],:root [data-accent=blue]{--primary:#325ee2;--ring:#325ee2}@media (prefers-color-scheme:dark){:root[data-accent=blue]:not([data-theme=light]),:root:not([data-theme=light]) [data-accent=blue]{--primary:#325ee2;--ring:#7391eb}}:root[data-accent=blue][data-theme=dark],:root[data-theme=dark] [data-accent=blue]{--primary:#325ee2;--ring:#7391eb}:root[data-accent=purple],:root [data-accent=purple]{--primary:#7d4bd2;--ring:#7d4bd2}@media (prefers-color-scheme:dark){:root[data-accent=purple]:not([data-theme=light]),:root:not([data-theme=light]) [data-accent=purple]{--primary:#7d4bd2;--ring:#a684e0}}:root[data-accent=purple][data-theme=dark],:root[data-theme=dark] [data-accent=purple]{--primary:#7d4bd2;--ring:#a684e0}:root[data-accent=green],:root [data-accent=green]{--primary:#287833;--ring:#287833}@media (prefers-color-scheme:dark){:root[data-accent=green]:not([data-theme=light]),:root:not([data-theme=light]) [data-accent=green]{--primary:#287833;--ring:#39aa48}}:root[data-accent=green][data-theme=dark],:root[data-theme=dark] [data-accent=green]{--primary:#287833;--ring:#39aa48}:root[data-accent=red],:root [data-accent=red]{--primary:#ca2143;--ring:#ca2143}@media (prefers-color-scheme:dark){:root[data-accent=red]:not([data-theme=light]),:root:not([data-theme=light]) [data-accent=red]{--primary:#ca2143;--ring:#e76e86}}:root[data-accent=red][data-theme=dark],:root[data-theme=dark] [data-accent=red]{--primary:#ca2143;--ring:#e76e86}:root[data-accent=orange],:root [data-accent=orange]{--primary:#ac4d0e;--ring:#ac4d0e}@media (prefers-color-scheme:dark){:root[data-accent=orange]:not([data-theme=light]),:root:not([data-theme=light]) [data-accent=orange]{--primary:#ac4d0e;--ring:#ed721f}}:root[data-accent=orange][data-theme=dark],:root[data-theme=dark] [data-accent=orange]{--primary:#ac4d0e;--ring:#ed721f}:root [data-accent=mono]{--primary:#1a1a1a;--ring:#1a1a1a}@media (prefers-color-scheme:dark){:root:not([data-theme=light]) [data-accent=mono]{--primary:#666;--ring:#f5f5f5}}:root[data-theme=dark] [data-accent=mono]{--primary:#666;--ring:#f5f5f5}@property --tw-space-y-reverse{syntax:"*";inherits:false;initial-value:0}@property --tw-border-style{syntax:"*";inherits:false;initial-value:solid}@property --tw-leading{syntax:"*";inherits:false}@property --tw-font-weight{syntax:"*";inherits:false}@property --tw-ordinal{syntax:"*";inherits:false}@property --tw-slashed-zero{syntax:"*";inherits:false}@property --tw-numeric-figure{syntax:"*";inherits:false}@property --tw-numeric-spacing{syntax:"*";inherits:false}@property --tw-numeric-fraction{syntax:"*";inherits:false}@property --tw-gradient-position{syntax:"*";inherits:false}@property --tw-gradient-from{syntax:"<color>";inherits:false;initial-value:#0000}@property --tw-gradient-via{syntax:"<color>";inherits:false;initial-value:#0000}@property --tw-gradient-to{syntax:"<color>";inherits:false;initial-value:#0000}@property --tw-gradient-stops{syntax:"*";inherits:false}@property --tw-gradient-via-stops{syntax:"*";inherits:false}@property --tw-gradient-from-position{syntax:"<length-percentage>";inherits:false;initial-value:0%}@property --tw-gradient-via-position{syntax:"<length-percentage>";inherits:false;initial-value:50%}@property --tw-gradient-to-position{syntax:"<length-percentage>";inherits:false;initial-value:100%}@property --tw-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-shadow-color{syntax:"*";inherits:false}@property --tw-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-inset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-shadow-color{syntax:"*";inherits:false}@property --tw-inset-shadow-alpha{syntax:"<percentage>";inherits:false;initial-value:100%}@property --tw-ring-color{syntax:"*";inherits:false}@property --tw-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-inset-ring-color{syntax:"*";inherits:false}@property --tw-inset-ring-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@property --tw-ring-inset{syntax:"*";inherits:false}@property --tw-ring-offset-width{syntax:"<length>";inherits:false;initial-value:0}@property --tw-ring-offset-color{syntax:"*";inherits:false;initial-value:#fff}@property --tw-ring-offset-shadow{syntax:"*";inherits:false;initial-value:0 0 #0000}@keyframes pulse{50%{opacity:.5}}
+</style>
+</head>
+<body class="bg-background font-sans text-foreground">
+<main class="mx-auto max-w-6xl space-y-8 p-4 md:p-6">
+<h1 class="text-2xl font-semibold leading-normal">タイピング評価</h1>
+<div class="rounded-lg border bg-card p-4 text-card-foreground space-y-4">
+<div id="task" class="space-y-4" hidden="">
+<div class="space-y-2">
+<p id="status" role="status" class="text-sm tabular-nums text-muted-foreground"></p>
+<div class="flex items-center gap-2"><progress id="progress" aria-label="終わったお題の数" value="0" max="10" class="block h-2 w-full min-w-0 flex-1 appearance-none overflow-hidden rounded-full border-0 bg-muted [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:bg-primary [&::-moz-progress-bar]:bg-primary indeterminate:bg-linear-to-r indeterminate:from-muted indeterminate:via-primary indeterminate:to-muted indeterminate:animate-pulse motion-reduce:animate-none indeterminate:[&::-webkit-progress-bar]:bg-transparent indeterminate:[&::-moz-progress-bar]:bg-transparent"></progress></div></div>
+<div class="space-y-2">
+<p id="prompt" class="text-2xl font-semibold leading-normal"></p>
+<p id="guide" class="font-mono text-base text-muted-foreground"></p></div>
+<div class="space-y-2"><label class="block text-sm font-medium leading-tight text-foreground" for="answer">解答</label>
+<div><input type="text" class="block w-full rounded-md text-base text-foreground border border-input bg-background outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-danger-icon placeholder:text-muted-foreground min-h-11 px-4 py-2" autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck="false" id="answer" aria-invalid="true" aria-describedby="answer-error"/>
+<div class="*:mt-2" aria-live="polite">
+<p class="flex items-start gap-2 text-sm leading-relaxed text-danger-text" id="answer-error"><span class="flex h-lh w-5 shrink-0 items-center justify-start"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-exclamation-point lucide-alert-circle lucide-circle-alert size-4 text-danger-icon" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg></span><span>-</span></p></div></div></div></div>
+<button id="start" type="button" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:focus-visible:ring-offset-2 aria-disabled:focus-visible:ring-offset-background bg-primary text-primary-foreground hover:bg-primary/90 min-h-11 px-4 py-2 text-sm"><span class="text-trim">測定を開始する</span></button></div>
+<section id="report" class="space-y-4" hidden="">
+<h2 class="text-xl font-semibold leading-normal">結果</h2>
+<div id="verdict"></div>
+<div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4" id="stats">
+<div class="rounded-lg border bg-card p-4 text-card-foreground space-y-4">
+<div class="space-y-2">
+<p class="text-sm text-muted-foreground">完答</p>
+<p class="text-4xl font-bold leading-none">0</p></div></div>
+<div class="rounded-lg border bg-card p-4 text-card-foreground space-y-4">
+<div class="space-y-2">
+<p class="text-sm text-muted-foreground">精度</p>
+<p class="text-4xl font-bold leading-none">0</p></div></div>
+<div class="rounded-lg border bg-card p-4 text-card-foreground space-y-4">
+<div class="space-y-2">
+<p class="text-sm text-muted-foreground">速度（KPM）</p>
+<p class="text-4xl font-bold leading-none">0</p></div></div>
+<div class="rounded-lg border bg-card p-4 text-card-foreground space-y-4">
+<div class="space-y-2">
+<p class="text-sm text-muted-foreground">合計の時間</p>
+<p class="text-4xl font-bold leading-none">0</p></div></div></div>
+<div class="overflow-x-auto rounded-lg border bg-card" role="region" aria-label="お題ごとの結果" tabindex="0">
+<table class="w-full border-collapse text-sm">
+<thead class="bg-muted">
+<tr class="border-b"><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">#</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-left">お題</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">反応（秒）</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">入力（秒）</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">合計（秒）</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">KPM</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">WPM</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">ミス</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-right">精度</th><th scope="col" class="whitespace-nowrap px-4 py-2 text-sm font-medium leading-tight text-muted-foreground text-center">判定</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<p class="max-w-prose text-sm leading-relaxed text-muted-foreground">反応は、お題が出てから最初の正しい文字までの時間です。入力は、そこから打ち終わるまでの時間です。KPMとWPMは合計の時間から計算し、WPMはKPMの5分の1です。日本語の打鍵数はローマ字で数えます。</p>
+<button id="copy" type="button" class="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:focus-visible:ring-offset-2 aria-disabled:focus-visible:ring-offset-background bg-secondary text-secondary-foreground hover:bg-muted min-h-11 px-4 py-2 text-sm"><span class="text-trim">結果をJSONでコピーする</span></button>
+</section>
+</main>
+<template id="verdict-pass">
+<div class="flex items-start gap-2 text-sm leading-relaxed rounded-md p-4 bg-success-surface text-success-surface-foreground" role="status"><span class="flex h-lh w-5 shrink-0 items-center justify-start"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-check lucide-check-circle-2 size-4 text-success-surface-icon" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m16 9-5.5 5.5L8 12"></path></svg></span>
+<div class="space-y-4"><p>合格です。</p></div></div>
+</template>
+<template id="verdict-fail">
+<div class="flex items-start gap-2 text-sm leading-relaxed rounded-md p-4 bg-danger-surface text-danger-surface-foreground" role="alert"><span class="flex h-lh w-5 shrink-0 items-center justify-start"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-exclamation-point lucide-alert-circle lucide-circle-alert size-4 text-danger-surface-icon" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg></span>
+<div class="space-y-4"><p>不合格です。</p></div></div>
+</template>
+<template id="badge-ok"><span class="inline-flex items-center whitespace-nowrap rounded-sm px-2 py-1 text-xs leading-none bg-success-surface text-success-surface-foreground">正解</span>
+</template>
+<template id="badge-miss"><span class="inline-flex items-center whitespace-nowrap rounded-sm px-2 py-1 text-xs leading-none bg-warning-surface text-warning-surface-foreground">ミスあり</span>
+</template>
+<template id="badge-timeout"><span class="inline-flex items-center whitespace-nowrap rounded-sm px-2 py-1 text-xs leading-none bg-danger-surface text-danger-surface-foreground">時間切れ</span>
+</template>
+<template id="row">
+<tr class="border-b"><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight min-w-48"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-right tabular-nums whitespace-nowrap"></td><td class="px-4 py-2 leading-tight text-center"></td></tr>
+</template>
+<!-- 終わると、ここに結果のJSONが入る。window.typingResult からも読める -->
+<script type="application/json" id="result"></script>
+<script>
+'use strict';
+
+// ---- 設定 ----
+const LIMIT_MS = 60000;      // 1問の制限時間
+const PASS_ACCURACY = 0.95;  // 合格に要る精度（全問の完答も要る）
+// reading があるお題は、表記のまま・かな・ローマ字のどれで打ってもよい
+const QUESTIONS = [
+  { text: 'The quick brown fox jumps over the lazy dog.' },
+  { text: 'Practice makes perfect, so keep typing every day.' },
+  { text: 'Automation should save time without adding risk.' },
+  { text: 'Please review the quarterly report before Friday.' },
+  { text: 'Small steps lead to big results over time.' },
+  { text: '今日はいい天気です。', reading: 'きょうはいいてんきです。' },
+  { text: '会議の資料を準備します。', reading: 'かいぎのしりょうをじゅんびします。' },
+  { text: '見積書を確認してください。', reading: 'みつもりしょをかくにんしてください。' },
+  { text: '新しいプロジェクトが始まりました。', reading: 'あたらしいぷろじぇくとがはじまりました。' },
+  { text: 'ありがとうございました。', reading: 'ありがとうございました。' },
+];
+
+// ---- ローマ字の判定 ----
+// 先頭のつづりを、画面のガイドと打鍵数の計算に使う
+const ROMAJI = {};
+const addRow = (kana, ...spellings) =>
+  spellings.forEach(s => s.split(' ').forEach((r, i) => r !== '_' && (ROMAJI[kana.split(' ')[i]] ??= []).push(r)));
+addRow('あ い う え お', 'a i u e o');
+addRow('か き く け こ', 'ka ki ku ke ko');
+addRow('さ し す せ そ', 'sa shi su se so', '_ si _ _ _');
+addRow('た ち つ て と', 'ta chi tsu te to', '_ ti tu _ _');
+addRow('な に ぬ ね の', 'na ni nu ne no');
+addRow('は ひ ふ へ ほ', 'ha hi fu he ho', '_ _ hu _ _');
+addRow('ま み む め も', 'ma mi mu me mo');
+addRow('や ゆ よ わ を', 'ya yu yo wa wo');
+addRow('ら り る れ ろ', 'ra ri ru re ro');
+addRow('が ぎ ぐ げ ご', 'ga gi gu ge go');
+addRow('ざ じ ず ぜ ぞ', 'za ji zu ze zo', '_ zi _ _ _');
+addRow('だ ぢ づ で ど', 'da di du de do');
+addRow('ば び ぶ べ ぼ', 'ba bi bu be bo');
+addRow('ぱ ぴ ぷ ぺ ぽ', 'pa pi pu pe po');
+addRow('ぁ ぃ ぅ ぇ ぉ', 'xa xi xu xe xo', 'la li lu le lo');
+addRow('ゃ ゅ ょ っ', 'xya xyu xyo xtu', 'lya lyu lyo ltu');
+addRow('、 。 ー', ', . -');
+for (const [kana, heads] of Object.entries({ き: 'ky', ぎ: 'gy', に: 'ny', ひ: 'hy', び: 'by', ぴ: 'py', み: 'my', り: 'ry',
+                                             し: 'sh sy', ち: 'ch ty cy', じ: 'j zy jy' })) {
+  for (const head of heads.split(' ')) {
+    for (const [small, vowel] of [['ゃ', 'a'], ['ゅ', 'u'], ['ょ', 'o'], ['ぇ', 'e']]) {
+      (ROMAJI[kana + small] ??= []).push(head + vowel);
+    }
+  }
+}
+
+/** pos から打てるつづりを [つづり, 次の位置] で返す */
+function spellingsAt(kana, pos) {
+  const out = [];
+  if (kana[pos] === 'ん') {
+    // 次が母音・や行・な行のときは、1つの n では「ん」に決まらない
+    for (const [s, next] of spellingsAt(kana, pos + 1)) if (!/^[aiueoyn]/.test(s)) out.push(['n' + s, next]);
+    out.push(['nn', pos + 1], ['xn', pos + 1]);
+  }
+  if (kana[pos] === 'っ') {
+    for (const [s, next] of spellingsAt(kana, pos + 1)) if (!/^[aiueon,.-]/.test(s)) out.push([s[0] + s, next]);
+  }
+  for (const len of [2, 1]) {
+    const part = kana.slice(pos, pos + len);
+    if (part.length === len) for (const s of ROMAJI[part] ?? []) out.push([s, pos + len]);
+  }
+  return out;
+}
+
+function canonicalRomaji(kana) {
+  let out = '';
+  for (let pos = 0; pos < kana.length;) {
+    const [s, next] = spellingsAt(kana, pos)[0];
+    out += s;
+    pos = next;
+  }
+  return out;
+}
+
+/** input が kana のローマ字として 'done'（打ち終わり）、'prefix'（途中まで正しい）、null（誤り）のどれか */
+function matchRomaji(kana, input) {
+  let states = spellingsAt(kana, 0);
+  for (let i = 0; i < input.length; i++) {
+    const next = [];
+    for (const [rest, pos] of states) {
+      if (rest[0] !== input[i]) continue;
+      if (rest.length > 1) next.push([rest.slice(1), pos]);
+      else if (pos < kana.length) next.push(...spellingsAt(kana, pos));
+      else if (i === input.length - 1) return 'done';
+    }
+    if (!next.length) return null;
+    states = next;
+  }
+  return 'prefix';
+}
+
+function match(question, input) {
+  const { text, reading } = question;
+  const compare = (target, s) => target === s ? 'done' : target.startsWith(s) ? 'prefix' : null;
+  if (!reading) return compare(text, input);
+  const jp = input.replace(/[.．｡]/g, '。').replace(/[,，､]/g, '、');
+  const results = [compare(text, jp), compare(reading, jp), matchRomaji(reading, input.normalize('NFKC').replace(/。/g, '.').replace(/、/g, ','))];
+  return results.includes('done') ? 'done' : results.includes('prefix') ? 'prefix' : null;
+}
+
+// ---- 進行 ----
+const $ = id => document.getElementById(id);
+// Button の文字は、ボタンの中の span に入っている
+const label = id => $(id).firstElementChild ?? $(id);
+const answer = $('answer');
+let records = [], index = -1, accepted = '', timer = 0, composing = false, startedAt = '';
+const keysOf = q => q.reading ? canonicalRomaji(q.reading).length : q.text.length;
+const current = () => records[index];
+
+$('progress').max = QUESTIONS.length;
+showError('');
+
+/** 入力欄の下のエラー。空文字を渡すと消す */
+function showError(message) {
+  const error = $('answer-error');
+  error.hidden = !message;
+  error.lastElementChild.textContent = message;
+  if (message) answer.setAttribute('aria-invalid', 'true');
+  else answer.removeAttribute('aria-invalid');
+}
+
+function start() {
+  records = [];
+  index = -1;
+  startedAt = new Date().toISOString();
+  delete window.typingResult;
+  $('result').textContent = '';
+  $('report').hidden = true;
+  $('start').hidden = true;
+  $('task').hidden = false;
+  answer.readOnly = false;
+  nextQuestion();
+}
+
+function nextQuestion() {
+  index++;
+  accepted = '';
+  answer.value = '';
+  $('progress').value = index;
+  if (index >= QUESTIONS.length) return finish();
+  const q = QUESTIONS[index];
+  showError('');
+  $('prompt').textContent = q.text;
+  $('guide').textContent = q.reading ? canonicalRomaji(q.reading) : '';
+  records.push({ shownAt: performance.now(), firstAt: null, endAt: null, correct: 0, misses: 0, inputEvents: 0, completed: false });
+  answer.focus();
+  showStatus();
+  clearTimeout(timer);
+  timer = setTimeout(() => endQuestion(false), LIMIT_MS);
+}
+
+function endQuestion(completed) {
+  clearTimeout(timer);
+  Object.assign(current(), { completed, endAt: performance.now() });
+  nextQuestion();
+}
+
+function showStatus() {
+  const misses = records.reduce((n, r) => n + r.misses, 0);
+  $('status').textContent = `${index + 1} / ${QUESTIONS.length}問目　ミス ${misses}`;
+  document.title = `タイピング評価 ${index + 1}/${QUESTIONS.length} ミス ${misses}`;
+}
+
+/** 入力欄の中身を、前に受け付けた文字列と比べ、増えた文字を1つずつ判定する */
+function judge() {
+  if (composing || !current() || current().endAt !== null || answer.value === accepted) return;
+  const r = current(), q = QUESTIONS[index], value = answer.value;
+  let keep = 0;
+  while (keep < accepted.length && accepted[keep] === value[keep]) keep++;
+  const added = [...value.slice(keep)];
+  accepted = accepted.slice(0, keep);
+  if (added.length) r.inputEvents++;
+  let missed = false, done = false;
+  for (const ch of added) {
+    // 打ち終わったあとの余分な文字も、同じ入力の中ならミスに数える
+    const result = done ? null : match(q, accepted + ch);
+    if (!result) { r.misses++; missed = true; continue; }
+    accepted += ch;
+    r.correct++;
+    r.firstAt ??= performance.now();
+    done = result === 'done';
+  }
+  if (done) return endQuestion(true);
+  answer.value = accepted;
+  if (added.length) showError(missed ? '誤った文字を取り除きました。続きから入力してください。' : '');
+  showStatus();
+}
+
+answer.addEventListener('compositionstart', () => {
+  composing = true;
+  const r = current();
+  if (r && r.endAt === null) r.firstAt ??= performance.now();
+});
+// 変換の確定は、ブラウザーが入力欄を書き終えてから判定する
+answer.addEventListener('compositionend', () => { composing = false; setTimeout(judge, 0); });
+answer.addEventListener('input', e => { if (!e.isComposing) judge(); });
+for (const type of ['paste', 'drop']) {
+  answer.addEventListener(type, e => { e.preventDefault(); showError('貼り付けはできません。キーで入力してください。'); });
+}
+
+// ---- 集計 ----
+const round = (n, digits) => n === null ? null : Number(n.toFixed(digits));
+const perMinute = (keys, ms) => ms > 0 ? keys / ms * 60000 : null;
+const accuracyOf = (correct, misses) => correct + misses ? correct / (correct + misses) : 0;
+
+function buildResult() {
+  const items = records.map((r, i) => {
+    const q = QUESTIONS[i], totalMs = r.endAt - r.shownAt, keys = keysOf(q);
+    const kpm = r.completed ? perMinute(keys, totalMs) : null;
+    return {
+      no: i + 1, text: q.text, completed: r.completed, keys,
+      reactionMs: r.firstAt === null ? null : round(r.firstAt - r.shownAt, 1),
+      typingMs: r.completed ? round(r.endAt - r.firstAt, 1) : null,
+      totalMs: round(totalMs, 1),
+      kpm: round(kpm, 1), wpm: kpm === null ? null : round(kpm / 5, 1),
+      correctChars: r.correct, misses: r.misses, accuracy: round(accuracyOf(r.correct, r.misses), 4),
+      inputEvents: r.inputEvents,
+    };
+  });
+  const sum = (list, key) => list.reduce((n, x) => n + x[key], 0);
+  const done = items.filter(x => x.completed);
+  const correct = sum(items, 'correctChars'), misses = sum(items, 'misses'), accuracy = accuracyOf(correct, misses);
+  const totalMs = sum(items, 'totalMs');
+  // 時間切れの問いも、かかった時間には入れる（打鍵数には入れない）
+  const kpm = perMinute(sum(done, 'keys'), totalMs) ?? 0;
+  return {
+    pass: done.length === items.length && accuracy >= PASS_ACCURACY,
+    completed: done.length, questions: items.length,
+    perfect: done.filter(x => x.misses === 0).length,
+    accuracy: round(accuracy, 4), misses, totalMs: round(totalMs, 1),
+    kpm: round(kpm, 1), wpm: round(kpm / 5, 1),
+    criteria: { minAccuracy: PASS_ACCURACY, limitMsPerQuestion: LIMIT_MS },
+    startedAt, userAgent: navigator.userAgent, items,
+  };
+}
+
+// 95%の合格線に届かない値を、四捨五入で届いたように見せない
+const percent = n => (Math.floor(n * 1000) / 10).toFixed(1) + '%';
+const seconds = ms => ms === null ? '—' : (ms / 1000).toFixed(2);
+const integer = n => n === null ? '—' : Math.round(n).toLocaleString('ja-JP');
+const clone = id => $(id).content.firstElementChild.cloneNode(true);
+
+function finish() {
+  const result = buildResult();
+  window.typingResult = result;
+  $('result').textContent = JSON.stringify(result);
+  showError('');
+  $('prompt').textContent = 'おわり';
+  $('guide').textContent = '';
+  // 最後のお題に続く Return などが、ほかのボタンを押さないように、フォーカスは入力欄に残す
+  answer.readOnly = true;
+  $('status').textContent = `完答 ${result.completed} / ${result.questions}問　ミス ${result.misses}`;
+  document.title = `タイピング評価 ${result.pass ? '合格' : '不合格'} ${result.completed}/${result.questions} ミス ${result.misses} KPM ${Math.round(result.kpm)}`;
+  $('verdict').replaceChildren(clone(result.pass ? 'verdict-pass' : 'verdict-fail'));
+  const stats = [`${result.completed} / ${result.questions}`, percent(result.accuracy), integer(result.kpm), `${seconds(result.totalMs)}秒`];
+  // StatCard の2つ目の段落が数値
+  stats.forEach((text, i) => { $('stats').children[i].querySelectorAll('p')[1].textContent = text; });
+  $('rows').replaceChildren(...result.items.map(x => {
+    const tr = clone('row');
+    const cells = [x.no, x.text, seconds(x.reactionMs), seconds(x.typingMs), seconds(x.totalMs),
+      integer(x.kpm), integer(x.wpm), x.misses, percent(x.accuracy)];
+    cells.forEach((c, i) => { tr.cells[i].textContent = c; });
+    tr.lastElementChild.append(clone(!x.completed ? 'badge-timeout' : x.misses ? 'badge-miss' : 'badge-ok'));
+    return tr;
+  }));
+  $('report').hidden = false;
+  label('start').textContent = 'もう一度測定する';
+  $('start').hidden = false;
+}
+
+$('start').addEventListener('click', start);
+$('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(window.typingResult, null, 2));
+    label('copy').textContent = 'コピーしました';
+  } catch {
+    label('copy').textContent = 'コピーできませんでした';
+  }
+  setTimeout(() => { label('copy').textContent = '結果をJSONでコピーする'; }, 2000);
+});
+</script>
+</body>
+</html>
