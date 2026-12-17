@@ -245,8 +245,8 @@ function endQuestion(completed) {
 
 function showStatus() {
   const misses = records.reduce((n, r) => n + r.misses, 0);
-  $('status').textContent = `${index + 1} / ${QUESTIONS.length}問目　ミス ${misses}`;
-  document.title = `タイピング評価 ${index + 1}/${QUESTIONS.length} ミス ${misses}`;
+  $('status').textContent = `全${QUESTIONS.length}問の${index + 1}問目を入力中　ミス ${misses}`;
+  document.title = `タイピング評価 ${index + 1}問目を入力中 ミス ${misses}`;
 }
 
 /** 入力欄の中身を、前に受け付けた文字列と比べ、増えた文字を1つずつ判定する */
