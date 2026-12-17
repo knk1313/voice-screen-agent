@@ -16,6 +16,25 @@ const CONFIRM_COMBOS: &[&[&str]] = &[
     &["cmd", "option", "delete"],
 ];
 
+/// macOS のセッションそのものを操作する combo(画面のロック、ログアウト、強制終了)。どの
+/// アプリにも届かず、エージェントの実行も断ち切るので、決して送らない。Freefallの対応箇所：
+/// `brain/loop.py` の `SESSION_COMBOS_MACOS`。
+const SESSION_COMBOS: &[&[&str]] = &[
+    &["control", "cmd", "q"],
+    &["cmd", "shift", "q"],
+    &["cmd", "option", "escape"],
+];
+
+/// `keys`(押さえているキーも含む)がセッションの combo を含めば、拒否する。
+pub(crate) fn session_combo(keys: &[Key]) -> Option<Assessment> {
+    SESSION_COMBOS.iter().any(|c| is_subset(c, keys)).then(|| {
+        backend(Assessment::deny(format!(
+            "{} locks the screen, logs out or force quits: the user must do this",
+            join_names(keys)
+        )))
+    })
+}
+
 /// キーや typed テキストをショートカットに変える、押さえている修飾キー。
 const CHORD: Modifiers = Modifiers::CMD
     .union(Modifiers::CONTROL)
@@ -75,6 +94,18 @@ fn char_keys(c: char) -> Option<Vec<Key>> {
 /// - マウスボタンを押さえている間の `move` と `scroll` はドラッグで、`release` は
 ///   ドロップになる。ドラッグの終点をルールもモデルも見ていないので、確認する。
 pub(crate) fn held_check(cmd: &Command, held: &HeldState) -> Option<Assessment> {
+    if !held.keys.is_empty() {
+        let with_held = |keys: &[Key]| session_combo(&[held.keys.as_slice(), keys].concat());
+        let denied = match cmd {
+            Command::Press { keys } => with_held(keys),
+            _ => cmd
+                .typed_text()
+                .and_then(|t| t.chars().filter_map(char_keys).find_map(|k| with_held(&k))),
+        };
+        if denied.is_some() {
+            return denied;
+        }
+    }
     if let Some(a) = button_check(cmd, held) {
         return Some(a);
     }

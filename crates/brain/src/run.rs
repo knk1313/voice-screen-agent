@@ -287,7 +287,8 @@ pub(crate) async fn settle(sh: &Shared, last_dispatch_t: Option<f64>) {
 /// 画面が落ち着くまで、最大 `max` 待つ。落ち着きは、最後の変化から
 /// [`crate::chain::QUIET`] 以上たち、かつ変化なしの取得が [`crate::chain::QUIET_GRABS`] 回
 /// 続くこと（取得の確認が得られないフィードでは時間だけ）。変化したフレームが来るたびに
-/// 数え直す。小さな変化は変化に数えないので、時間と取得の両方を見る。
+/// 数え直す。小さな変化は変化に数えないので、時間と取得の両方を見る。操作中のウィンドウの
+/// 外の動き（浮いているウィンドウ、隣の動画）も、`open` のあとを除いて数えない。
 /// `await_first` が `Some(w)` なら、先に最初の変化を待つ（アプリの起動のように、反応が遅れて
 /// 始まるもの）。`w` 内に来なければ、そこで待ちを終える。`None` なら最初の変化は待たない。
 /// 待った時間（`max` を超えない）と、変化を見たかを返す。操作する実行でだけ使う。
@@ -305,6 +306,7 @@ pub(crate) async fn settle_quiet(
     let mut saw_change = false;
     let mut grabs = 0usize;
     let mut last_grab: Option<f64> = None;
+    let begun_t = sh.clock.now();
     loop {
         let now = tokio::time::Instant::now();
         let left = deadline.saturating_duration_since(now);
@@ -339,10 +341,21 @@ pub(crate) async fn settle_quiet(
         }
         if let Some(f) = sh.feed.wait_change_after(since, slice).await {
             since = f.t;
-            saw_change = true;
-            changed_at = tokio::time::Instant::now();
-            grabs = 0;
-            last_grab = None;
+            // 開いたアプリは、最前面に出るまで「操作中のウィンドウ」ではない。`open` のあと
+            // (`await_first`)は、画面全体の変化を見る。
+            if f.changed_in_focus || await_first.is_some() {
+                saw_change = true;
+                changed_at = tokio::time::Instant::now();
+                grabs = 0;
+                last_grab = None;
+            } else {
+                // 動いたのは、操作中のウィンドウの外だけ。待ち始めてからの取得なら、中は
+                // 変わっていないと確かめたことになる。
+                if f.t > begun_t && last_grab.is_none_or(|l| f.t > l) {
+                    grabs += 1;
+                    last_grab = Some(f.t);
+                }
+            }
         }
     }
     crate::chain::Settled {
@@ -388,26 +401,28 @@ pub(crate) async fn settle_after_input(sh: &Shared, t: f64) {
 
 /// [`settle`] の本体。`deadline` まで待つ。
 async fn settle_until(sh: &Shared, t: f64, deadline: tokio::time::Instant) {
-    let mut first_verified: Option<f64> = None;
+    // `t` のあとで、操作中のウィンドウの中が変わっていないと最初に確かめた時刻。
+    let mut first_unchanged: Option<f64> = None;
+    let mut seen = t;
     loop {
-        if let Some(v) = sh.feed.verified_t().filter(|v| *v > t) {
-            match first_verified {
-                Some(first) if v > first => return,
+        // 外だけが動いたフレーム(`seen`)も、中が変わっていないと確かめた取得である。
+        let looked = sh.feed.verified_t().unwrap_or(seen).max(seen);
+        if looked > t {
+            match first_unchanged {
+                Some(first) if looked > first => return,
                 Some(_) => {}
-                None => first_verified = Some(v),
+                None => first_unchanged = Some(looked),
             }
         }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             return;
         }
-        if sh
-            .feed
-            .wait_change_after(t, left.min(FRESH_POLL))
-            .await
-            .is_some()
-        {
-            return;
+        if let Some(f) = sh.feed.wait_change_after(seen, left.min(FRESH_POLL)).await {
+            if f.changed_in_focus {
+                return;
+            }
+            seen = f.t;
         }
     }
 }

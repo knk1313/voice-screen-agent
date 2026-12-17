@@ -1887,6 +1887,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "vsa-capture",
  "vsa-types",
 ]
 

@@ -134,6 +134,7 @@ fn frame() -> Frame {
         changed: true,
         diff: 0.0,
         changed_rect: None,
+        changed_in_focus: true,
         label: String::new(),
     }
 }

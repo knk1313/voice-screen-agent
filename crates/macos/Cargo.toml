@@ -28,3 +28,7 @@ objc2-screen-capture-kit = "0.3"
 libc = "0.2"
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioNode", "AVAudioIONode", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes", "AVAudioTime"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+
+[dev-dependencies]
+# 画面の変化を調べる `mac_probe -- motion`
+vsa-capture.workspace = true

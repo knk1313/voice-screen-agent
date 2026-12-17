@@ -71,6 +71,8 @@ pub struct GateDecision {
     /// 輝度が6を超えて変化したサムネイルのセルの外接矩形(フレームのピクセル単位)。
     /// 最初のフレームの場合や、それほど動いたセルがない場合は `None`。
     pub changed_rect: Option<Rect>,
+    /// 操作中のウィンドウの中([`FocusArea`])が変わった。
+    pub changed_in_focus: bool,
 }
 
 struct Last {
@@ -80,6 +82,79 @@ struct Last {
     height: u32,
 }
 
+/// 画面の変化のうち、操作中のアプリのものとして数える範囲(画像のピクセル)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FocusArea {
+    /// 操作中のアプリのウィンドウ。
+    pub include: Vec<Rect>,
+    /// その上に浮いている、ほかのアプリの小さなウィンドウ。
+    pub exclude: Vec<Rect>,
+}
+
+impl FocusArea {
+    /// 各セルが範囲に入るか。ウィンドウはセルの中心が入れば含め、除く窓は少しでも重なれば
+    /// 除く。
+    fn cells(&self, width: u32, height: u32) -> Vec<bool> {
+        let (w, h) = (width as i32, height as i32);
+        let (tw, th) = (TW as i32, TH as i32);
+        (0..CELLS as i32)
+            .map(|i| {
+                let (r, c) = (i / tw, i % tw);
+                let (x0, x1) = (c * w / tw, (c + 1) * w / tw);
+                let (y0, y1) = (r * h / th, (r + 1) * h / th);
+                let (cx, cy) = (i32::midpoint(x0, x1), i32::midpoint(y0, y1));
+                let has = |a: &Rect| cx >= a.x && cx < a.x + a.w && cy >= a.y && cy < a.y + a.h;
+                let hit = |a: &Rect| x0 < a.x + a.w && x1 > a.x && y0 < a.y + a.h && y1 > a.y;
+                self.include.iter().any(has) && !self.exclude.iter().any(hit)
+            })
+            .collect()
+    }
+}
+
+/// 操作中のウィンドウの中だけの変化を見る。全体のゲートとは別の基準の絵を持つ。全体の
+/// 基準は、外の動きで残すたびに進むので、それと比べると、ゆっくりした中の変化を見落とす。
+#[derive(Default)]
+struct FocusGate {
+    base: Vec<u8>,
+    /// `base` のそのセルに、範囲の中の絵が入っているか。
+    valid: Vec<bool>,
+    include: Vec<Rect>,
+    size: (u32, u32),
+}
+
+impl FocusGate {
+    fn check(&mut self, thumb: &[u8], area: &FocusArea, size: (u32, u32), threshold: f32) -> bool {
+        let inside = area.cells(size.0, size.1);
+        let mut changed = self.size != size || self.include != area.include;
+        if !changed {
+            let (mut total, mut cells) = (0u64, 0usize);
+            for (i, now) in inside.iter().enumerate() {
+                if *now && self.valid[i] {
+                    let d = self.base[i].abs_diff(thumb[i]);
+                    total += u64::from(d);
+                    cells += usize::from(d > CELL_THRESHOLD);
+                }
+            }
+            changed = total as f32 / CELLS as f32 >= threshold || cells >= MIN_CHANGED_CELLS;
+        }
+        if changed {
+            self.base = thumb.to_vec();
+            self.valid = inside;
+            self.include.clone_from(&area.include);
+            self.size = size;
+        } else {
+            // 浮いた窓が動いて見えるようになったセルは、今の絵を基準にする。
+            for (i, now) in inside.iter().enumerate() {
+                if *now && !self.valid[i] {
+                    self.base[i] = thumb[i];
+                }
+                self.valid[i] = *now;
+            }
+        }
+        changed
+    }
+}
+
 /// 各 grab を直近に*残した*フレームと比較する。そのため、ゆっくりした変化は
 /// フレームごとに消えず、蓄積して閾値を超えた時点で検出される。
 pub struct ChangeGate {
@@ -87,6 +162,7 @@ pub struct ChangeGate {
     heartbeat: f64,
     last: Option<Last>,
     scratch: Vec<u8>,
+    focus: FocusGate,
 }
 
 impl ChangeGate {
@@ -98,12 +174,21 @@ impl ChangeGate {
             heartbeat: heartbeat.as_secs_f64(),
             last: None,
             scratch: vec![0; CELLS],
+            focus: FocusGate::default(),
         }
     }
 
     /// セッション時刻 `t` に取得した `img` を判定する。
     pub fn check(&mut self, img: &RawImage, t: f64) -> GateDecision {
+        self.check_in(img, t, None)
+    }
+
+    /// [`ChangeGate::check`] に加えて、`area` の中が変わったかも判定する。外だけの変化も、
+    /// これまでどおり残す。
+    pub fn check_in(&mut self, img: &RawImage, t: f64, area: Option<&FocusArea>) -> GateDecision {
         thumbnail_into(img, &mut self.scratch);
+        let size = (img.width, img.height);
+        let in_focus = area.map(|a| self.focus.check(&self.scratch, a, size, self.threshold));
         let (score, changed_rect, cells, heartbeat_due) = match &self.last {
             None => (255.0, None, CELLS, true),
             Some(last) if (last.width, last.height) != (img.width, img.height) => (
@@ -118,7 +203,10 @@ impl ChangeGate {
                 (score, rect, cells, t - last.t >= self.heartbeat)
             }
         };
-        let changed = score >= self.threshold || cells >= MIN_CHANGED_CELLS;
+        // 中の変化を見つけたら、全体では閾値に届かなくても残す。中の基準はもう進めたので、
+        // ここで捨てると、その変化は二度と伝わらない。
+        let changed =
+            score >= self.threshold || cells >= MIN_CHANGED_CELLS || in_focus == Some(true);
         let keep = changed || heartbeat_due;
         if keep {
             match &mut self.last {
@@ -143,6 +231,7 @@ impl ChangeGate {
             changed,
             score,
             changed_rect,
+            changed_in_focus: in_focus.unwrap_or(changed),
         }
     }
 }
@@ -374,5 +463,110 @@ mod tests {
         let white = gray(255);
         thumbnail_into(&white, &mut out);
         assert!(out.iter().all(|&v| v == 255));
+    }
+
+    /// 100x100 の四角を `at` に描いた灰色の画面。
+    fn with_block(at: &[(u32, u32, u8)]) -> RawImage {
+        let mut img = gray(100);
+        for &(x0, y0, v) in at {
+            for y in y0..y0 + 100 {
+                for x in x0..x0 + 100 {
+                    let i = ((y * W + x) * 4) as usize;
+                    img.rgba[i..i + 3].fill(v);
+                }
+            }
+        }
+        img
+    }
+
+    fn window_with_pet(pet: Rect) -> FocusArea {
+        FocusArea {
+            include: vec![Rect::new(0, 0, 600, 600)],
+            exclude: vec![pet],
+        }
+    }
+
+    #[test]
+    fn motion_outside_the_window_or_in_a_floating_one_is_not_in_focus() {
+        let mut g = ChangeGate::new(1.5, Duration::from_secs(60));
+        let area = window_with_pet(Rect::new(0, 400, 100, 100));
+        g.check_in(&gray(100), 0.0, Some(&area));
+        // 浮いた窓と、ウィンドウの外
+        for (i, at) in [(0, 400, 200), (700, 100, 200)].into_iter().enumerate() {
+            let d = g.check_in(&with_block(&[at]), 0.1 + i as f64, Some(&area));
+            assert!(
+                d.changed && d.keep,
+                "{at:?}: the model still gets the frame"
+            );
+            assert!(!d.changed_in_focus, "{at:?}");
+        }
+        let d = g.check_in(&with_block(&[(200, 100, 200)]), 3.0, Some(&area));
+        assert!(d.changed_in_focus);
+        assert!(
+            g.check(&gray(100), 4.0).changed_in_focus,
+            "no area: the whole screen"
+        );
+    }
+
+    /// 浮いた窓が動き続けても、その下から出たところを変化と数えない。ウィンドウの中の
+    /// 変化は、外の動きで基準が進んでも見落とさない。
+    #[test]
+    fn a_moving_floating_window_neither_counts_nor_hides_a_change() {
+        let mut g = ChangeGate::new(1.5, Duration::from_secs(60));
+        let at = |x: i32| window_with_pet(Rect::new(x, 400, 100, 100));
+        let pet = |x: u32| with_block(&[(x, 400, 200)]);
+        g.check_in(&pet(0), 0.0, Some(&at(0)));
+        for (i, x) in [100u32, 200, 300].into_iter().enumerate() {
+            let d = g.check_in(&pet(x), 1.0 + i as f64, Some(&at(x as i32)));
+            assert!(!d.changed_in_focus, "x = {x}");
+        }
+        let d = g.check_in(
+            &with_block(&[(0, 400, 200), (300, 0, 160)]),
+            5.0,
+            Some(&at(0)),
+        );
+        assert!(d.changed_in_focus);
+    }
+
+    #[test]
+    fn another_front_window_is_a_change_in_focus() {
+        let mut g = ChangeGate::new(1.5, Duration::from_secs(60));
+        let a = window_with_pet(Rect::new(0, 400, 100, 100));
+        g.check_in(&gray(100), 0.0, Some(&a));
+        let mut b = a.clone();
+        b.include = vec![Rect::new(0, 0, 900, 600)];
+        assert!(
+            g.check_in(&with_block(&[(700, 100, 200)]), 1.0, Some(&b))
+                .changed_in_focus
+        );
+    }
+
+    /// 外の動きで全体の基準が進んだあとに、中の小さな変化がたまって閾値を超えても伝わる。
+    #[test]
+    fn small_changes_in_focus_add_up_across_frames_kept_for_motion_elsewhere() {
+        let mut g = ChangeGate::new(1.5, Duration::from_secs(60));
+        let area = FocusArea {
+            include: vec![Rect::new(0, 0, 600, 600)],
+            exclude: Vec::new(),
+        };
+        let cells = |n: u32, outside: u8| {
+            let mut img = gray(100);
+            let mut fill = |x0: u32, y0: u32, w: u32, v: u8| {
+                for y in y0..y0 + 10 {
+                    for x in x0..x0 + w {
+                        let i = ((y * W + x) * 4) as usize;
+                        img.rgba[i..i + 3].fill(v);
+                    }
+                }
+            };
+            fill(100, 100, n * 10, 200);
+            fill(700, 100, 100, outside);
+            img
+        };
+        g.check_in(&cells(0, 100), 0.0, Some(&area));
+        let d = g.check_in(&cells(2, 200), 1.0, Some(&area));
+        assert!(d.keep && !d.changed_in_focus, "only two cells inside");
+        let d = g.check_in(&cells(4, 200), 2.0, Some(&area));
+        assert!(d.keep && d.changed && d.changed_in_focus);
     }
 }

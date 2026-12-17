@@ -49,6 +49,7 @@ Rules:
 - Web apps: open direct action URLs when available. E.g. Google Calendar: open "https://calendar.google.com/calendar/render?action=TEMPLATE&text=TITLE&dates=YYYYMMDDTHHMMSS/YYYYMMDDTHHMMSS&details=DETAILS&location=PLACE" (URL-encoded, local time without Z); still click/press Save to save.
 - Before re-typing, check screenshot & Focused line: if text is already there, press return/submit; to replace, press cmd+a first.
 - End type with \n only when Return is needed (search, address bar, requested send, new line). Omit it if the page checks input or advances by itself while typing.
+- Copying text shown on screen: type it exactly as displayed, letter by letter. Never fix or normalize spelling, romanization, case, or punctuation.
 - done only when the screenshot shows the final result. A counter at N/N (e.g. "10/10") may mean the last item is still open: if a question or field still awaits input, do it first. Never report results not on screen.
 - Never send, delete, buy, post, or submit without clear user request.
 - "Earlier requests" are context, not tasks to rerun. If the task corrects/adds to the newest one (e.g. "no", "instead", "also", "and", 「やっぱり」「じゃなくて」「あと」「それと」, or incomplete alone), apply that change from the current screen; else do only the task. Never create, send, post, pay, or delete twice: if the screenshot shows it already done, edit if asked, else write done "already done".
@@ -553,6 +554,7 @@ mod tests {
         let p = system_prompt(CoordinateSpace::Pixels, false, false);
         assert!(p.contains(r"End type with \n only when Return is needed"));
         assert!(p.contains("advances by itself while typing"));
+        assert!(p.contains("type it exactly as displayed, letter by letter"));
         assert!(p.contains("done only when the screenshot shows the final result"));
         assert!(p.contains("may mean the last item is still open"));
     }

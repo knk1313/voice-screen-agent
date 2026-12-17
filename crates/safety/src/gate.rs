@@ -484,6 +484,23 @@ impl SafetyGate for RuleGate {
         })
     }
 
+    /// 届き先とキーボードの持ち主の `Deny` だけを見る。
+    fn denied_now(&self, cmd: &ParsedCommand, now: &Situation<'_>) -> Option<Assessment> {
+        let receiver = match now.receiver {
+            Some(app) => Receiver::App(app),
+            None if self.cfg.receiver_expected => Receiver::Unknown,
+            None => Receiver::NotChecked,
+        };
+        let own = &self.cfg.own_terminal;
+        [
+            receiver_check(&cmd.command, receiver, own),
+            keyboard_check(&cmd.command, now.keyboard, own),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|a| a.verdict == Verdict::Deny)
+    }
+
     /// コマンドを実行する瞬間にしか分からないルールを加え、結果が `Confirm` なら
     /// 確認する。エージェントを動かしている端末に届く入力や、実行が特定できなかった
     /// アプリへの入力は拒否する。ほかの端末への typed テキストと、safe key 以外の

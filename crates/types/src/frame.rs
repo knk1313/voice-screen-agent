@@ -50,6 +50,10 @@ pub struct Frame {
     pub diff: f32,
     /// 変化した部分の外接矩形。gate が分かる場合。
     pub changed_rect: Option<Rect>,
+    /// 操作中のアプリのウィンドウの中が変わったとき true。その上に浮いているほかのアプリの
+    /// 小さなウィンドウと、ウィンドウの外の動きは数えない。範囲がわからなければ `changed` と
+    /// 同じ。操作のあとの待ち、落ち着いたか、焦点が移ったかの判断だけに使う。
+    pub changed_in_focus: bool,
     /// 自由形式のメモ。例: "inspect 10,20 200x100"。
     pub label: String,
 }

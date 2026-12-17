@@ -13,6 +13,8 @@
 //!   1つのプロセスに post して行う(Background モードのフォールバック)。
 //! - `cargo run -p vsa-macos --example mac_probe -- displays`: つながっているディスプレイ、
 //!   操作するウィンドウがあるディスプレイ、切り替えて撮る時間(画像は保存しない)
+//! - `cargo run -p vsa-macos --example mac_probe -- motion`: 5秒間の画面の変化を、画面全体と
+//!   操作中のアプリのウィンドウの中とで数える(画像は保存しない)
 //! - `cargo run -p vsa-macos --example mac_probe -- perms`: 音声つきの drive 実行に、
 //!   まだ何が足りないか。
 //! - `cargo run -p vsa-macos --example mac_probe -- grab FILE.png`: ポインタの下にある
@@ -180,6 +182,52 @@ fn displays() {
     }
 }
 
+/// メインのディスプレイを0.25秒おきに5秒撮り、変わったと判定した回数を、画面全体と、
+/// 操作中のアプリのウィンドウの中とで比べる。画像は保存しない。
+fn motion() {
+    let Some(display) = vsa_macos::displays().into_iter().next() else {
+        println!("no display");
+        return;
+    };
+    let mut grabber = match ScreenshotGrabber::new(display.clone(), GrabOptions::default()) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("no grabber: {e}");
+            return;
+        }
+    };
+    let front = vsa_macos::frontmost_app().map(|a| a.name);
+    println!("front app: {front:?}");
+    let auth = vsa_macos::auth_prompt().map(|a| a.name);
+    println!("security prompt: {auth:?}");
+    let mut gate = vsa_capture::ChangeGate::new(1.5, Duration::from_secs(2));
+    let mut out = RawImage::empty();
+    let (mut whole, mut focus, mut area_ms) = (0, 0, 0.0_f64);
+    let begun = std::time::Instant::now();
+    for i in 0..21 {
+        let started = std::time::Instant::now();
+        if let Err(e) = grabber.grab_into(1008, &mut out) {
+            println!("grab failed: {e}");
+            return;
+        }
+        let at = std::time::Instant::now();
+        let area = vsa_macos::working_area(&display, out.width, out.height, &[])
+            .map(|(include, exclude)| vsa_capture::FocusArea { include, exclude });
+        area_ms = area_ms.max(at.elapsed().as_secs_f64() * 1000.0);
+        if i == 0 {
+            println!("area: {area:?}");
+        }
+        let d = gate.check_in(&out, begun.elapsed().as_secs_f64(), area.as_ref());
+        if i > 0 {
+            whole += u32::from(d.changed);
+            focus += u32::from(d.changed_in_focus);
+        }
+        std::thread::sleep(Duration::from_millis(250).saturating_sub(started.elapsed()));
+    }
+    println!("changed: whole screen {whole}/20, in the working windows {focus}/20");
+    println!("reading the windows took at most {area_ms:.1} ms");
+}
+
 fn run(args: Vec<String>) {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(1) {
@@ -196,8 +244,9 @@ fn run(args: Vec<String>) {
         "perms" => perms(),
         "grab" => grab(arg(2)),
         "displays" => displays(),
+        "motion" => motion(),
         _ => println!(
-            "usage: mac_probe apps [SECONDS] | activate PID | type TEXT | type-to PID TEXT | perms | grab FILE.png | displays"
+            "usage: mac_probe apps [SECONDS] | activate PID | type TEXT | type-to PID TEXT | perms | grab FILE.png | displays | motion"
         ),
     }
 }

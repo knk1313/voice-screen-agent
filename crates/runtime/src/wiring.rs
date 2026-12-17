@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use vsa_act::{EventExecutor, RecordingBackend};
 use vsa_brain::{BrainConfig, FocusFn, LoopCheck, ReceiverFn};
-use vsa_capture::{CaptureConfig, Capturer, FrameRing, ReplayGrabber};
+use vsa_capture::{CaptureConfig, Capturer, FocusArea, FocusAreaFn, FrameRing, ReplayGrabber};
 use vsa_macos::{
     AppInfo, CgEventBackend, CliGrabber, DisplaySwitch, FilterInvalidator, GrabOptions, MacOpener,
     ScreenshotGrabber,
@@ -343,7 +343,13 @@ pub fn receiver(plan: &SessionPlan, target: Option<&AppInfo>) -> Option<Receiver
             let app = AppRef::from(t.clone());
             Some(Arc::new(move || Some(app.clone())))
         }
-        (SinkKind::Hid, _) => Some(Arc::new(|| vsa_macos::frontmost_app().map(AppRef::from))),
+        // 認証の画面は、最前面のアプリにならずに出ることがある。見えていれば、届き先とみなして
+        // 入力を断る(gate の `receiver_check`)。
+        (SinkKind::Hid, _) => Some(Arc::new(|| {
+            vsa_macos::auth_prompt()
+                .or_else(vsa_macos::frontmost_app)
+                .map(AppRef::from)
+        })),
         _ => None,
     }
 }
@@ -469,13 +475,33 @@ pub fn grabber(
     }
 }
 
+/// 操作中のアプリの範囲を返すフック。操作する Drive の実行だけに付ける。Background では、
+/// 操作するアプリが最前面とは限らないので付けない。`skip_pids` は画像に写さないプロセス。
+pub fn focus_area(plan: &SessionPlan, skip_pids: Vec<i32>) -> Option<FocusAreaFn> {
+    (plan.sink == SinkKind::Hid).then(|| -> FocusAreaFn {
+        let mut skip = skip_pids;
+        // このプロセスのウィンドウ(オーバーレイ)も画像に写らない。
+        skip.extend(i32::try_from(std::process::id()));
+        let mut before = Vec::new();
+        Box::new(move |display, width, height| {
+            let (include, now) = vsa_macos::working_area(display, width, height, &skip)?;
+            // 画像は、前回と今回の一覧の間に撮っている。動いている窓は、両方の位置を除く。
+            let mut exclude = std::mem::replace(&mut before, now.clone());
+            exclude.extend(now);
+            Some(FocusArea { include, exclude })
+        })
+    })
+}
+
 /// 新しい ring へのキャプチャを開始する。run が始まるまでは、アイドル時のレートで。
 pub fn start_capture(
     grabber: Box<dyn ScreenGrabber>,
     clock: SessionClock,
+    focus: Option<FocusAreaFn>,
 ) -> (Arc<FrameRing>, Capturer) {
     let ring = Arc::new(FrameRing::new(RING_SIZE));
-    let capturer = Capturer::start(grabber, Arc::clone(&ring), clock, CaptureConfig::from_env());
+    let cfg = CaptureConfig::from_env();
+    let capturer = Capturer::start_with_focus(grabber, Arc::clone(&ring), clock, cfg, focus);
     capturer.set_active(false);
     (ring, capturer)
 }

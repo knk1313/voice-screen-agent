@@ -116,6 +116,7 @@ pub(crate) fn jpeg_frame(w: u32, h: u32, seq: u64) -> Frame {
         changed: true,
         diff: 10.0,
         changed_rect: None,
+        changed_in_focus: true,
         label: String::new(),
     }
 }
@@ -215,6 +216,7 @@ impl FakeFeed {
             seq: last + 1,
             changed,
             changed_rect: rect,
+            changed_in_focus: changed,
             display: lock(&self.display).clone(),
             jpeg,
             ..jpeg_frame(self.width, self.height, last + 1)
@@ -223,6 +225,15 @@ impl FakeFeed {
         drop(frames);
         self.seq.send_replace(last + 1);
         frame
+    }
+
+    /// 操作中のウィンドウの外だけが変わったフレーム。
+    pub(crate) fn push_elsewhere(&self, t: f64) {
+        self.push_at(t, true, None);
+        let mut frames = lock(&self.frames);
+        if let Some(f) = frames.last_mut() {
+            Arc::make_mut(f).changed_in_focus = false;
+        }
     }
 
     pub(crate) fn push(&self, changed: bool, rect: Option<Rect>) -> SharedFrame {
@@ -648,6 +659,8 @@ pub(crate) struct ScriptedGate {
     pub focuses: Mutex<Vec<Option<vsa_types::FocusedField>>>,
     /// `type` を近道で通すか（焦点がわかったとき）。
     pub fast: AtomicBool,
+    /// この名前のアプリが届き先なら、実行の直前に拒否する。
+    pub never_into: Mutex<Option<String>>,
 }
 
 impl ScriptedGate {
@@ -665,6 +678,7 @@ impl ScriptedGate {
             receivers: Mutex::new(Vec::new()),
             focuses: Mutex::new(Vec::new()),
             fast: AtomicBool::new(false),
+            never_into: Mutex::new(None),
         }
     }
 
@@ -706,6 +720,12 @@ impl SafetyGate for ScriptedGate {
 
     fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
         self.fast.load(Ordering::SeqCst) && cmd.command.typed_text().is_some()
+    }
+
+    fn denied_now(&self, _cmd: &ParsedCommand, now: &Situation<'_>) -> Option<Assessment> {
+        let never = lock(&self.never_into).clone()?;
+        (now.receiver.map(|r| r.name.as_str()) == Some(never.as_str()))
+            .then(|| Assessment::deny("a security prompt"))
     }
 
     fn fast_path(
@@ -1035,6 +1055,8 @@ pub(crate) struct Harness {
     pub cursor: Option<GlobalPoint>,
     /// 受信先のフックが報告するもの（`None` はフックなし）。
     pub receiver: Option<AppRef>,
+    /// この時間がたったあとの受信先（待つ間に前のアプリが変わる）。
+    pub receiver_later: Option<(Duration, AppRef)>,
     /// 焦点の入力欄のフックが報告するもの（`None` はフックなし）。
     pub focus: Option<vsa_types::FocusedField>,
     /// 焦点の入力欄のフックが呼ばれた回数。
@@ -1104,6 +1126,7 @@ impl Harness {
             frontmost: None,
             cursor: None,
             receiver: None,
+            receiver_later: None,
             focus: None,
             focus_calls: Arc::default(),
             focus_block: Duration::ZERO,
@@ -1161,7 +1184,11 @@ impl Harness {
             deps.activity = Some(a.clone());
         }
         if let Some(app) = self.receiver.clone() {
-            deps.receiver = Some(Arc::new(move || Some(app.clone())));
+            let (later, begun) = (self.receiver_later.clone(), Instant::now());
+            deps.receiver = Some(Arc::new(move || match &later {
+                Some((after, next)) if begun.elapsed() >= *after => Some(next.clone()),
+                _ => Some(app.clone()),
+            }));
         }
         if let Some(f) = self.focus.clone() {
             let calls = Arc::clone(&self.focus_calls);

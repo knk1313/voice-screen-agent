@@ -442,7 +442,8 @@ impl Runtime {
         let switch = grab.switch;
         let display = grab.grabber.display();
         let grabber_name = grab.grabber.name().to_owned();
-        let (ring, capturer) = wiring::start_capture(grab.grabber, clock);
+        let focus = wiring::focus_area(&plan, hidden.clone());
+        let (ring, capturer) = wiring::start_capture(grab.grabber, clock, focus);
         say(&format!(
             "capture: {grabber_name}, {:.0}x{:.0} pt @{}x",
             display.width_pt, display.height_pt, display.scale

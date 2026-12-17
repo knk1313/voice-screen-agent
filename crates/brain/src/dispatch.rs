@@ -398,6 +398,12 @@ impl<'a> Dispatcher<'a> {
             self.blocked(&cmd, &written, &why, timing);
             return;
         }
+        if (verdict.pause || verdict.asked)
+            && let Some(denied) = self.denied_after_waiting(&cmd)
+        {
+            self.denied(&cmd, &written, &denied, timing);
+            return;
+        }
         if self.superseded(&cmd.command) {
             // 判定や秒読みの間に、次の指示が来た。まだ始めていないので始めない。
             self.not_run_superseded(&cmd, &written, timing);
@@ -727,7 +733,19 @@ impl<'a> Dispatcher<'a> {
         read: FocusFn,
     ) -> Option<FocusedField> {
         if let Some(m) = moved.filter(|_| wait_frame) {
-            sh.feed.wait_change_after(m.t, FOCUS_FRAME_WAIT).await?;
+            // 外の動き(隣の動画など)は、焦点が移ったしるしにならない。
+            tokio::time::timeout(FOCUS_FRAME_WAIT, async {
+                let mut since = m.t;
+                loop {
+                    let f = sh.feed.wait_change_after(since, FOCUS_FRAME_WAIT).await?;
+                    if f.changed_in_focus {
+                        return Some(());
+                    }
+                    since = f.t;
+                }
+            })
+            .await
+            .ok()??;
         }
         let read = tokio::task::spawn_blocking(move || read());
         let field = tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
@@ -738,6 +756,27 @@ impl<'a> Dispatcher<'a> {
             Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
             _ => Some(field),
         }
+    }
+
+    /// 一時停止か確認の質問で待つ間に、届き先が変わって（認証の画面が出た、別のアプリが前に
+    /// 来た）、送ってはいけなくなったか。
+    fn denied_after_waiting(&self, cmd: &ParsedCommand) -> Option<Assessment> {
+        let sh = self.sh;
+        if !sh.cfg.acts() {
+            return None;
+        }
+        let held = self.sink.held();
+        let receiver = sh.receiver.as_ref().and_then(|f| f());
+        let keyboard = sh.keyboard.as_ref().and_then(|f| f());
+        sh.gate.denied_now(
+            cmd,
+            &Situation {
+                held: &held,
+                receiver: receiver.as_ref(),
+                keyboard: keyboard.as_ref(),
+                focus: None,
+            },
+        )
     }
 
     /// `Autonomy::Auto`: 固定のルールなら尋ねるはずのコマンド
