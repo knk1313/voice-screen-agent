@@ -48,6 +48,10 @@ pub struct Assessment {
     /// ついて尋ねていた。コマンドは許可されるが、ユーザーが止められるように、
     /// brain は実行前に一時停止する（`BrainConfig::auto_pause`）。
     pub pause: bool,
+    /// 取り消せない操作（送信、投稿、削除、支払いなど）と判定した。危険度がしきい値以上か、
+    /// 対象の名前がそう読める。許可されたあとも残るので、brain は、承認されて実行したものを
+    /// 繰り返さないために使う。
+    pub irreversible: bool,
 }
 
 impl Assessment {
@@ -61,6 +65,7 @@ impl Assessment {
             unjudged: false,
             asked: false,
             pause: false,
+            irreversible: false,
         }
     }
 

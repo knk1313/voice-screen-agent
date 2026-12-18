@@ -199,6 +199,16 @@ pub(crate) fn assess_context(
     ctx
 }
 
+/// コマンドが当たる要素の名前。ターンの表でわからなければ `None`。
+pub(crate) fn target_name(cmd: &Command, table: Option<&ElementTable>) -> Option<String> {
+    let table = table?;
+    let el = match cmd.element_id() {
+        Some(id) => table.get(id),
+        None => pressed_point(cmd).and_then(|p| under(table, p)),
+    }?;
+    crate::util::element_name(el).map(|n| crate::util::cut(n, 40))
+}
+
 /// ポインターを押すコマンドが押す点（ドラッグは落とす点）。
 fn pressed_point(cmd: &Command) -> Option<vsa_types::Point> {
     match cmd {
@@ -650,6 +660,7 @@ pub(crate) async fn play_turn(
         max_turns: sh.cfg.max_turns,
         held: &held,
         confirmed: &run.confirmed,
+        approved: &run.approved,
         feedback: &run.feedback,
         tasks_summary: &tasks_summary,
         notes: &notes,

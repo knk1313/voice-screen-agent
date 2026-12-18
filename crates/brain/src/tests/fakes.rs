@@ -653,6 +653,8 @@ pub(crate) struct ScriptedGate {
     pub finalized: Mutex<Vec<String>>,
     /// `finalize` の各呼び出しに渡された判定。
     pub finalized_verdicts: Mutex<Vec<Verdict>>,
+    /// `finalize` の各呼び出しに渡された理由。
+    pub finalized_reasons: Mutex<Vec<String>>,
     /// 呼び出しごとに、`finalize` に伝えられた受信先。
     pub receivers: Mutex<Vec<Option<AppRef>>>,
     /// 呼び出しごとに、`finalize` に伝えられた焦点の入力欄。
@@ -675,6 +677,7 @@ impl ScriptedGate {
             assessed: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
             finalized_verdicts: Mutex::new(Vec::new()),
+            finalized_reasons: Mutex::new(Vec::new()),
             receivers: Mutex::new(Vec::new()),
             focuses: Mutex::new(Vec::new()),
             fast: AtomicBool::new(false),
@@ -748,6 +751,7 @@ impl SafetyGate for ScriptedGate {
     ) -> Assessment {
         lock(&self.finalized).push(cmd.line.clone());
         lock(&self.finalized_verdicts).push(a.verdict);
+        lock(&self.finalized_reasons).push(a.reason.clone());
         lock(&self.receivers).push(now.receiver.cloned());
         lock(&self.focuses).push(now.focus.cloned());
         if let Some(hook) = lock(&self.on_finalize).as_ref() {
