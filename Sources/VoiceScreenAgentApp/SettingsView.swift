@@ -28,10 +28,7 @@ struct SettingsView: View {
                 apiSection
                 logSection
             }
-
-            Divider()
             footer
-                .padding(12)
         }
         .frame(minWidth: 560, minHeight: 520)
         .onAppear {
@@ -47,18 +44,9 @@ struct SettingsView: View {
 
     private var modelSection: some View {
         SettingsSection("モデル", footer: "APIキーはキーチェーンに置く。ファイルにもログにも書かない") {
-            VStack(alignment: .leading, spacing: 4) {
-                TextField("モデル", text: $draft.model)
-                Text("「提供元:モデル名」の形で書く。例：\(AppSettings.defaultModel)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let problem = AppSettings.modelProblem(draft.model) {
-                    Text(problem)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 8)
+            SettingsTextFieldRow("モデル", text: $draft.model,
+                                 caption: "「提供元:モデル名」の形で書く。例：\(AppSettings.defaultModel)",
+                                 error: AppSettings.modelProblem(draft.model))
             SettingsDivider()
             keyRows
         }
@@ -113,13 +101,13 @@ struct SettingsView: View {
                               subtitle: "オンは、送信・投稿・削除・支払いの前だけ確かめて進む。オフは、判定できない操作の前も確かめる",
                               isOn: autonomyOn)
             SettingsDivider()
-            stepperRow("最大ターン数", "\(draft.maxTurns) 回",
+            SettingsStepperRow("最大ターン数", valueText: "\(draft.maxTurns) 回",
                        value: $draft.maxTurns, in: AppSettings.maxTurnsRange, step: 1)
             SettingsDivider()
-            stepperRow("制限時間", "\(draft.maxSeconds) 秒",
+            SettingsStepperRow("制限時間", valueText: "\(draft.maxSeconds) 秒",
                        value: $draft.maxSeconds, in: AppSettings.maxSecondsRange, step: 30)
             SettingsDivider()
-            stepperRow("破壊的な操作の前の待ち", "\(draft.autoPauseSeconds) 秒",
+            SettingsStepperRow("破壊的な操作の前の待ち", valueText: "\(draft.autoPauseSeconds) 秒",
                        value: $draft.autoPauseSeconds, in: AppSettings.autoPauseRange, step: 1)
             SettingsDivider()
             SettingsToggleRow("連続入力を速くする",
@@ -133,14 +121,6 @@ struct SettingsView: View {
             get: { draft.autonomy == .auto },
             set: { draft.autonomy = $0 ? .auto : .ask }
         )
-    }
-
-    private func stepperRow(_ title: String, _ value: String, value binding: Binding<Int>,
-                            in range: ClosedRange<Int>, step: Int) -> some View {
-        SettingsRow(title: title) {
-            Text(value).foregroundStyle(.secondary).monospacedDigit()
-            Stepper("", value: binding, in: range, step: step).labelsHidden()
-        }
     }
 
     // MARK: - 作業中の表示
@@ -263,27 +243,25 @@ struct SettingsView: View {
     // MARK: - 保存
 
     private var footer: some View {
-        HStack {
+        SettingsSaveBar(
+            canRevert: draft != controller.settings,
+            canSave: draft != controller.settings && AppSettings.modelProblem(draft.model) == nil,
+            onRevert: {
+                draft = controller.settings
+                message = nil
+            },
+            onSave: {
+                controller.save(settings: draft)
+                draft = controller.settings
+                message = "保存しました。サーバーを起動し直します"
+            }
+        ) {
             if let message {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-            Spacer()
-            Button("元に戻す") {
-                draft = controller.settings
-                message = nil
-            }
-            .buttonStyle(.settings)
-            .disabled(draft == controller.settings)
-            Button("保存") {
-                controller.save(settings: draft)
-                draft = controller.settings
-                message = "保存しました。サーバーを起動し直します"
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(draft == controller.settings || AppSettings.modelProblem(draft.model) != nil)
         }
     }
 

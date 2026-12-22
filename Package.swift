@@ -11,7 +11,7 @@ let package = Package(
     ],
     dependencies: [
         // 設定アプリ風のUI部品（別リポジトリ）
-        .package(url: "https://github.com/knk1313/mac-settings-ui", from: "0.1.1"),
+        .package(url: "https://github.com/knk1313/mac-settings-ui", from: "0.2.0"),
     ],
     targets: [
         // 設定・APIの呼び出し・状態の移り変わり。UIに依存しない
