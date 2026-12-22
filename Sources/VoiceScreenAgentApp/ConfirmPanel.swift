@@ -119,13 +119,7 @@ final class ConfirmWindow: NSPanel {
     override var canBecomeKey: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
-        if let cgEvent = event.cgEvent {
-            let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
-            let sourcePID = cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
-            if AgentInputFilter.shouldDrop(userData: userData, sourcePID: sourcePID, blockedPID: blockedSourcePID?()) {
-                return
-            }
-        }
+        if event.isSentByAgent(blockedPID: blockedSourcePID?()) { return }
         if event.type == .keyDown, !event.isARepeat, let approve = Self.answer(for: event) {
             onAnswerKey?(approve)
             return
@@ -141,6 +135,18 @@ final class ConfirmWindow: NSPanel {
         case 53: return mods.isEmpty ? false : nil  // esc
         default: return nil
         }
+    }
+}
+
+extension NSEvent {
+    /// エージェントが送った入力か。付けた印（`kCGEventSourceUserData`）で見分け、送り元のプロセスIDも予備に見る
+    func isSentByAgent(blockedPID: Int32?) -> Bool {
+        guard let cgEvent else { return false }
+        return AgentInputFilter.shouldDrop(
+            userData: cgEvent.getIntegerValueField(.eventSourceUserData),
+            sourcePID: cgEvent.getIntegerValueField(.eventSourceUnixProcessID),
+            blockedPID: blockedPID
+        )
     }
 }
 

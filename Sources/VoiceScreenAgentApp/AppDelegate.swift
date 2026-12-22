@@ -1,4 +1,5 @@
 import AppKit
+import MacSettingsUI
 import SwiftUI
 import VoiceScreenAgentCore
 
@@ -8,8 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = AgentController()
     private let panelModel = PanelModel()
     private var statusItem: NSStatusItem?
-    private var panel: PanelController?
-    private lazy var settingsWindow = SettingsWindowController(controller: controller)
+    private var panel: MenuPanelController?
+    private lazy var settingsWindow = SettingsWindow(
+        title: "Voice Screen Agent の設定", size: NSSize(width: 600, height: 680)
+    ) { [controller] in SettingsView(controller: controller) }
     /// ポインタの横のラベル
     private var activityOverlay: ActivityOverlayController?
     private var confirmPanel: ConfirmPanelController?
@@ -33,9 +36,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.openSettings() },
             onQuit: { NSApp.terminate(nil) }
         )
-        let panel = PanelController(content: view)
+        let panel = MenuPanelController(content: view)
+        // エージェントのスクリーンショットに写さないよう求める（macOS 15.4 以降は、サーバーの
+        // content filter が `--protect-pid` のこのアプリの窓を除くことで外す）
+        panel.panel.sharingType = .none
         // エージェント（サーバー）が送った入力は、パネルで受けない
-        panel.blockedSourcePID = { [weak self] in self?.controller.serverPID }
+        panel.panel.shouldDropEvent = { [weak self] in $0.isSentByAgent(blockedPID: self?.controller.serverPID) }
         self.panel = panel
 
         let overlay = ActivityOverlayController(settings: controller.activityDisplay)
@@ -96,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.submit(text, delayNanoseconds: 300_000_000, isSafeToSend: { [weak self] in
             guard let self else { return false }
-            return !(self.panel?.isKey ?? false)
+            return !(self.panel?.panel.isKeyWindow ?? false)
         })
     }
 
