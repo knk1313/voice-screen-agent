@@ -25,6 +25,9 @@ HELPER="target/release/vsa"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Voice Screen Agent"
+# swift build はSDKの版に最低動作環境の版を書くため、ボタンやスイッチが古いmacOSの見た目になる。使ったSDKの版に直す
+MIN_OS="$(vtool -show-build "$APP/Contents/MacOS/Voice Screen Agent" | awk '$1 == "minos" { print $2; exit }')"
+vtool -set-build-version macos "$MIN_OS" "$(xcrun --sdk macosx --show-sdk-version)" -replace -output "$APP/Contents/MacOS/Voice Screen Agent" "$APP/Contents/MacOS/Voice Screen Agent"
 cp "$HELPER" "$APP/Contents/MacOS/vsa"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 
