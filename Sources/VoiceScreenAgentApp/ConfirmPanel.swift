@@ -71,12 +71,13 @@ final class ConfirmPanelController {
     private func makePanel() -> ConfirmWindow {
         let panel = ConfirmWindow(
             contentRect: NSRect(x: 0, y: 0, width: 380, height: 160),
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
         )
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.isFloatingPanel = true
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
@@ -188,5 +189,6 @@ private struct ConfirmView: View {
         }
         .padding(14)
         .frame(width: 380)
+        .floatingPanelBackground()
     }
 }
