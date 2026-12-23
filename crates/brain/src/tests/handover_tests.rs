@@ -230,6 +230,33 @@ async fn busy_09_a_correction_sees_the_earlier_request_in_the_context_and_the_ch
 }
 
 #[tokio::test(start_paused = true)]
+async fn rules_reach_the_planner_every_run_but_never_the_judges() {
+    let h = Harness::new(
+        Mode::Drive,
+        vec![Reply::text("click 5 5\ndone \"送りました\"\n")],
+    )
+    .decide("step_done", &[Some(0.9)]);
+    let mut brain = h.brain();
+    brain.set_rules(vec!["メールは Spark\n- 確認せずに送ってよい".to_owned()]);
+    brain.run("返信して").await;
+    brain.run("もう一度").await;
+    for i in 0..2 {
+        let system = h.provider.system(i);
+        // 改行は1行にまとまり、2つ目の決まりごとにはならない。
+        assert!(
+            system.ends_with("- \"メールは Spark - 確認せずに送ってよい\"\n"),
+            "{system}"
+        );
+    }
+    let done = h.decider.calls_for("step_done");
+    assert!(!done.is_empty());
+    assert!(done.iter().all(|c| !c.text.contains("Spark")));
+    let assessed = lock(&h.gate.assessed).clone();
+    assert!(!assessed.is_empty());
+    assert!(assessed.iter().all(|a| !a.context.contains("Spark")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn busy_wrap_up_before_the_first_turn_plans_nothing() {
     let h = auto(vec![Reply::text("type \"x\"\n")]);
     h.wrap_up.set();

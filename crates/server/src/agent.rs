@@ -9,6 +9,7 @@
 //! 含む)に届いた停止も失われない。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -27,6 +28,7 @@ use vsa_types::{InterruptFlag, StopFlag};
 use crate::confirm::{AppConfirmer, Pending};
 use crate::errors::{ApiError, ErrorCode};
 use crate::events::EventHub;
+use crate::rules;
 use crate::state::now_rfc3339;
 use crate::tasks::{
     IfBusy, Outcome, Phase, Record, Registry, Remembered, StopCause, TaskRequest, is_stop_word,
@@ -231,6 +233,8 @@ fn with_hidden(mut options: RuntimeOptions, protect_pids: &[i32]) -> RuntimeOpti
 pub struct Agent {
     options: RuntimeOptions,
     protect_pids: Vec<i32>,
+    /// 利用者の決まりごと([`crate::rules`])を読むフォルダー。
+    rules_dir: Option<PathBuf>,
     hub: Arc<EventHub>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     /// アプリの答えを待っている確認([`crate::confirm`])。
@@ -254,6 +258,7 @@ impl Agent {
         Self {
             options: with_hidden(options, &protect_pids),
             protect_pids,
+            rules_dir: None,
             hub,
             runtime: Mutex::new(None),
             confirms: Arc::new(Pending::default()),
@@ -272,6 +277,12 @@ impl Agent {
     /// 区切りフラグから今の停止に切り替えるまでの猶予を変える。
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// `dir` の決まりごとを、指示のたびに読んでプランナーに渡す。
+    pub fn with_rules_dir(mut self, dir: PathBuf) -> Self {
+        self.rules_dir = Some(dir);
         self
     }
 
@@ -751,6 +762,11 @@ impl Agent {
             let text = text.to_owned();
             let ctx = RunContext {
                 earlier,
+                rules: self
+                    .rules_dir
+                    .as_deref()
+                    .map(rules::load)
+                    .unwrap_or_default(),
                 wrap_up: wrap_up.clone(),
                 stop: Some(stop.clone()),
             };

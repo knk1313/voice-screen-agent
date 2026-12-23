@@ -22,7 +22,7 @@ use crate::decide::{app_check, step_done};
 use crate::dispatch::Dispatcher;
 use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
-use crate::prompt::{Earlier, earlier_lines, follow_up_of};
+use crate::prompt::{Earlier, earlier_lines, follow_up_of, rules_prompt};
 use crate::result::{RunResult, RunStatus};
 use crate::run::{
     DoneChecked, Run, fill_app_responses, settle, settle_after_input, shows_screen_after,
@@ -188,6 +188,8 @@ pub struct Brain {
     last_scroll: Option<LastScroll>,
     /// 次の実行のコンテキストに入れる前の指示([`Brain::set_earlier`])。
     earlier: Vec<Earlier>,
+    /// 利用者の決まりごと([`Brain::set_rules`])。
+    rules: Vec<String>,
     /// 最後に画面を変える入力を送ったセッション時刻(前の実行のものも含む。
     /// [`Brain::set_after_input`])。次の実行の最初の画面は、この入力が落ち着いたあとのものにする。
     after_input: Option<f64>,
@@ -289,6 +291,7 @@ impl Brain {
             inbox_rx,
             last_scroll: None,
             earlier: Vec::new(),
+            rules: Vec::new(),
             after_input: None,
         }
     }
@@ -309,6 +312,12 @@ impl Brain {
     /// 次の実行に渡す、同じ利用者の前の指示。次の実行が使い、そのあとは残らない。
     pub fn set_earlier(&mut self, earlier: Vec<Earlier>) {
         self.earlier = earlier;
+    }
+
+    /// 利用者がいつも守ってほしい決まりごと。プランナーにだけ渡し、判定(リスクと `done`)には
+    /// 渡さない。決まりごとが、送信や削除の確認を省く理由にならないようにするためである。
+    pub fn set_rules(&mut self, rules: Vec<String>) {
+        self.rules = rules;
     }
 
     /// `run()` の実行中に、final の書き起こしを入れる。
@@ -433,6 +442,7 @@ impl Brain {
             inbox_rx,
             last_scroll,
             earlier,
+            rules,
             after_input,
             ..
         } = self;
@@ -448,6 +458,7 @@ impl Brain {
         let mut run = Run::new(task, from_partial);
         let earlier = std::mem::take(earlier);
         run.earlier = earlier_lines(&earlier);
+        run.rules = rules_prompt(rules);
         run.follow_up = follow_up_of(&earlier);
         let mut result = RunResult::new(RunStatus::MaxTurns);
         // 確認のプロンプトに費やした時間が、この締め切りをずらす（`Pauses` を参照）。

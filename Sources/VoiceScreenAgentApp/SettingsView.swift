@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var keyInput = ""
     @State private var keyMessage: String?
     @State private var grants: [String: Bool] = [:]
+    @State private var rulesError: String?
 
     private let permissionTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -113,6 +114,21 @@ struct SettingsView: View {
             SettingsToggleRow("連続入力を速くする",
                               subtitle: "文字入力がうまくいった直後は、モデルに考えさせずに次へ進む。画面の読み違いが増えることがある",
                               isOn: $draft.quickTurns)
+            SettingsDivider()
+            SettingsRow(title: "決まりごと",
+                        subtitle: rulesError ?? "「メールは Spark を使う」のように、1行に1つ書く。保存すると次の指示から効く") {
+                Button("ファイルを開く") { openRules() }
+                    .buttonStyle(.settings)
+            }
+        }
+    }
+
+    private func openRules() {
+        do {
+            try controller.paths.createRulesFileIfNeeded()
+            rulesError = NSWorkspace.shared.open(controller.paths.rulesFile) ? nil : "ファイルを開けなかった"
+        } catch {
+            rulesError = "ファイルを作れなかった：\(error.localizedDescription)"
         }
     }
 

@@ -142,6 +142,8 @@ pub struct TestModels {
 pub struct RunContext {
     /// 同じ利用者が直前に頼んだ指示と、その終わり方。プランナーのコンテキストに入る。
     pub earlier: Vec<Earlier>,
+    /// 利用者がいつも守ってほしい決まりごと。プランナーのシステムプロンプトに入る。
+    pub rules: Vec<String>,
     /// 区切りフラグ。立つと、まだ始めていないコマンドを始めず、実行中のコマンドと
     /// `done` の確認を終えてから止まる。タスクごとに呼び出し側が作る(次のタスクに
     /// 届かないよう、ランタイムには置かない)。
@@ -536,6 +538,7 @@ impl Runtime {
         let result = match self.brain(&stop, ctx.wrap_up) {
             Ok((mut brain, target)) => {
                 brain.set_earlier(ctx.earlier);
+                brain.set_rules(ctx.rules);
                 *lock(&self.inbox) = Some(brain.inbox());
                 self.follow_window(target);
                 self.capturer.set_active(true);

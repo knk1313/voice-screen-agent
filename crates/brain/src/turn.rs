@@ -682,7 +682,8 @@ pub(crate) async fn play_turn(
     run.feedback.clear();
     let mut images = vec![Arc::clone(&frame)];
     images.append(&mut run.extra_images);
-    let system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    let mut system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    system.push_str(&run.rules);
     sh.log(
         kinds::TURN,
         json!({
