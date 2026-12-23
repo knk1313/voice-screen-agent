@@ -47,31 +47,30 @@ public struct IdleLimit: Equatable, Sendable {
 }
 
 /// ほかのアプリがマイクを使っているかを見る。通話や音声入力の言葉を、エージェントへの指示と取り違えないため、
-/// その間に聞こえたことは捨てる。
-///
-/// 聞き始めたときにもう使っていたもの（「Hey Siri」を待つ macOS のプロセスなど）は、いったん使い終わるまで数えない
+/// その間に聞こえたことは捨てる
 public struct MicrophoneUsage: Equatable, Sendable {
-    private var ignored: Set<Int32>
     private var lastUse: TimeInterval?
 
-    public init(alreadyUsing: Set<Int32>) {
-        ignored = alreadyUsing
-    }
+    public init() {}
 
-    /// いまマイクを使っているプロセスを受け、気にするべきものを返す
-    public mutating func update(using processes: Set<Int32>, now: TimeInterval) -> Set<Int32> {
-        ignored.formIntersection(processes)
-        let others = processes.subtracting(ignored)
-        if !others.isEmpty {
+    /// ほかのアプリがいまマイクを使っているか（確かめられなければ、使っているとみなす）を受ける
+    public mutating func update(inUse: Bool, now: TimeInterval) {
+        if inUse {
             lastUse = now
         }
-        return others
     }
 
     /// `start` に始まった発話の間に、ほかのアプリがマイクを使っていたか
     public func overlapped(utteranceStartedAt start: TimeInterval) -> Bool {
         guard let lastUse else { return false }
         return lastUse >= start
+    }
+
+    /// 「Hey Siri」を待つためにマイクを開き続ける macOS のプロセスか。数えると、ずっと聞けなくなる
+    public static func isAlwaysListening(bundleID: String) -> Bool {
+        let id = bundleID.lowercased()
+        return id.hasPrefix("com.apple.")
+            && ["corespeech", "siri", "assistant", "voicetrigger"].contains { id.contains($0) }
     }
 }
 
@@ -83,10 +82,11 @@ public enum HeardOutcome: Equatable, Sendable {
     case stopped
     case failed(String)
 
-    public init(_ disposition: TaskDisposition) {
-        switch disposition {
-        case .ignored: self = .ignored
-        case .stopped: self = .stopped
+    public init(_ response: StartTaskResponse) {
+        switch response.disposition {
+        case .ignored: self = response.error.map(HeardOutcome.failed) ?? .ignored
+        // 止めるものがないときの「やめて」は、たいてい会話である
+        case .stopped: self = response.stopped == true ? .stopped : .ignored
         case .started, .queued, .duplicate, .unknown: self = .accepted
         }
     }
@@ -124,7 +124,7 @@ public enum ListeningPhase: Equatable, Sendable {
             case .accepted: return "実行：\(Self.head(text))"
             case .ignored: return "聞き流しました：\(Self.head(text))"
             case .stopped: return "止めました"
-            case let .failed(message): return "送れませんでした：\(Self.head(message))"
+            case let .failed(message): return "受け取れませんでした：\(Self.head(message))"
             }
         case let .paused(app): return "\(app)がマイクを使っている間は聞きません"
         case let .failed(message): return message

@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -98,6 +99,7 @@ pub struct InputArbiter {
     interrupt: InterruptFlag,
     takeover: Takeover,
     stop_key: StopKey,
+    stop_presses: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -108,11 +110,17 @@ impl InputArbiter {
             interrupt,
             takeover,
             stop_key: StopKey::EscTwice,
+            stop_presses: AtomicU64::new(0),
             state: Mutex::new(State::default()),
         }
     }
 
     /// どの Escape パターンで止めるか。1秒以内の2回押し(デフォルト)か、1回押しか。
+    /// 停止キーで止めた回数。タスクの合間も数える。
+    pub fn stop_presses(&self) -> u64 {
+        self.stop_presses.load(Ordering::SeqCst)
+    }
+
     pub fn with_stop_key(mut self, key: StopKey) -> Self {
         self.stop_key = key;
         self
@@ -164,6 +172,7 @@ impl InputArbiter {
                 StopKey::EscTwice => (st.esc.on_escape(input.t), "Esc pressed twice"),
             };
             if stop {
+                self.stop_presses.fetch_add(1, Ordering::SeqCst);
                 self.stop_flag().trigger(why);
             }
             if prompting {
@@ -419,10 +428,14 @@ mod tests {
             ..esc(0.5)
         });
         assert!(!stop.is_stopped(), "the agent's own Esc never stops");
+        assert_eq!(a.stop_presses(), 0);
         a.handle(esc(1.0));
         assert!(stop.is_stopped());
         assert_eq!(stop.reason().as_deref(), Some("Esc pressed"));
         assert!(!intr.is_set(), "a stop is not a takeover");
+        // もう止まっていても(指示の合間でも)、押したことは数える。
+        a.handle(esc(2.0));
+        assert_eq!(a.stop_presses(), 2);
     }
 
     #[test]

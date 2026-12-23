@@ -80,6 +80,15 @@ public struct APIClient: Sendable {
         return URLSession(configuration: config)
     }()
 
+    /// 止めるためだけのセッション。返事を待つ呼び出しがたまって同時の接続の上限に達しても、停止は待たせない
+    private static let urgent: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
     public var baseURL: String { "http://127.0.0.1:\(port)" }
 
     // MARK: - 呼び出し
@@ -110,7 +119,18 @@ public struct APIClient: Sendable {
     }
 
     public func stop() async throws -> StopResponse {
-        try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self)
+        try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self,
+                       session: Self.urgent)
+    }
+
+    /// 判定中の聞こえた文（`heard`）を、指示として受けないよう頼む。実行中の指示は続く
+    public func forgetHeard() async throws {
+        _ = try await send("POST", "/v1/heard/cancel", body: Data("{}".utf8), timeout: Self.defaultTimeout,
+                           as: OKResponse.self, session: Self.urgent)
+    }
+
+    private struct OKResponse: Decodable {
+        let ok: Bool
     }
 
     /// 取り消せない操作の確認 `id` に答える。`approve` が true のときだけ実行される
@@ -159,11 +179,11 @@ public struct APIClient: Sendable {
     }
 
     private func send<T: Decodable>(_ method: String, _ path: String, body: Data?, timeout: TimeInterval,
-                                    as type: T.Type) async throws -> T {
+                                    as type: T.Type, session: URLSession? = nil) async throws -> T {
         let request = try makeRequest(method, path, body: body, timeout: timeout)
         let result: (Data, URLResponse)
         do {
-            result = try await Self.session.data(for: request)
+            result = try await (session ?? Self.session).data(for: request)
         } catch {
             throw APIError.transport(error.localizedDescription)
         }

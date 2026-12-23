@@ -18,11 +18,12 @@ final class MicrophoneSource: @unchecked Sendable {
 
     private static let leadSeconds = 0.4
 
-    private let engine = AVAudioEngine()
-    /// 音の処理の順番を守る。下の変数は、この中だけで触る
+    /// 音の処理の順番を守る。下の変数は、始めたあとはこの中だけで触る
     private let queue = DispatchQueue(label: "VoiceScreenAgent.microphone")
     private let onUtterance: @Sendable (AsyncStream<AudioChunk>) -> Void
     private let onLost: @Sendable (String) -> Void
+    /// マイクを開くたびに作り直す（差し替えたあとに、前のマイクの形式が残らないように）
+    private var engine: AVAudioEngine?
     private var detector = UtteranceDetector()
     private var lead: [AudioChunk] = []
     private var utterance: AsyncStream<AudioChunk>.Continuation?
@@ -36,31 +37,32 @@ final class MicrophoneSource: @unchecked Sendable {
     }
 
     func start() throws {
-        try open()
-        // マイクを差し替えたときなど。エンジンは止まっているので、新しいマイクで開き直す
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            self?.queue.async { self?.reopen() }
-        }
+        try queue.sync { try open() }
     }
 
     func stop() {
+        queue.sync {
+            isStopped = true
+            close()
+        }
+    }
+
+    private func close() {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
         }
         observer = nil
-        queue.sync {
-            isStopped = true
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            utterance?.finish()
-            utterance = nil
-            lead = []
-        }
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        utterance?.finish()
+        utterance = nil
+        lead = []
+        detector = UtteranceDetector()
     }
 
     private func open() throws {
+        let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noDevice }
@@ -76,16 +78,22 @@ final class MicrophoneSource: @unchecked Sendable {
             input.removeTap(onBus: 0)
             throw error
         }
+        self.engine = engine
+        // マイクを差し替えたときなど。エンジンは止まっているので、新しいマイクで開き直す
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self, weak engine] _ in
+            self?.queue.async {
+                // 続けて届いた知らせで、開き直したばかりのものを閉じない
+                guard let self, let engine, self.engine === engine else { return }
+                self.reopen()
+            }
+        }
     }
 
     private func reopen() {
         guard !isStopped else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        utterance?.finish()
-        utterance = nil
-        lead = []
-        detector = UtteranceDetector()
+        close()
         do {
             try open()
         } catch {

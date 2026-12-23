@@ -281,11 +281,19 @@ final class AgentController: ObservableObject {
             let response = try await client.startTask(
                 text: text, requestID: StartTaskRequest.makeRequestID(), heard: true
             )
-            return HeardOutcome(response.disposition)
+            return HeardOutcome(response)
         } catch let error as APIError {
             return .failed(error.message)
         } catch {
             return .failed(error.localizedDescription)
+        }
+    }
+
+    /// マイクを切ったときに呼ぶ。判定中の文が、あとから始まらないようにする
+    func forgetHeard() {
+        guard let client else { return }
+        Task {
+            try? await client.forgetHeard()
         }
     }
 

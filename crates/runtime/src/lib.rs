@@ -730,22 +730,55 @@ impl Runtime {
         vsa_grammar::instant::match_intent(text, last, self.clock.now()).is_some()
     }
 
-    /// つけっぱなしのマイクが拾った `text` が、エージェントへの指示である確率。判定役が
-    /// [`OVERHEARD_WAIT`] で答えないか、失敗したら `None`(指示とみなさない)。
-    pub async fn overheard(&self, text: &str, context: &str) -> Option<f64> {
-        let question = [vsa_types::decide::overheard(context)];
+    /// つけっぱなしのマイクが拾った `text` を、判定役に尋ねる。`busy` なら、実行中の指示の訂正かも
+    /// 尋ねる。[`OVERHEARD_WAIT`] で答えないか、失敗したら `None`。
+    pub async fn overheard(&self, text: &str, context: &str, busy: bool) -> Option<Overheard> {
+        use vsa_types::decide::{
+            ADDRESSED_TO_AGENT, CORRECTS_CURRENT, corrects_current, overheard,
+        };
+        let mut questions = vec![overheard(context)];
+        if busy {
+            questions.push(corrects_current());
+        }
         let answers = tokio::time::timeout(
             OVERHEARD_WAIT,
-            self.models.decider.decide(&question, text, &[]),
+            self.models.decider.decide(&questions, text, &[]),
         )
         .await
         .ok()?
         .ok()?;
-        answers
-            .iter()
-            .find(|a| a.name == vsa_types::decide::ADDRESSED_TO_AGENT)?
-            .probability()
-            .filter(|p| p.is_finite())
+        let p = |name: &str| {
+            answers
+                .iter()
+                .find(|a| a.name == name)?
+                .probability()
+                .filter(|p| p.is_finite())
+        };
+        Some(Overheard {
+            addressed: p(ADDRESSED_TO_AGENT)?,
+            corrects: if busy { p(CORRECTS_CURRENT)? } else { 0.0 },
+        })
+    }
+
+    /// 聞こえてきた `text` を、判定役に尋ねずに実行してよいか。害の小さい即時コマンド
+    /// (スクロールと、頼む形で言ったアプリの起動)だけを受ける。「コピー」「閉じて」のような
+    /// ものは、会話の切れ端でも形が合うので、判定役に尋ねる。
+    pub fn is_harmless_request(&self, text: &str) -> bool {
+        use vsa_grammar::instant::{Intent, match_intent};
+        let last = *lock(&self.last_scroll);
+        match match_intent(text, last, self.clock.now()) {
+            Some(Intent::Scroll { .. }) => true,
+            Some(Intent::Open { .. }) => {
+                let said = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+                said.ends_with('て') || said.ends_with("ください") || said.is_ascii()
+            }
+            _ => false,
+        }
+    }
+
+    /// 停止キーで止めた回数。指示の合間も数える。
+    pub fn stop_presses(&self) -> u64 {
+        self.arbiter.stop_presses()
     }
 
     /// 次の指示のために、モデルへの接続を先に開く。直近に使った接続があれば何もしない。
@@ -842,6 +875,15 @@ impl Drop for Runtime {
         // いなければならない。CLI の threads.rs を参照)。
         self.input.shutdown(RELEASE_WAIT);
     }
+}
+
+/// [`Runtime::overheard`] の答え(どちらも確率)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overheard {
+    /// エージェントへの指示である。
+    pub addressed: f64,
+    /// 実行中の指示の訂正である。
+    pub corrects: f64,
 }
 
 /// 聞こえてきた文の判定を待つ時間。

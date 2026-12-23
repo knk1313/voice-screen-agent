@@ -109,6 +109,11 @@ async fn route(
             read_body(req).await?;
             ok(json!({ "stopped": ctx.agent.stop() }))
         }
+        (&Method::POST, "/v1/heard/cancel") => {
+            read_body(req).await?;
+            ctx.agent.forget_heard();
+            ok(json!({ "ok": true }))
+        }
         (&Method::POST, "/v1/prepare") => {
             read_body(req).await?;
             ok(json!({ "preparing": ctx.agent.prepare() }))

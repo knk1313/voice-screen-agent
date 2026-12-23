@@ -91,7 +91,7 @@ struct PanelView: View {
             HStack(spacing: 8) {
                 Button(handsFree.phase.isOn ? "聞くのをやめる" : "聞きっぱなしにする", action: onToggleHandsFree)
                     .buttonStyle(.settings)
-                Text(GlobalHotKey.display)
+                Text(handsFree.hotKeyWorks ? GlobalHotKey.display : "")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()

@@ -10,10 +10,16 @@ public struct UtteranceDetector: Sendable {
         case closed
     }
 
-    /// 発話とみなすまでに、音が続く長さ（秒）。物音で始めないため
-    static let startSeconds = 0.09
-    /// 発話の終わりとみなす無音の長さ（秒）。短いと、言いよどみで指示が切れる
-    static let silenceSeconds = 0.8
+    /// 発話とみなすまでに、音が続く長さ（秒）と、届く回数。物音で始めないため（マイクは、一度に0.1秒分を
+    /// 渡してくることもある）
+    static let startSeconds = 0.15
+    static let startCount = 2
+    /// 発話の終わりとみなす無音の長さ（秒）。短いと言いよどみで指示が切れ、長いと動き出しが遅れる
+    static let silenceSeconds = 1.0
+    /// 雑音の基準が、大きい音に近づく速さ（秒）。小さめの話し始めを、雑音として覚えないため
+    static let noiseRise = 3.0
+    /// 雑音の基準が、小さい音に近づく速さ（秒）
+    static let noiseFall = 0.4
     /// 1つの発話の上限（秒）
     static let maxSeconds = 20.0
     /// これより小さい音は、発話とみなさない（dBFS）
@@ -24,6 +30,7 @@ public struct UtteranceDetector: Sendable {
     private var noise = -60.0
     private var isOpen = false
     private var voiced = 0.0
+    private var voicedCount = 0
     private var silent = 0.0
     private var length = 0.0
     private var quietest = 0.0
@@ -35,13 +42,15 @@ public struct UtteranceDetector: Sendable {
         let isVoice = level > max(Self.quietestVoice, noise + Self.margin)
         guard isOpen else {
             if !isVoice {
-                // 20ミリ秒ごとに 5% ずつ近づく速さ
-                noise += (max(level, -90) - noise) * (1 - pow(0.95, seconds / 0.02))
+                let speed = level > noise ? Self.noiseRise : Self.noiseFall
+                noise += (max(level, -90) - noise) * (1 - exp(-seconds / speed))
                 voiced = 0
+                voicedCount = 0
                 return nil
             }
             voiced += seconds
-            guard voiced >= Self.startSeconds else { return nil }
+            voicedCount += 1
+            guard voiced >= Self.startSeconds, voicedCount >= Self.startCount else { return nil }
             isOpen = true
             silent = 0
             length = voiced
@@ -67,6 +76,7 @@ public struct UtteranceDetector: Sendable {
     private mutating func close() {
         isOpen = false
         voiced = 0
+        voicedCount = 0
         silent = 0
         length = 0
     }

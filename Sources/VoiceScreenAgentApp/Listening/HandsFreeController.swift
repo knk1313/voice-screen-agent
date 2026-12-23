@@ -15,9 +15,12 @@ final class HandsFreeController: ObservableObject {
     }
     @Published private(set) var settings: ListeningSettings
 
+    /// ⌥⇧Space を登録できたか（ほかのアプリが使っていると false）
+    @Published var hotKeyWorks = true
+
     var onPhaseChange: ((ListeningPhase) -> Void)?
-    /// 聞こえた文を送る直前に呼ぶ（パネルを閉じる）
-    var willSend: (() -> Void)?
+    /// 聞こえた文が指示として受けられたときに呼ぶ（パネルを閉じる）
+    var onAccepted: (() -> Void)?
 
     private let agent: AgentController
     private let defaults = UserDefaults.standard
@@ -95,7 +98,7 @@ final class HandsFreeController: ObservableObject {
                     self.turnOff()
                     if let message { self.phase = .failed(message) }
                 }
-                session.willSend = { [weak self] in self?.willSend?() }
+                session.onAccepted = { [weak self] in self?.onAccepted?() }
                 try session.start()
                 self.session = session
                 self.phase = .listening
@@ -118,7 +121,7 @@ private final class HandsFreeSession {
     var onPhase: ((ListeningPhase) -> Void)?
     /// 自分で終わるとき。うまくいかなかったなら、その理由
     var onEnd: ((String?) -> Void)?
-    var willSend: (() -> Void)?
+    var onAccepted: (() -> Void)?
 
     private let recognizer: UtteranceRecognizer
     private let agent: AgentController
@@ -126,12 +129,14 @@ private final class HandsFreeSession {
     private var microphone: MicrophoneSource?
     private var timer: Timer?
     private var idle = IdleLimit(now: HandsFreeSession.now())
-    private var usage = MicrophoneUsage(alreadyUsing: [])
+    private var usage = MicrophoneUsage()
     /// マイクを使っているほかのアプリの名前
     private var pausedBy: String?
     /// 前の発話の文字起こし。話した順に送るために待つ
     private var previous: Task<Void, Never>?
     private var utterances: [Int: Task<Void, Never>] = [:]
+    /// 送って、返事を待っている文
+    private var sending: [Int: Task<Void, Never>] = [:]
     private var count = 0
     private var resetTask: Task<Void, Never>?
     private var isStopped = false
@@ -143,8 +148,6 @@ private final class HandsFreeSession {
     }
 
     func start() throws {
-        // 自分のマイクを開く前に、もう使っているものを覚える
-        usage = MicrophoneUsage(alreadyUsing: MicrophoneUsers.current())
         let source = MicrophoneSource(
             onUtterance: { [weak self] audio in
                 Task { @MainActor [weak self] in self?.begin(audio) }
@@ -161,6 +164,7 @@ private final class HandsFreeSession {
         tick.tolerance = 0.1
         RunLoop.main.add(tick, forMode: .common)
         timer = tick
+        checkOtherApps()
     }
 
     func stop() {
@@ -172,6 +176,12 @@ private final class HandsFreeSession {
         resetTask?.cancel()
         utterances.values.forEach { $0.cancel() }
         utterances = [:]
+        // 送ったあとで判定を待っている文も、始めさせない
+        sending.values.forEach { $0.cancel() }
+        if !sending.isEmpty {
+            agent.forgetHeard()
+        }
+        sending = [:]
     }
 
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -188,8 +198,9 @@ private final class HandsFreeSession {
     }
 
     private func checkOtherApps() {
-        let others = usage.update(using: MicrophoneUsers.current(), now: Self.now())
-        let name = others.min().map(MicrophoneUsers.name(of:))
+        let users = MicrophoneUsers.current() ?? ["（確かめられないアプリ）"]
+        usage.update(inUse: !users.isEmpty, now: Self.now())
+        let name = users.first
         guard name != pausedBy else { return }
         pausedBy = name
         show(resting)
@@ -224,8 +235,13 @@ private final class HandsFreeSession {
         let id = count
         let before = previous
         let task = Task { [weak self, recognizer] in
-            let text = try? await recognizer.transcribe(audio) { [weak self] partial in
-                Task { @MainActor [weak self] in self?.showPartial(partial, of: id) }
+            let text: Result<String, any Error>
+            do {
+                text = .success(try await recognizer.transcribe(audio) { [weak self] partial in
+                    Task { @MainActor [weak self] in self?.showPartial(partial, of: id) }
+                })
+            } catch {
+                text = .failure(error)
             }
             await before?.value
             guard !Task.isCancelled else { return }
@@ -240,18 +256,33 @@ private final class HandsFreeSession {
         show(.hearing(text))
     }
 
-    private func finish(_ text: String?, startedAt: TimeInterval, id: Int) {
+    private func finish(_ result: Result<String, any Error>, startedAt: TimeInterval, id: Int) {
         utterances[id] = nil
         checkOtherApps()
-        guard let text, !text.isEmpty, !usage.overlapped(utteranceStartedAt: startedAt) else {
+        guard !usage.overlapped(utteranceStartedAt: startedAt) else {
             if id == count { show(resting) }
             return
         }
-        willSend?()
+        let text: String
+        switch result {
+        case let .success(said):
+            text = said
+        case let .failure(error):
+            show(.heard("", .failed("文字にできませんでした（\(error.localizedDescription)）")))
+            return
+        }
+        guard !text.isEmpty else {
+            if id == count { show(resting) }
+            return
+        }
         // 判定を待つ間も、次の発話（「止めて」など）を送れるように、返事は別に待つ
-        Task { [weak self, agent] in
+        sending[id] = Task { [weak self, agent] in
             let outcome = await agent.hear(text)
             guard let self, !self.isStopped else { return }
+            self.sending[id] = nil
+            if outcome == .accepted {
+                self.onAccepted?()
+            }
             if outcome == .accepted || outcome == .stopped {
                 self.idle.touch(now: Self.now())
             }

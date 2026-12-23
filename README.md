@@ -66,6 +66,7 @@ APIキーや許可が足りないと、パネルにそのことが出る。「�
 | --- | --- |
 | [docs/APP.md](docs/APP.md) | メニューバーのアプリ。画面、設定、保存先、サーバーの動かし方、許可と署名 |
 | [docs/API.md](docs/API.md) | ローカルAPI。接続先、守りの決まり、エンドポイント、実行中の指示の扱い、エラー。例は[docs/API-EXAMPLES.md](docs/API-EXAMPLES.md) |
+| [docs/API-heard.md](docs/API-heard.md) | つけっぱなしのマイクが拾った文の扱い（`heard`） |
 | [docs/CLI.md](docs/CLI.md) | コマンド`vsa`。ドライラン、自律モード、モードと`--live`、キルスイッチ、終了コード、権限 |
 | [docs/MODELS.md](docs/MODELS.md) | モデルの選び方、APIキーの環境変数、音声、マシンの外に出るもの、実行ログ |
 | [docs/DESIGN.md](docs/DESIGN.md) | エージェント本体の設計の入口。全体の方針、クレートの構成、各部の文書（[docs/design/](docs/design/)）の一覧 |

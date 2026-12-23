@@ -76,8 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.updateIcon(self.controller.state.phase)
         }
         // パネルがキーウィンドウのままだと、エージェントのキー入力が届かない
-        handsFree.willSend = { [weak self] in self?.panel?.close() }
-        handsFreeKey.register()
+        handsFree.onAccepted = { [weak self] in self?.panel?.close() }
+        handsFree.hotKeyWorks = handsFreeKey.register()
         updateIcon(controller.state.phase)
         overlay.update(controller.state.activity)
         controller.launch()

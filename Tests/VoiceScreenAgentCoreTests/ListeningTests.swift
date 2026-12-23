@@ -4,8 +4,9 @@ import Testing
 
 @Suite struct ListeningTests {
     /// 0.04秒ずつ、`seconds` 秒分の同じ音量を渡し、起きたことを返す
-    private func feed(_ d: inout UtteranceDetector, _ level: Double, seconds: Double) -> [UtteranceDetector.Event] {
-        (0..<Int((seconds / 0.04).rounded())).compactMap { _ in d.feed(level: level, seconds: 0.04) }
+    private func feed(_ d: inout UtteranceDetector, _ level: Double, seconds: Double,
+                      step: Double = 0.04) -> [UtteranceDetector.Event] {
+        (0..<Int((seconds / step).rounded())).compactMap { _ in d.feed(level: level, seconds: step) }
     }
 
     @Test func 話すと始まり_少し黙ると終わる() {
@@ -13,9 +14,9 @@ import Testing
         #expect(feed(&d, -70, seconds: 2) == [])
         #expect(feed(&d, -25, seconds: 1) == [.opened])
         // 言いよどみでは切らない
-        #expect(feed(&d, -70, seconds: 0.6) == [])
+        #expect(feed(&d, -70, seconds: 0.8) == [])
         #expect(feed(&d, -25, seconds: 1) == [])
-        #expect(feed(&d, -70, seconds: 1) == [.closed])
+        #expect(feed(&d, -70, seconds: 1.2) == [.closed])
         #expect(feed(&d, -25, seconds: 1) == [.opened])
     }
 
@@ -25,9 +26,24 @@ import Testing
         #expect(feed(&d, -20, seconds: 0.08) == [])
         #expect(feed(&d, -70, seconds: 1) == [])
         // 雑音が大きい部屋では、基準が上がる
-        #expect(feed(&d, -48, seconds: 5) == [])
+        #expect(feed(&d, -48, seconds: 12) == [])
         #expect(feed(&d, -40, seconds: 2) == [])
         #expect(feed(&d, -25, seconds: 1) == [.opened])
+    }
+
+    @Test func マイクが長めの単位で渡してきても_物音1つでは始まらない() {
+        var d = UtteranceDetector()
+        #expect(feed(&d, -70, seconds: 1, step: 0.1) == [])
+        #expect(feed(&d, -20, seconds: 0.1, step: 0.1) == [])
+        #expect(feed(&d, -70, seconds: 1, step: 0.1) == [])
+        #expect(feed(&d, -25, seconds: 0.2, step: 0.1) == [.opened])
+    }
+
+    @Test func 小さめの話し始めを雑音として覚えない() {
+        var d = UtteranceDetector()
+        #expect(feed(&d, -50, seconds: 10) == [])
+        #expect(feed(&d, -40, seconds: 1) == [])
+        #expect(feed(&d, -30, seconds: 1) == [.opened])
     }
 
     @Test func 途切れない音は_上限で終え_次からは雑音とみなす() {
@@ -47,18 +63,22 @@ import Testing
     }
 
     @Test func ほかのアプリがマイクを使った間の発話は捨てる() {
-        // 10 は、聞き始める前からマイクを使っている（Hey Siri など）
-        var usage = MicrophoneUsage(alreadyUsing: [10])
-        #expect(usage.update(using: [10], now: 1) == [])
+        var usage = MicrophoneUsage()
+        usage.update(inUse: false, now: 1)
         #expect(!usage.overlapped(utteranceStartedAt: 0))
-        #expect(usage.update(using: [10, 20], now: 5) == [20])
+        usage.update(inUse: true, now: 5)
+        usage.update(inUse: false, now: 6)
         #expect(usage.overlapped(utteranceStartedAt: 4))
-        #expect(usage.update(using: [10], now: 6) == [])
         #expect(usage.overlapped(utteranceStartedAt: 5))
         #expect(!usage.overlapped(utteranceStartedAt: 5.5))
-        // 一度使い終わったら、次からは数える
-        #expect(usage.update(using: [], now: 7) == [])
-        #expect(usage.update(using: [10], now: 8) == [10])
+    }
+
+    @Test func HeySiriを待つプロセスだけを数えない() {
+        #expect(MicrophoneUsage.isAlwaysListening(bundleID: "com.apple.CoreSpeech"))
+        #expect(!MicrophoneUsage.isAlwaysListening(bundleID: "us.zoom.xos"))
+        #expect(!MicrophoneUsage.isAlwaysListening(bundleID: "com.apple.FaceTime"))
+        #expect(!MicrophoneUsage.isAlwaysListening(bundleID: "com.example.siri"))
+        #expect(!MicrophoneUsage.isAlwaysListening(bundleID: ""))
     }
 
     @Test func 設定は選べる値だけを読む() throws {
@@ -73,11 +93,15 @@ import Testing
     }
 
     @Test func 聞こえた文の扱いと表示() throws {
-        let ignored = try JSONDecoder().decode(
-            StartTaskResponse.self, from: Data(#"{ "id": null, "disposition": "ignored" }"#.utf8))
-        #expect(HeardOutcome(ignored.disposition) == .ignored)
-        #expect(HeardOutcome(.queued) == .accepted)
-        #expect(HeardOutcome(.stopped) == .stopped)
+        func outcome(_ json: String) throws -> HeardOutcome {
+            HeardOutcome(try JSONDecoder().decode(StartTaskResponse.self, from: Data(json.utf8)))
+        }
+        #expect(try outcome(#"{ "id": null, "disposition": "ignored", "error": null }"#) == .ignored)
+        #expect(try outcome(#"{ "id": null, "disposition": "ignored", "error": "判定できない" }"#) == .failed("判定できない"))
+        #expect(try outcome(#"{ "id": "t_1", "state": "queued", "disposition": "queued" }"#) == .accepted)
+        #expect(try outcome(#"{ "id": "t_1", "stopped": true, "disposition": "stopped" }"#) == .stopped)
+        // 何も動いていないときの「やめて」は、会話とみなす
+        #expect(try outcome(#"{ "id": null, "stopped": false, "disposition": "stopped" }"#) == .ignored)
         #expect(ListeningPhase.off.line == nil)
         #expect(ListeningPhase.heard("明日さ", .ignored).line == "聞き流しました：明日さ")
         #expect(!ListeningPhase.failed("x").isOn)

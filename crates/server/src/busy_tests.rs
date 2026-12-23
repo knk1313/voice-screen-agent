@@ -460,7 +460,10 @@ async fn an_overheard_request_runs_and_talk_to_others_is_ignored() {
     let r = listening("heard-no", 0.69, Duration::ZERO);
     let (status, v) = r.send(heard("明日の会議なんだけどさ")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v, json!({ "id": null, "disposition": "ignored" }));
+    assert_eq!(
+        v,
+        json!({ "id": null, "disposition": "ignored", "error": null })
+    );
     assert_eq!(r.planner.requests().len(), 0);
     // 同じ文でも、打った指示は判定しない。
     let (_, v) = r.send(req("明日の会議なんだけどさ")).await;
@@ -469,7 +472,7 @@ async fn an_overheard_request_runs_and_talk_to_others_is_ignored() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_overheard_instant_command_is_not_judged_and_a_mumble_is_not_either() {
+async fn only_harmless_overheard_commands_skip_the_judge() {
     let r = listening("heard-instant", 0.0, Duration::ZERO);
     let (_, v) = r.send(heard("下にスクロールして")).await;
     assert_eq!(v["disposition"], "started");
@@ -477,6 +480,19 @@ async fn an_overheard_instant_command_is_not_judged_and_a_mumble_is_not_either()
     let (_, v) = r.send(heard("うん。")).await;
     assert_eq!(v["disposition"], "ignored");
     assert!(r.decider.calls().is_empty());
+    // 会話の切れ端でも形が合うもの。
+    for t in [
+        "コピー。",
+        "ペースト",
+        "元に戻して",
+        "タブを閉じて",
+        "エンター押して",
+        "全選択",
+        "YouTube開く",
+    ] {
+        let (_, v) = r.send(heard(t)).await;
+        assert_eq!(v["disposition"], "ignored", "{t}");
+    }
     r.close().await;
 }
 
@@ -501,6 +517,86 @@ async fn an_overheard_stop_does_not_wait_and_drops_what_is_being_judged() {
         .unwrap_or_else(|e| panic!("{:?}", e.body()));
     assert_eq!(v["disposition"], "ignored");
     assert_eq!(r.planner.requests().len(), 0);
+    r.close().await;
+}
+
+/// 話し言葉の停止は、判定中の文にも効く。停止キーと、マイクを切ったときの取り消しも同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_stops_the_agent_also_drops_what_is_being_judged() {
+    for how in ["spoken", "cancel"] {
+        let r = listening(
+            &format!("heard-drop-{how}"),
+            0.9,
+            Duration::from_millis(600),
+        );
+        let agent = Arc::clone(&r.agent);
+        let judging = tokio::spawn(async move { agent.submit(heard(A)).await });
+        r.checking(1).await;
+        if how == "spoken" {
+            let (_, v) = r.send(heard("ちょっと待って")).await;
+            assert_eq!(v["disposition"], "stopped");
+        } else {
+            r.agent.forget_heard();
+        }
+        let (_, v) = judging
+            .await
+            .expect("joined")
+            .unwrap_or_else(|e| panic!("{:?}", e.body()));
+        assert_eq!(v["disposition"], "ignored", "{how}");
+        assert_eq!(r.planner.requests().len(), 0, "{how}");
+        r.close().await;
+    }
+}
+
+/// 続けて話した指示は、実行中の指示を打ち切らない。待っている間に話したものは1つにつなげる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_said_one_after_another_all_run_in_order() {
+    let r = listening("heard-order", 0.9, Duration::from_millis(500));
+    r.send(heard(A)).await;
+    let (_, b) = r.send(heard("メモを開いてそれを書いて")).await;
+    assert_eq!(
+        (&b["disposition"], &b["replaces"]),
+        (&json!("queued"), &Value::Null)
+    );
+    let (_, c) = r.send(heard("最後に保存して")).await;
+    assert_eq!(c["disposition"], "queued");
+    let a = r.finished("t_1").await;
+    assert_eq!(
+        (&a["status"], &a["replaced_by"]),
+        (&json!("done"), &Value::Null)
+    );
+    let c = r.finished(c["id"].as_str().expect("id")).await;
+    assert_eq!(c["status"], "done");
+    let calls = r.planner.requests().len();
+    let plan = r.context(calls - 1);
+    assert!(
+        plan.contains("メモを開いてそれを書いて") && plan.contains("最後に保存して"),
+        "{plan}"
+    );
+    r.close().await;
+}
+
+/// 訂正なら、実行中の指示を区切りで終わらせて引き継ぐ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_correction_takes_over_the_running_request() {
+    let planner = FakeProvider::new("test").with_replies([A_DONE, A_DONE]);
+    let r = rig_deciding(
+        "heard-fix",
+        Arc::new(planner.clone()),
+        planner,
+        FakeDecider::new()
+            .with_probability("step_done", 0.9)
+            .with_probability("addressed_to_agent", 0.9)
+            .with_probability("corrects_current", 0.9)
+            .with_delay(Duration::from_millis(500)),
+    );
+    r.send(heard(A)).await;
+    let (_, b) = r.send(heard("やっぱり16時にして")).await;
+    assert_eq!(
+        (&b["disposition"], &b["replaces"]),
+        (&json!("queued"), &json!("t_1"))
+    );
+    r.finished("t_2").await;
     r.close().await;
 }
 

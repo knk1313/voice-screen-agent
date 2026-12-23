@@ -325,6 +325,8 @@ pub struct Record {
     pub ran: bool,
     /// モデルを呼ばない即時コマンド(前の指示として渡さない)。
     pub instant: bool,
+    /// 聞こえてきた文から作った指示。始まる前に次が聞こえたら、つなげる。
+    pub heard: bool,
     /// 結果と終わった時刻。終わるまでは `None`。
     pub finished: Option<(Outcome, String)>,
     pub finished_at: Option<Instant>,
@@ -508,6 +510,7 @@ impl Registry {
             stop_cause: None,
             ran: false,
             instant: false,
+            heard: false,
             finished: None,
             finished_at: None,
         });
@@ -531,6 +534,15 @@ impl Registry {
     /// 順番待ちの指示のID。
     pub fn queued(&self) -> Option<&str> {
         self.queued.as_deref()
+    }
+
+    /// 順番待ちの指示が、聞こえてきた文から作ったものなら、その文。
+    pub fn queued_heard(&self) -> Option<&str> {
+        self.queued
+            .as_deref()
+            .and_then(|id| self.get(id))
+            .filter(|r| r.heard)
+            .map(|r| r.text.as_str())
     }
 
     pub fn set_queued(&mut self, id: Option<String>) {

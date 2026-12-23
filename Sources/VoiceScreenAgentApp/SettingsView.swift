@@ -128,7 +128,7 @@ struct SettingsView: View {
     // MARK: - 聞きっぱなしモード
 
     private var listeningSection: some View {
-        SettingsSection("聞きっぱなしモード", footer: "\(GlobalHotKey.display) でオンとオフを切り替える。音声はMacの中で文字にし、外に送らない。ただし、聞こえた文は指示かどうかを確かめるため、会話や独り言も上のモデルに送る。ほかのアプリがマイクを使っている間（通話など）は聞かない。macOS 26 以降") {
+        SettingsSection("聞きっぱなしモード", footer: "\(handsFree.hotKeyWorks ? "\(GlobalHotKey.display) でオンとオフを切り替える" : "\(GlobalHotKey.display) はほかのアプリが使っているため、パネルのボタンで切り替える")。音声はMacの中で文字にし、外に送らない。ただし、聞こえた文は指示かどうかを確かめるため、会話や独り言も上のモデルに送る。ほかのアプリがマイクを使っている間（通話など）は聞かない。macOS 26 以降") {
             SettingsRow(title: "自動で切るまで", subtitle: "指示がないまま、この時間がたったらマイクを切る") {
                 Picker("", selection: idleMinutes) {
                     ForEach(ListeningSettings.idleMinutesChoices, id: \.self) { Text("\($0) 分").tag($0) }
