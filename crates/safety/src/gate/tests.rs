@@ -2391,6 +2391,20 @@ fn only_plain_keys_into_a_known_ordinary_app_go_unasked() {
         assert!(!auto.may_press_unasked(&cmd, None), "{keys:?}");
         assert!(!ask.may_press_unasked(&cmd, Some(&chrome)), "{keys:?}");
     }
+    // ターミナルを内蔵するアプリ、知らないターミナル、bundle id を読めないアプリ。
+    let unnamed = AppRef {
+        bundle_id: None,
+        ..chrome.clone()
+    };
+    for other in [&app("com.microsoft.VSCode"), &app("dev.example.term")] {
+        for keys in [&["cmd", "v"], &["cmd", "w"], &["cmd", "r"]] {
+            let cmd = press(keys);
+            assert!(!auto.may_press_unasked(&cmd, Some(other)), "{keys:?}");
+        }
+        let cmd = press(&["cmd", "m"]);
+        assert!(auto.may_press_unasked(&cmd, Some(other)));
+        assert!(!auto.may_press_unasked(&cmd, Some(&unnamed)));
+    }
     for keys in [
         &["return"][..],
         &["cmd", "delete"],
