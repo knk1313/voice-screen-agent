@@ -87,22 +87,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelModel.followUp = false
             panelModel.openCount += 1
             controller.refreshStatusIfRunning()
+            controller.prepare()
         }
         panel.toggle(from: sender)
     }
 
-    /// パネルを閉じ、元のアプリを前面に戻し、少し待ってから指示を送る（エージェントは前面のアプリを操作する）。
+    /// パネルを閉じ、元のアプリを前面に戻し、戻ったのを見てから指示を送る（エージェントは前面のアプリを操作する）。
     ///
     /// パネルがキーウィンドウでなくなったことを確かめてから送る。エージェントのキー入力がパネルの入力欄に入らないようにする
     private func submitFromPanel(_ text: String) {
         panel?.close()
         panelModel.followUp = false
-        if let app = targetApp, !app.isTerminated {
-            _ = app.activate(options: [])
-        }
-        controller.submit(text, delayNanoseconds: 300_000_000, isSafeToSend: { [weak self] in
-            guard let self else { return false }
-            return !(self.panel?.panel.isKeyWindow ?? false)
+        let target = targetApp.flatMap { $0.isTerminated ? nil : $0 }
+        _ = target?.activate(options: [])
+        let panelIsKey: @MainActor () -> Bool = { [weak self] in self?.panel?.panel.isKeyWindow ?? false }
+        controller.submit(text, settleSeconds: 0.3, isSettled: {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            return !panelIsKey() && (target == nil || front == target?.processIdentifier)
+        }, isSafeToSend: { [weak self] in
+            self != nil && !panelIsKey()
         })
     }
 

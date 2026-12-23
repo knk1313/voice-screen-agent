@@ -184,6 +184,8 @@ struct APITests {
         #expect(start.disposition == .unknown(""))
         let stop = try JSONDecoder().decode(StopResponse.self, from: Data(#"{ "stopped": false }"#.utf8))
         #expect(!stop.stopped)
+        let prepare = try JSONDecoder().decode(PrepareResponse.self, from: Data(#"{ "preparing": true }"#.utf8))
+        #expect(prepare.preparing)
     }
 
     @Test func エラーの応答を読む() throws {

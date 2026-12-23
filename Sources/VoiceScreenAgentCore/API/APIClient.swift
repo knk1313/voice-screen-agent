@@ -103,6 +103,11 @@ public struct APIClient: Sendable {
         return try await send("POST", "/v1/tasks", body: body, timeout: Self.startTaskTimeout, as: StartTaskResponse.self)
     }
 
+    /// 次の指示がすぐ始まるように、エージェントの起動とモデルへの接続を先に済ませるよう頼む
+    public func prepare() async throws -> PrepareResponse {
+        try await send("POST", "/v1/prepare", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: PrepareResponse.self)
+    }
+
     public func stop() async throws -> StopResponse {
         try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self)
     }

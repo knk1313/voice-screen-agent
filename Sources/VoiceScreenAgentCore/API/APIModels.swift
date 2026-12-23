@@ -286,6 +286,20 @@ public struct ConfirmResponse: Decodable, Equatable, Sendable {
     }
 }
 
+/// `POST /v1/prepare`。足りないもの（キー、許可）があって始めなかったときは `preparing` が false
+public struct PrepareResponse: Decodable, Equatable, Sendable {
+    public let preparing: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case preparing
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preparing = (try? c.decodeIfPresent(Bool.self, forKey: .preparing)) ?? false
+    }
+}
+
 /// `POST /v1/stop`
 public struct StopResponse: Decodable, Equatable, Sendable {
     public let stopped: Bool
