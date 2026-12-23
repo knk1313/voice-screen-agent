@@ -2348,7 +2348,13 @@ async fn the_fast_path_covers_typing_into_a_numbered_field_with_the_same_rules()
     assert!(g.fast_path(&cmd, "t", &now).is_some());
     let now = fast_now(&none, Some(&chrome), Some(&password));
     assert!(g.fast_path(&cmd, "t", &now).is_none());
-    for text in ["hello\n", "sudo reboot", "hunter2-Secret!"] {
+    let send = into("hello\n");
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    assert!(g.fast_path(&send, "t", &now).is_none(), "it may submit");
+    let search = field("AXTextField", None, Some("Search"));
+    let now = fast_now(&none, Some(&chrome), Some(&search));
+    assert!(g.fast_path(&send, "t", &now).is_some());
+    for text in ["sudo reboot", "hunter2-Secret!"] {
         assert!(!g.may_take_fast_path(&into(text)), "{text:?}");
     }
 }

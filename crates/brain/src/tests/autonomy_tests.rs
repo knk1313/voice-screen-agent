@@ -368,7 +368,7 @@ async fn type_into_an_element_never_gets_the_earlier_focus() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_focus_read_after_a_click_waits_for_a_frame_that_changed_after_the_click() {
+async fn a_focus_read_after_a_click_sees_the_clicked_field() {
     let mut h = pausing(vec![Reply::text(
         "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
     )]);
@@ -380,13 +380,28 @@ async fn a_focus_read_after_a_click_waits_for_a_frame_that_changed_after_the_cli
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_changed_frame_after_a_click_within_the_bound_means_unknown_focus() {
+async fn after_a_click_the_focus_is_known_once_the_field_under_it_has_it() {
     let mut h = pausing(vec![Reply::text(
         "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
     )]);
     h.sink_cfg.react = None;
     type_pauses(&h);
-    h.focus = Some(search_field());
+    let mut f = search_field();
+    let t0 = Instant::now();
+    h.focus = Some(f.clone());
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(seen_focus(&h), [true]);
+    let ex = h.executed();
+    assert!(ex[1].start - t0 < ms(3200), "{:?}", ex[1].start - t0);
+
+    let mut h = pausing(vec![Reply::text(
+        "click 10 10\ntype \"rust\\n\"\ndone \"x\"\n",
+    )]);
+    h.sink_cfg.react = None;
+    type_pauses(&h);
+    f.frame = f.frame.map(|r| vsa_types::FieldFrame { x: 500.0, ..r });
+    h.focus = Some(f);
     let t0 = Instant::now();
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
@@ -624,9 +639,9 @@ fn query_field() -> vsa_types::FocusedField {
     }
 }
 
-/// `type #N` は、#N に焦点があると確かめられたときだけ、クリックせずにその場で打つ。
+/// `type #N` は、#N に焦点がなければ先に移し、焦点があると確かめられたら、判定を待たずに打つ。
 #[tokio::test(start_paused = true)]
-async fn a_numbered_type_is_fast_only_into_the_focused_element() {
+async fn a_numbered_type_is_fast_once_the_element_has_the_focus() {
     let other_name = vsa_types::FocusedField {
         label: Some("Title".to_owned()),
         ..query_field()
@@ -634,13 +649,27 @@ async fn a_numbered_type_is_fast_only_into_the_focused_element() {
     let elsewhere = search_field();
     for (what, in_table, live, value, fast_expected) in [
         ("focused", Some(2), query_field(), None, true),
-        ("not focused in the table", None, query_field(), None, false),
+        ("not focused yet", None, query_field(), None, true),
+        (
+            "has text, not focused yet",
+            None,
+            query_field(),
+            Some("rust"),
+            true,
+        ),
+        (
+            "the focus went elsewhere",
+            None,
+            search_field(),
+            None,
+            false,
+        ),
         (
             "another element is focused",
             Some(1),
             query_field(),
             None,
-            false,
+            true,
         ),
         ("another name", Some(2), other_name, None, false),
         ("another place", Some(2), elsewhere, None, false),
@@ -655,8 +684,10 @@ async fn a_numbered_type_is_fast_only_into_the_focused_element() {
         assert_eq!(r.status, RunStatus::Done, "{what}: {r:?}");
         let got = r.timings[0].risk_backend.as_deref() == Some("fast path");
         assert_eq!(got, fast_expected, "{what}");
-        let sent = &h.executed()[0].command;
-        let in_place = matches!(sent, vsa_types::Command::Type { .. });
+        let sent: Vec<_> = h.executed().iter().map(|e| e.command.clone()).collect();
+        let clicked = matches!(sent[0], vsa_types::Command::PressElement { id: 2 });
+        assert_eq!(clicked, in_table != Some(2), "{what}: {sent:?}");
+        let in_place = matches!(sent.last(), Some(vsa_types::Command::Type { .. }));
         assert_eq!(in_place, fast_expected, "{what}: {sent:?}");
     }
 }

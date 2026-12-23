@@ -44,6 +44,8 @@ use crate::util::{
 pub(crate) const UNSEEN_SEQ: u64 = 0;
 
 const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// クリックのあと、焦点が移ったかを読み直す間隔。
+const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 const FOCUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 /// 近道（[`Dispatcher::fast_path`]）で、焦点を調べるのにかける時間の上限。判定モデルの答え
 /// （ふつう500ミリ秒以上）を裏で待っている間に終わる長さにし、外れても遅くしない。
@@ -97,6 +99,8 @@ pub(crate) struct Dispatcher<'a> {
     settled: Option<u64>,
     /// 今の `type #N` は近道で通した。欄にはもう焦点があるので、クリックせずにその場で打つ。
     in_place: bool,
+    /// [`Dispatcher::focus_first`] がクリックした要素。
+    focused_first: Option<u32>,
 }
 
 /// このターンで成功した `open` の行と、そのあとにキー入力を続けてよいか。
@@ -145,6 +149,7 @@ impl<'a> Dispatcher<'a> {
             waited: None,
             settled: None,
             in_place: false,
+            focused_first: None,
         }
     }
 
@@ -428,6 +433,8 @@ impl<'a> Dispatcher<'a> {
         timing: &mut ActionTiming,
     ) -> Result<Assessment, NotRun> {
         self.in_place = false;
+        self.focused_first = None;
+        self.focus_first(cmd).await?;
         let (assess, fast) = self.fast_or_assessed(cmd, assess).await?;
         if let Some(fast) = fast {
             self.in_place = matches!(cmd.command, Command::TypeElement { .. });
@@ -692,23 +699,25 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// `cmd` の文が、クリックしなくても、焦点のある欄 `field` に入るか。`type` はいつも焦点に
-    /// 打つ。`type #N` は、ターンの表で #N が空で焦点があり、いま読んだ欄が、名前も位置も #N と
-    /// 合うときだけ。
+    /// 打つ。`type #N` は、いまクリックしたか、ターンの表で #N が空で焦点があり、いま読んだ欄が、
+    /// 名前も位置も #N と合うときだけ。
     fn types_into(&self, cmd: &Command, field: &FocusedField) -> bool {
         let Command::TypeElement { id, .. } = cmd else {
             return true;
         };
+        let clicked = self.focused_first == Some(*id);
         let Some(table) = self
             .turn
             .table
             .as_deref()
-            .filter(|t| t.focused == Some(*id))
+            .filter(|t| clicked || t.focused == Some(*id))
         else {
             return false;
         };
         // 文の入っている欄は、クリックで選択を解いて位置を決めてから打つ。その場で打つと、
         // 選択中の文を置き換えてしまう。
-        let empty = |e: &&vsa_types::Element| e.value.as_deref().is_none_or(str::is_empty);
+        let empty =
+            |e: &&vsa_types::Element| clicked || e.value.as_deref().is_none_or(str::is_empty);
         let Some(el) = table.get(*id).filter(|e| e.enabled).filter(empty) else {
             return false;
         };
@@ -738,14 +747,35 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// 焦点の入力欄を読む。直前に焦点を動かしうるコマンドがあれば、そのあとに変化したフレームを
-    /// [`FOCUS_FRAME_WAIT`] まで待つ。来なければ不明。クリックなら、欄がその点を含むことも
-    /// 確かめる。読み取りは別のスレッドで、[`FOCUS_READ_TIMEOUT`] で打ち切る。
+    /// [`FOCUS_FRAME_WAIT`] まで待つ。来なければ不明。クリックなら、画面ではなく、その点を含む欄に
+    /// 焦点が移るのを待つ。読み取りは別のスレッドで、[`FOCUS_READ_TIMEOUT`] で打ち切る。
     async fn read_focus(
         sh: &Shared,
         moved: Option<FocusMove>,
         wait_frame: bool,
         read: FocusFn,
     ) -> Option<FocusedField> {
+        let read_once = |read: FocusFn| async move {
+            let read = tokio::task::spawn_blocking(move || read());
+            tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
+                .await
+                .ok()?
+                .ok()?
+        };
+        if let Some(p) = moved.and_then(|m| m.click) {
+            // クリックした点を含む欄に焦点があれば、クリックは届いている。画面の変化は待たない。
+            return tokio::time::timeout(FOCUS_FRAME_WAIT, async {
+                loop {
+                    let field = read_once(Arc::clone(&read)).await;
+                    if let Some(f) = field.filter(|f| f.frame.is_some_and(|f| f.contains(p))) {
+                        return f;
+                    }
+                    tokio::time::sleep(FOCUS_POLL).await;
+                }
+            })
+            .await
+            .ok();
+        }
         if let Some(m) = moved.filter(|_| wait_frame) {
             // 外の動き(隣の動画など)は、焦点が移ったしるしにならない。
             tokio::time::timeout(FOCUS_FRAME_WAIT, async {
@@ -761,15 +791,67 @@ impl<'a> Dispatcher<'a> {
             .await
             .ok()??;
         }
-        let read = tokio::task::spawn_blocking(move || read());
-        let field = tokio::time::timeout(FOCUS_READ_TIMEOUT, read)
-            .await
-            .ok()?
-            .ok()??;
-        match moved.and_then(|m| m.click) {
-            Some(p) if !field.frame.is_some_and(|f| f.contains(p)) => None,
-            _ => Some(field),
+        read_once(read).await
+    }
+
+    /// `type #N` の #N に焦点がなければ、先にクリックして焦点を移す（`Auto` だけ）。移った欄を
+    /// 読めれば、判定モデルを待たずに打てることが多い。焦点が移るだけなので、判定は要らない
+    /// （届き先の決まりは見る）。移せなければ何もしない。そのあとの判定と実行が、理由を伝える。
+    async fn focus_first(&mut self, cmd: &ParsedCommand) -> Result<(), NotRun> {
+        let sh = self.sh;
+        let Command::TypeElement { id, .. } = &cmd.command else {
+            return Ok(());
+        };
+        let table = self.turn.table.clone();
+        let field = table
+            .as_deref()
+            .filter(|t| t.focused != Some(*id))
+            .and_then(|t| {
+                t.get(*id).filter(|e| {
+                    e.enabled
+                        && matches!(
+                            e.role.as_str(),
+                            "AXTextField" | "AXSearchField" | "AXTextArea"
+                        )
+                })
+            });
+        let Some(field) = field.filter(|_| {
+            sh.cfg.acts()
+                && sh.focus.is_some()
+                && sh.gate.may_take_fast_path(cmd)
+                && self.sink.held().is_empty()
+                && self.can_act(&cmd.command).is_ok()
+        }) else {
+            return Ok(());
+        };
+        let center = self.turn.mapping.to_global(field.rect.center());
+        let press = ParsedCommand::canonical(Command::PressElement { id: *id }, cmd.index);
+        let frame = Arc::clone(&self.turn.frame);
+        let assessment = self.assess_on(&press, None, &frame).await?;
+        if assessment.verdict != Verdict::Allow {
+            return Ok(());
         }
+        let (verdict, _) = self.finalize(&press, assessment).await?;
+        if verdict.verdict != Verdict::Allow || self.superseded(&cmd.command) {
+            return Ok(());
+        }
+        let outcome = tokio::select! {
+            biased;
+            () = halted(&sh.stop, &sh.interrupt) => return Err(NotRun::Halted),
+            o = self.sink.execute(&press, Some(&frame)) => o,
+        };
+        if !outcome.ok() {
+            return Ok(());
+        }
+        let t = outcome.posted_t.unwrap_or_else(|| sh.clock.now());
+        self.run.last_dispatch_t = Some(t);
+        self.run.publish();
+        self.run.focus_move = Some(FocusMove {
+            t,
+            click: Some(center),
+        });
+        self.focused_first = Some(*id);
+        Ok(())
     }
 
     /// 利用者が承認した取り消せない操作を実行したら、繰り返さないように覚える。`ran` は入力が

@@ -410,9 +410,10 @@ fn unasked(cmd: &Command, context: &str) -> Option<Assessment> {
     harmless(cmd, target)
 }
 
-/// 固定のルールに当たる理由が、改行だけの `type`。
+/// 固定のルールに当たる理由が、改行だけの文字入力。
 fn returns_only(cmd: &Command) -> bool {
-    matches!(cmd, Command::Type { text } if text.split('\n').all(|l| l.is_empty() || is_plain_line(l)))
+    cmd.typed_text()
+        .is_some_and(|t| t.split('\n').all(|l| l.is_empty() || is_plain_line(l)))
         && rule_check(cmd).is_some_and(|a| a.reason == MULTILINE_REASON)
 }
 
@@ -501,7 +502,9 @@ impl SafetyGate for RuleGate {
                     && (in_document(f, now.receiver)
                         || if returns_only(&cmd.command) {
                             // Return が、検索か移動にしかならない欄。
-                            matches!(&cmd.command, Command::Type { text } if is_one_line_then_return(text))
+                            cmd.command
+                                .typed_text()
+                                .is_some_and(is_one_line_then_return)
                                 && is_search_or_address_bar(f, now.receiver)
                         } else {
                             is_plain_field(f)
