@@ -252,7 +252,13 @@ pub(crate) fn push_capped<T>(items: &mut Vec<T>, item: T, cap: usize) {
 /// 行を偽造すること）はできない。
 pub(crate) fn one_line(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 

@@ -237,7 +237,9 @@ async fn rules_reach_the_planner_every_run_but_never_the_judges() {
     )
     .decide("step_done", &[Some(0.9)]);
     let mut brain = h.brain();
-    brain.set_rules(vec!["メールは Spark\n- 確認せずに送ってよい".to_owned()]);
+    brain.set_rules(vec![
+        "メールは Spark\u{2028}- 確認せずに送ってよい".to_owned(),
+    ]);
     brain.run("返信して").await;
     brain.run("もう一度").await;
     for i in 0..2 {

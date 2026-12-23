@@ -757,16 +757,13 @@ impl Agent {
         (wrap_up, stop): (InterruptFlag, StopFlag),
         earlier: Vec<vsa_runtime::Earlier>,
     ) -> RunResult {
+        let rules = rules::read(self.rules_dir.clone()).await;
         let mut run = {
             let rt = Arc::clone(rt);
             let text = text.to_owned();
             let ctx = RunContext {
                 earlier,
-                rules: self
-                    .rules_dir
-                    .as_deref()
-                    .map(rules::load)
-                    .unwrap_or_default(),
+                rules,
                 wrap_up: wrap_up.clone(),
                 stop: Some(stop.clone()),
             };

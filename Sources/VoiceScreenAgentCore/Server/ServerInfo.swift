@@ -32,6 +32,7 @@ public struct AppPaths: Equatable, Sendable {
 
     static let rulesTemplate = """
     # いつも守ってほしいことを、1行に1つ書く。# で始まる行は読まない。
+    # 使うのは30行まで。1行が200文字を超えると、その行は使わない。
     # 例：
     # メールは Spark を使う
     # 仕事の予定は、カレンダー「仕事」に入れる

@@ -5,21 +5,41 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const RULES_FILE: &str = "rules.txt";
 /// 渡す行の数。
 pub const MAX_RULES: usize = 30;
-/// 1行の文字数。超えた分は切る。
+/// 1行の文字数。超えた行は渡さない。途中で切ると、文末の「〜しない」が落ちて、逆の意味になる。
 pub const MAX_RULE_CHARS: usize = 200;
 /// 読む大きさの上限。これより後ろは読まない。
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// `dir` の決まりごと。ファイルがない、または読めなければ空(指示は止めない)。
-pub fn load(dir: &Path) -> Vec<String> {
+/// 読むのを待つ時間。応答しないディスクのために、指示を止めない。
+const READ_WAIT: Duration = Duration::from_millis(500);
+
+/// [`load`] を、ほかの処理を止めずに行う。[`READ_WAIT`] で読めなければ、決まりごとなしで進む。
+pub async fn read(dir: Option<PathBuf>) -> Vec<String> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let reading = tokio::task::spawn_blocking(move || load(&dir));
+    match tokio::time::timeout(READ_WAIT, reading).await {
+        Ok(Ok(rules)) => rules,
+        _ => Vec::new(),
+    }
+}
+
+/// `dir` の決まりごと。ふつうのファイルでない、または読めなければ空(指示は止めない)。
+fn load(dir: &Path) -> Vec<String> {
+    let path = dir.join(RULES_FILE);
+    // 名前つきパイプは、開くだけで止まる。
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
     let mut bytes = Vec::new();
-    let read =
-        File::open(dir.join(RULES_FILE)).and_then(|f| f.take(MAX_BYTES).read_to_end(&mut bytes));
+    let read = File::open(path).and_then(|f| f.take(MAX_BYTES).read_to_end(&mut bytes));
     match read {
         Ok(_) => parse(&String::from_utf8_lossy(&bytes)),
         Err(_) => Vec::new(),
@@ -38,9 +58,9 @@ fn parse(text: &str) -> Vec<String> {
                 .unwrap_or(l)
                 .trim()
         })
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && l.chars().count() <= MAX_RULE_CHARS)
         .take(MAX_RULES)
-        .map(|l| l.chars().take(MAX_RULE_CHARS).collect())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -67,8 +87,9 @@ mod tests {
     fn rules_are_limited_in_number_and_length() {
         let many = "あ\n".repeat(MAX_RULES + 5);
         assert_eq!(parse(&many).len(), MAX_RULES);
-        let long = "あ".repeat(MAX_RULE_CHARS + 5);
-        assert_eq!(parse(&long)[0].chars().count(), MAX_RULE_CHARS);
+        let long = "あ".repeat(MAX_RULE_CHARS + 1);
+        assert_eq!(parse(&format!("{long}\n返事は短く")), ["返事は短く"]);
+        assert_eq!(parse(&long[..long.len() - "あ".len()]).len(), 1);
     }
 
     #[test]
@@ -80,5 +101,23 @@ mod tests {
         assert_eq!(load(&dir), ["ブラウザは Arc"]);
         std::fs::write(dir.join(RULES_FILE), "ブラウザは Chrome\n").unwrap();
         assert_eq!(load(&dir), ["ブラウザは Chrome"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn something_that_is_not_a_file_gives_no_rules_and_does_not_block() {
+        let dir = temp_dir("rules-fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join(RULES_FILE))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let t = std::time::Instant::now();
+        assert!(read(Some(dir.clone())).await.is_empty());
+        assert!(t.elapsed() < READ_WAIT, "{:?}", t.elapsed());
+        assert!(read(None).await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
