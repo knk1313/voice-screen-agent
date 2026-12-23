@@ -355,6 +355,23 @@ impl Agent {
         }
     }
 
+    /// `POST /v1/prepare`。次の指示がすぐ始まるように、ランタイムの起動とモデルへの接続を
+    /// 先に済ませる。待たずに返し、始めたかを答える。画面は撮らず、モデルには何も送らない。
+    /// 足りないもの(キー、許可)があるときは始めない。ここで始めると、頼んでいない許可の
+    /// ダイアログが出るためである。
+    pub fn prepare(self: &Arc<Self>) -> bool {
+        if !self.problems().is_empty() {
+            return false;
+        }
+        let agent = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Ok(rt) = agent.ensure_runtime().await {
+                rt.warm_up().await;
+            }
+        });
+        true
+    }
+
     fn publish_task(&self, id: &str, phase: &str, replaces: Option<&str>) {
         let data = match phase {
             "duplicate" => json!({ "task": id, "phase": phase }),
@@ -682,6 +699,10 @@ impl Agent {
                 if cause == StopCause::User {
                     self.drop_queued_by_user(&mut inner);
                 }
+            }
+            if let Some(r) = inner.reg.get_mut(&id) {
+                // アプリがなくてプランナーに回った指示は、ふつうの指示として次に渡す。
+                r.instant &= result.turns == 0;
             }
             inner
                 .reg

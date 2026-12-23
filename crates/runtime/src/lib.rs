@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LoopCheck};
+use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LastScroll, LoopCheck};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
 use vsa_macos::{AppInfo, DisplaySwitch, InputTap, MissingPermission, PermissionNeeds};
 use vsa_safety::InputArbiter;
@@ -262,6 +262,8 @@ pub struct Runtime {
     /// 最後に画面を変える入力を送ったセッション時刻。次のタスクの brain に渡し、最初の
     /// ターンがその入力の結果を写す画面で計画するようにする。
     last_input: Mutex<Option<f64>>,
+    /// 最後に実行したスクロール。次のタスクの "again" と「もっと」が繰り返す。
+    last_scroll: Mutex<Option<LastScroll>>,
     log_dir: PathBuf,
     background: Vec<JoinHandle<()>>,
     notice: Notice,
@@ -506,6 +508,7 @@ impl Runtime {
             last_log: Mutex::new(None),
             inbox: Mutex::new(None),
             last_input: Mutex::new(None),
+            last_scroll: Mutex::new(None),
             log_dir,
             background,
             notice,
@@ -538,6 +541,7 @@ impl Runtime {
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
                 *lock(&self.last_input) = brain.last_input_t();
+                *lock(&self.last_scroll) = brain.last_scroll();
                 self.capturer.set_active(false);
                 *lock(&self.inbox) = None;
                 r
@@ -626,6 +630,7 @@ impl Runtime {
         })
         .await;
         *lock(&self.last_input) = brain.last_input_t();
+        *lock(&self.last_scroll) = brain.last_scroll();
         task.abort();
         self.running.store(false, Ordering::SeqCst);
         Ok(last)
@@ -721,7 +726,14 @@ impl Runtime {
 
     /// `text` が即時コマンド(モデルなしで実行する)のとき true。
     pub fn is_instant(&self, text: &str) -> bool {
-        vsa_grammar_free_is_instant(text)
+        let last = *lock(&self.last_scroll);
+        vsa_grammar::instant::match_intent(text, last, self.clock.now()).is_some()
+    }
+
+    /// 次の指示のために、モデルへの接続を先に開く。直近に使った接続があれば何もしない。
+    /// 画面は撮らず、モデルに何も送らない。
+    pub async fn warm_up(&self) {
+        let _ = self.models.provider.warm_up().await;
     }
 
     /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。Background では、
@@ -790,6 +802,7 @@ impl Runtime {
         }
         let mut brain = Brain::new(deps, plan.brain.clone());
         brain.set_after_input(*lock(&self.last_input));
+        brain.set_last_scroll(*lock(&self.last_scroll));
         Ok((brain, target.map(|t| t.pid)))
     }
 
@@ -808,12 +821,6 @@ impl Drop for Runtime {
         // いなければならない。CLI の threads.rs を参照)。
         self.input.shutdown(RELEASE_WAIT);
     }
-}
-
-/// 即時コマンドは、テキストだけから認識する(スクロールの "again" は brain の記憶を
-/// 必要とするが、新しいタスクにはそれがない)。
-fn vsa_grammar_free_is_instant(text: &str) -> bool {
-    vsa_grammar::instant::match_intent(text, None, 0.0).is_some()
 }
 
 /// planner、decider、speech-to-text と、それらを説明する行。

@@ -113,7 +113,12 @@ async fn a_stop_while_idle_does_not_carry_into_the_next_task() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     // 即時コマンドも、同じ入口を通って実行される。
     assert!(rt.is_instant("scroll down"));
+    assert!(!rt.is_instant("もっと"), "nothing to repeat yet");
     let r = rt.run("scroll down").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    // 次のタスクの brain も、直前のスクロールを覚えている。
+    assert!(rt.is_instant("もっと"));
+    let r = rt.run("もっと").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

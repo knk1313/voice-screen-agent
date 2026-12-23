@@ -1,4 +1,5 @@
-//! 即時コマンド。モデルを呼ぶ前に照合する、小さな英語の文法。
+//! 即時コマンド。モデルを呼ぶ前に照合する、小さな文法。英語の形はここに、日本語の形は
+//! [`ja`] にある。
 //!
 //! ```text
 //! open <app or folder>            scroll up|down [N | a bit | a lot | more]
@@ -12,11 +13,14 @@
 //! （"open the settings and turn on dark mode"、"type a reply to Anna"）は
 //! 一致させず、モデルに回す。
 
+use vsa_types::apps::Known;
 use vsa_types::limits::SCROLL_PX_PER_LINE;
 use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
 
 use crate::keys::{normalize_key, parse_combo};
 use crate::parse::{MAX_OPEN_CHARS, MAX_SCROLL_PX, MAX_TYPE_CHARS};
+
+mod ja;
 
 /// "again" と "a little more" は、スクロールからこの時間内のものだけを数える。
 pub const REPEAT_WINDOW_S: f64 = 15.0;
@@ -170,6 +174,11 @@ pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Op
     if text.trim().contains('\n') || text.chars().count() > MAX_TYPE_CHARS + 16 {
         return None;
     }
+    if !text.is_ascii()
+        && let Some(intent) = ja::match_intent(text, last_scroll, now)
+    {
+        return Some(intent);
+    }
     let s = tidy(text);
     if s.is_empty() {
         return None;
@@ -194,6 +203,37 @@ pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Op
         .or_else(|| zoom_intent(&toks))
         .or_else(|| click_intent(&toks))
         .or_else(|| repeat_intent(&toks, last_scroll, now))
+}
+
+/// 「Chromeを開いて、…」「open Safari and ...」のように、最初に開くものがはっきりしている
+/// 指示の、`open` に渡すアプリかフォルダの名前。残りの計画を待たずに先に開くために使う。
+/// 開くものが [`vsa_types::apps`] の表になければ `None`。サイトも `None` にする。モデルは
+/// 検索結果などのURLを直接開けるので、先に開くと、使わないタブが残る。
+pub fn head_open(text: &str) -> Option<&'static str> {
+    if text.chars().count() > MAX_TYPE_CHARS {
+        return None;
+    }
+    if !text.is_ascii() {
+        return ja::head_open(text);
+    }
+    let s = tidy(text);
+    let (verb, rest) = s.split_once(' ')?;
+    if !verb.eq_ignore_ascii_case("open") {
+        return None;
+    }
+    let low = rest.to_ascii_lowercase();
+    let end = [" and ", " then ", ", "]
+        .iter()
+        .filter_map(|sep| low.find(sep))
+        .min()?;
+    head_target(rest.get(..end)?)
+}
+
+fn head_target(name: &str) -> Option<&'static str> {
+    match vsa_types::apps::known(name)? {
+        Known::App(n) | Known::Folder(n) => Some(n),
+        Known::Site(_) => None,
+    }
 }
 
 fn type_intent(rest: &str) -> Option<Intent> {
@@ -246,6 +286,10 @@ fn open_intent(rest: &str) -> Option<Intent> {
     {
         return None;
     }
+    let name = match vsa_types::apps::known(name) {
+        Some(Known::Site(url)) => url,
+        _ => name,
+    };
     Some(Intent::Open {
         name: name.to_owned(),
     })
@@ -351,24 +395,35 @@ fn click_intent(toks: &[&str]) -> Option<Intent> {
     }
 }
 
+/// 前のスクロールの繰り返し方。
+#[derive(Clone, Copy, PartialEq)]
+enum Repeat {
+    Full,
+    Half,
+}
+
 fn repeat_intent(toks: &[&str], last: Option<LastScroll>, now: f64) -> Option<Intent> {
-    let half = match toks {
+    let how = match toks {
         ["again"]
         | ["once", "more"]
         | ["one", "more", "time"]
         | ["keep", "going"]
         | ["keep", "scrolling"]
         | ["scroll", "more"]
-        | ["more"] => false,
+        | ["more"] => Repeat::Full,
         _ => {
             let t = toks.strip_prefix(&["a"]).unwrap_or(toks);
             match t {
                 ["little" | "tiny" | "bit" | "wee", "more"]
-                | ["little" | "tiny" | "bit" | "wee", "bit", "more"] => true,
+                | ["little" | "tiny" | "bit" | "wee", "bit", "more"] => Repeat::Half,
                 _ => return None,
             }
         }
     };
+    repeat_of(how, last, now)
+}
+
+fn repeat_of(how: Repeat, last: Option<LastScroll>, now: f64) -> Option<Intent> {
     let last = last?;
     let age = now - last.t;
     if !(0.0..=REPEAT_WINDOW_S).contains(&age) || (last.dx == 0 && last.dy == 0) {
@@ -377,7 +432,7 @@ fn repeat_intent(toks: &[&str], last: Option<LastScroll>, now: f64) -> Option<In
     Some(Intent::Repeat {
         dx: last.dx,
         dy: last.dy,
-        half,
+        half: how == Repeat::Half,
     })
 }
 

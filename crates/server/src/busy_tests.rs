@@ -427,6 +427,23 @@ async fn busy_11_a_stop_word_stops_and_makes_no_task() {
     r.close().await;
 }
 
+/// 先回りの起動は、モデルへの接続を開くだけで、画面も指示も送らない。何度呼んでも、
+/// 指示と重なってもよい。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_starts_the_runtime_and_warms_the_connection_without_planning() {
+    let r = rig("prepare", &[A_DONE], Duration::from_millis(1));
+    assert!(r.agent.prepare());
+    until(|| r.planner.warm_up_count() == 1).await;
+    assert!(r.planner.requests().is_empty(), "nothing was sent");
+    assert_eq!(r.agent.status()["state"], "idle");
+    assert!(r.agent.prepare());
+    let (code, v) = r.send(req(A)).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(v["id"], "t_1", "prepare made no task");
+    assert_eq!(r.finished("t_1").await["status"], "done");
+    r.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_12_a_stop_while_closing_ends_both_and_b_is_never_planned() {
     let r = rig("12", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));

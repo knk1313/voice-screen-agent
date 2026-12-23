@@ -585,6 +585,89 @@ async fn run_instant_click_needs_the_pointer() {
     assert_eq!(h.lines(), ["scroll 400 300 0 360"]);
 }
 
+/// アプリは指示ごとに新しい brain を作る。スクロールの記憶を渡せば、「もっと」が効く。
+#[tokio::test(start_paused = true)]
+async fn a_scroll_carries_over_to_the_brain_of_the_next_request() {
+    let h = Harness::new(Mode::Drive, vec![]);
+    let mut first = h.brain();
+    first
+        .run_instant("下にスクロールして")
+        .await
+        .expect("instant");
+    let last = first.last_scroll();
+    assert_eq!(last.map(|s| s.dy), Some(360));
+    let mut next = h.brain();
+    assert!(!next.is_instant("もう少し"));
+    next.set_last_scroll(last);
+    let r = next.run_request("もう少し").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["scroll 400 300 0 360", "scroll 400 300 0 180"]);
+    assert_eq!(h.provider.count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_an_app_that_is_not_installed_falls_back_to_the_model() {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![Reply::text("open \"https://slack.com/\"\ndone \"x\"\n")],
+    );
+    h.cfg.verify_done = false;
+    h.sink_cfg
+        .errors
+        .insert("open \"Slack\"".into(), "open_not_found".into());
+    let r = h.brain().run_request("Slackを開いて").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.provider.count(), 1);
+    // ほかの失敗は、もう一度試すと二重になりうるので、そのまま伝える。
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.sink_cfg
+        .errors
+        .insert("open \"Slack\"".into(), "open_timeout".into());
+    let r = h.brain().run_request("Slackを開いて").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    assert_eq!(h.provider.count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_begins_by_opening_an_app_opens_it_before_the_first_plan() {
+    let task = "Chromeを開いて、東京の天気を調べて";
+    let run = |front: Option<&str>, mode| {
+        let mut h = Harness::new(mode, vec![Reply::text("done \"x\"\n")]);
+        h.cfg.verify_done = false;
+        h.frontmost = front.map(str::to_owned);
+        h
+    };
+    let h = run(Some("Notes"), Mode::Drive);
+    let r = h.brain().run(task).await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(r.turns, 1);
+    assert_eq!(h.lines(), ["open \"Google Chrome\""]);
+    let plan = h.provider.user(0);
+    assert!(plan.contains("open \"Google Chrome\" (ok)"), "{plan}");
+    assert!(plan.contains(task), "{plan}");
+
+    // すでに最前面なら開き直さない。画面を示すだけの Guide でも開かない。
+    let h = run(Some("Google Chrome"), Mode::Drive);
+    h.brain().run(task).await;
+    assert!(h.lines().is_empty(), "{:?}", h.lines());
+    let h = run(Some("Notes"), Mode::Guide);
+    h.brain().run(task).await;
+    assert!(h.lines().is_empty(), "{:?}", h.lines());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_head_start_is_told_to_the_model_and_the_task_goes_on() {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
+    h.cfg.verify_done = false;
+    h.sink_cfg
+        .errors
+        .insert("open \"Google Chrome\"".into(), "open_not_found".into());
+    let r = h.brain().run("Chromeを開いて、天気を調べて").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let plan = h.provider.user(0);
+    assert!(plan.contains("open_not_found"), "{plan}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_instant_waits_for_the_first_frame() {
     let mut h = Harness::new(Mode::Drive, vec![]);

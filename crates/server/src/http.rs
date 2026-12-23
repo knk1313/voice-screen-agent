@@ -109,6 +109,10 @@ async fn route(
             read_body(req).await?;
             ok(json!({ "stopped": ctx.agent.stop() }))
         }
+        (&Method::POST, "/v1/prepare") => {
+            read_body(req).await?;
+            ok(json!({ "preparing": ctx.agent.prepare() }))
+        }
         (&Method::POST, "/v1/confirm") => {
             let body = read_body(req).await?;
             let (id, approve) = parse_confirm(&body)?;

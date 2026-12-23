@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep_until};
 use vsa_grammar::instant::{self, InstantError, Intent, LastScroll};
 use vsa_grammar::{ParserConfig, parse_line};
 use vsa_types::{
-    Activity, AgentState, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
+    Activity, AgentState, Command, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
     FrameFeed, InterruptFlag, Mapping, Mode, Parsed, ParsedCommand, Presenter, Provider,
     SafetyGate, SessionClock, SharedFrame, StopFlag, Verdict,
 };
@@ -187,6 +187,8 @@ pub struct Brain {
     after_input: Option<f64>,
 }
 
+/// `open` の名前のアプリもフォルダもないときの、実行先のエラー。
+const OPEN_NOT_FOUND: &str = "open_not_found";
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
 /// 区切りフラグで終えた実行の要約。
 pub(crate) const SUPERSEDED: &str = "superseded";
@@ -337,9 +339,14 @@ impl Brain {
     }
 
     /// このセッションで最後に実行したスクロール（"again" がこれを繰り返す）。
-    #[cfg(test)]
-    pub(crate) fn last_scroll(&self) -> Option<LastScroll> {
+    pub fn last_scroll(&self) -> Option<LastScroll> {
         self.last_scroll
+    }
+
+    /// 前の指示が最後に実行したスクロールを引き継ぐ。brain は指示ごとに作るため、
+    /// 渡さないと、次の指示の "again" や「もっと」が何も繰り返せない。
+    pub fn set_last_scroll(&mut self, last: Option<LastScroll>) {
+        self.last_scroll = last;
     }
 
     /// `text` がいま即時コマンドなら true（モデルは呼ばない）。
@@ -378,9 +385,18 @@ impl Brain {
 
     /// 入力された、または話された依頼が行うこと。`text` が即時コマンドなら
     /// それ（[`Brain::run_instant`]）、そうでなければプランナーのタスク（[`Brain::run`]）。
+    /// 即時コマンドの `open` で、その名前のアプリがなければ、何も実行していないので、
+    /// プランナーに任せる（アプリの代わりにブラウザーで開ける、など）。
     pub async fn run_request(&mut self, text: &str) -> RunResult {
         if let Some(result) = self.run_instant(text).await {
-            return result;
+            let missing = result.status == RunStatus::Error
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.ends_with(OPEN_NOT_FOUND));
+            if !missing {
+                return result;
+            }
         }
         self.run(text).await
     }
@@ -459,6 +475,17 @@ impl Brain {
             let _ = unless_stopped(
                 &sh,
                 until_deadline(&sh.pauses, deadline, settle_after_input(&sh, t)),
+            )
+            .await;
+        }
+        if first.is_some() && !from_partial {
+            let _ = unless_halted(
+                &sh,
+                until_deadline(
+                    &sh.pauses,
+                    deadline,
+                    head_start(&sh, sink.sink(), tasks, &mut run, task),
+                ),
             )
             .await;
         }
@@ -790,6 +817,57 @@ async fn prepare(
         }
     }
     Ok((frame, table, checked))
+}
+
+/// 「Chromeを開いて、…」のように、最初に開くアプリかフォルダがはっきりしている指示では、
+/// 計画を待たずに先に開く。モデルの最初の返答は、開いたあとの画面を見て書けるので、
+/// `open` だけの1ターンが減る。開いた結果は、ふつうの行と同じようにコンテキストに残る。
+/// すでに最前面なら何もしない。
+async fn head_start(
+    sh: &Shared,
+    sink: &mut dyn CommandSink,
+    tasks: &mut TaskStore,
+    run: &mut Run,
+    task: &str,
+) {
+    let Some(name) = instant::head_open(task) else {
+        return;
+    };
+    if sh.cfg.mode == Mode::Guide
+        || sh.stop.is_stopped()
+        || sh.wrap_up.is_set()
+        || stale_screen(sh).is_some()
+    {
+        return;
+    }
+    let front = sh.frontmost_app.as_ref().and_then(|f| f());
+    if front.is_some_and(|f| crate::util::same_app(name, &f)) {
+        return;
+    }
+    let Some(frame) = sh.feed.newest() else {
+        return;
+    };
+    let now = sh.clock.now();
+    let cmd = ParsedCommand::canonical(
+        Command::Open {
+            name: name.to_owned(),
+        },
+        0,
+    );
+    let timing = ActionTiming {
+        frame_t: frame.t.min(now),
+        mutating: cmd.command.is_mutating(),
+        ..ActionTiming::at(0, 1, cmd.as_written(), now)
+    };
+    let mut turn = Turn::new(0, frame, None);
+    let abort = crate::util::Abort::default();
+    Dispatcher::new(sh, sink, tasks, run, &mut turn, &abort)
+        .dispatch(Queued {
+            cmd,
+            timing,
+            assess: None,
+        })
+        .await;
 }
 
 /// タスクを受けたら、最初のキャプチャと並行して、モデルへの接続を先に開く。

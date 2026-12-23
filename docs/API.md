@@ -75,7 +75,7 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 - `last`: 最後に終わった、実際に動いた指示。まだなければ `null`
 - `ready`: 指示を受けられるなら `true`。受けられないときは `problems` に理由が入る。`code` は `missing_key`(例: `"APIキーが設定されていない(ANTHROPIC_API_KEY)"`)、`permission`(例: `"画面収録の許可がない"`。`fix` に直し方)、`unsupported`(この環境ではできない)、`start_failed`(起動に失敗した。次の指示でもう一度起動を試す)
 
-エージェントは最初の指示で起動し、以後は使い回す。起動するまでの `problems` は、キーの有無とmacOSの許可の問い合わせ(何も表示しない)から作る。起動したあとは `ready: true` になる。
+エージェントは最初の指示か`POST /v1/prepare`で起動し、以後は使い回す。起動するまでの `problems` は、キーの有無とmacOSの許可の問い合わせ(何も表示しない)から作る。起動したあとは `ready: true` になる。
 
 ### `POST /v1/tasks`
 
@@ -128,6 +128,16 @@ CORSのヘッダーは返さない。1分以内にトークンを5回間違え�
 ```
 
 `state` は `queued`、`running`、`finished`。終わるまで `status`、`summary`、`error`、`turns`、`commands` は `null`。`status` は `done`(完了を確認)、`asked`(質問を返して終了)、`unverified`(完了を確認できず)、`max_turns`、`timeout`、`stopped`、`error` のどれか。始まる前に終わった指示は `stopped`(`error` に理由)。`replaces` は引き継いだ指示、`replaced_by` は引き継いだ次の指示(停止で落とした指示は指さない)。`stopped_by` は `stopped` で終わった指示を止めたもので、`user`(停止キー、`POST /v1/stop`、停止の言葉)か `next`(次の指示)。ほかは `null`。
+
+### `POST /v1/prepare`
+
+次の指示がすぐ始まるように、エージェントの起動とモデルへの接続を先に済ませる。待たずに返す。画面は撮らず、モデルには何も送らない。音声入力のアプリなら、録音を始めたときに呼ぶとよい。本文は要らない。
+
+```json
+{ "preparing": true }
+```
+
+キーや許可が足りないときは、始めずに`"preparing": false`を返す。何度呼んでもよい。
 
 ### `POST /v1/stop`
 
