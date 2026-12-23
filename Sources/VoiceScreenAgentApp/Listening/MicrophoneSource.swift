@@ -20,19 +20,25 @@ final class MicrophoneSource: @unchecked Sendable {
 
     /// 音の処理の順番を守る。下の変数は、始めたあとはこの中だけで触る
     private let queue = DispatchQueue(label: "VoiceScreenAgent.microphone")
-    private let onUtterance: @Sendable (AsyncStream<AudioChunk>) -> Void
+    /// 発話の番号（1から）と、その音
+    private let onUtterance: @Sendable (Int, AsyncStream<AudioChunk>) -> Void
+    /// 話の切れ目に入った（true）か、また話し始めた（false）
+    private let onPause: @Sendable (Bool) -> Void
     private let onLost: @Sendable (String) -> Void
     /// マイクを開くたびに作り直す（差し替えたあとに、前のマイクの形式が残らないように）
     private var engine: AVAudioEngine?
     private var detector = UtteranceDetector()
     private var lead: [AudioChunk] = []
     private var utterance: AsyncStream<AudioChunk>.Continuation?
+    private var utteranceID = 0
     private var isStopped = false
     private var observer: (any NSObjectProtocol)?
 
-    init(onUtterance: @escaping @Sendable (AsyncStream<AudioChunk>) -> Void,
+    init(onUtterance: @escaping @Sendable (Int, AsyncStream<AudioChunk>) -> Void,
+         onPause: @escaping @Sendable (Bool) -> Void,
          onLost: @escaping @Sendable (String) -> Void) {
         self.onUtterance = onUtterance
+        self.onPause = onPause
         self.onLost = onLost
     }
 
@@ -44,6 +50,14 @@ final class MicrophoneSource: @unchecked Sendable {
         queue.sync {
             isStopped = true
             close()
+        }
+    }
+
+    /// 発話 `id` を、無音が `seconds` 続いたら終わりとみなす。次の発話が始まっていれば、何もしない
+    func endUtterance(_ id: Int, afterSilence seconds: Double) {
+        queue.async {
+            guard id == self.utteranceID else { return }
+            self.detector.endSilence = seconds
         }
     }
 
@@ -103,6 +117,7 @@ final class MicrophoneSource: @unchecked Sendable {
 
     private func receive(_ chunk: AudioChunk) {
         guard !isStopped else { return }
+        let wasPausing = detector.isPausing
         let event = detector.feed(level: chunk.buffer.level, seconds: chunk.buffer.seconds)
         if event == .opened {
             let (stream, continuation) = AsyncStream<AudioChunk>.makeStream()
@@ -111,7 +126,8 @@ final class MicrophoneSource: @unchecked Sendable {
             }
             lead = []
             utterance = continuation
-            onUtterance(stream)
+            utteranceID += 1
+            onUtterance(utteranceID, stream)
         }
         if let utterance {
             utterance.yield(chunk)
@@ -122,6 +138,9 @@ final class MicrophoneSource: @unchecked Sendable {
                 kept -= first.buffer.seconds
                 lead.removeFirst()
             }
+        }
+        if detector.isPausing != wasPausing, event == nil {
+            onPause(detector.isPausing)
         }
         if event == .closed {
             utterance?.finish()

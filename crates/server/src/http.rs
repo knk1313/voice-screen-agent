@@ -114,6 +114,10 @@ async fn route(
             ctx.agent.forget_heard();
             ok(json!({ "ok": true }))
         }
+        (&Method::POST, "/v1/heard/preview") => {
+            let body = read_body(req).await?;
+            ok(json!({ "judging": ctx.agent.preview_heard(&parse_preview(&body)?) }))
+        }
         (&Method::POST, "/v1/prepare") => {
             read_body(req).await?;
             ok(json!({ "preparing": ctx.agent.prepare() }))
@@ -147,6 +151,11 @@ async fn route(
         }
         _ => Err(ApiError::new(ErrorCode::NotFound)),
     }
+}
+
+/// `POST /v1/heard/preview` の本文 `{"text": "…"}`。文の決まりは `POST /v1/tasks` と同じ。
+fn parse_preview(body: &[u8]) -> Result<String, ApiError> {
+    Ok(parse_task_request(body)?.text)
 }
 
 /// `POST /v1/confirm` の本文 `{"id": 1, "approve": true}`。`approve` は真偽値だけを認める。

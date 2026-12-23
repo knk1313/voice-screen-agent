@@ -14,8 +14,8 @@ public struct UtteranceDetector: Sendable {
     /// 渡してくることもある）
     static let startSeconds = 0.15
     static let startCount = 2
-    /// 発話の終わりとみなす無音の長さ（秒）。短いと言いよどみで指示が切れ、長いと動き出しが遅れる
-    static let silenceSeconds = 1.0
+    /// 話の切れ目とみなす無音の長さ（秒）。ここで、指示かどうかの判定を先に始める
+    static let pauseSeconds = 0.3
     /// 雑音の基準が、大きい音に近づく速さ（秒）。小さめの話し始めを、雑音として覚えないため
     static let noiseRise = 3.0
     /// 雑音の基準が、小さい音に近づく速さ（秒）
@@ -37,6 +37,12 @@ public struct UtteranceDetector: Sendable {
 
     public init() {}
 
+    /// 発話の終わりとみなす無音の長さ（秒）。文字になったところまでの文に合わせて変える
+    public var endSilence = UtteranceEnding.unfinished
+
+    /// 発話の途中で、話の切れ目にいる
+    public var isPausing: Bool { isOpen && silent >= Self.pauseSeconds }
+
     /// 長さ `seconds`、音量 `level`（dBFS）の音を1つ受ける
     public mutating func feed(level: Double, seconds: Double) -> Event? {
         let isVoice = level > max(Self.quietestVoice, noise + Self.margin)
@@ -52,6 +58,7 @@ public struct UtteranceDetector: Sendable {
             voicedCount += 1
             guard voiced >= Self.startSeconds, voicedCount >= Self.startCount else { return nil }
             isOpen = true
+            endSilence = UtteranceEnding.unfinished
             silent = 0
             length = voiced
             quietest = level
@@ -60,7 +67,7 @@ public struct UtteranceDetector: Sendable {
         length += seconds
         quietest = min(quietest, level)
         silent = isVoice ? 0 : silent + seconds
-        if silent >= Self.silenceSeconds {
+        if silent >= endSilence {
             close()
             return .closed
         }

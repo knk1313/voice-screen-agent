@@ -289,6 +289,15 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// 話の切れ目で、そこまでの文が指示かどうかを先に判定させる。何も実行しない。失敗しても、話し終わったあとに
+    /// 判定するので、知らせない
+    func previewHeard(_ text: String) {
+        guard let client else { return }
+        Task {
+            try? await client.previewHeard(text)
+        }
+    }
+
     /// マイクを切ったときに呼ぶ。判定中の文が、あとから始まらないようにする
     func forgetHeard() {
         guard let client else { return }

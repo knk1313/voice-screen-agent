@@ -549,6 +549,50 @@ async fn whatever_stops_the_agent_also_drops_what_is_being_judged() {
     }
 }
 
+/// 話の切れ目で先に尋ねた答えを、同じ文が届いたら使う。文が変わったら尋ね直す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_saves_the_wait_only_for_the_same_words() {
+    let r = listening("heard-preview", 0.9, Duration::from_millis(700));
+    assert!(!r.agent.preview_heard(A), "nothing starts the runtime");
+    r.send(heard("下にスクロールして")).await;
+    r.finished("t_1").await;
+    for quiet in ["止めて", "うん", "下にスクロールして"] {
+        assert!(!r.agent.preview_heard(quiet), "{quiet}");
+    }
+    let asked = r.decider.calls().len();
+    assert!(r.agent.preview_heard("メモを"));
+    assert!(r.agent.preview_heard("メモを開いて日記を書いて"));
+    assert!(
+        r.agent.preview_heard("メモを開いて、日記を書いて"),
+        "the same words"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let t = std::time::Instant::now();
+    let (_, v) = r.send(heard("メモを開いて、日記を書いて。")).await;
+    assert_eq!(v["disposition"], "started");
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    r.finished("t_2").await;
+    let judged = r
+        .decider
+        .calls()
+        .iter()
+        .skip(asked)
+        .filter(|c| c.questions[0].name == "addressed_to_agent")
+        .count();
+    assert!(judged <= 2, "{judged}");
+
+    assert!(r.agent.preview_heard("カレンダーを見せて"));
+    r.agent.forget_heard();
+    let t = std::time::Instant::now();
+    r.send(heard("カレンダーを見せて")).await;
+    assert!(t.elapsed() >= Duration::from_millis(650), "asked again");
+    r.close().await;
+}
+
 /// 続けて話した指示は、実行中の指示を打ち切らない。待っている間に話したものは1つにつなげる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_said_one_after_another_all_run_in_order() {
