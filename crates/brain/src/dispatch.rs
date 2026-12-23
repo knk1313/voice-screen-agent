@@ -1270,7 +1270,9 @@ impl<'a> Dispatcher<'a> {
     /// ただし `Auto` では、改行のない文字の入力は待たずに実行する（ふつうの欄への入力は
     /// 取り消せない操作ではない。改行は固定のルールが一時停止にする）。
     fn checks_screen(&self, cmd: &Command) -> bool {
-        if !self.sh.cfg.acts() || !cmd.judged_on_screen() {
+        // 画面を見ずに実行してよいと決めたコマンドには、比べる画面がない。
+        let unseen = self.turn.frame.seq == UNSEEN_SEQ;
+        if !self.sh.cfg.acts() || !cmd.judged_on_screen() || unseen {
             return false;
         }
         if self.sh.cfg.asks() {

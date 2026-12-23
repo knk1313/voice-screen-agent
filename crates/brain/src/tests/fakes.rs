@@ -726,6 +726,10 @@ impl SafetyGate for ScriptedGate {
         self.fast.load(Ordering::SeqCst) && cmd.command.typed_text().is_some()
     }
 
+    fn may_press_unasked(&self, cmd: &Command, receiver: Option<&AppRef>) -> bool {
+        self.fast.load(Ordering::SeqCst) && receiver.is_some() && !cmd.is_combo(&["return"])
+    }
+
     fn denied_now(&self, _cmd: &ParsedCommand, now: &Situation<'_>) -> Option<Assessment> {
         let never = lock(&self.never_into).clone()?;
         (now.receiver.map(|r| r.name.as_str()) == Some(never.as_str()))

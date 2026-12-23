@@ -2281,6 +2281,40 @@ async fn the_fast_path_covers_typing_into_a_numbered_field_with_the_same_rules()
     }
 }
 
+#[test]
+fn only_plain_keys_into_a_known_ordinary_app_go_unasked() {
+    let auto = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(4.0)),
+        FakeConfirmer::new(false),
+    );
+    let ask = RuleGate::new(GateConfig::default(), None, None, None);
+    let press = |keys: &[&str]| Command::Press {
+        keys: keys
+            .iter()
+            .map(|k| vsa_types::Key::canonical(k).expect("key"))
+            .collect(),
+    };
+    let (chrome, terminal) = (app("com.google.Chrome"), app("com.apple.Terminal"));
+    for keys in [&["cmd", "w"][..], &["cmd", "v"], &["control", "tab"]] {
+        let cmd = press(keys);
+        assert!(auto.may_press_unasked(&cmd, Some(&chrome)), "{keys:?}");
+        assert!(!auto.may_press_unasked(&cmd, Some(&terminal)), "{keys:?}");
+        assert!(!auto.may_press_unasked(&cmd, None), "{keys:?}");
+        assert!(!ask.may_press_unasked(&cmd, Some(&chrome)), "{keys:?}");
+    }
+    for keys in [
+        &["return"][..],
+        &["cmd", "delete"],
+        &["cmd", "q"],
+        &["delete"],
+    ] {
+        assert!(
+            !auto.may_press_unasked(&press(keys), Some(&chrome)),
+            "{keys:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn session_shortcuts_are_never_sent_even_when_split_with_hold() {
     let g = auto_gate(

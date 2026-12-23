@@ -23,16 +23,9 @@ const NOT_RUN: &str = "not run: ";
 
 impl Batch {
     /// 画面を見なくても組み立てられ、判定もできるか。アプリを開くだけのときと、判定の要らない
-    /// キーを押すだけのとき（`auto`）は、座標も要素も使わず、ゲートも画面を見ない。
-    fn needs_no_screen(&self, auto: bool) -> bool {
-        match self {
-            Self::Intent(Intent::Open { .. }) => true,
-            Self::Intent(Intent::Press { keys }) => {
-                let cmd = Command::Press { keys: keys.clone() };
-                auto && (cmd.is_safe_press() || needs_no_judge(&cmd))
-            }
-            _ => false,
-        }
+    /// キーを押すだけのとき（`unasked`）は、座標も要素も使わず、ゲートも画面を見ない。
+    fn needs_no_screen(&self, unasked: bool) -> bool {
+        matches!(self, Self::Intent(Intent::Open { .. })) || unasked
     }
 
     /// 要素の表が要るか。即時コマンドは要素を番号で指さないので、クリックする点の下の要素の
@@ -47,20 +40,14 @@ impl Batch {
     }
 }
 
-/// 利用者が「タブを閉じて」「貼り付けて」のように、それだけを頼んだキー。やり直せるか、頼んだ
-/// とおりのことしか起きないので、`Auto` では危険度を尋ねない。Return と削除のキーは、画面によって
-/// 送信や削除になるので尋ねる。ターミナルへの貼り付けは、ゲートの `finalize` が確認する。
-const ASKED_OUTRIGHT: &[&[&str]] = &[
-    &["cmd", "a"],
-    &["cmd", "v"],
-    &["cmd", "w"],
-    &["cmd", "r"],
-    &["cmd", "m"],
-    &["control", "cmd", "f"],
-];
-
-fn needs_no_judge(cmd: &Command) -> bool {
-    ASKED_OUTRIGHT.iter().any(|keys| cmd.is_combo(keys))
+/// 利用者がそれだけを頼んだキーを、危険度を尋ねずに押してよいか。いまの届き先で、ゲートが決める。
+fn unasked_press(sh: &Shared, batch: &Batch) -> bool {
+    let Batch::Intent(Intent::Press { keys }) = batch else {
+        return false;
+    };
+    let receiver = sh.receiver.as_ref().and_then(|f| f());
+    sh.gate
+        .may_press_unasked(&Command::Press { keys: keys.clone() }, receiver.as_ref())
 }
 
 /// 画面を撮る前に実行するコマンドの、ターンのフレームの代わり。
@@ -102,8 +89,8 @@ impl Brain {
             Batch::Intent(_) | Batch::Found(..) => None,
         };
         log_start(&sh, label, Some(lines.unwrap_or_default()));
-        let blind = batch.needs_no_screen(!sh.cfg.asks());
-        let asked_outright = matches!(batch, Batch::Intent(Intent::Press { .. }));
+        let unasked = unasked_press(&sh, &batch);
+        let blind = batch.needs_no_screen(unasked);
         let found = match &batch {
             Batch::Found(frame, ..) => Some(Arc::clone(frame)),
             _ => None,
@@ -160,12 +147,9 @@ impl Brain {
                 // コンテキストにする。
                 dispatcher
                     .dispatch(Queued {
-                        assess: (asked_outright && !sh.cfg.asks() && needs_no_judge(&cmd.command))
-                            .then(|| {
-                                AbortOnDrop::spawn(std::future::ready(
-                                    vsa_types::Assessment::allow(),
-                                ))
-                            }),
+                        assess: unasked.then(|| {
+                            AbortOnDrop::spawn(std::future::ready(vsa_types::Assessment::allow()))
+                        }),
                         cmd,
                         timing,
                     })

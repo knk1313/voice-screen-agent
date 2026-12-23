@@ -8,8 +8,8 @@ use vsa_types::decide::{self, Decider};
 use vsa_types::limits::MAX_TYPE_CHARS;
 use vsa_types::text::escape_hidden;
 use vsa_types::{
-    Assessment, Autonomy, Command, Confirmer, ParsedCommand, SafetyGate, SharedFrame, Situation,
-    Verdict,
+    AppRef, Assessment, Autonomy, Command, Confirmer, ParsedCommand, SafetyGate, SharedFrame,
+    Situation, Verdict,
 };
 
 use crate::fast::{is_plain_field, is_plain_line, looks_secret, mentions_secret};
@@ -35,6 +35,16 @@ const FLOOR_REASON: &str = "the target is named like an irreversible action";
 /// 名前の下限を当てる要素の役割(押すもの)。入力欄や文字は、名前に語を含んでも
 /// 押して取り消せないことは起きない。
 const PRESSABLE_ROLES: &[&str] = &["button", "link", "menuitem", "menubutton", "popupbutton"];
+
+/// 利用者がそれだけを頼んだら、尋ねずに押すキー。やり直せるか、頼んだとおりのことしか起きない。
+const ASKED_OUTRIGHT: &[&[&str]] = &[
+    &["cmd", "a"],
+    &["cmd", "v"],
+    &["cmd", "w"],
+    &["cmd", "r"],
+    &["cmd", "m"],
+    &["control", "cmd", "f"],
+];
 
 /// ゲートの設定。
 #[derive(Clone, Debug)]
@@ -454,6 +464,14 @@ impl SafetyGate for RuleGate {
                 .typed_text()
                 .is_some_and(|t| is_plain_line(t) && !looks_secret(t))
             && rule_check(&cmd.command).is_none()
+    }
+
+    /// `Auto` で、届き先がターミナルではないとわかっているときだけ。ターミナルでは、貼り付けがシェルで
+    /// 動き、cmd+w が実行中の処理ごと閉じる。Return と削除のキーは、画面によって送信や削除になる。
+    fn may_press_unasked(&self, cmd: &Command, receiver: Option<&AppRef>) -> bool {
+        self.cfg.autonomy == Autonomy::Auto
+            && receiver.is_some_and(|app| !is_terminal_app(app))
+            && (cmd.is_safe_press() || ASKED_OUTRIGHT.iter().any(|keys| cmd.is_combo(keys)))
     }
 
     /// 名前のある普通の1行の入力欄に打つだけなら、判定モデルに尋ねない([`crate::fast`])。

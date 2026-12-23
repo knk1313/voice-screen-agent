@@ -750,12 +750,26 @@ async fn opening_an_app_does_not_wait_for_a_screenshot() {
     assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
 }
 
-/// 判定の要らないキーは、画面も要素の表も待たない。スクロールは、画面だけを待つ。
+/// 判定の要らないキーは、画面も要素の表も待たずに押す。指示の始めは、画面がまだ1枚もない。
+/// スクロールは画面だけを待つ。ゲートが通さないキーは、画面を待って判定する。
 #[tokio::test(start_paused = true)]
-async fn keys_do_not_wait_for_the_screen_and_scrolls_do_not_read_the_table() {
-    for (task, from, to) in [("次のタブ", 0, 50), ("下にスクロールして", 500, 550)] {
+async fn keys_asked_for_outright_wait_for_neither_the_judge_nor_the_screen() {
+    for (task, receiver, from, to, judged) in [
+        ("次のタブ", true, 0, 50, false),
+        ("タブを閉じて", true, 0, 50, false),
+        ("貼り付けて", true, 0, 50, false),
+        ("貼り付けて", false, 500, 550, true),
+        ("エンターを押して", true, 500, 550, true),
+        ("下にスクロールして", true, 500, 550, true),
+    ] {
         let mut h = Harness::new(Mode::Drive, vec![]);
         h.cfg.autonomy = vsa_types::Autonomy::Auto;
+        h.gate.fast.store(true, Ordering::SeqCst);
+        h.receiver = receiver.then(|| vsa_types::AppRef {
+            pid: 1,
+            name: "Notes".to_owned(),
+            bundle_id: None,
+        });
         h.feed = FakeFeed::new(h.clock, W, H);
         h.elements = true;
         let mut brain = h.brain();
@@ -767,28 +781,11 @@ async fn keys_do_not_wait_for_the_screen_and_scrolls_do_not_read_the_table() {
                 feed.push(true, None);
             })
         );
-        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(r.status, RunStatus::Done, "{task}: {r:?}");
+        assert_eq!(h.executed().len(), 1, "{task}");
         let ran = h.executed()[0].start - t0;
         assert!(ran >= ms(from) && ran < ms(to), "{task}: {ran:?}");
         assert_eq!(*lock(&h.element_src.reads), 0, "{task}");
-    }
-}
-
-/// 頼んだとおりのキーは、`Auto` では危険度を尋ねずに押す。Return は尋ねる。
-#[tokio::test(start_paused = true)]
-async fn keys_the_user_asked_for_outright_are_not_judged_in_auto() {
-    use vsa_types::Autonomy::{Ask, Auto};
-    for (autonomy, task, judged) in [
-        (Auto, "タブを閉じて", false),
-        (Auto, "全部選択して", false),
-        (Auto, "エンターを押して", true),
-        (Ask, "タブを閉じて", true),
-    ] {
-        let mut h = Harness::new(Mode::Drive, vec![]);
-        h.cfg.autonomy = autonomy;
-        let r = h.brain().run_request(task).await;
-        assert_eq!(r.status, RunStatus::Done, "{r:?}");
-        assert_eq!(h.executed().len(), 1, "{task}");
         assert_eq!(!h.gate.assessed_lines().is_empty(), judged, "{task}");
         assert_eq!(lock(&h.gate.finalized).len(), 1, "{task}");
     }
