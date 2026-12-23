@@ -13,7 +13,7 @@ use vsa_types::{
 };
 
 use crate::fast::{is_plain_field, is_plain_line, looks_secret, mentions_secret};
-use crate::focus::{in_document, is_one_line_then_return, is_search_or_address_bar};
+use crate::focus::{in_document, is_one_line_then_return, is_page_app, is_search_or_address_bar};
 use crate::harmless::harmless;
 use crate::keys::{confirm_combo, held_check};
 use crate::rules::{
@@ -38,14 +38,10 @@ const FLOOR_REASON: &str = "the target is named like an irreversible action";
 const PRESSABLE_ROLES: &[&str] = &["button", "link", "menuitem", "menubutton", "popupbutton"];
 
 /// 利用者がそれだけを頼んだら、尋ねずに押すキー。やり直せるか、頼んだとおりのことしか起きない。
-const ASKED_OUTRIGHT: &[&[&str]] = &[
-    &["cmd", "a"],
-    &["cmd", "v"],
-    &["cmd", "w"],
-    &["cmd", "r"],
-    &["cmd", "m"],
-    &["control", "cmd", "f"],
-];
+const ASKED_OUTRIGHT: &[&[&str]] = &[&["cmd", "a"], &["cmd", "m"], &["control", "cmd", "f"]];
+/// 同じだが、ブラウザーか書類のアプリだとわかっているときだけ押すキー。ターミナルでは、貼り付けが
+/// シェルで動き、cmd+w が実行中の処理ごと閉じる。開発用のアプリでは、cmd+r が実行になる。
+const ASKED_OUTRIGHT_ON_PAGES: &[&[&str]] = &[&["cmd", "v"], &["cmd", "w"], &["cmd", "r"]];
 
 /// ゲートの設定。
 #[derive(Clone, Debug)]
@@ -493,12 +489,18 @@ impl SafetyGate for RuleGate {
             })
     }
 
-    /// `Auto` で、届き先がターミナルではないとわかっているときだけ。ターミナルでは、貼り付けがシェルで
-    /// 動き、cmd+w が実行中の処理ごと閉じる。Return と削除のキーは、画面によって送信や削除になる。
+    /// `Auto` で、届き先が何のアプリかわかり、ターミナルではないときだけ。Return と削除のキーは、
+    /// 画面によって送信や削除になるので通さない。
     fn may_press_unasked(&self, cmd: &Command, receiver: Option<&AppRef>) -> bool {
+        let one_of = |list: &[&[&str]]| list.iter().any(|keys| cmd.is_combo(keys));
         self.cfg.autonomy == Autonomy::Auto
-            && receiver.is_some_and(|app| !is_terminal_app(app))
-            && (cmd.is_safe_press() || ASKED_OUTRIGHT.iter().any(|keys| cmd.is_combo(keys)))
+            && receiver.is_some_and(|app| {
+                app.bundle_id.is_some()
+                    && !is_terminal_app(app)
+                    && (cmd.is_safe_press()
+                        || one_of(ASKED_OUTRIGHT)
+                        || is_page_app(app) && one_of(ASKED_OUTRIGHT_ON_PAGES))
+            })
     }
 
     /// 名前のある普通の1行の入力欄か、書類の本文に打つだけ、または検索欄かアドレスバーに1行と

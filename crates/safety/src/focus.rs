@@ -112,6 +112,13 @@ const DOCUMENT_APPS: &[&str] = &[
     "com.microsoft.Word",
 ];
 
+/// 既知のブラウザーか、書類を書くアプリ。
+pub(crate) fn is_page_app(app: &AppRef) -> bool {
+    app.bundle_id
+        .as_deref()
+        .is_some_and(|b| BROWSERS.contains(&b) || DOCUMENT_APPS.contains(&b))
+}
+
 /// 書類を書くアプリの本文なら true。
 pub(crate) fn in_document(focus: &FocusedField, receiver: Option<&AppRef>) -> bool {
     focus.role == "AXTextArea"
