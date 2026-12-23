@@ -44,6 +44,8 @@ pub(crate) struct DoneChecked {
 pub(crate) struct DoneAhead {
     /// 尋ねたフレーム。
     pub frame_seq: u64,
+    /// 尋ねたときの `say` の数。
+    pub said: usize,
     pub answer: crate::util::AbortOnDrop<Option<f64>>,
 }
 

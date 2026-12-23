@@ -403,9 +403,11 @@ fn cut(text: &str, max: usize) -> String {
 fn unasked(cmd: &Command, context: &str) -> Option<Assessment> {
     let target = target_of(context);
     let named = target.as_deref().and_then(role_and_name);
-    let target = target.as_deref().map(|t| {
+    let target = target.as_deref().and_then(|t| {
         let role = t.split(' ').next().unwrap_or_default();
-        (role, named.as_ref().map(|(_, n)| n.as_str()))
+        // 押す点のいちばん上にあり、いまの画面の要素だとわかっているものだけ。
+        let sure = t == role || t.ends_with('"') || t.ends_with("(under the point, topmost)");
+        sure.then_some((role, named.as_ref().map(|(_, n)| n.as_str())))
     });
     harmless(cmd, target)
 }

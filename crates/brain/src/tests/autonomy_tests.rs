@@ -146,6 +146,22 @@ async fn auto_asks_whether_it_is_done_while_the_planner_writes() {
     let (spent, asked, status) = click_then_done(&[Some(0.7), Some(0.9)]).await;
     assert_eq!((asked, status), (2, RunStatus::Done));
     assert!(spent >= ms(2300), "asked again with the claim: {spent:?}");
+    // `done` と同じ返信で操作したら、その前の画面についての答えは使わない。
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("click 1 1\n"),
+            Reply::text("click 2 2\ndone \"sent\"\n").after(800),
+        ],
+    )
+    .decide("step_done", &[Some(0.95), Some(0.1)]);
+    h.cfg.autonomy = Autonomy::Auto;
+    h.cfg.max_turns = 2;
+    h.sink_cfg.react = None;
+    let r = h.brain().run("t").await;
+    assert_eq!(r.status, RunStatus::Unverified, "{r:?}");
+    assert!(h.decider.calls_for("step_done")[1].text.contains("sent"));
+
     let (_, asked, status) = click_then_done(&[Some(0.7), Some(0.2)]).await;
     assert_eq!((asked, status), (2, RunStatus::Unverified));
 }
@@ -655,7 +671,7 @@ async fn a_numbered_type_is_fast_once_the_element_has_the_focus() {
             None,
             query_field(),
             Some("rust"),
-            true,
+            false,
         ),
         (
             "the focus went elsewhere",
@@ -685,8 +701,9 @@ async fn a_numbered_type_is_fast_once_the_element_has_the_focus() {
         let got = r.timings[0].risk_backend.as_deref() == Some("fast path");
         assert_eq!(got, fast_expected, "{what}");
         let sent: Vec<_> = h.executed().iter().map(|e| e.command.clone()).collect();
-        let clicked = matches!(sent[0], vsa_types::Command::PressElement { id: 2 });
-        assert_eq!(clicked, in_table != Some(2), "{what}: {sent:?}");
+        let moved = matches!(sent[0], vsa_types::Command::FocusElement { id: 2 });
+        let wanted = in_table != Some(2) && value.is_none();
+        assert_eq!(moved, wanted, "{what}: {sent:?}");
         let in_place = matches!(sent.last(), Some(vsa_types::Command::Type { .. }));
         assert_eq!(in_place, fast_expected, "{what}: {sent:?}");
     }

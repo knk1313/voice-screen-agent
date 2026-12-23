@@ -713,8 +713,7 @@ impl SafetyGate for ScriptedGate {
             frame_seq: frame.map(|f| f.seq),
         });
         let delay = *lock(&self.delay);
-        // 要素を押すだけのコマンドは、本物の gate も判定モデルに尋ねないことがある。
-        if !delay.is_zero() && !cmd.line.starts_with("press #") {
+        if !delay.is_zero() {
             sleep(delay).await;
         }
         lock(&self.rules)

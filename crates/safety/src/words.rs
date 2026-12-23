@@ -118,7 +118,9 @@ pub(crate) fn risky_word(text: &str) -> Option<&'static str> {
 /// 名前が取り消す側のボタン(キャンセル、閉じる、…)。
 pub(crate) fn backs_out(name: &str) -> bool {
     let ws = words(name);
-    if !ws.is_empty() && ws.iter().all(|w| BACKS_OUT_WORDS.contains(&w.as_str())) {
+    // 「注文をCancelする」のように、ほかの文字が混じるものは、語だけでは決められない。
+    if name.is_ascii() && !ws.is_empty() && ws.iter().all(|w| BACKS_OUT_WORDS.contains(&w.as_str()))
+    {
         return true;
     }
     BACKS_OUT_JA.iter().any(|w| name.trim() == *w)
@@ -168,5 +170,6 @@ mod tests {
         assert!(backs_out("キャンセル"));
         assert!(!backs_out("Delete"));
         assert!(!backs_out("Cancel subscription"));
+        assert!(!backs_out("注文をCancelする"));
     }
 }

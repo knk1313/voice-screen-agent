@@ -34,7 +34,7 @@ use crate::decide::{early_done, replan_watch};
 use crate::dispatch::Dispatcher;
 use crate::log::kinds;
 use crate::progress;
-use crate::prompt::{ContextInput, build_context, system_prompt};
+use crate::prompt::{ContextInput, build_context, done_in_last_reply, system_prompt};
 use crate::run::{DoneAhead, Run, View, fill_app_responses, typed_feedback};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
@@ -179,17 +179,26 @@ pub(crate) fn assess_context(
         .element_id()
         .and_then(|id| table.and_then(|t| t.get(id)))
     {
+        // 表を読んだあとに画面が変わったら、いまその要素の上に何かが重なっているかもしれない。
         ctx.push_str(&format!(
-            "Target element (untrusted app text): {}\n",
-            describe_element(el, 80)
+            "Target element (untrusted app text): {}{}\n",
+            describe_element(el, 80),
+            if table_is_current {
+                ""
+            } else {
+                " (as listed before the last action)"
+            }
         ));
     } else if let Some(el) = pressed_point(&cmd.command)
         .filter(|_| table_is_current)
         .and_then(|p| under(table?, p))
     {
+        // 名前のないボタンや、表に載りきらなかったものが、上にあるかもしれない。
+        let topmost = table.is_some_and(|t| !t.truncated && is_topmost(t, el, &cmd.command));
         ctx.push_str(&format!(
-            "Target element (untrusted app text): {} (under the point)\n",
-            describe_element(el, 80)
+            "Target element (untrusted app text): {} (under the point{})\n",
+            describe_element(el, 80),
+            if topmost { ", topmost" } else { "" }
         ));
     }
     ctx.push_str(&format!("Task: {task}"));
@@ -225,6 +234,18 @@ fn under(table: &ElementTable, p: vsa_types::Point) -> Option<&vsa_types::Elemen
         .iter()
         .filter(|e| e.rect.contains(p) && crate::util::element_name(e).is_some())
         .min_by_key(|e| (e.rect.area(), e.id))
+}
+
+/// `cmd` が押す点の下で、`el` より小さい要素（名前のないものも含む）がないか。
+fn is_topmost(table: &ElementTable, el: &vsa_types::Element, cmd: &Command) -> bool {
+    pressed_point(cmd).is_some_and(|p| {
+        table
+            .elements
+            .iter()
+            .filter(|e| e.rect.contains(p))
+            .min_by_key(|e| (e.rect.area(), e.id))
+            .is_some_and(|e| e.id == el.id)
+    })
 }
 
 /// gate の評価を、いま始める。モデルが書き続けている間に進む。
@@ -682,7 +703,10 @@ pub(crate) async fn play_turn(
     run.feedback.clear();
     let mut images = vec![Arc::clone(&frame)];
     images.append(&mut run.extra_images);
-    let system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    let mut system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    if !sh.cfg.asks() {
+        system = done_in_last_reply(&system);
+    }
     sh.log(
         kinds::TURN,
         json!({
@@ -883,6 +907,7 @@ pub(crate) async fn step_turn(
         );
         DoneAhead {
             frame_seq: frame.seq,
+            said: run.said.len(),
             answer: AbortOnDrop::spawn(async move {
                 // 開いてある接続は、プランナーに使わせる。
                 tokio::time::sleep(AHEAD_DELAY).await;

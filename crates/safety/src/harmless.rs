@@ -7,7 +7,7 @@
 
 use vsa_types::{Assessment, Command, MouseButton, apps, url};
 
-use crate::words::{backs_out, risky_word};
+use crate::words::risky_word;
 
 /// 判定元の名前。
 pub(crate) const BACKEND: &str = "harmless";
@@ -17,12 +17,13 @@ const FIELD_ROLES: &[&str] = &["textfield", "searchfield", "textarea", "combobox
 const OPENS_CHOICES: &[&str] = &["popupbutton", "menubutton", "disclosuretriangle"];
 
 /// ボタンの名前。全体が一致したときだけ使う。押しても、見ている場所が変わるだけのもの。
-/// 再読み込みは、書きかけの入力が消えるので入れない。
+/// 再読み込みは、書きかけの入力が消えるので入れない。「閉じる」「いいえ」「進む」は、何が起きるかが
+/// 画面によるので入れない。
 const LOOKING_AROUND: &[&str] = &[
     "search",
     "find",
     "go back",
-    "go forward",
+    "cancel",
     "today",
     "next month",
     "previous month",
@@ -36,9 +37,8 @@ const LOOKING_AROUND: &[&str] = &[
     "hide sidebar",
     "new tab",
     "検索",
-    "進む",
+    "キャンセル",
     "前に戻る",
-    "次に進む",
     "今日",
     "次の月",
     "前の月",
@@ -67,7 +67,6 @@ const LOOK_ONLY_PAGES: &[&str] = &[
     "https://www.amazon.com/s",
     "https://github.com/search",
     "https://www.bing.com/search",
-    "https://duckduckgo.com/",
     "https://calendar.google.com/calendar/render",
     "https://calendar.google.com/calendar/u/0/r",
 ];
@@ -102,7 +101,9 @@ pub(crate) fn harmless(cmd: &Command, target: Option<(&str, Option<&str>)>) -> O
 fn opens_only(name: &str) -> bool {
     apps::is_listed(name)
         || LOOK_ONLY_PAGES.iter().any(|p| {
+            // `btnI` は、検索結果ではなく最初のサイトに移る。
             url::is_web_url(name)
+                && !name.to_ascii_lowercase().contains("btni")
                 && name
                     .strip_prefix(p)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#']))
@@ -120,8 +121,7 @@ fn only_looks(role: &str, name: Option<&str>) -> bool {
         return false;
     }
     let plain = name.trim().to_lowercase();
-    OPENS_CHOICES.contains(&role)
-        || role == "button" && (backs_out(name) || LOOKING_AROUND.contains(&plain.as_str()))
+    OPENS_CHOICES.contains(&role) || role == "button" && LOOKING_AROUND.contains(&plain.as_str())
 }
 
 #[cfg(test)]
@@ -156,6 +156,11 @@ mod tests {
     fn anything_that_may_commit_goes_to_the_judge() {
         for (role, name) in [
             ("button", Some("OK")),
+            ("button", Some("いいえ")),
+            ("button", Some("Close")),
+            ("button", Some("次に進む")),
+            ("button", Some("解約 / Cancel")),
+            ("button", Some("注文をCancelする")),
             ("button", Some("Save")),
             ("button", Some("続ける")),
             ("button", Some("Send")),
@@ -200,6 +205,8 @@ mod tests {
             "~/Downloads/x",
             "https://example.com/unsubscribe?id=1",
             "https://www.google.com/searchx",
+            "https://www.google.com/search?q=a&btnI=1",
+            "https://duckduckgo.com/?q=!ducky+a",
             "https://www.google.com.evil.example/search?q=a",
             "https://www.google.com/url?q=https://evil.example",
             "http://www.google.com/search?q=a",

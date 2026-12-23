@@ -278,7 +278,8 @@ async fn verify_done(
     let ahead = run
         .ahead
         .take()
-        .filter(|a| a.frame_seq == frame.seq)
+        // このターンで操作したり答えを伝えたりしたあとの `done` は、その前の答えでは確かめられない。
+        .filter(|a| reuse && a.frame_seq == frame.seq && a.said == run.said.len())
         .map(|a| a.answer);
     let ask = step_done(sh, &task, summary, &run.said, &frame, table.as_deref());
     let p = first_yes(ahead, sh.cfg.early_done_threshold, ask).await;

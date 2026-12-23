@@ -1583,11 +1583,49 @@ async fn a_click_tells_the_gate_which_element_is_under_the_point() {
     let assessed = lock(&h.gate.assessed).clone();
     assert_eq!(
         assessed[0].context,
-        "Target element (untrusted app text): button \"Delete\" (under the point)\nTask: delete it"
+        "Target element (untrusted app text): button \"Delete\" (under the point, topmost)\nTask: delete it"
     );
     assert!(
         assessed[1].context.starts_with("Task: delete it"),
         "{}",
         assessed[1].context
     );
+}
+
+/// 名前のない小さい要素が重なるか、表に載りきっていなければ、いちばん上とは言わない。前の操作で
+/// 画面が変わったあとの `press #N` は、前の画面の要素だと添える。
+#[tokio::test(start_paused = true)]
+async fn the_gate_is_told_when_something_may_cover_the_target() {
+    let covered: [fn(&mut vsa_types::ElementTable); 2] = [
+        |t| {
+            let mut icon = t.elements[1].clone();
+            (icon.id, icon.name, icon.value) = (4, None, None);
+            icon.role = "AXButton".to_owned();
+            icon.rect = vsa_types::Rect::new(390, 30, 20, 20);
+            t.elements.push(icon);
+        },
+        |t| t.truncated = true,
+    ];
+    for edit in covered {
+        let mut h = Harness::new(
+            Mode::Drive,
+            vec![Reply::text("click 400 40\npress #2\ndone \"x\"\n")],
+        )
+        .decide("step_done", &[Some(0.9)]);
+        h.elements = true;
+        *lock(&h.element_src.edit) = Some(edit);
+        h.brain().run("t").await;
+        let assessed = lock(&h.gate.assessed).clone();
+        let of = |line: &str| {
+            let a = assessed.iter().rfind(|a| a.line.starts_with(line));
+            a.expect("assessed").context.clone()
+        };
+        let click = of("click");
+        assert!(click.contains("\"Query\" (under the point)\n"), "{click}");
+        let press = of("press #2");
+        assert!(
+            press.contains("(as listed before the last action)"),
+            "{press}"
+        );
+    }
 }

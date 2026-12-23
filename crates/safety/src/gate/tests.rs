@@ -2278,7 +2278,7 @@ async fn auto_does_not_ask_the_judge_about_harmless_presses_and_opens() {
     for (cmd, ctx) in [
         (
             click(),
-            ctx("textfield \"Delete reason\" (under the point)"),
+            ctx("textfield \"Delete reason\" (under the point, topmost)"),
         ),
         (click(), ctx("textarea")),
         (click(), ctx("popupbutton \"Repeat\"")),
@@ -2291,6 +2291,13 @@ async fn auto_does_not_ask_the_judge_about_harmless_presses_and_opens() {
     for (cmd, ctx) in [
         (click(), ctx("button \"Save\"")),
         (click(), ctx("static \"textfield\"")),
+        // 名前のないボタンが上にあるか、表に載りきっていない。
+        (click(), ctx("textarea \"Message\" (under the point)")),
+        // 前の操作で開いたダイアログが、上にあるかもしれない。
+        (
+            click(),
+            ctx("textarea \"Message\" (as listed before the last action)"),
+        ),
         (click(), "Task: click the textfield".to_owned()),
         (open("https://example.com/leave?id=1"), "Task: x".to_owned()),
     ] {
