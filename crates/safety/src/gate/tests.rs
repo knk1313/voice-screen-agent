@@ -2293,6 +2293,10 @@ async fn auto_does_not_ask_the_judge_about_harmless_presses_and_opens() {
         (click(), ctx("static \"textfield\"")),
         // 名前のないボタンが上にあるか、表に載りきっていない。
         (click(), ctx("textarea \"Message\" (under the point)")),
+        (
+            click(),
+            ctx("textarea \"Message\" (something else is on top)"),
+        ),
         // 前の操作で開いたダイアログが、上にあるかもしれない。
         (
             click(),

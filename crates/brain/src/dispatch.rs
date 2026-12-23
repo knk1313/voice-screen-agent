@@ -43,6 +43,12 @@ use crate::util::{
 /// 画面を撮る前に実行するコマンドの、ターンのフレームの番号。フィードの番号は1から始まる。
 pub(crate) const UNSEEN_SEQ: u64 = 0;
 
+/// 空だとわかっている1行の欄。本文の欄（`AXTextArea`）は、長い文を読まずに値なしとして表に載るので、
+/// 空かどうかがわからない。その場で打つと、選択中の文を置き換えることがある。
+fn is_empty_field(e: &vsa_types::Element) -> bool {
+    e.role != "AXTextArea" && e.value.as_deref().is_none_or(str::is_empty)
+}
+
 const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// クリックのあと、焦点が移ったかを読み直す間隔。
 const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(25);
@@ -716,8 +722,7 @@ impl<'a> Dispatcher<'a> {
         };
         // 文の入っている欄は、クリックで選択を解いて位置を決めてから打つ。その場で打つと、
         // 選択中の文を置き換えてしまう。
-        let empty = |e: &&vsa_types::Element| e.value.as_deref().is_none_or(str::is_empty);
-        let Some(el) = table.get(*id).filter(|e| e.enabled).filter(empty) else {
+        let Some(el) = table.get(*id).filter(|e| e.enabled && is_empty_field(e)) else {
             return false;
         };
         let center = self.turn.mapping.to_global(el.rect.center());
@@ -817,7 +822,7 @@ impl<'a> Dispatcher<'a> {
             .as_deref()
             .filter(|t| ready && t.focused != Some(*id))
             .and_then(|t| t.get(*id))
-            .filter(|e| e.enabled && e.value.as_deref().is_none_or(str::is_empty))
+            .filter(|e| e.enabled && is_empty_field(e) && crate::util::element_name(e).is_some())
         else {
             return Ok(());
         };

@@ -179,14 +179,21 @@ pub(crate) fn assess_context(
         .element_id()
         .and_then(|id| table.and_then(|t| t.get(id)))
     {
+        // 入力欄は、その中心をポインターで押す。上に別の要素があれば、そちらに当たる。
+        let covered = matches!(
+            el.role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+        ) && table.is_some_and(|t| !is_topmost(t, el, el.rect.center()));
         // 表を読んだあとに画面が変わったら、いまその要素の上に何かが重なっているかもしれない。
         ctx.push_str(&format!(
             "Target element (untrusted app text): {}{}\n",
             describe_element(el, 80),
-            if table_is_current {
-                ""
-            } else {
+            if !table_is_current {
                 " (as listed before the last action)"
+            } else if covered {
+                " (something else is on top)"
+            } else {
+                ""
             }
         ));
     } else if let Some(el) = pressed_point(&cmd.command)
@@ -194,7 +201,9 @@ pub(crate) fn assess_context(
         .and_then(|p| under(table?, p))
     {
         // 名前のないボタンや、表に載りきらなかったものが、上にあるかもしれない。
-        let topmost = table.is_some_and(|t| !t.truncated && is_topmost(t, el, &cmd.command));
+        let topmost = table.is_some_and(|t| {
+            !t.truncated && pressed_point(&cmd.command).is_some_and(|p| is_topmost(t, el, p))
+        });
         ctx.push_str(&format!(
             "Target element (untrusted app text): {} (under the point{})\n",
             describe_element(el, 80),
@@ -236,16 +245,15 @@ fn under(table: &ElementTable, p: vsa_types::Point) -> Option<&vsa_types::Elemen
         .min_by_key(|e| (e.rect.area(), e.id))
 }
 
-/// `cmd` が押す点の下で、`el` より小さい要素（名前のないものも含む）がないか。
-fn is_topmost(table: &ElementTable, el: &vsa_types::Element, cmd: &Command) -> bool {
-    pressed_point(cmd).is_some_and(|p| {
-        table
-            .elements
-            .iter()
-            .filter(|e| e.rect.contains(p))
-            .min_by_key(|e| (e.rect.area(), e.id))
-            .is_some_and(|e| e.id == el.id)
-    })
+/// 点 `p` の下で、`el` より小さい要素（名前のないものも含む）がないか。押しても何も起きない
+/// 静的な文字（欄の中の薄い文字など）は数えない。
+fn is_topmost(table: &ElementTable, el: &vsa_types::Element, p: vsa_types::Point) -> bool {
+    table
+        .elements
+        .iter()
+        .filter(|e| e.rect.contains(p) && (e.role != "AXStaticText" || e.id == el.id))
+        .min_by_key(|e| (e.rect.area(), e.id))
+        .is_some_and(|e| e.id == el.id)
 }
 
 /// gate の評価を、いま始める。モデルが書き続けている間に進む。
