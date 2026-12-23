@@ -444,6 +444,28 @@ async fn prepare_starts_the_runtime_and_warms_the_connection_without_planning() 
     r.close().await;
 }
 
+/// `prepare` は指示ではないが、その起動も終了のときに残さない。残すと、入力を離さずに
+/// プロセスが終わることがある。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_during_prepare_leaves_no_runtime_and_none_starts_after_it() {
+    let r = rig("prepare-shutdown", &[], Duration::ZERO);
+    *crate::agent::tests_start_delay(&r.agent) = Duration::from_millis(400);
+    assert!(r.agent.prepare());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.agent.shutdown(Duration::from_secs(3)).await;
+    assert!(
+        !crate::agent::tests_stop_key(&r.agent, "test"),
+        "no runtime"
+    );
+    r.agent.prepare();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !crate::agent::tests_stop_key(&r.agent, "test"),
+        "none after"
+    );
+    r.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_12_a_stop_while_closing_ends_both_and_b_is_never_planned() {
     let r = rig("12", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));

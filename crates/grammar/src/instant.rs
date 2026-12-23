@@ -213,8 +213,8 @@ pub fn head_open(text: &str) -> Option<&'static str> {
     if text.chars().count() > MAX_TYPE_CHARS {
         return None;
     }
-    if !text.is_ascii() {
-        return ja::head_open(text);
+    if let Some(name) = ja::head_open(text) {
+        return Some(name);
     }
     let s = tidy(text);
     let (verb, rest) = s.split_once(' ')?;
@@ -230,7 +230,7 @@ pub fn head_open(text: &str) -> Option<&'static str> {
 }
 
 fn head_target(name: &str) -> Option<&'static str> {
-    match vsa_types::apps::known(name)? {
+    match vsa_types::apps::spoken(name)? {
         Known::App(n) | Known::Folder(n) => Some(n),
         Known::Site(_) => None,
     }
@@ -286,10 +286,6 @@ fn open_intent(rest: &str) -> Option<Intent> {
     {
         return None;
     }
-    let name = match vsa_types::apps::known(name) {
-        Some(Known::Site(url)) => url,
-        _ => name,
-    };
     Some(Intent::Open {
         name: name.to_owned(),
     })

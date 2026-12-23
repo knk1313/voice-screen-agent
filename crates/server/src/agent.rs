@@ -9,6 +9,7 @@
 //! 含む)に届いた停止も失われない。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -235,6 +236,8 @@ pub struct Agent {
     /// アプリの答えを待っている確認([`crate::confirm`])。
     confirms: Arc<Pending>,
     start_lock: tokio::sync::Mutex<()>,
+    /// 終了が始まった。もうランタイムを起動しない。
+    closing: AtomicBool,
     start_error: Mutex<Option<Problem>>,
     inner: Mutex<Inner>,
     finished: watch::Sender<u64>,
@@ -255,6 +258,7 @@ impl Agent {
             runtime: Mutex::new(None),
             confirms: Arc::new(Pending::default()),
             start_lock: tokio::sync::Mutex::new(()),
+            closing: AtomicBool::new(false),
             start_error: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             finished,
@@ -311,6 +315,9 @@ impl Agent {
     /// 時間切れや切断で起動の結果が失われることはない。
     async fn ensure_runtime(&self) -> Result<Arc<Runtime>, ApiError> {
         let _one = self.start_lock.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::not_ready(Vec::new()));
+        }
         if let Some(rt) = self.runtime() {
             return Ok(rt);
         }
@@ -331,6 +338,11 @@ impl Agent {
             .map_err(|e| RuntimeError::Other(format!("the start failed: {e}")))
             .and_then(|r| r);
         match started {
+            Ok(rt) if self.closing.load(Ordering::SeqCst) => {
+                // 起動の間に終了が始まった。残さずに閉じる。
+                let _ = tokio::task::spawn_blocking(move || rt.shutdown()).await;
+                Err(ApiError::not_ready(Vec::new()))
+            }
             Ok(rt) => {
                 let mut pids = self.protect_pids.clone();
                 if let Ok(own) = i32::try_from(std::process::id()) {
@@ -365,8 +377,10 @@ impl Agent {
         }
         let agent = Arc::clone(self);
         tokio::spawn(async move {
-            if let Ok(rt) = agent.ensure_runtime().await {
-                rt.warm_up().await;
+            // ランタイムは持ち続けない。接続を待つ間に終了しても、すぐ閉じられる。
+            let warm_up = agent.ensure_runtime().await.map(|rt| rt.warm_up());
+            if let Ok(warm_up) = warm_up {
+                warm_up.await;
             }
         });
         true
@@ -889,6 +903,7 @@ impl Agent {
 
     /// すべて止め、指示が終わるのを最大 `wait` 待ち、ランタイムを閉じる(押したままの入力は離す)。
     pub async fn shutdown(&self, wait: Duration) {
+        self.closing.store(true, Ordering::SeqCst);
         self.stop();
         let mut rx = self.finished.subscribe();
         let _ = tokio::time::timeout(wait, async {
@@ -899,6 +914,8 @@ impl Agent {
             }
         })
         .await;
+        // `prepare` が始めた起動は指示ではないので、上では待っていない。
+        let _ = tokio::time::timeout(wait, self.start_lock.lock()).await;
         let rt = lock(&self.runtime).take();
         if let Some(rt) = rt {
             rt.stop_handle().stop("shut down");

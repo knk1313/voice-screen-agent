@@ -37,7 +37,7 @@ Freefallの対応箇所：`capture/gate.py`、`ring.py`、`capturer.py`、Swift�
 - `FrameRing`は繰り返し読まずに待つ（`tokio::sync::Notify`か`watch`）。`wait_change_after`は、確かめてから待つまでの間に入ったフレームを取りこぼしてはいけない
 - `FrameRing::push`が通し番号（`seq`）を付ける。`set_error`は、今の取得の失敗をブレインに見せる（`FrameFeed::last_error`）
 - キャプチャのスレッドは、取得のエラーで止まらない。`last_failure`とリングのエラーに記録して続け、パニックしない。許可のエラーは1回だけはっきり知らせ、`permission_backoff`のあとに取り直す。落とされたら、固まった取得を最大`join_wait`待って、すぐ止まる
-- `set_active(false)`の間は、1枚も撮らずに眠る。待機中にCPUを使わず、macOSの画面収録の表示も出さないためである。実行中の指示があるときだけ`true`にする。`true`にすると、休む前のフレームを捨ててすぐ起きる。古い画面を今の画面と取り違えないためである
+- `set_active(false)`の間は、1枚も撮らずに眠る。待機中にCPUを使わず、macOSの画面収録の表示も出さないためである。実行中の指示があるときだけ`true`にする。`true`にすると、休む前のフレームを捨ててすぐ起きる。古い画面を今の画面と取り違えないためである。最初の1枚の変化の印は、休む前の画面と比べて付ける。無条件に付けると、直前の入力にアプリが反応したと読み違える
 
 ### 再生（`ReplayGrabber`）
 

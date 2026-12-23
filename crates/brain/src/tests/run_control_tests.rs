@@ -554,18 +554,20 @@ async fn run_instant_plans_at_the_pointer_and_repeats_the_scroll_that_ran() {
             "click 100 200 left",
         ]
     );
-    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(180));
+    // ほかの操作をしたら、もう繰り返さない。
+    assert_eq!(brain.last_scroll(), None);
     assert_eq!(h.provider.count(), 0);
     let start = h.log.of(kinds::RUN_START);
     assert_eq!(start[0]["instant"], true);
     assert_eq!(start[0]["task"], "scroll down");
 
+    brain.run_instant("scroll down").await.expect("instant");
     // 拒否されたスクロールは実行されなかった。"again" は、その前の
     // スクロールを繰り返す。
     h.gate.rule("scroll", Assessment::deny("no"));
     let r = brain.run_instant("scroll up").await.expect("instant");
     assert_eq!(r.status, RunStatus::Error);
-    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(180));
+    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(360));
 }
 
 #[tokio::test(start_paused = true)]
@@ -605,6 +607,27 @@ async fn a_scroll_carries_over_to_the_brain_of_the_next_request() {
     assert_eq!(h.provider.count(), 0);
 }
 
+/// モデルが「続けますか？」と尋ねたあとの「もう一度」は、返事であって、スクロールではない。
+#[tokio::test(start_paused = true)]
+async fn a_scroll_inside_a_task_is_not_what_again_repeats() {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("scroll 400 300 0 360\n"),
+            Reply::text("say \"続けますか？\"\n"),
+        ],
+    );
+    h.cfg.verify_done = false;
+    let mut brain = h.brain();
+    brain
+        .run_instant("下にスクロールして")
+        .await
+        .expect("instant");
+    let r = brain.run_request("最新の記事を探して").await;
+    assert_eq!(r.status, RunStatus::Asked);
+    assert!(!brain.is_instant("もう一度"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn opening_an_app_that_is_not_installed_falls_back_to_the_model() {
     let mut h = Harness::new(
@@ -615,9 +638,21 @@ async fn opening_an_app_that_is_not_installed_falls_back_to_the_model() {
     h.sink_cfg
         .errors
         .insert("open \"Slack\"".into(), "open_not_found".into());
-    let r = h.brain().run_request("Slackを開いて").await;
+    let mut brain = h.brain();
+    brain.set_earlier(vec![crate::Earlier {
+        text: "田中さんの返事を確かめて".to_owned(),
+        age: std::time::Duration::from_secs(5),
+        end: crate::EarlierEnd::Done,
+        summary: None,
+        commands: 1,
+        ran: Vec::new(),
+    }]);
+    let r = brain.run_request("Slackを開いて").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(h.provider.count(), 1);
+    // 前の指示は、モデルに回ってからも伝わる。
+    let plan = h.provider.user(0);
+    assert!(plan.contains("田中さんの返事を確かめて"), "{plan}");
     // ほかの失敗は、もう一度試すと二重になりうるので、そのまま伝える。
     let mut h = Harness::new(Mode::Drive, vec![]);
     h.sink_cfg
@@ -642,17 +677,21 @@ async fn a_request_that_begins_by_opening_an_app_opens_it_before_the_first_plan(
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_eq!(r.turns, 1);
     assert_eq!(h.lines(), ["open \"Google Chrome\""]);
+    assert_eq!(r.commands, 2, "the early open and the done");
     let plan = h.provider.user(0);
     assert!(plan.contains("open \"Google Chrome\" (ok)"), "{plan}");
     assert!(plan.contains(task), "{plan}");
 
-    // すでに最前面なら開き直さない。画面を示すだけの Guide でも開かない。
+    // すでに最前面なら開き直さない。画面を示すだけの Guide と、前面に出さない Background でも
+    // 開かない。
     let h = run(Some("Google Chrome"), Mode::Drive);
     h.brain().run(task).await;
     assert!(h.lines().is_empty(), "{:?}", h.lines());
-    let h = run(Some("Notes"), Mode::Guide);
-    h.brain().run(task).await;
-    assert!(h.lines().is_empty(), "{:?}", h.lines());
+    for mode in [Mode::Guide, Mode::Background] {
+        let h = run(Some("Notes"), mode);
+        h.brain().run(task).await;
+        assert!(h.lines().is_empty(), "{:?}", h.lines());
+    }
 }
 
 #[tokio::test(start_paused = true)]

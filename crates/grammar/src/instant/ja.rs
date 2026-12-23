@@ -12,14 +12,17 @@
 //! 「メニューを開いて」のような画面への指示はモデルに回す。「保存して」「送信して」「戻って」は、
 //! 画面のボタンを指すことがあるため、ここには入れない。
 
-use vsa_types::apps::known;
+use vsa_types::apps::{Known, spoken};
 use vsa_types::{Key, MouseButton};
 
 use super::{Intent, LastScroll, MAX_NOTCHES, NOTCH_PX, Repeat, chord, press_intent, repeat_of};
 use crate::keys::normalize_key;
 use crate::parse::MAX_TYPE_CHARS;
 
-const FILLERS: &[&str] = &["えーっと", "えっと", "えーと", "あの", "じゃあ", "では"];
+const FILLERS: &[&str] = &["えーっと", "えっと", "えーと"];
+/// 読点が続くときだけ、つなぎの言葉とみなす。「あのタブを閉じて」の「あの」は、
+/// どのタブかを指している。
+const FILLERS_BEFORE_COMMA: &[&str] = &["あの", "じゃあ", "では"];
 const POLITE_TAILS: &[&str] = &[
     "お願いします",
     "お願い",
@@ -60,6 +63,9 @@ const KEY_WORDS: &[(&str, &str)] = &[
     ("右矢印", "right"),
 ];
 
+/// 「キー」と言わなくても、キーのこととわかるもの。
+const CLEAR_KEYS: &[&str] = &["return", "escape", "space"];
+
 fn strip_any<'a>(s: &'a str, tails: &[&str]) -> Option<&'a str> {
     tails.iter().find_map(|t| s.strip_suffix(t))
 }
@@ -68,7 +74,12 @@ fn strip_any<'a>(s: &'a str, tails: &[&str]) -> Option<&'a str> {
 fn tidy(text: &str) -> &str {
     const MARKS: &[char] = &['。', '、', '．', '.', '!', '！', '?', '？', ' ', '\u{3000}'];
     let mut s = text.trim_matches(MARKS);
-    while let Some(rest) = FILLERS.iter().find_map(|f| s.strip_prefix(f)) {
+    while let Some(rest) = FILLERS.iter().find_map(|f| s.strip_prefix(f)).or_else(|| {
+        FILLERS_BEFORE_COMMA.iter().find_map(|f| {
+            s.strip_prefix(f)
+                .filter(|r| r.trim_start().starts_with(['、', ',']))
+        })
+    }) {
         s = rest.trim_start_matches(MARKS);
     }
     while let Some(rest) = strip_any(s, POLITE_TAILS) {
@@ -107,13 +118,16 @@ pub(super) fn head_open(text: &str) -> Option<&'static str> {
     let rest = text.get(at + verb.len()..)?;
     let next = rest.chars().next()?;
     let hiragana = ('\u{3041}'..='\u{309F}').contains(&next);
-    if hiragana && !rest.starts_with("から") {
+    if hiragana && !rest.starts_with("から") || rest.starts_with(['無', '居', '有']) {
         return None;
     }
     let after = rest
         .trim_start_matches("から")
         .trim_matches(|c: char| c.is_whitespace() || "、。,.!！".contains(c));
-    if after.is_empty() {
+    let corrected = ["じゃなく", "ではなく", "でなく"]
+        .iter()
+        .any(|w| after.starts_with(w));
+    if after.is_empty() || corrected {
         return None;
     }
     let name = tidy(text.get(..at)?);
@@ -124,7 +138,11 @@ fn open_intent(s: &str) -> Option<Intent> {
     let name = strip_any(s, OPEN_VERBS)?;
     let name = name.strip_suffix('を').unwrap_or(name);
     Some(Intent::Open {
-        name: known(name)?.target().to_owned(),
+        name: match spoken(name)? {
+            // 同じ名前のアプリがあれば、そちらを開く。URLにするのは、開く側に任せる。
+            Known::Site(_) => name.to_owned(),
+            k => k.target().to_owned(),
+        },
     })
 }
 
@@ -188,14 +206,10 @@ fn fixed_intent(s: &str) -> Option<Intent> {
         "タブを閉じて" | "このタブを閉じて" => return press(&["cmd", "w"]),
         _ => {}
     }
-    let click = strip_any(
-        bare,
-        &["ここをクリック", "これをクリック", "そこをクリック"],
-    )
-    .map(|_| "クリック")
-    .unwrap_or(bare);
-    let (button, count) = match click {
-        "クリック" => (MouseButton::Left, 1),
+    let (button, count) = match bare {
+        "クリック" | "ここをクリック" | "これをクリック" | "そこをクリック" => {
+            (MouseButton::Left, 1)
+        }
         "ダブルクリック" => (MouseButton::Left, 2),
         "右クリック" => (MouseButton::Right, 1),
         _ => return None,
@@ -257,9 +271,19 @@ fn scroll_intent(s: &str) -> Option<Intent> {
 fn key_intent(s: &str) -> Option<Intent> {
     let named = strip_any(s, PRESS_VERBS)?;
     let named = named.strip_suffix('を').unwrap_or(named);
-    let named = named.strip_suffix("キー").unwrap_or(named);
+    let (named, says_key) = match named.strip_suffix("キー") {
+        Some(n) => (n, true),
+        None => (named, false),
+    };
+    // 「Deleteを押して」「右矢印を押して」は、画面のボタンのこともある。「キー」と言わない
+    // 1つのキーは、まぎれないものだけを受ける。
+    let clear = |i: &Intent| {
+        says_key
+            || matches!(i, Intent::Press { keys }
+                if keys.len() > 1 || keys.iter().all(|k| CLEAR_KEYS.contains(&k.name())))
+    };
     if named.is_ascii() {
-        return press_intent(named);
+        return press_intent(named).filter(clear);
     }
     let mut rest = named;
     let mut keys: Vec<Key> = Vec::new();
@@ -278,15 +302,15 @@ fn key_intent(s: &str) -> Option<Intent> {
     }
     // 修飾キーは、最後の1つを除くすべて。「A B を押して」のような並びは受けない。
     let (last, mods) = keys.split_last()?;
-    (!last.is_modifier() && mods.iter().all(Key::is_modifier)).then_some(Intent::Press { keys })
+    (!last.is_modifier() && mods.iter().all(Key::is_modifier))
+        .then_some(Intent::Press { keys })
+        .filter(clear)
 }
 
 fn repeat_word(s: &str) -> Option<Repeat> {
     let s = s.strip_suffix("スクロールして").unwrap_or(s);
     match s {
-        "もう一回" | "もう1回" | "もう一度" | "もっと" | "続けて" => {
-            Some(Repeat::Full)
-        }
+        "もう一回" | "もう1回" | "もう一度" | "もっと" => Some(Repeat::Full),
         "もう少し" | "もうちょっと" | "もう少しだけ" | "もうちょっとだけ" => {
             Some(Repeat::Half)
         }
@@ -318,14 +342,13 @@ mod tests {
             ("Chromeを開いて", "Google Chrome"),
             ("クロームを開いてください。", "Google Chrome"),
             ("えっと、Slack を起動して", "Slack"),
-            ("設定開いて", "System Settings"),
+            ("システム設定開いて", "System Settings"),
+            ("設定アプリを開いて", "System Settings"),
             ("VS Codeを立ち上げて", "Visual Studio Code"),
             ("ダウンロードフォルダを開いてくれる？", "Downloads"),
-            ("YouTubeを開いて", "https://www.youtube.com/"),
-            (
-                "Google カレンダーを開いて。",
-                "https://calendar.google.com/",
-            ),
+            ("YouTubeを開いて", "YouTube"),
+            ("Google カレンダーを開いて。", "Googleカレンダー"),
+            ("あの、Slackを開いて", "Slack"),
         ] {
             assert_eq!(m(t), Some(Intent::Open { name: want.into() }), "{t}");
         }
@@ -355,6 +378,22 @@ mod tests {
             "下に0回スクロールして",
             "下にあるボタンを押して",
             "送信を押して",
+            "Deleteを押して",
+            "Homeを押して",
+            "1を押して",
+            "右矢印を押して",
+            "タブを押して",
+            "あそこをクリックして",
+            "画面右上のそこをクリックして",
+            "メールを送信してからここをクリックして",
+            "ログインボタンじゃなくてここをクリックして",
+            "あのタブを閉じて",
+            "あの写真を開いて",
+            "あのメモを開いて",
+            "設定を開いて",
+            "メッセージを開いて",
+            "プレビューを開いて",
+            "続けて",
             "コマンドを押して",
             "AとBを押して",
             "こんにちはと入力して",
@@ -406,6 +445,9 @@ mod tests {
             ("リロードして", "cmd+r"),
             ("エンターを押して", "return"),
             ("エスケープキーを押して", "escape"),
+            ("Enterを押して", "return"),
+            ("deleteキーを押して", "delete"),
+            ("右矢印キーを押して", "right"),
             ("コマンドCを押して", "cmd+c"),
             ("コマンド シフト T を押して", "cmd+shift+t"),
             ("コマンドとSを押して", "cmd+s"),
@@ -462,6 +504,7 @@ mod tests {
             ),
             ("メモを開いて。新しいメモに買い物リストを書いて", "Notes"),
             ("open Chrome and search for cats", "Google Chrome"),
+            ("open Chrome and search for 東京", "Google Chrome"),
             ("Please open Safari, then go to the news", "Safari"),
         ] {
             assert_eq!(head_open(t), Some(want), "{t}");
@@ -471,6 +514,12 @@ mod tests {
             "Chromeを開いて。",
             "Chromeを開いているタブを閉じて",
             "Chromeを開いてあるか確かめて",
+            "Chromeを開いて無いか確かめて",
+            "Chromeを開いて居るか見て",
+            "Chromeを開いて、じゃなくてSafariで調べて",
+            "あの写真を開いて、明るくして",
+            "設定を開いて、通知をオフにして",
+            "open messages and reply to Anna",
             "Chromeで新しいタブを開いて、天気を調べて",
             "YouTubeを開いて、猫の動画を探して",
             "最初のメールを開いて、返信して",

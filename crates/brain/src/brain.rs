@@ -388,6 +388,7 @@ impl Brain {
     /// 即時コマンドの `open` で、その名前のアプリがなければ、何も実行していないので、
     /// プランナーに任せる（アプリの代わりにブラウザーで開ける、など）。
     pub async fn run_request(&mut self, text: &str) -> RunResult {
+        let earlier = self.earlier.clone();
         if let Some(result) = self.run_instant(text).await {
             let missing = result.status == RunStatus::Error
                 && result
@@ -397,6 +398,7 @@ impl Brain {
             if !missing {
                 return result;
             }
+            self.earlier = earlier;
         }
         self.run(text).await
     }
@@ -469,7 +471,7 @@ impl Brain {
         .flatten();
         let mut turn = 0;
         if first.is_none() {
-            result.fail(RunStatus::Error, NO_FRAMES);
+            result.fail(RunStatus::Error, no_frames(&sh));
         } else if let Some(t) = *after_input {
             // 直前の実行の最後の入力の結果が写る前の画面で、最初のターンを計画しない。
             let _ = unless_stopped(
@@ -479,15 +481,14 @@ impl Brain {
             .await;
         }
         if first.is_some() && !from_partial {
-            let _ = unless_halted(
-                &sh,
-                until_deadline(
-                    &sh.pauses,
-                    deadline,
-                    head_start(&sh, sink.sink(), tasks, &mut run, task),
-                ),
+            // 停止と引き継ぎはディスパッチャが見る。ここで打ち切ると、開いた記録が残らない。
+            let opened = until_deadline(
+                &sh.pauses,
+                deadline,
+                head_start(&sh, sink.sink(), tasks, &mut run, task),
             )
             .await;
+            result.commands += opened.unwrap_or(0);
         }
         // 最後の割り込みは、ユーザーではなく、再計画の監視によるもの。
         let mut replanned = false;
@@ -653,7 +654,7 @@ impl Brain {
         }
         sink.release();
         stopped_wins(&sh, &mut result);
-        remember_scroll(last_scroll, &run);
+        remember_scroll(last_scroll, &run, false);
         if run.last_dispatch_t.is_some() {
             *after_input = run.last_dispatch_t;
         }
@@ -757,7 +758,7 @@ impl Brain {
         }
         sink.release();
         stopped_wins(&sh, &mut result);
-        remember_scroll(last_scroll, &run);
+        remember_scroll(last_scroll, &run, true);
         if run.last_dispatch_t.is_some() {
             self.after_input = run.last_dispatch_t;
         }
@@ -822,30 +823,31 @@ async fn prepare(
 /// 「Chromeを開いて、…」のように、最初に開くアプリかフォルダがはっきりしている指示では、
 /// 計画を待たずに先に開く。モデルの最初の返答は、開いたあとの画面を見て書けるので、
 /// `open` だけの1ターンが減る。開いた結果は、ふつうの行と同じようにコンテキストに残る。
-/// すでに最前面なら何もしない。
+/// すでに最前面なら何もしない。返すのは、実行に回したコマンドの数。
 async fn head_start(
     sh: &Shared,
     sink: &mut dyn CommandSink,
     tasks: &mut TaskStore,
     run: &mut Run,
     task: &str,
-) {
+) -> u32 {
     let Some(name) = instant::head_open(task) else {
-        return;
+        return 0;
     };
-    if sh.cfg.mode == Mode::Guide
+    // Background では前面に出ないので、画面の変化を待つだけになる。
+    if sh.cfg.mode != Mode::Drive
         || sh.stop.is_stopped()
         || sh.wrap_up.is_set()
         || stale_screen(sh).is_some()
     {
-        return;
+        return 0;
     }
     let front = sh.frontmost_app.as_ref().and_then(|f| f());
     if front.is_some_and(|f| crate::util::same_app(name, &f)) {
-        return;
+        return 0;
     }
     let Some(frame) = sh.feed.newest() else {
-        return;
+        return 0;
     };
     let now = sh.clock.now();
     let cmd = ParsedCommand::canonical(
@@ -868,6 +870,15 @@ async fn head_start(
             assess: None,
         })
         .await;
+    1
+}
+
+/// 画面が1枚も届かなかった理由。
+fn no_frames(sh: &Shared) -> String {
+    match sh.feed.last_error() {
+        Some(e) => format!("screen capture is failing ({})", cut(&e, 300)),
+        None => NO_FRAMES.to_owned(),
+    }
 }
 
 /// タスクを受けたら、最初のキャプチャと並行して、モデルへの接続を先に開く。
@@ -911,10 +922,13 @@ fn stopped_wins(sh: &Shared, result: &mut RunResult) {
     }
 }
 
-/// "again" は、実際に実行されたスクロールを繰り返す。
-fn remember_scroll(last: &mut Option<LastScroll>, run: &Run) {
-    if let Some((t, dx, dy)) = run.scrolled {
-        *last = Some(LastScroll { t, dx, dy });
+/// "again" は、直前の指示が即時コマンドのスクロールだったときだけ、それを繰り返す。
+/// プランナーのタスクのあとの「もう一度」は、そのタスクへの返事のことが多い。
+fn remember_scroll(last: &mut Option<LastScroll>, run: &Run, instant: bool) {
+    match run.scrolled {
+        Some((t, dx, dy)) if instant => *last = Some(LastScroll { t, dx, dy }),
+        _ if !instant || run.last_dispatch_t.is_some() => *last = None,
+        _ => {}
     }
 }
 

@@ -101,9 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let target = targetApp.flatMap { $0.isTerminated ? nil : $0 }
         _ = target?.activate(options: [])
         let panelIsKey: @MainActor () -> Bool = { [weak self] in self?.panel?.panel.isKeyWindow ?? false }
+        let panelIsVisible: @MainActor () -> Bool = { [weak self] in self?.panel?.panel.isVisible ?? false }
         controller.submit(text, settleSeconds: 0.3, isSettled: {
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            return !panelIsKey() && (target == nil || front == target?.processIdentifier)
+            return !panelIsVisible() && !panelIsKey() && (target == nil || front == target?.processIdentifier)
         }, isSafeToSend: { [weak self] in
             self != nil && !panelIsKey()
         })

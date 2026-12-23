@@ -731,9 +731,12 @@ impl Runtime {
     }
 
     /// 次の指示のために、モデルへの接続を先に開く。直近に使った接続があれば何もしない。
-    /// 画面は撮らず、モデルに何も送らない。
-    pub async fn warm_up(&self) {
-        let _ = self.models.provider.warm_up().await;
+    /// 画面は撮らず、モデルに何も送らない。返すフューチャーは、ランタイムを借りない。
+    pub fn warm_up(&self) -> impl Future<Output = ()> + Send + use<> {
+        let provider = Arc::clone(&self.models.provider);
+        async move {
+            let _ = provider.warm_up().await;
+        }
     }
 
     /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。Background では、

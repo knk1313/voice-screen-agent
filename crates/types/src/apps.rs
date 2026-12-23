@@ -117,6 +117,19 @@ const KNOWN: &[(Known, &[&str])] = &[
     (Site("https://github.com/"), &["github", "ギットハブ"]),
 ];
 
+/// アプリやフォルダのことも、いま見ている画面の中のもののこともある名前。
+const ON_SCREEN_TOO: &[&str] = &[
+    "設定",
+    "メッセージ",
+    "messages",
+    "写真",
+    "photos",
+    "プレビュー",
+    "preview",
+    "ダウンロード",
+    "書類",
+];
+
 /// 小文字にし、空白を除く。
 fn fold(name: &str) -> String {
     name.chars()
@@ -135,6 +148,16 @@ pub fn known(name: &str) -> Option<Known> {
         .iter()
         .find(|(_, aliases)| aliases.contains(&n))
         .map(|(k, _)| *k)
+}
+
+/// 利用者の言葉の中の `name` が、画面を見なくても指すものがはっきりしているときの [`known`]。
+/// 「設定を開いて」は、いま使っているアプリの設定のこともあるので `None`(「設定アプリ」なら
+/// 受ける)。
+pub fn spoken(name: &str) -> Option<Known> {
+    if ON_SCREEN_TOO.contains(&fold(name).as_str()) {
+        return None;
+    }
+    known(name)
 }
 
 #[cfg(test)]
@@ -174,6 +197,18 @@ mod tests {
         ] {
             assert_eq!(known(n), None, "{n}");
         }
+    }
+
+    #[test]
+    fn names_of_things_on_screen_are_clear_only_when_the_request_says_app_or_folder() {
+        for n in ON_SCREEN_TOO {
+            assert!(known(n).is_some(), "{n}: the opener still finds it");
+            assert_eq!(spoken(n), None, "{n}");
+        }
+        assert_eq!(spoken("設定アプリ"), Some(App("System Settings")));
+        assert_eq!(spoken("写真のアプリ"), Some(App("Photos")));
+        assert_eq!(spoken("ダウンロードフォルダ"), Some(Folder("Downloads")));
+        assert_eq!(spoken("Chrome"), Some(App("Google Chrome")));
     }
 
     #[test]

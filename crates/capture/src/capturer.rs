@@ -302,11 +302,18 @@ impl Pipeline<'_> {
         // grabber は解像度や配置の変更に追従していることがある。
         // フレームには、取得元の grab のジオメトリを持たせる。
         let display = grabber.display();
-        if display.display_id != self.display.display_id || self.ring.is_empty() {
+        // リングが空なら(休んだあと、ディスプレイを変えて戻したとき)、読む側は次の1枚を
+        // 待っているので、必ず残す。変化の印は、同じディスプレイの、空にする前の画面と比べて
+        // 付ける。無条件に「変化した」とすると、直前の入力にアプリが反応したと読み違え、
+        // 反応する前の画面で計画してしまう。
+        let awaited = self.ring.is_empty();
+        if display.display_id != self.display.display_id {
             // 別のディスプレイの絵とは比べない。同じ大きさで似た画面だと「変化なし」になり、
-            // 前のディスプレイの JPEG を使い回してしまう。リングが空なら（ディスプレイを
-            // 変えて戻したときも）、読む側は次の1枚を待っているので、必ず残す。
+            // 前のディスプレイの JPEG を使い回してしまう。
             self.gate = ChangeGate::new(self.cfg.threshold, self.cfg.heartbeat);
+            self.prev_jpeg = None;
+        }
+        if awaited {
             self.prev_jpeg = None;
         }
         self.display = display;
@@ -327,11 +334,11 @@ impl Pipeline<'_> {
             s.grabs += 1;
             s.last_grab_ms = grab_ms;
             s.last_score = d.score;
-            if !d.keep {
+            if !d.keep && !awaited {
                 s.dropped += 1;
             }
         }
-        if !d.keep {
+        if !d.keep && !awaited {
             // 残した最新フレームとまだ一致している。これにより、観測側は「静かな画面」と
             // 「止まったキャプチャ」を区別できる。
             self.ring.mark_verified(t);
@@ -368,6 +375,10 @@ impl Pipeline<'_> {
             changed_in_focus: d.changed_in_focus,
             label: String::new(),
         });
+        if awaited && !d.changed {
+            // 空にする前の画面と同じだと確かめた。
+            self.ring.mark_verified(t);
+        }
         let mut s = lock(&shared.stats);
         s.kept += 1;
         if encoded {
@@ -1011,5 +1022,43 @@ mod tests {
         // 起こせば、10秒の間隔も待たない
         c.wake();
         assert!(ring.wait_first(Duration::from_secs(2)).await.is_some());
+    }
+
+    /// 休んだあとの最初の1枚は必ず届くが、休む前と同じ画面なら「変化した」とは言わない。
+    /// 言うと、直前の入力にアプリがもう反応したと読み違える。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_frame_after_a_rest_is_a_change_only_if_the_screen_changed() {
+        let script: Script = Arc::default();
+        let ring = Arc::new(FrameRing::new(8));
+        let cap = Capturer::start(
+            Box::new(FakeGrabber {
+                script: Arc::clone(&script),
+                fallback: 10,
+                panic_once: false,
+            }),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            CaptureConfig {
+                fps: 50.0,
+                ..CaptureConfig::default()
+            },
+        );
+        let wait = Duration::from_secs(5);
+        assert!(ring.wait_first(wait).await.expect("a frame").changed);
+        let rest = || async {
+            cap.set_active(false);
+            // 休む直前に始めた grab が終わるのを待つ。
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        rest().await;
+        cap.set_active(true);
+        let same = ring.wait_first(wait).await.expect("a frame");
+        assert!(!same.changed && !same.changed_in_focus, "{same:?}");
+        assert!(!same.jpeg.is_empty());
+        rest().await;
+        lock(&script).extend((0..500).map(|_| Ok(solid(200))));
+        cap.set_active(true);
+        let other = ring.wait_first(wait).await.expect("a frame");
+        assert!(other.changed && other.changed_in_focus, "{other:?}");
     }
 }
