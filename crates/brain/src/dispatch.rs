@@ -825,8 +825,11 @@ impl<'a> Dispatcher<'a> {
         let held = self.sink.held();
         let receiver = sh.receiver.as_ref().and_then(|f| f());
         let keyboard = sh.keyboard.as_ref().and_then(|f| f());
+        // 検索欄かどうか（`AXSubrole`）は表に載らない。ここでは検索欄だとみなして見込みを立て、
+        // 打つ前に、読んだ欄で確かめる。
         let expected = FocusedField {
             role: el.role.clone(),
+            subrole: (el.role == "AXTextField").then(|| "AXSearchField".to_owned()),
             label: crate::util::element_name(el).map(str::to_owned),
             named: true,
             keyboard_pid: receiver.as_ref().map(|r| r.pid),
