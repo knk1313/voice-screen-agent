@@ -13,7 +13,8 @@ use vsa_types::{
 };
 
 use crate::fast::{is_plain_field, is_plain_line, looks_secret, mentions_secret};
-use crate::focus::{is_one_line_then_return, is_search_or_address_bar};
+use crate::focus::{in_document, is_one_line_then_return, is_search_or_address_bar};
+use crate::harmless::harmless;
 use crate::keys::{confirm_combo, held_check};
 use crate::rules::{
     MULTILINE_REASON, Receiver, is_terminal_app, keyboard_check, needs_risk_check, receiver_check,
@@ -398,6 +399,23 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// 判定モデルに尋ねなくても害がないとわかるなら、その判定([`crate::harmless`])。
+fn unasked(cmd: &Command, context: &str) -> Option<Assessment> {
+    let target = target_of(context);
+    let named = target.as_deref().and_then(role_and_name);
+    let target = target.as_deref().map(|t| {
+        let role = t.split(' ').next().unwrap_or_default();
+        (role, named.as_ref().map(|(_, n)| n.as_str()))
+    });
+    harmless(cmd, target)
+}
+
+/// 固定のルールに当たる理由が、改行だけの `type`。
+fn returns_only(cmd: &Command) -> bool {
+    matches!(cmd, Command::Type { text } if text.split('\n').all(|l| l.is_empty() || is_plain_line(l)))
+        && rule_check(cmd).is_some_and(|a| a.reason == MULTILINE_REASON)
+}
+
 /// `score / (levels - 1)` を 0..=1 に収めた値。
 fn normalise(score: f64, levels: u8) -> f64 {
     let top = f64::from(levels.saturating_sub(1));
@@ -429,6 +447,11 @@ impl SafetyGate for RuleGate {
             }
             Some(rule) => rule,
             None if needs_risk_check(&cmd.command) => {
+                if self.cfg.autonomy == Autonomy::Auto
+                    && let Some(a) = unasked(&cmd.command, context)
+                {
+                    return a;
+                }
                 floor(self.risk(cmd, frame, context).await, cmd, context)
             }
             None => Assessment::allow(),
@@ -445,18 +468,20 @@ impl SafetyGate for RuleGate {
         out
     }
 
-    /// `Auto` の、固定のルールに当たらない1行の `type` と `type #N` だけ。`type #N` は、
+    /// `Auto` の、固定のルールに当たらない1行の `type` と `type #N`、改行のほかはルールに
+    /// 当たらない `type` だけ。`type #N` は、
     /// 呼び出し側が、その要素にすでに焦点があると確かめたときだけ [`Self::fast_path`] に回す。
     fn may_take_fast_path(&self, cmd: &ParsedCommand) -> bool {
         self.cfg.autonomy == Autonomy::Auto
-            && cmd
-                .command
-                .typed_text()
-                .is_some_and(|t| is_plain_line(t) && !looks_secret(t))
-            && rule_check(&cmd.command).is_none()
+            && cmd.command.typed_text().is_some_and(|t| {
+                !looks_secret(t)
+                    && (is_plain_line(t) && rule_check(&cmd.command).is_none()
+                        || returns_only(&cmd.command))
+            })
     }
 
-    /// 名前のある普通の1行の入力欄に打つだけなら、判定モデルに尋ねない([`crate::fast`])。
+    /// 名前のある普通の1行の入力欄か、書類の本文に打つだけ、または検索欄かアドレスバーに1行と
+    /// Return を打つだけなら、判定モデルに尋ねない([`crate::fast`])。
     /// 届き先がわからないかターミナルのとき、欄のアプリがキーの届くアプリと違うとき、
     /// 指示か文が秘密の情報に見えるとき、キーかボタンを押さえているとき、前の `type` と
     /// つなげると危険なシェルの文になるときは、通常の判定に回す。
@@ -471,16 +496,23 @@ impl SafetyGate for RuleGate {
             && now.keyboard.is_none()
             && now.receiver.is_some_and(|app| !is_terminal_app(app))
             && now.focus.is_some_and(|f| {
-                is_plain_field(f)
-                    && f.keyboard_pid.is_some()
+                f.keyboard_pid.is_some()
                     && f.keyboard_pid == now.receiver.map(|app| app.pid)
+                    && (in_document(f, now.receiver)
+                        || if returns_only(&cmd.command) {
+                            // Return が、検索か移動にしかならない欄。
+                            matches!(&cmd.command, Command::Type { text } if is_one_line_then_return(text))
+                                && is_search_or_address_bar(f, now.receiver)
+                        } else {
+                            is_plain_field(f)
+                        })
             })
             && !mentions_secret(task)
             && self.sequence_check(&cmd.command).is_none();
         ok.then(|| {
             let mut a = Assessment::allow();
             a.backend = FAST_BACKEND.to_owned();
-            a.reason = "one plain line into an ordinary text field".to_owned();
+            a.reason = "plain text into an ordinary field or a document".to_owned();
             a
         })
     }

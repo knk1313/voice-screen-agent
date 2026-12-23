@@ -15,7 +15,7 @@ Freefallの対応箇所：`safety/gate.py`。
 | `rules.rs` | コマンドごとのルール、届き先のルール、危険度を聞くコマンド |
 | `gate.rs` | `RuleGate`（`assess`と`finalize`） |
 | `focus.rs` | 検索欄とアドレスバーの分類（`Auto`の一時停止を省く条件） |
-| `fast.rs` | 判定モデルに尋ねない近道の条件 |
+| `harmless.rs`、`fast.rs` | 判定モデルに尋ねない[近道](fast-paths.md)の条件 |
 | `confirm.rs` | 確認の質問の文、`yes`の読み取り |
 | `arbiter.rs`、`esc.rs` | 入力の調停、Escの判定 |
 
@@ -95,7 +95,7 @@ Freefallの対応箇所：`safety/gate.py`。
 
 ### 近道
 
-`Auto`では、名前のある普通の1行の入力欄に改行のない1行を打つ`type`と、焦点がもうある空の欄への`type #N`（クリックせずに打つ）は、危険度を尋ねない（Freefallの`fast_allow`）。実行の直前に焦点を読んで決め、判定が先に出ていればそれを使う。認証や支払いの欄、秘密に見える文や指示、名前を読めない欄、ターミナル、届き先が不明なら通常の判定にする。`finalize`は必ず通る。
+`Auto`では、害がないとわかるコマンドは危険度を尋ねない。条件は[近道](fast-paths.md)にある。
 
 ### 分けて打ったテキスト
 

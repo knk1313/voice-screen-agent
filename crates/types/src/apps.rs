@@ -150,6 +150,14 @@ pub fn known(name: &str) -> Option<Known> {
         .map(|(k, _)| *k)
 }
 
+/// `open` に渡す `name` が、表にあるアプリ、フォルダ、サイトの入口か。
+pub fn is_listed(name: &str) -> bool {
+    known(name).is_some()
+        || KNOWN
+            .iter()
+            .any(|(k, _)| k.target().eq_ignore_ascii_case(name))
+}
+
 /// 利用者の言葉の中の `name` が、画面を見なくても指すものがはっきりしているときの [`known`]。
 /// 「設定を開いて」は、いま使っているアプリの設定のこともあるので `None`(「設定アプリ」なら
 /// 受ける)。

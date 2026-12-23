@@ -12,6 +12,7 @@ mod esc;
 mod fast;
 mod focus;
 mod gate;
+mod harmless;
 mod keys;
 mod rules;
 mod shell;

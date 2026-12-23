@@ -79,6 +79,7 @@ user text / voice -> (instant command?) -> Brain turn: context + system prompt
 | [design/contracts.md](design/contracts.md) | `vsa-types`の契約、macOSのクレートの作り方、コードの決まり |
 | [design/commands.md](design/commands.md) | コマンドの文法、座標と変換、即時コマンド、URL |
 | [design/turn-loop.md](design/turn-loop.md) | 1ターンのデータの流れ、画面での判定、`done`の確認、モードごとの違い |
+| [design/fast-paths.md](design/fast-paths.md) | `Auto`で、危険度の問い合わせと完了の確認を待たずに進む条件 |
 | [design/safety.md](design/safety.md) | 安全ゲート（`Ask`と`Auto`）、届き先とターミナルのルール、確認の質問、キルスイッチ、利用者の割り込み、押さえている入力を離す経路 |
 | [design/capture-and-input.md](design/capture-and-input.md) | キャプチャの変化の判定と数値、OSイベントの組み立てと実行 |
 | [design/macos.md](design/macos.md) | macOSの権限、イベントの印、IME、ターミナルの判別、ScreenCaptureKit、マイク、オーバーレイ、アクセシビリティの要素の表と要素の操作 |

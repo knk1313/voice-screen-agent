@@ -114,6 +114,42 @@ async fn auto_has_no_early_done_and_no_replan_watch() {
     assert!(h.log.of("early_done_check").is_empty());
 }
 
+/// `Auto` で、操作のあとに `done` を書くまで。プランナーは 800 ms、判定は 700 ms かかる。
+/// 使った時間、判定を呼んだ回数、結果。
+async fn click_then_done(answers: &[Option<f64>]) -> (std::time::Duration, usize, RunStatus) {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("click 1 1\n").after(800),
+            Reply::text("done \"x\"\n").after(800),
+        ],
+    )
+    .decide("step_done", answers);
+    h.cfg.autonomy = Autonomy::Auto;
+    h.cfg.max_turns = 2;
+    *lock(&h.decider.delay) = ms(700);
+    let t0 = Instant::now();
+    let r = h.brain().run("t").await;
+    (
+        t0.elapsed(),
+        h.decider.calls_for("step_done").len(),
+        r.status,
+    )
+}
+
+/// 完了の確認は、`done` を書くターンと並行して進む。答えが確かでなければ、尋ね直す。
+#[tokio::test(start_paused = true)]
+async fn auto_asks_whether_it_is_done_while_the_planner_writes() {
+    let (spent, asked, status) = click_then_done(&[Some(0.95)]).await;
+    assert_eq!((asked, status), (1, RunStatus::Done));
+    assert!(spent < ms(1700), "no wait after done: {spent:?}");
+    let (spent, asked, status) = click_then_done(&[Some(0.7), Some(0.9)]).await;
+    assert_eq!((asked, status), (2, RunStatus::Done));
+    assert!(spent >= ms(2300), "asked again with the claim: {spent:?}");
+    let (_, asked, status) = click_then_done(&[Some(0.7), Some(0.2)]).await;
+    assert_eq!((asked, status), (2, RunStatus::Unverified));
+}
+
 #[tokio::test(start_paused = true)]
 async fn ask_still_overlaps_an_early_step_done() {
     let h = Harness::new(

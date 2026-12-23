@@ -275,7 +275,13 @@ async fn verify_done(
         (frame, table)
     };
     let task = run.judged_task();
-    let p = step_done(sh, &task, summary, &run.said, &frame, table.as_deref()).await;
+    let ahead = run
+        .ahead
+        .take()
+        .filter(|a| a.frame_seq == frame.seq)
+        .map(|a| a.answer);
+    let ask = step_done(sh, &task, summary, &run.said, &frame, table.as_deref());
+    let p = first_yes(ahead, sh.cfg.early_done_threshold, ask).await;
     if let Some(p) = p {
         run.done_checked = Some(DoneChecked {
             claim: summary.to_owned(),
@@ -287,6 +293,28 @@ async fn verify_done(
     }
     record_done_check(sh, run, turn, started, p, reuse, false);
     p
+}
+
+/// 計画と並行して尋ねた答え `ahead` が、確かな「終わった」（`sure` 以上）なら、それを使う。
+/// 先に答えが出ていれば `ask` は始めない。ほかの答えと失敗は使わず、`done` の要約を添えて
+/// 尋ねる `ask` に任せる。
+async fn first_yes(
+    ahead: Option<crate::util::AbortOnDrop<Option<f64>>>,
+    sure: Option<f64>,
+    ask: impl Future<Output = Option<f64>>,
+) -> Option<f64> {
+    let (Some(mut ahead), Some(sure)) = (ahead, sure) else {
+        return ask.await;
+    };
+    tokio::pin!(ask);
+    tokio::select! {
+        biased;
+        early = ahead.wait() => match early.ok().flatten().filter(|p| *p >= sure) {
+            Some(p) => Some(p),
+            None => ask.await,
+        },
+        p = &mut ask => p,
+    }
 }
 
 /// `done` のターンのフレームを、そのまま確認に使ってよいか。そのフレームが最後の操作の

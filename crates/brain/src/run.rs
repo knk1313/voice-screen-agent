@@ -40,6 +40,13 @@ pub(crate) struct DoneChecked {
     pub said: usize,
 }
 
+/// 計画と並行して尋ねた `step_done`。落とすと、問い合わせをやめる。
+pub(crate) struct DoneAhead {
+    /// 尋ねたフレーム。
+    pub frame_seq: u64,
+    pub answer: crate::util::AbortOnDrop<Option<f64>>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FocusMove {
     pub t: f64,
@@ -75,6 +82,8 @@ pub(crate) struct Run {
     pub focus_move: Option<FocusMove>,
     /// 前のターンが何かを変えた（早期の `step_done` が意味を持つ）。
     pub turn_mutated: bool,
+    /// `Auto` で、計画と並行して始めた、タスク全体についての `step_done`。
+    pub ahead: Option<DoneAhead>,
     pub view: watch::Sender<View>,
     /// 前の指示の行([`crate::prompt::earlier_lines`])。毎ターンのコンテキストに入れる。
     pub earlier: Vec<String>,
@@ -141,6 +150,7 @@ impl Run {
             last_was_plain_type: false,
             refused: false,
             turn_mutated: false,
+            ahead: None,
             view: watch::Sender::new(View::default()),
             earlier: Vec::new(),
             follow_up: None,
