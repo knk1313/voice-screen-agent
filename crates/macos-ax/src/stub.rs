@@ -88,6 +88,8 @@ impl DriveElementSource {
         None
     }
 
+    pub fn release(&self) {}
+
     pub fn focused_field(&self) -> Option<vsa_types::FocusedField> {
         None
     }

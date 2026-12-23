@@ -603,6 +603,11 @@ impl DriveElementSource {
         self.core.pid()
     }
 
+    /// アプリを手放し、頼んだフルツリーを元に戻す。ブロックする呼び出しである。
+    pub fn release(&self) {
+        self.core.release();
+    }
+
     /// 最前面のアプリの、キーボードの焦点を持つ入力欄(役割と名前だけで、値は読まない)。
     /// 読めないときは `None`。ブロックする呼び出しである。
     pub fn focused_field(&self) -> Option<vsa_types::FocusedField> {
