@@ -138,7 +138,9 @@ private final class HandsFreeSession {
     private var utterances: [Int: Task<Void, Never>] = [:]
     /// 送って、返事を待っている文
     private var sending: [Int: Task<Void, Never>] = [:]
+    /// いちばん新しい発話の番号と、始まった時刻
     private var count = 0
+    private var spokenSince: TimeInterval = 0
     /// いまの発話の、途中までの文
     private var partial = ""
     private var isPausing = false
@@ -153,8 +155,8 @@ private final class HandsFreeSession {
 
     func start() throws {
         let source = MicrophoneSource(
-            onUtterance: { [weak self] audio in
-                Task { @MainActor [weak self] in self?.begin(audio) }
+            onUtterance: { [weak self] id, audio in
+                Task { @MainActor [weak self] in self?.begin(audio, id: id) }
             },
             onPause: { [weak self] pausing in
                 Task { @MainActor [weak self] in self?.pause(pausing) }
@@ -231,15 +233,15 @@ private final class HandsFreeSession {
         }
     }
 
-    private func begin(_ audio: AsyncStream<AudioChunk>) {
+    private func begin(_ audio: AsyncStream<AudioChunk>, id: Int) {
         guard !isStopped else { return }
         let startedAt = Self.now()
         checkOtherApps()
         if pausedBy == nil {
             show(.hearing(""))
         }
-        count += 1
-        let id = count
+        count = id
+        spokenSince = startedAt
         partial = ""
         isPausing = false
         // 話している間に、エージェントの起動とモデルへの接続を済ませる
@@ -268,7 +270,7 @@ private final class HandsFreeSession {
         guard text != partial else { return }
         partial = text
         let silence = UtteranceEnding.silence(after: text)
-        microphone?.endUtterance(afterSilence: silence)
+        microphone?.endUtterance(id, afterSilence: silence)
         // 言い切った形なら、途切れるのも待たずに尋ねておく
         previewIf(isPausing || silence < UtteranceEnding.unfinished)
     }
@@ -280,7 +282,10 @@ private final class HandsFreeSession {
     }
 
     private func previewIf(_ ready: Bool) {
-        guard ready, !partial.isEmpty, pausedBy == nil, !isStopped else { return }
+        guard ready, !partial.isEmpty, !isStopped else { return }
+        // 通話中の言葉は、話し終わったあとに捨てる。その前にも送らない
+        checkOtherApps()
+        guard pausedBy == nil, !usage.overlapped(utteranceStartedAt: spokenSince) else { return }
         agent.previewHeard(partial)
     }
 

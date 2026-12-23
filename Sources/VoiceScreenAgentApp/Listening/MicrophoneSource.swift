@@ -20,7 +20,8 @@ final class MicrophoneSource: @unchecked Sendable {
 
     /// 音の処理の順番を守る。下の変数は、始めたあとはこの中だけで触る
     private let queue = DispatchQueue(label: "VoiceScreenAgent.microphone")
-    private let onUtterance: @Sendable (AsyncStream<AudioChunk>) -> Void
+    /// 発話の番号（1から）と、その音
+    private let onUtterance: @Sendable (Int, AsyncStream<AudioChunk>) -> Void
     /// 話の切れ目に入った（true）か、また話し始めた（false）
     private let onPause: @Sendable (Bool) -> Void
     private let onLost: @Sendable (String) -> Void
@@ -29,10 +30,11 @@ final class MicrophoneSource: @unchecked Sendable {
     private var detector = UtteranceDetector()
     private var lead: [AudioChunk] = []
     private var utterance: AsyncStream<AudioChunk>.Continuation?
+    private var utteranceID = 0
     private var isStopped = false
     private var observer: (any NSObjectProtocol)?
 
-    init(onUtterance: @escaping @Sendable (AsyncStream<AudioChunk>) -> Void,
+    init(onUtterance: @escaping @Sendable (Int, AsyncStream<AudioChunk>) -> Void,
          onPause: @escaping @Sendable (Bool) -> Void,
          onLost: @escaping @Sendable (String) -> Void) {
         self.onUtterance = onUtterance
@@ -51,9 +53,12 @@ final class MicrophoneSource: @unchecked Sendable {
         }
     }
 
-    /// いまの発話を、無音が `seconds` 続いたら終わりとみなす。発話が終われば、元に戻る
-    func endUtterance(afterSilence seconds: Double) {
-        queue.async { self.detector.endSilence = seconds }
+    /// 発話 `id` を、無音が `seconds` 続いたら終わりとみなす。次の発話が始まっていれば、何もしない
+    func endUtterance(_ id: Int, afterSilence seconds: Double) {
+        queue.async {
+            guard id == self.utteranceID else { return }
+            self.detector.endSilence = seconds
+        }
     }
 
     private func close() {
@@ -121,7 +126,8 @@ final class MicrophoneSource: @unchecked Sendable {
             }
             lead = []
             utterance = continuation
-            onUtterance(stream)
+            utteranceID += 1
+            onUtterance(utteranceID, stream)
         }
         if let utterance {
             utterance.yield(chunk)

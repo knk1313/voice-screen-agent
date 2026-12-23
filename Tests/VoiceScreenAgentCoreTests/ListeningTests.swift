@@ -78,7 +78,7 @@ import Testing
         for text in ["メモを開いてください。", "下にスクロールお願いします", "これ消してほしい"] {
             #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.complete, "\(text)")
         }
-        for text in ["Slackを開いて", "この文を読んで。", "閉じて"] {
+        for text in ["Slackを開いて", "この文を読んで。", "閉じて", "田中さんに送って", "音量を落として"] {
             #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.request, "\(text)")
         }
         for text in ["", "て", "メモを", "明日の予定について", "今日は天気がいい", "田中さんだって"] {
