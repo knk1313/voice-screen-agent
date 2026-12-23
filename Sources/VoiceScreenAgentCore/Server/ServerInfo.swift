@@ -19,6 +19,26 @@ public struct AppPaths: Equatable, Sendable {
     /// 動いているサーバーの情報（ポート、プロセスID）
     public var serverInfoFile: URL { supportDirectory.appendingPathComponent("server.json") }
 
+    /// 利用者の決まりごと。1行に1つ。サーバーが指示のたびに読む
+    public var rulesFile: URL { supportDirectory.appendingPathComponent("rules.txt") }
+
+    /// 決まりごとのファイルがなければ、書き方のメモだけを入れて作る。あるファイルには触らない
+    public func createRulesFileIfNeeded() throws {
+        guard !FileManager.default.fileExists(atPath: rulesFile.path) else { return }
+        try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try Data(Self.rulesTemplate.utf8).write(to: rulesFile, options: .withoutOverwriting)
+    }
+
+    static let rulesTemplate = """
+    # いつも守ってほしいことを、1行に1つ書く。# で始まる行は読まない。
+    # 使うのは30行まで。1行が200文字を超えると、その行は使わない。
+    # 例：
+    # メールは Spark を使う
+    # 仕事の予定は、カレンダー「仕事」に入れる
+
+    """
+
     /// 実行のログ（`~/Library/Logs/vsa`）
     public var logsDirectory: URL { home.appendingPathComponent("Library/Logs/vsa", isDirectory: true) }
 

@@ -89,6 +89,8 @@ pub(crate) struct Run {
     pub view: watch::Sender<View>,
     /// 前の指示の行([`crate::prompt::earlier_lines`])。毎ターンのコンテキストに入れる。
     pub earlier: Vec<String>,
+    /// システムプロンプトの末尾に足す決まりごと([`crate::prompt::rules_prompt`])。
+    pub rules: String,
     /// 判定の `Task:` に足す、前の指示の文。
     pub follow_up: Option<String>,
     /// 次の指示が来たので、始めなかったコマンドがある。
@@ -155,6 +157,7 @@ impl Run {
             ahead: None,
             view: watch::Sender::new(View::default()),
             earlier: Vec::new(),
+            rules: String::new(),
             follow_up: None,
             superseded: false,
             retype: RetypeGuard::default(),

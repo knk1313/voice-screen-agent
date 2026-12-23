@@ -17,6 +17,7 @@ pub mod errors;
 pub mod events;
 pub mod guards;
 pub mod http;
+pub mod rules;
 pub mod state;
 pub mod tasks;
 pub mod token;
@@ -183,7 +184,8 @@ impl Server {
         let hub = Arc::new(EventHub::new(cfg.max_subscribers));
         let agent = Arc::new(
             Agent::new(cfg.runtime.clone(), cfg.protect_pids.clone(), hub)
-                .with_grace(cfg.wrap_up_grace),
+                .with_grace(cfg.wrap_up_grace)
+                .with_rules_dir(dir),
         );
         let (tx, _) = watch::channel(false);
         Ok(Self {

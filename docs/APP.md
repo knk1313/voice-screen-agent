@@ -93,7 +93,7 @@ macOS では、ほかのアプリが前面にあるときにポインタの形�
 | 区画 | 項目 |
 | --- | --- |
 | モデル | モデル（既定 `anthropic:claude-haiku-5-5`）、APIキー |
-| 動作 | 自律モード、最大ターン数、制限時間、破壊的な操作の前の待ち、連続入力を速くする（既定でオフ。`--quick-turns`） |
+| 動作 | 自律モード、最大ターン数、制限時間、破壊的な操作の前の待ち、連続入力を速くする（既定でオフ。`--quick-turns`）、決まりごと（`rules.txt`をテキストエディタで開く） |
 | 聞きっぱなしモード | 自動で切るまでの時間（既定5分。すぐ反映する） |
 | 作業中の表示 | ポインタの横の表示（既定でオン。保存しなくてもすぐ反映する） |
 | 許可 | 画面収録、アクセシビリティ、入力監視、マイクの状態と、許可を求めるボタン |
@@ -122,6 +122,7 @@ Linux ではアプリをビルドできず、次の点は macOS でしか確か�
 | APIキー | キーチェーン（汎用パスワード。サービス `io.github.knk1313.voice-screen-agent`、アカウントは `ANTHROPIC_API_KEY` などの環境変数の名前） |
 | ほかの設定 | `UserDefaults`（`io.github.knk1313.voice-screen-agent`） |
 | APIのトークンと動作中の情報 | `~/Library/Application Support/voice-screen-agent/` の `api-token` と `server.json`（サーバーが作る） |
+| 決まりごと | 同じフォルダーの `rules.txt`（利用者が書く。[読み方](design/runtime-and-server.md#決まりごと)） |
 | 実行の記録 | `~/Library/Logs/vsa` |
 
 APIキーはファイルにもログにも書かない。サーバーに渡すときは、標準入力に1行のJSON（`{"ANTHROPIC_API_KEY":"…"}`）で渡す。

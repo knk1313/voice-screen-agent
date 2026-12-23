@@ -71,7 +71,7 @@ fn rig_deciding(
     };
     let hub = Arc::new(EventHub::new(8));
     let events = hub.subscribe().expect("room");
-    let agent = Arc::new(Agent::new(options, Vec::new(), hub));
+    let agent = Arc::new(Agent::new(options, Vec::new(), hub).with_rules_dir(dir.clone()));
     Rig {
         agent,
         planner: fake,
@@ -717,6 +717,28 @@ async fn typed_and_spoken_requests_waiting_together_are_joined() {
         assert!(plan.contains(typed) && plan.contains(spoken), "{plan}");
         r.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edited_rules_reach_the_next_request_without_a_restart() {
+    let r = rig("rules", &[A_DONE, A_DONE], Duration::ZERO);
+    r.send(req(A)).await;
+    r.finished("t_1").await;
+    std::fs::write(
+        r.dir.join(crate::rules::RULES_FILE),
+        "予定は「dele」に入れる\n",
+    )
+    .unwrap();
+    r.send(req("16時にも入れて")).await;
+    r.finished("t_2").await;
+    let calls = r.planner.requests();
+    assert!(!calls[0].system.contains("standing preferences"));
+    assert!(
+        calls[1].system.contains("- \"予定は「dele」に入れる\""),
+        "{}",
+        calls[1].system
+    );
+    r.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

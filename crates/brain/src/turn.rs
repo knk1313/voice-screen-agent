@@ -715,6 +715,7 @@ pub(crate) async fn play_turn(
     if !sh.cfg.asks() {
         system = done_in_last_reply(&system);
     }
+    system.push_str(&run.rules);
     sh.log(
         kinds::TURN,
         json!({
