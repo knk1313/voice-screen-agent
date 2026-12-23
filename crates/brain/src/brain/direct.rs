@@ -1,9 +1,10 @@
 //! モデルを呼ばずに実行するもの。即時コマンドと、計画より先に開くアプリ。
 
 use bytes::Bytes;
-use vsa_types::Frame;
+use vsa_types::{ElementTable, Frame};
 
 use super::*;
+use crate::util::element_name;
 
 /// モデルなしの実行が行うこと。
 pub(super) enum Batch {
@@ -13,6 +14,8 @@ pub(super) enum Batch {
     Commands(Vec<ParsedCommand>),
     /// 即時コマンド。実行のフレームに対して計画する。
     Intent(Intent),
+    /// 名前で見つけた要素を押す、組み立て済みのコマンドと、見つけたフレームと表。
+    Found(SharedFrame, Arc<ElementTable>, ParsedCommand),
 }
 
 impl Batch {
@@ -59,15 +62,19 @@ impl Brain {
         let lines: Option<Vec<&str>> = match &batch {
             #[cfg(test)]
             Batch::Commands(c) => Some(c.iter().map(|c| c.line.as_str()).collect()),
-            Batch::Intent(_) => None,
+            Batch::Intent(_) | Batch::Found(..) => None,
         };
         log_start(&sh, label, Some(lines.unwrap_or_default()));
         let blind = batch.needs_no_screen();
-        if let Some(t) = self.after_input.filter(|_| !blind) {
+        let found = match &batch {
+            Batch::Found(frame, ..) => Some(Arc::clone(frame)),
+            _ => None,
+        };
+        if let Some(t) = self.after_input.filter(|_| !blind && found.is_none()) {
             // 直前の入力の結果が写る前の画面で、コマンドを組み立てない。
             let _ = unless_stopped(&sh, settle_after_input(&sh, t)).await;
         }
-        let frame = match sh.feed.newest() {
+        let frame = match found.or_else(|| sh.feed.newest()) {
             Some(f) => Some(f),
             None if blind => Some(unseen(sh.clock.now())),
             None => unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
@@ -76,7 +83,7 @@ impl Brain {
         };
         let prepared = match frame {
             None => Err(match batch {
-                Batch::Intent(_) => InstantError::NoFrame.to_string(),
+                Batch::Intent(_) | Batch::Found(..) => InstantError::NoFrame.to_string(),
                 #[cfg(test)]
                 Batch::Commands(_) => NO_FRAMES.to_owned(),
             }),
@@ -127,7 +134,10 @@ impl Brain {
                 t.error.as_ref().map(|e| format!("{}: {e}", t.command))
             }
         });
-        if run.superseded {
+        if let Some(line) = run.declined.take() {
+            // 取り消せない操作を、利用者が許可しなかった。
+            result.set(RunStatus::Stopped, declined_summary(&line));
+        } else if run.superseded {
             // 次の指示が来て、始めなかったコマンドがある。済んだとは言えない。
             result.set(RunStatus::Stopped, SUPERSEDED);
             result.error = None;
@@ -148,6 +158,76 @@ impl Brain {
     }
 }
 
+/// 押して何かを起こす要素のロール。入力欄は、クリックのあとに何をしたいのかがわからないので
+/// 入れない。
+const PRESSABLE: &[&str] = &[
+    "AXButton",
+    "AXCheckBox",
+    "AXLink",
+    "AXMenuButton",
+    "AXMenuItem",
+    "AXPopUpButton",
+    "AXRadioButton",
+];
+
+/// 大文字と小文字、空白、末尾の「…」の違いを除いた名前。
+fn plain_name(name: &str) -> String {
+    name.trim()
+        .trim_end_matches(['…', '.'])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// `names` を先頭から順に探し、その名前の押せる要素が1つだけあれば返す。無効な要素も数える。
+/// 2つ以上あるか、表にアプリの要素が載りきっていなければ、どれのことか決められない。
+fn only_named<'a>(table: &'a ElementTable, names: &[String]) -> Option<&'a vsa_types::Element> {
+    if table.truncated {
+        return None;
+    }
+    for name in names {
+        let want = plain_name(name);
+        if want.is_empty() {
+            continue;
+        }
+        let mut hits = table.elements.iter().filter(|e| {
+            PRESSABLE.contains(&e.role.as_str())
+                && element_name(e).is_some_and(|n| plain_name(n) == want)
+        });
+        if let Some(hit) = hits.next() {
+            return (hits.next().is_none() && hit.enabled).then_some(hit);
+        }
+    }
+    None
+}
+
+impl Brain {
+    /// 「保存をクリックして」の「保存」が、いまの画面に1つだけあれば、モデルを呼ばずに押す。
+    /// 判定と確認は、モデルが書いたコマンドと同じゲートを通す。見つからないか迷うときは、
+    /// 何もせずに `None`(モデルに任せる)。
+    pub(super) async fn press_named(&mut self, text: &str) -> Option<RunResult> {
+        let names = instant::named_press(text);
+        let sh = Arc::clone(&self.sh);
+        if names.is_empty() || sh.cfg.mode != Mode::Drive || sh.elements.is_none() {
+            return None;
+        }
+        if let Some(t) = self.after_input {
+            unless_stopped(&sh, settle_after_input(&sh, t)).await?;
+        }
+        let frame = unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
+            .await
+            .flatten()?;
+        if stale_screen(&sh).is_some() {
+            return None;
+        }
+        let table = read_table(&sh, &frame).await?;
+        let id = only_named(&table, &names)?.id;
+        let cmd = ParsedCommand::canonical(Command::PressElement { id }, 0);
+        Some(self.run_batch(text, Batch::Found(frame, table, cmd)).await)
+    }
+}
+
 /// フレームと、その要素テーブル、そのフレームで実行するコマンド。intent は
 /// ユーザーのポインタの位置で計画する。すべてのコマンドは、このフレームに対して
 /// もう一度検査する。`Err` はユーザー向けのメッセージ。
@@ -164,9 +244,14 @@ async fn prepare(
     String,
 > {
     let blind = batch.needs_no_screen();
+    let mut read = None;
     let commands = match batch {
         #[cfg(test)]
         Batch::Commands(c) => c,
+        Batch::Found(_, table, cmd) => {
+            read = Some(table);
+            vec![cmd]
+        }
         Batch::Intent(intent) => {
             let pointer = sh
                 .cursor
@@ -187,7 +272,9 @@ async fn prepare(
             commands.len()
         ));
     }
-    let table = if blind {
+    let table = if read.is_some() {
+        read
+    } else if blind {
         None
     } else {
         read_table(sh, &frame).await

@@ -770,6 +770,83 @@ async fn the_first_screenshot_after_a_blind_open_is_not_the_apps_response() {
     assert!(took >= ms(1200), "waited for the app: {took:?}");
 }
 
+fn with_elements(edit: Option<fn(&mut vsa_types::ElementTable)>) -> Harness {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
+    h.cfg.verify_done = false;
+    h.elements = true;
+    *lock(&h.element_src.edit) = edit;
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_only_button_with_the_spoken_name_is_pressed_without_the_model() {
+    for text in [
+        "search をクリックして",
+        "Searchボタンを押して",
+        "click the Search button",
+    ] {
+        let h = with_elements(None);
+        let r = h.brain().run_request(text).await;
+        assert_eq!(r.status, RunStatus::Done, "{text}: {r:?}");
+        assert_eq!(h.lines(), ["press #1"], "{text}");
+        assert_eq!(h.provider.count(), 0, "{text}");
+        // モデルが書いたコマンドと同じく、ゲートが、要素の名前と指示を見て判定する。
+        let assessed = lock(&h.gate.assessed).clone();
+        assert_eq!(assessed.len(), 1);
+        assert!(assessed[0].context.contains("button \"Search\""));
+        assert!(assessed[0].context.contains(text));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_does_not_settle_on_one_element_goes_to_the_model() {
+    type Edit = Option<fn(&mut vsa_types::ElementTable)>;
+    let twin: Edit = Some(|t| t.elements[2].name = Some("Search".to_owned()));
+    let cut_off: Edit = Some(|t| t.truncated = true);
+    let label: Edit = Some(|t| t.elements[0].role = "AXStaticText".to_owned());
+    for (text, edit) in [
+        ("Searchをクリックして", twin),
+        ("Searchをクリックして", cut_off),
+        ("Searchをクリックして", label),
+        // 名前の一部だけ、無効、入力欄。
+        ("Searをクリックして", None),
+        ("Deleteを押して", None),
+        ("Queryをクリックして", None),
+        ("右上のSearchをクリックして", None),
+    ] {
+        let h = with_elements(edit);
+        let r = h.brain().run_request(text).await;
+        assert_eq!(r.status, RunStatus::Done, "{text}: {r:?}");
+        assert!(h.lines().is_empty(), "{text}: {:?}", h.lines());
+        assert_eq!(h.provider.count(), 1, "{text}");
+    }
+    // 画面を示すだけの Guide と、対象が最前面とは限らない Background でも、モデルに任せる。
+    for mode in [Mode::Guide, Mode::Background] {
+        let mut h = with_elements(None);
+        h.cfg.mode = mode;
+        h.brain().run_request("Searchをクリックして").await;
+        assert!(h.lines().is_empty(), "{mode:?}");
+        assert_eq!(h.provider.count(), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_by_name_the_user_declines_ends_stopped_and_does_not_reach_the_model() {
+    let h = with_elements(None);
+    h.gate.rule(
+        "press",
+        Assessment {
+            asked: true,
+            ..Assessment::deny("the user said no")
+        },
+    );
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert!(r.summary.contains("you did not approve press #1"), "{r:?}");
+    assert!(h.lines().is_empty());
+    assert_eq!(h.provider.count(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_voice_routes_partial_final_queued_and_instant_requests() {
     let h = Harness::dry(vec![

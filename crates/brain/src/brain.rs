@@ -382,7 +382,8 @@ impl Brain {
     /// 入力された、または話された依頼が行うこと。`text` が即時コマンドなら
     /// それ（[`Brain::run_instant`]）、そうでなければプランナーのタスク（[`Brain::run`]）。
     /// 即時コマンドの `open` で、その名前のアプリがなければ、何も実行していないので、
-    /// プランナーに任せる（アプリの代わりにブラウザーで開ける、など）。
+    /// プランナーに任せる（アプリの代わりにブラウザーで開ける、など）。即時コマンドでなくても、
+    /// 名前で指した要素が画面に1つだけあれば、モデルなしで押す。
     pub async fn run_request(&mut self, text: &str) -> RunResult {
         let earlier = self.earlier.clone();
         if let Some(result) = self.run_instant(text).await {
@@ -395,6 +396,8 @@ impl Brain {
                 return result;
             }
             self.earlier = earlier;
+        } else if let Some(result) = self.press_named(text).await {
+            return result;
         }
         self.run(text).await
     }
@@ -568,11 +571,7 @@ impl Brain {
             if let Some(line) = run.declined.take() {
                 // 取り消せない操作を、利用者が許可しなかった。ほかの方法で続けない。
                 sink.release();
-                let summary = format!(
-                    "Not run: you did not approve {}.",
-                    cut(&one_line(&line), 120)
-                );
-                result.set(RunStatus::Stopped, summary);
+                result.set(RunStatus::Stopped, declined_summary(&line));
                 break;
             }
             if let Some(line) = run.repeat_refused.take() {
@@ -744,6 +743,14 @@ fn stale_screen(sh: &Shared) -> Option<String> {
             "screen capture has stopped delivering frames; {screen}, so the agent will not act on it"
         ),
     })
+}
+
+/// 利用者が `line` を許可しなかったときの要約。
+fn declined_summary(line: &str) -> String {
+    format!(
+        "Not run: you did not approve {}.",
+        cut(&one_line(line), 120)
+    )
 }
 
 /// 画面が1枚も届かなかった理由。

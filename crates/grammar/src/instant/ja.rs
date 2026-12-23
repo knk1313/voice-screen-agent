@@ -71,7 +71,7 @@ fn strip_any<'a>(s: &'a str, tails: &[&str]) -> Option<&'a str> {
 }
 
 /// 前のつなぎの言葉と、末尾の句点・丁寧な言い方を落とす。
-fn tidy(text: &str) -> &str {
+pub(super) fn tidy(text: &str) -> &str {
     const MARKS: &[char] = &['。', '、', '．', '.', '!', '！', '?', '？', ' ', '\u{3000}'];
     let mut s = text.trim_matches(MARKS);
     while let Some(rest) = FILLERS.iter().find_map(|f| s.strip_prefix(f)).or_else(|| {

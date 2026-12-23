@@ -995,6 +995,8 @@ pub(crate) struct FakeElements {
     pub focused: Mutex<Option<u32>>,
     /// 読んだ表の #2（`Query`）の値。`None` なら [`table`] のまま。
     pub query: Mutex<Option<String>>,
+    /// 読んだ表に加える変更。
+    pub edit: Mutex<Option<fn(&mut ElementTable)>>,
     newest: Mutex<Option<Arc<ElementTable>>>,
 }
 
@@ -1006,6 +1008,9 @@ impl ElementSource for FakeElements {
         t.focused = *lock(&self.focused);
         if let Some(v) = lock(&self.query).clone() {
             t.elements[1].value = Some(v);
+        }
+        if let Some(edit) = *lock(&self.edit) {
+            edit(&mut t);
         }
         let t = Arc::new(t);
         *lock(&self.newest) = Some(Arc::clone(&t));
