@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LastScroll, LoopCheck};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
 use vsa_macos::{AppInfo, DisplaySwitch, InputTap, MissingPermission, PermissionNeeds};
+use vsa_macos_ax::DriveElementSource;
 use vsa_safety::InputArbiter;
 use vsa_types::{
     Activity, AudioStream, Confirmer, Decider, Effort, ElementSource, EventLog, FrameFeed,
@@ -253,7 +254,10 @@ pub struct Runtime {
     running: AtomicBool,
     run_lock: tokio::sync::Mutex<()>,
     tasks_run: AtomicU32,
-    protected: Mutex<Vec<i32>>,
+    protected: Arc<Mutex<Vec<i32>>>,
+    /// 最前面のアプリの表の元(要素つきの Drive)と、その使われ方([`Runtime::keep_tree`])。
+    elements: Option<Arc<DriveElementSource>>,
+    tree_use: Arc<Mutex<TreeUse>>,
     target: Mutex<Option<AppInfo>>,
     confirmer: Mutex<Option<Arc<dyn Confirmer>>>,
     last_log: Mutex<Option<PathBuf>>,
@@ -483,6 +487,15 @@ impl Runtime {
                 Arc::clone(&notice),
             ));
         }
+        let protected = Arc::new(Mutex::new(protected));
+        let elements = plan.drive_elements.then(|| {
+            let skip = Arc::clone(&protected);
+            Arc::new(DriveElementSource::new(Arc::new(move || {
+                vsa_macos::frontmost_app()
+                    .map(|a| a.pid)
+                    .filter(|p| !lock(&skip).contains(p))
+            })))
+        });
         let log_dir = log_dir(options.log_dir.as_deref());
         let confirmer = options.confirmer.clone();
         Ok(Runtime {
@@ -502,7 +515,9 @@ impl Runtime {
             running: AtomicBool::new(false),
             run_lock: tokio::sync::Mutex::new(()),
             tasks_run: AtomicU32::new(0),
-            protected: Mutex::new(protected),
+            protected,
+            elements,
+            tree_use: Arc::default(),
             target: Mutex::new(target),
             confirmer: Mutex::new(confirmer),
             last_log: Mutex::new(None),
@@ -533,6 +548,7 @@ impl Runtime {
         };
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let result = match self.brain(&stop, ctx.wrap_up) {
             Ok((mut brain, target)) => {
                 brain.set_earlier(ctx.earlier);
@@ -549,7 +565,32 @@ impl Runtime {
             Err(e) => RunResult::failed(e),
         };
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
+        self.keep_tree();
         result
+    }
+
+    /// Electron などのアプリに頼んだフルツリーを、[`TREE_KEEP`] の間は残す。指示のたびに頼み直すと、
+    /// アプリがツリーを作る間、最初のターンの表が遅く、欠ける。そのあと使わなければ元に戻す。
+    fn keep_tree(&self) {
+        let Some(source) = self.elements.clone() else {
+            return;
+        };
+        let tree_use = Arc::clone(&self.tree_use);
+        let Some(mine) = lock(&tree_use).touch() else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(TREE_KEEP).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                // ロックを持ったまま戻す。その間に始まる指示は、戻し終わるのを待って頼み直す。
+                let tree_use = lock(&tree_use);
+                if tree_use.is_last(mine) {
+                    source.release();
+                }
+            })
+            .await;
+        });
     }
 
     /// 指示の始めに、操作するウィンドウがある画面を撮るようにする。`target` は、その指示が
@@ -608,6 +649,7 @@ impl Runtime {
             .brain(&stop, InterruptFlag::new())
             .map_err(RuntimeError::Other)?;
         self.running.store(true, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let (tx, rx) = mpsc::channel(32);
         let pipeline = VoicePipeline::new(
             Arc::clone(&stt),
@@ -633,6 +675,8 @@ impl Runtime {
         *lock(&self.last_scroll) = brain.last_scroll();
         task.abort();
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
+        self.keep_tree();
         Ok(last)
     }
 
@@ -782,12 +826,23 @@ impl Runtime {
         self.arbiter.stop_presses()
     }
 
-    /// 次の指示のために、モデルへの接続を先に開く。直近に使った接続があれば何もしない。
+    /// 次の指示のために、モデルへの接続を先に開き、最前面のアプリに要素のツリーを頼む。
     /// 画面は撮らず、モデルに何も送らない。返すフューチャーは、ランタイムを借りない。
     pub fn warm_up(&self) -> impl Future<Output = ()> + Send + use<> {
         let provider = Arc::clone(&self.models.provider);
+        let source = self.elements.clone().filter(|_| !self.is_running());
+        if source.is_some() {
+            self.keep_tree();
+        }
         async move {
-            let _ = provider.warm_up().await;
+            // 最前面のアプリに、フルツリーを先に頼む。読むのは焦点の欄の役割と名前だけで、
+            // どこにも送らない。
+            let tree = async {
+                if let Some(source) = source {
+                    let _ = tokio::task::spawn_blocking(move || source.focused_field()).await;
+                }
+            };
+            tokio::join!(provider.warm_up(), tree);
         }
     }
 
@@ -809,12 +864,6 @@ impl Runtime {
             .map_err(|e| format!("cannot write a log in {}: {e}", self.log_dir.display()))?;
         *lock(&self.last_log) = Some(file_log.path().to_path_buf());
         let log: Arc<dyn EventLog> = Arc::new(file_log);
-        let front_skip = protected.clone();
-        let front: wiring::FrontPid = Arc::new(move || {
-            vsa_macos::frontmost_app()
-                .map(|a| a.pid)
-                .filter(|p| !front_skip.contains(p))
-        });
         let parts = wiring::sink(
             plan,
             wiring::SinkDeps {
@@ -823,7 +872,7 @@ impl Runtime {
                 stop,
                 interrupt: &self.interrupt,
                 input: &self.input,
-                front: Some(front),
+                source: self.elements.clone(),
             },
         )?;
         let own = if plan.acts() { protected } else { Vec::new() };
@@ -872,6 +921,10 @@ impl Drop for Runtime {
         for t in &self.background {
             t.abort();
         }
+        // アプリに頼んだフルツリーを元に戻す。
+        if let Some(source) = &self.elements {
+            source.release();
+        }
         // キーボードの入力ソースも元に戻す(macOS: メインスレッドは、まだキューを処理して
         // いなければならない。CLI の threads.rs を参照)。
         self.input.shutdown(RELEASE_WAIT);
@@ -886,6 +939,40 @@ pub struct Overheard {
     /// 実行中の指示の訂正である。
     pub corrects: f64,
 }
+
+/// 最前面のアプリの表の元の使われ方。
+#[derive(Default)]
+struct TreeUse {
+    /// 使うたびに増える番号。
+    last: u64,
+    /// 指示を実行中。
+    busy: bool,
+}
+
+impl TreeUse {
+    /// 指示を始める。
+    fn begin(&mut self) {
+        self.last += 1;
+        self.busy = true;
+    }
+
+    /// 指示の合間に使った。その番号。実行中なら `None`(終わったときに数え直す)。
+    fn touch(&mut self) -> Option<u64> {
+        if self.busy {
+            return None;
+        }
+        self.last += 1;
+        Some(self.last)
+    }
+
+    /// `mine` のあとに、だれも使っていない。
+    fn is_last(&self, mine: u64) -> bool {
+        !self.busy && self.last == mine
+    }
+}
+
+/// 指示のあと、アプリに頼んだフルツリーを残しておく時間。
+const TREE_KEEP: Duration = Duration::from_secs(120);
 
 /// 聞こえてきた文の判定を待つ時間。
 const OVERHEARD_WAIT: Duration = Duration::from_secs(5);

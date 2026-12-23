@@ -367,6 +367,26 @@ fn the_full_tree_is_requested_once_per_app_however_often_the_focus_is_read() {
     assert!(turned_on <= 1, "{:?}", w.tree.sets());
 }
 
+/// 手放すと、頼んだフルツリーを元に戻し、次に読むときに頼み直す。
+#[test]
+fn releasing_the_source_restores_the_app_and_the_next_read_starts_over() {
+    let tree = FakeTree::new();
+    let app = tree.add(NodeSpec::new("AXApplication").settable("AXManualAccessibility"));
+    let t = tree.clone();
+    let source = DriveSourceCore::new(
+        Arc::new(|| Some(10)),
+        Arc::new(move |_| Some(t.node(app))),
+        WalkLimits::default(),
+    );
+    let _ = source.focused_field();
+    source.release();
+    source.release();
+    assert_eq!(source.pid(), None);
+    let _ = source.focused_field();
+    let values: Vec<String> = tree.sets().into_iter().map(|(_, _, v)| v).collect();
+    assert_eq!(values, ["true", "false", "true"]);
+}
+
 #[test]
 fn the_focused_field_is_unknown_when_no_app_may_be_read() {
     let (w, source) = world();

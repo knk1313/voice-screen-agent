@@ -240,3 +240,19 @@ fn default_log_dirs() {
     );
     assert_eq!(default_log_dir(false, None, None), PathBuf::from("runs"));
 }
+
+/// 最後に使ってから何もなければ戻す。実行中と、そのあとに使われたときは戻さない。
+#[test]
+fn the_app_tree_is_released_only_after_the_last_use() {
+    let mut u = TreeUse::default();
+    let first = u.touch().expect("idle");
+    assert!(u.is_last(first));
+    let second = u.touch().expect("idle");
+    assert!(!u.is_last(first) && u.is_last(second));
+    u.begin();
+    assert!(!u.is_last(second));
+    assert_eq!(u.touch(), None, "a run is using it");
+    u.busy = false;
+    let after = u.touch().expect("idle");
+    assert!(u.is_last(after) && !u.is_last(second));
+}

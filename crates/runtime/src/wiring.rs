@@ -563,10 +563,6 @@ pub struct SinkParts {
     pub focus: Option<FocusFn>,
 }
 
-/// 最前面のアプリの pid。読んではならない場合(エージェントをホストしているアプリ)
-/// や不明な場合は `None`。
-pub type FrontPid = Arc<dyn Fn() -> Option<i32> + Send + Sync>;
-
 /// 焦点の入力欄を読むフック。実際に入力する Drive の実行(`SinkKind::Hid`)だけに付ける。
 /// dry-run と background では `None`(gate は焦点を「不明」として扱い、一時停止を残す)。
 fn focus_hook(sink: SinkKind, source: &Arc<DriveElementSource>) -> Option<FocusFn> {
@@ -583,8 +579,8 @@ pub struct SinkDeps<'a> {
     /// live のバックエンド。セッションごとに1回だけインストールする。これにより、
     /// kill switch が押さえているものを離せる。
     pub input: &'a SharedInput,
-    /// 要素つきの Drive モード: テーブルを読むアプリ。
-    pub front: Option<FrontPid>,
+    /// 要素つきの Drive モード: 最前面のアプリの表の元。セッションで1つを使い回す。
+    pub source: Option<Arc<DriveElementSource>>,
 }
 
 /// plan が求める command sink。live の sink は `input` を通して送る。
@@ -602,9 +598,9 @@ pub fn sink(plan: &SessionPlan, d: SinkDeps<'_>) -> Result<SinkParts, String> {
     };
     // Drive モード: 実際のポインタで、前面のアプリのテーブルの `#N` を操作する。
     let drive = |exec: EventExecutor| -> SinkParts {
-        match (&d.front, plan.drive_elements) {
-            (Some(front), true) => {
-                let source = Arc::new(DriveElementSource::new(Arc::clone(front)));
+        match (&d.source, plan.drive_elements) {
+            (Some(source), true) => {
+                let source = Arc::clone(source);
                 let sink = DriveExecutor::new(
                     Box::new(exec),
                     Arc::clone(&source),
@@ -1116,7 +1112,7 @@ mod tests {
             stop: &stop,
             interrupt: &interrupt,
             input: &input,
-            front: None,
+            source: None,
         };
         for mode in [Mode::Drive, Mode::Guide] {
             let plan = plan_session(mode, false, PlanOptions::default()).expect("plan");
