@@ -727,6 +727,30 @@ async fn run_instant_waits_for_the_first_frame() {
     assert_eq!(r.error.as_deref(), Some("no screen frame yet"));
 }
 
+/// 休んでいたキャプチャの最初の1枚は、すぐには届かない。アプリを開くだけなら待たない。
+#[tokio::test(start_paused = true)]
+async fn opening_an_app_does_not_wait_for_a_screenshot() {
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.feed = FakeFeed::new(h.clock, W, H);
+    let mut brain = h.brain();
+    // 直前の入力が落ち着くのも待たない。
+    brain.set_after_input(Some(h.clock.now()));
+    let feed = h.feed.clone();
+    let t0 = tokio::time::Instant::now();
+    let (r, ()) = tokio::join!(
+        brain.run_instant("Slackを開いて"),
+        later(500, move || {
+            feed.push(true, None);
+        })
+    );
+    assert_eq!(r.map(|r| r.status), Some(RunStatus::Done));
+    let ran = h.executed();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].line, "open \"Slack\"");
+    assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
+    assert!(h.decider.calls_for("risk").is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_voice_routes_partial_final_queued_and_instant_requests() {
     let h = Harness::dry(vec![

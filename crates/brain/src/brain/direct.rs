@@ -1,5 +1,8 @@
 //! モデルを呼ばずに実行するもの。即時コマンドと、計画より先に開くアプリ。
 
+use bytes::Bytes;
+use vsa_types::Frame;
+
 use super::*;
 
 /// モデルなしの実行が行うこと。
@@ -10,6 +13,31 @@ pub(super) enum Batch {
     Commands(Vec<ParsedCommand>),
     /// 即時コマンド。実行のフレームに対して計画する。
     Intent(Intent),
+}
+
+impl Batch {
+    /// 画面を見なくても組み立てられ、判定もできるか。アプリを開くだけなら、座標も要素も
+    /// 使わず、ゲートも画面を見ない。
+    fn needs_no_screen(&self) -> bool {
+        matches!(self, Self::Intent(Intent::Open { .. }))
+    }
+}
+
+/// 画面を撮る前に実行するコマンドの、ターンのフレームの代わり。
+fn unseen(now: f64) -> SharedFrame {
+    Arc::new(Frame {
+        jpeg: Bytes::new(),
+        width: 1,
+        height: 1,
+        t: now,
+        seq: 0,
+        display: None,
+        changed: false,
+        diff: 0.0,
+        changed_rect: None,
+        changed_in_focus: false,
+        label: String::new(),
+    })
 }
 
 impl Brain {
@@ -34,12 +62,14 @@ impl Brain {
             Batch::Intent(_) => None,
         };
         log_start(&sh, label, Some(lines.unwrap_or_default()));
-        if let Some(t) = self.after_input {
+        let blind = batch.needs_no_screen();
+        if let Some(t) = self.after_input.filter(|_| !blind) {
             // 直前の入力の結果が写る前の画面で、コマンドを組み立てない。
             let _ = unless_stopped(&sh, settle_after_input(&sh, t)).await;
         }
         let frame = match sh.feed.newest() {
             Some(f) => Some(f),
+            None if blind => Some(unseen(sh.clock.now())),
             None => unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
                 .await
                 .flatten(),
@@ -50,7 +80,7 @@ impl Brain {
                 #[cfg(test)]
                 Batch::Commands(_) => NO_FRAMES.to_owned(),
             }),
-            Some(frame) => match stale_screen(&sh) {
+            Some(frame) => match stale_screen(&sh).filter(|_| !blind) {
                 Some(why) => Err(why),
                 None => prepare(&sh, frame, batch).await,
             },
@@ -133,6 +163,7 @@ async fn prepare(
     ),
     String,
 > {
+    let blind = batch.needs_no_screen();
     let commands = match batch {
         #[cfg(test)]
         Batch::Commands(c) => c,
@@ -156,7 +187,11 @@ async fn prepare(
             commands.len()
         ));
     }
-    let table = read_table(sh, &frame).await;
+    let table = if blind {
+        None
+    } else {
+        read_table(sh, &frame).await
+    };
     let cfg = ParserConfig {
         elements: table.clone(),
         ..ParserConfig::pixels(frame.width, frame.height)
