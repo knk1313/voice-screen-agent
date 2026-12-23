@@ -750,6 +750,38 @@ async fn opening_an_app_does_not_wait_for_a_screenshot() {
     assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_search_on_a_named_site_opens_its_result_page_without_a_model() {
+    for (task, line) in [
+        (
+            "Googleで猫を検索して",
+            "open \"https://www.google.com/search?q=%E7%8C%AB\"",
+        ),
+        (
+            "search YouTube for rust & c#",
+            "open \"https://www.youtube.com/results?search_query=rust%20%26%20c%23\"",
+        ),
+    ] {
+        let mut h = Harness::new(Mode::Drive, vec![]);
+        h.feed = FakeFeed::new(h.clock, W, H);
+        let mut brain = h.brain();
+        let feed = h.feed.clone();
+        let t0 = tokio::time::Instant::now();
+        let (r, ()) = tokio::join!(
+            brain.run_request(task),
+            later(500, move || {
+                feed.push(true, None);
+            })
+        );
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(h.provider.count(), 0);
+        let ran = h.executed();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].line, line);
+        assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
+    }
+}
+
 /// 画面を見ずに開いたとき、開いたあとに撮った最初の1枚は、比べる元になる。アプリの反応と
 /// 数えると、次の文字入力が前のアプリに入りうる。
 #[tokio::test(start_paused = true)]

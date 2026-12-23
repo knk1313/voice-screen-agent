@@ -6,6 +6,7 @@
 //! 新しいタブを開いて | タブを閉じて      もう一回 | もっと | もう少し（スクロールのあと）
 //! <キー>を押して                         クリックして | ダブルクリックして | 右クリックして
 //! 「<文>」と入力して                     コピーして | 貼り付けて | 元に戻して | 全部選択して
+//! Googleで<語>を検索して | <語>をググって（[`super::search`]）
 //! ```
 //!
 //! 文のすべてがこの形のときだけ一致する。開くものは [`vsa_types::apps`] の表にある名前だけで、
@@ -15,7 +16,9 @@
 use vsa_types::apps::{Known, spoken};
 use vsa_types::{Key, MouseButton};
 
-use super::{Intent, LastScroll, MAX_NOTCHES, NOTCH_PX, Repeat, chord, press_intent, repeat_of};
+use super::{
+    Intent, LastScroll, MAX_NOTCHES, NOTCH_PX, Repeat, chord, press_intent, repeat_of, search,
+};
 use crate::keys::normalize_key;
 use crate::parse::MAX_TYPE_CHARS;
 
@@ -91,7 +94,7 @@ pub(super) fn tidy(text: &str) -> &str {
 /// `text` が求める即時コマンド。
 pub(super) fn match_intent(text: &str, last: Option<LastScroll>, now: f64) -> Option<Intent> {
     let s = tidy(text);
-    if let Some(intent) = type_intent(s) {
+    if let Some(intent) = type_intent(s).or_else(|| search::ja(s)) {
         return Some(intent);
     }
     // ここから先の形に、意味のある空白はない（音声認識が数字の前などに入れる）。

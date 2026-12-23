@@ -762,13 +762,14 @@ impl Runtime {
 
     /// 聞こえてきた `text` を、判定役に尋ねずに実行してよいか。害の小さい即時コマンド
     /// (スクロールと、頼む形で言ったアプリの起動)だけを受ける。「コピー」「閉じて」のような
-    /// ものは、会話の切れ端でも形が合うので、判定役に尋ねる。
+    /// ものは、会話の切れ端でも形が合うので、判定役に尋ねる。検索は、聞こえた言葉が外のサイトに
+    /// 送られるので、これも尋ねる。
     pub fn is_harmless_request(&self, text: &str) -> bool {
-        use vsa_grammar::instant::{Intent, match_intent};
+        use vsa_grammar::instant::{Intent, is_search_url, match_intent};
         let last = *lock(&self.last_scroll);
         match match_intent(text, last, self.clock.now()) {
             Some(Intent::Scroll { .. }) => true,
-            Some(Intent::Open { .. }) => {
+            Some(Intent::Open { name }) if !is_search_url(&name) => {
                 let said = text.trim_end_matches(|c: char| !c.is_alphanumeric());
                 said.ends_with('て') || said.ends_with("ください") || said.is_ascii()
             }

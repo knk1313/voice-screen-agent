@@ -489,6 +489,7 @@ async fn only_harmless_overheard_commands_skip_the_judge() {
         "エンター押して",
         "全選択",
         "YouTube開く",
+        "Googleで猫を検索して",
     ] {
         let (_, v) = r.send(heard(t)).await;
         assert_eq!(v["disposition"], "ignored", "{t}");

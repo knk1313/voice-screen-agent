@@ -5,6 +5,7 @@
 //! open <app or folder>            scroll up|down [N | a bit | a lot | more]
 //! next tab | previous tab         zoom in | zoom out
 //! press <key chord>               click | double click | right click
+//! search <site> for <query>       google <query>
 //! type <text>                     again | a little more   (after a scroll)
 //! ```
 //!
@@ -18,12 +19,14 @@ use vsa_types::limits::SCROLL_PX_PER_LINE;
 use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
 
 pub use named::{Kind, Named, named_press};
+pub use search::is_search_url;
 
 use crate::keys::{normalize_key, parse_combo};
 use crate::parse::{MAX_OPEN_CHARS, MAX_SCROLL_PX, MAX_TYPE_CHARS};
 
 mod ja;
 mod named;
+mod search;
 
 /// "again" と "a little more" は、スクロールからこの時間内のものだけを数える。
 pub const REPEAT_WINDOW_S: f64 = 15.0;
@@ -198,6 +201,9 @@ pub fn match_intent(text: &str, last_scroll: Option<LastScroll>, now: f64) -> Op
     }
     if verb == "press" && !rest.is_empty() {
         return press_intent(rest);
+    }
+    if let Some(intent) = search::en(&s) {
+        return Some(intent);
     }
     let low = s.to_lowercase();
     let toks: Vec<&str> = low.split_whitespace().collect();
