@@ -18,7 +18,7 @@ pub mod killswitch;
 pub mod wiring;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -255,9 +255,9 @@ pub struct Runtime {
     run_lock: tokio::sync::Mutex<()>,
     tasks_run: AtomicU32,
     protected: Arc<Mutex<Vec<i32>>>,
-    /// 最前面のアプリの表の元(要素つきの Drive)と、使った回数([`Runtime::keep_tree`])。
+    /// 最前面のアプリの表の元(要素つきの Drive)と、その使われ方([`Runtime::keep_tree`])。
     elements: Option<Arc<DriveElementSource>>,
-    tree_uses: Arc<AtomicU64>,
+    tree_use: Arc<Mutex<TreeUse>>,
     target: Mutex<Option<AppInfo>>,
     confirmer: Mutex<Option<Arc<dyn Confirmer>>>,
     last_log: Mutex<Option<PathBuf>>,
@@ -517,7 +517,7 @@ impl Runtime {
             tasks_run: AtomicU32::new(0),
             protected,
             elements,
-            tree_uses: Arc::new(AtomicU64::new(0)),
+            tree_use: Arc::default(),
             target: Mutex::new(target),
             confirmer: Mutex::new(confirmer),
             last_log: Mutex::new(None),
@@ -548,7 +548,7 @@ impl Runtime {
         };
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
-        self.tree_uses.fetch_add(1, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let result = match self.brain(&stop, ctx.wrap_up) {
             Ok((mut brain, target)) => {
                 brain.set_earlier(ctx.earlier);
@@ -565,6 +565,7 @@ impl Runtime {
             Err(e) => RunResult::failed(e),
         };
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
         self.keep_tree();
         result
     }
@@ -575,13 +576,20 @@ impl Runtime {
         let Some(source) = self.elements.clone() else {
             return;
         };
-        let uses = Arc::clone(&self.tree_uses);
-        let mine = uses.fetch_add(1, Ordering::SeqCst) + 1;
+        let tree_use = Arc::clone(&self.tree_use);
+        let Some(mine) = lock(&tree_use).touch() else {
+            return;
+        };
         tokio::spawn(async move {
             tokio::time::sleep(TREE_KEEP).await;
-            if uses.load(Ordering::SeqCst) == mine {
-                let _ = tokio::task::spawn_blocking(move || source.release()).await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                // ロックを持ったまま戻す。その間に始まる指示は、戻し終わるのを待って頼み直す。
+                let tree_use = lock(&tree_use);
+                if tree_use.is_last(mine) {
+                    source.release();
+                }
+            })
+            .await;
         });
     }
 
@@ -641,6 +649,7 @@ impl Runtime {
             .brain(&stop, InterruptFlag::new())
             .map_err(RuntimeError::Other)?;
         self.running.store(true, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let (tx, rx) = mpsc::channel(32);
         let pipeline = VoicePipeline::new(
             Arc::clone(&stt),
@@ -666,6 +675,8 @@ impl Runtime {
         *lock(&self.last_scroll) = brain.last_scroll();
         task.abort();
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
+        self.keep_tree();
         Ok(last)
     }
 
@@ -926,6 +937,37 @@ pub struct Overheard {
     pub addressed: f64,
     /// 実行中の指示の訂正である。
     pub corrects: f64,
+}
+
+/// 最前面のアプリの表の元の使われ方。
+#[derive(Default)]
+struct TreeUse {
+    /// 使うたびに増える番号。
+    last: u64,
+    /// 指示を実行中。
+    busy: bool,
+}
+
+impl TreeUse {
+    /// 指示を始める。
+    fn begin(&mut self) {
+        self.last += 1;
+        self.busy = true;
+    }
+
+    /// 指示の合間に使った。その番号。実行中なら `None`(終わったときに数え直す)。
+    fn touch(&mut self) -> Option<u64> {
+        if self.busy {
+            return None;
+        }
+        self.last += 1;
+        Some(self.last)
+    }
+
+    /// `mine` のあとに、だれも使っていない。
+    fn is_last(&self, mine: u64) -> bool {
+        !self.busy && self.last == mine
+    }
 }
 
 /// 指示のあと、アプリに頼んだフルツリーを残しておく時間。
