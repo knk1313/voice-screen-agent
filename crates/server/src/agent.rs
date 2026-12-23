@@ -31,8 +31,8 @@ use crate::events::EventHub;
 use crate::rules;
 use crate::state::now_rfc3339;
 use crate::tasks::{
-    IfBusy, Outcome, Phase, Record, Registry, Remembered, StopCause, TaskRequest, is_stop_word,
-    normalize,
+    IfBusy, Outcome, Phase, Record, Registry, Remembered, StopCause, TaskRequest, is_spoken_stop,
+    is_stop_word, normalize,
 };
 
 /// 取り消した指示の停止を、実行が終わるまで繰り返す間隔。
@@ -474,8 +474,8 @@ impl Agent {
                 Remembered::Stop(v) => Plan::Stopped(v),
             });
         }
-        // 2. 停止の言葉。
-        if is_stop_word(&req.text) {
+        // 2. 停止の言葉。話し言葉の言い方は、指示が動いているときだけ停止とみなす。
+        if is_stop_word(&req.text) || (inner.reg.cur().is_some() && is_spoken_stop(&req.text)) {
             let (id, stopped) = self.stop_locked(&mut inner);
             let v = json!({ "id": id, "stopped": stopped, "disposition": "stopped" });
             if let Some(r) = rid {
