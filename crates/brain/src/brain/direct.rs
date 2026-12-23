@@ -4,7 +4,7 @@ use bytes::Bytes;
 use vsa_types::{ElementTable, Frame};
 
 use super::*;
-use crate::util::element_name;
+use crate::util::{AbortOnDrop, element_name};
 
 /// モデルなしの実行が行うこと。
 pub(super) enum Batch {
@@ -22,11 +22,45 @@ pub(super) enum Batch {
 const NOT_RUN: &str = "not run: ";
 
 impl Batch {
-    /// 画面を見なくても組み立てられ、判定もできるか。アプリを開くだけなら、座標も要素も
-    /// 使わず、ゲートも画面を見ない。
-    fn needs_no_screen(&self) -> bool {
-        matches!(self, Self::Intent(Intent::Open { .. }))
+    /// 画面を見なくても組み立てられ、判定もできるか。アプリを開くだけのときと、判定の要らない
+    /// キーを押すだけのとき（`auto`）は、座標も要素も使わず、ゲートも画面を見ない。
+    fn needs_no_screen(&self, auto: bool) -> bool {
+        match self {
+            Self::Intent(Intent::Open { .. }) => true,
+            Self::Intent(Intent::Press { keys }) => {
+                let cmd = Command::Press { keys: keys.clone() };
+                auto && (cmd.is_safe_press() || needs_no_judge(&cmd))
+            }
+            _ => false,
+        }
     }
+
+    /// 要素の表が要るか。即時コマンドは要素を番号で指さないので、クリックする点の下の要素の
+    /// 名前を見るときだけ読む。表は、アプリによっては読むのに1秒近くかかる。
+    fn needs_table(&self) -> bool {
+        match self {
+            Self::Intent(intent) => matches!(intent, Intent::Click { .. }),
+            #[cfg(test)]
+            Self::Commands(_) => true,
+            Self::Found(..) => true,
+        }
+    }
+}
+
+/// 利用者が「タブを閉じて」「貼り付けて」のように、それだけを頼んだキー。やり直せるか、頼んだ
+/// とおりのことしか起きないので、`Auto` では危険度を尋ねない。Return と削除のキーは、画面によって
+/// 送信や削除になるので尋ねる。ターミナルへの貼り付けは、ゲートの `finalize` が確認する。
+const ASKED_OUTRIGHT: &[&[&str]] = &[
+    &["cmd", "a"],
+    &["cmd", "v"],
+    &["cmd", "w"],
+    &["cmd", "r"],
+    &["cmd", "m"],
+    &["control", "cmd", "f"],
+];
+
+fn needs_no_judge(cmd: &Command) -> bool {
+    ASKED_OUTRIGHT.iter().any(|keys| cmd.is_combo(keys))
 }
 
 /// 画面を撮る前に実行するコマンドの、ターンのフレームの代わり。
@@ -68,7 +102,8 @@ impl Brain {
             Batch::Intent(_) | Batch::Found(..) => None,
         };
         log_start(&sh, label, Some(lines.unwrap_or_default()));
-        let blind = batch.needs_no_screen();
+        let blind = batch.needs_no_screen(!sh.cfg.asks());
+        let asked_outright = matches!(batch, Batch::Intent(Intent::Press { .. }));
         let found = match &batch {
             Batch::Found(frame, ..) => Some(Arc::clone(frame)),
             _ => None,
@@ -125,9 +160,14 @@ impl Brain {
                 // コンテキストにする。
                 dispatcher
                     .dispatch(Queued {
+                        assess: (asked_outright && !sh.cfg.asks() && needs_no_judge(&cmd.command))
+                            .then(|| {
+                                AbortOnDrop::spawn(std::future::ready(
+                                    vsa_types::Assessment::allow(),
+                                ))
+                            }),
                         cmd,
                         timing,
-                        assess: None,
                     })
                     .await;
             }
@@ -311,7 +351,7 @@ async fn prepare(
     ),
     String,
 > {
-    let blind = batch.needs_no_screen();
+    let needs_table = batch.needs_table();
     let mut read = None;
     let commands = match batch {
         #[cfg(test)]
@@ -342,10 +382,10 @@ async fn prepare(
     }
     let table = if read.is_some() {
         read
-    } else if blind {
-        None
-    } else {
+    } else if needs_table {
         read_table(sh, &frame).await
+    } else {
+        None
     };
     let cfg = ParserConfig {
         elements: table.clone(),

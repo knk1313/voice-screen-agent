@@ -86,6 +86,15 @@ const JA_NOT_LITERAL: &[&str] = &[
     "さっき",
     "先ほど",
     "例の",
+    "自分の",
+    "私の",
+    "わたしの",
+    "僕の",
+    "俺の",
+    "うちの",
+    "前に",
+    "昨日",
+    "検索結果",
     "今の",
     "いまの",
     "同じ",
@@ -193,6 +202,10 @@ pub(super) fn ja(s: &str) -> Option<Intent> {
         .strip_prefix('「')
         .and_then(|q| q.strip_suffix('」'))
         .unwrap_or(query);
+    // 「「猫」と「犬」」のように、囲みが残るもの。
+    if unquoted.contains(['「', '」']) {
+        return None;
+    }
     open_search(engine, unquoted.trim())
 }
 
@@ -425,6 +438,11 @@ mod tests {
             "search google for",
             // 画面や前の話を指す
             "これをググって",
+            "Googleで「猫」と「犬」を検索して",
+            "Googleで自分の名前を検索して",
+            "GitHubで私のリポジトリを検索して",
+            "Amazonで前に買った洗剤を検索して",
+            "Googleで検索結果の2番目を検索して",
             "それをググって",
             "Googleでこの文を検索して",
             "Googleで選択した部分を検索して",
