@@ -8,37 +8,79 @@ use super::ja;
 /// 候補の名前の最大長。長いものは、名前ではなく説明のことが多い。
 const MAX_NAME_CHARS: usize = 40;
 
-/// 押す要素の名前の候補。言われたとおりの名前を先に、「ボタン」などを除いた名前を次に返す。
-/// 押す指示でなければ空。
-pub fn named_press(text: &str) -> Vec<String> {
+/// 押すと言われたものの種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Button,
+    Link,
+}
+
+/// 押す要素の、言われたとおりの名前と、「ボタン」などを除いた名前。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub names: Vec<String>,
+    pub kind: Option<Kind>,
+}
+
+const KINDS: &[(&str, Kind)] = &[
+    ("ボタン", Kind::Button),
+    ("リンク", Kind::Link),
+    (" button", Kind::Button),
+    (" link", Kind::Link),
+];
+
+/// 画面ではなくメニューバーのメニューを指すことが多い名前。メニューバーは要素の表に載らない
+/// ので、ウィンドウの中の同じ名前のボタンと取り違える。
+const MENUS: &[&str] = &[
+    "ファイル",
+    "編集",
+    "表示",
+    "挿入",
+    "フォーマット",
+    "履歴",
+    "ブックマーク",
+    "ウインドウ",
+    "ウィンドウ",
+    "ヘルプ",
+    "file",
+    "edit",
+    "view",
+    "insert",
+    "format",
+    "history",
+    "bookmarks",
+    "window",
+    "help",
+];
+
+/// `text` が、名前で指した1つの要素を押す指示なら、その名前と種類。
+pub fn named_press(text: &str) -> Option<Named> {
     let polite = super::tidy(text);
     let name = if text.is_ascii() {
         english(&polite)
     } else {
         japanese(ja::tidy(text))
-    };
-    let Some(name) = name else {
-        return Vec::new();
-    };
-    let mut names = vec![name];
-    for kind in ["ボタン", "リンク", " button", " link"] {
-        let short = name
-            .len()
-            .checked_sub(kind.len())
-            .filter(|at| {
-                name.get(*at..)
-                    .is_some_and(|k| k.eq_ignore_ascii_case(kind))
-            })
-            .and_then(|at| name.get(..at))
-            .map(|s| s.strip_suffix('の').unwrap_or(s).trim());
-        names.extend(short);
-    }
-    names
+    }?;
+    let split = KINDS.iter().find_map(|(word, kind)| {
+        let at = name.len().checked_sub(word.len())?;
+        let tail = name.get(at..)?;
+        let head = name.get(..at)?;
+        tail.eq_ignore_ascii_case(word)
+            .then(|| (head.strip_suffix('の').unwrap_or(head).trim(), *kind))
+    });
+    let kind = split.map(|(_, k)| k);
+    let names: Vec<String> = [Some(name), split.map(|(n, _)| n)]
         .into_iter()
+        .flatten()
         .map(unquote)
         .filter(|n| !n.is_empty() && n.chars().count() <= MAX_NAME_CHARS)
         .map(str::to_owned)
-        .collect()
+        .collect();
+    let menu = kind.is_none()
+        && names
+            .iter()
+            .any(|n| MENUS.iter().any(|m| n.eq_ignore_ascii_case(m)));
+    (!names.is_empty() && !menu).then_some(Named { names, kind })
 }
 
 fn unquote(name: &str) -> &str {
@@ -55,6 +97,10 @@ fn japanese(s: &str) -> Option<&str> {
         .find_map(|v| s.strip_suffix(v))?
         .trim_end();
     let name = name.strip_suffix('を').unwrap_or(name).trim();
+    // 「Deleteを押して」は、キーのこともボタンのこともある。
+    if ja::is_key_name(name) {
+        return None;
+    }
     let other_click = ["ダブル", "右"].iter().any(|w| {
         name.strip_suffix(w)
             .is_some_and(|n| n.is_empty() || n.ends_with('を'))
@@ -77,28 +123,33 @@ fn english(s: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::named_press;
+    use super::{Kind, named_press};
 
     #[test]
-    fn the_name_is_taken_as_said_and_without_the_word_button() {
-        for (t, want) in [
-            ("保存をクリックして", vec!["保存"]),
-            ("えっと、「次へ」を押してください。", vec!["次へ"]),
-            ("送信ボタンを押して", vec!["送信ボタン", "送信"]),
+    fn the_name_is_taken_as_said_and_without_the_word_for_its_kind() {
+        let (button, link) = (Some(Kind::Button), Some(Kind::Link));
+        for (t, names, kind) in [
+            ("保存をクリックして", vec!["保存"], None),
+            ("えっと、「次へ」を押してください。", vec!["次へ"], None),
+            ("送信ボタンを押して", vec!["送信ボタン", "送信"], button),
             (
-                "キャンセルのボタンをタップして",
-                vec!["キャンセルのボタン", "キャンセル"],
+                "ホームのリンクをタップして",
+                vec!["ホームのリンク", "ホーム"],
+                link,
             ),
-            ("ファイルをクリックして", vec!["ファイル"]),
-            ("click Save", vec!["Save"]),
-            ("please click on the Save As… button", vec![]),
+            ("プロフィールをクリックして", vec!["プロフィール"], None),
+            ("編集ボタンを押して", vec!["編集ボタン", "編集"], button),
+            ("click Save", vec!["Save"], None),
             (
                 "Click the Sign In button",
                 vec!["Sign In button", "Sign In"],
+                button,
             ),
-            ("press the OK button", vec!["OK button", "OK"]),
+            ("press the OK button", vec!["OK button", "OK"], button),
         ] {
-            assert_eq!(named_press(t), want, "{t}");
+            let got = named_press(t).unwrap_or_else(|| panic!("{t}"));
+            assert_eq!(got.names, names, "{t}");
+            assert_eq!(got.kind, kind, "{t}");
         }
     }
 
@@ -112,11 +163,17 @@ mod tests {
             "保存を右クリックして",
             "クリックして",
             "メールを送って、保存をクリックして",
+            // キーのこともある。
+            "Deleteを押して",
+            "右矢印を押して",
+            // メニューバーのこともある。
+            "編集をクリックして",
+            "click File",
             "press enter",
             "scroll down",
             "click",
         ] {
-            assert_eq!(named_press(t), Vec::<String>::new(), "{t}");
+            assert_eq!(named_press(t), None, "{t}");
         }
     }
 }

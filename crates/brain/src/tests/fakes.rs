@@ -131,6 +131,7 @@ pub(crate) fn table(w: u32, h: u32, frame_seq: u64) -> ElementTable {
         value: value.map(str::to_owned),
         enabled,
         rect,
+        front: true,
     };
     ElementTable {
         table_id: 7,

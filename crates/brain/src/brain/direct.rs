@@ -18,6 +18,9 @@ pub(super) enum Batch {
     Found(SharedFrame, Arc<ElementTable>, ParsedCommand),
 }
 
+/// ディスパッチャが何も実行しなかったときの、エラーの始まり。
+const NOT_RUN: &str = "not run: ";
+
 impl Batch {
     /// 画面を見なくても組み立てられ、判定もできるか。アプリを開くだけなら、座標も要素も
     /// 使わず、ゲートも画面を見ない。
@@ -70,6 +73,7 @@ impl Brain {
             Batch::Found(frame, ..) => Some(Arc::clone(frame)),
             _ => None,
         };
+        let named = found.is_some();
         if let Some(t) = self.after_input.filter(|_| !blind && found.is_none()) {
             // 直前の入力の結果が写る前の画面で、コマンドを組み立てない。
             let _ = unless_stopped(&sh, settle_after_input(&sh, t)).await;
@@ -102,6 +106,7 @@ impl Brain {
             }
         };
         result.commands = u32::try_from(commands.len()).unwrap_or(u32::MAX);
+        let sends = commands.iter().any(|c| c.command.is_mutating());
         let now = sh.clock.now();
         let frame_t = frame.t.min(now);
         let mut turn = Turn::new(0, Arc::clone(&frame), table);
@@ -134,8 +139,9 @@ impl Brain {
                 t.error.as_ref().map(|e| format!("{}: {e}", t.command))
             }
         });
-        if let Some(line) = run.declined.take() {
-            // 取り消せない操作を、利用者が許可しなかった。
+        if let Some(line) = run.declined.take().filter(|_| named) {
+            // 取り消せない操作を、利用者が許可しなかった。モデルが書いた `press #N` と同じに
+            // 終える。
             result.set(RunStatus::Stopped, declined_summary(&line));
         } else if run.superseded {
             // 次の指示が来て、始めなかったコマンドがある。済んだとは言えない。
@@ -145,6 +151,13 @@ impl Brain {
             result.fail(RunStatus::Error, problem);
         } else if sh.interrupt.is_set() {
             result.fail(RunStatus::Error, "interrupted");
+        } else if sends && run.last_dispatch_t.is_none() {
+            // 画面が変わったなどの理由で、ディスパッチャが実行しなかった。
+            let why = run
+                .feedback
+                .last()
+                .map_or("the screen changed", String::as_str);
+            result.fail(RunStatus::Error, format!("{NOT_RUN}{why}"));
         } else {
             result.set(RunStatus::Done, label);
         }
@@ -157,6 +170,9 @@ impl Brain {
         finish(&sh, run, result, 0)
     }
 }
+
+/// 名前で探すために、最初のフレームを待つ時間。来なければモデルの経路が待ち、理由を伝える。
+const FIND_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// 押して何かを起こす要素のロール。入力欄は、クリックのあとに何をしたいのかがわからないので
 /// 入れない。
@@ -180,52 +196,104 @@ fn plain_name(name: &str) -> String {
         .collect()
 }
 
-/// `names` を先頭から順に探し、その名前の押せる要素が1つだけあれば返す。無効な要素も数える。
-/// 2つ以上あるか、表にアプリの要素が載りきっていなければ、どれのことか決められない。
-fn only_named<'a>(table: &'a ElementTable, names: &[String]) -> Option<&'a vsa_types::Element> {
+/// `named` の名前の押せる要素が、最前面のウィンドウに1つだけあれば返す。
+///
+/// 同じ名前(か値)の要素は、ロールが違っても、無効でも、後ろのウィンドウにあっても数える。
+/// サイドバーの行「アーカイブ」と、ボタン「アーカイブ」のどちらのことかは、ここでは決められない。
+/// 要素自身の中の文字と絵だけは数えない。表にアプリの要素が載りきっていないときも決めない。
+fn only_named<'a>(
+    table: &'a ElementTable,
+    named: &instant::Named,
+) -> Option<&'a vsa_types::Element> {
     if table.truncated {
         return None;
     }
-    for name in names {
-        let want = plain_name(name);
-        if want.is_empty() {
-            continue;
-        }
-        let mut hits = table.elements.iter().filter(|e| {
-            PRESSABLE.contains(&e.role.as_str())
-                && element_name(e).is_some_and(|n| plain_name(n) == want)
-        });
-        if let Some(hit) = hits.next() {
-            return (hits.next().is_none() && hit.enabled).then_some(hit);
-        }
-    }
-    None
+    let wants: Vec<String> = named
+        .names
+        .iter()
+        .map(|n| plain_name(n))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let same: Vec<_> = table
+        .elements
+        .iter()
+        .filter(|e| {
+            [element_name(e), e.value.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|n| wants.contains(&plain_name(n)))
+        })
+        .collect();
+    let mut hits = same.iter().filter(|e| PRESSABLE.contains(&e.role.as_str()));
+    let hit = *hits.next()?;
+    let part_of_hit = |e: &vsa_types::Element| {
+        matches!(e.role.as_str(), "AXStaticText" | "AXImage") && hit.rect.contains(e.rect.center())
+    };
+    let alone = same.iter().all(|e| e.id == hit.id || part_of_hit(e));
+    let kind_fits = match named.kind {
+        None => true,
+        Some(instant::Kind::Link) => hit.role == "AXLink",
+        Some(instant::Kind::Button) => hit.role != "AXLink",
+    };
+    (alone && kind_fits && hit.enabled && hit.front).then_some(hit)
 }
 
 impl Brain {
     /// 「保存をクリックして」の「保存」が、いまの画面に1つだけあれば、モデルを呼ばずに押す。
-    /// 判定と確認は、モデルが書いたコマンドと同じゲートを通す。見つからないか迷うときは、
-    /// 何もせずに `None`(モデルに任せる)。
+    /// 判定と確認は、モデルが書いたコマンドと同じゲートを通す。見つからないか迷うとき、または
+    /// 画面が変わって押さなかったときは、`None`(モデルに任せる)。
     pub(super) async fn press_named(&mut self, text: &str) -> Option<RunResult> {
-        let names = instant::named_press(text);
+        let named = instant::named_press(text)?;
         let sh = Arc::clone(&self.sh);
-        if names.is_empty() || sh.cfg.mode != Mode::Drive || sh.elements.is_none() {
+        if sh.cfg.mode != Mode::Drive || sh.elements.is_none() {
             return None;
         }
-        if let Some(t) = self.after_input {
-            unless_stopped(&sh, settle_after_input(&sh, t)).await?;
-        }
-        let frame = unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
+        // 指示を打ったときのキーなど、前の指示のあとの入力は、割り込みではない。
+        sh.interrupt.clear();
+        let _ = takeover_cause(&sh);
+        // モデルに回すときのために、接続を先に開いておく。
+        spawn_warm_up(&sh);
+        let found = unless_halted(&sh, find_named(&sh, &named, self.after_input))
             .await
-            .flatten()?;
-        if stale_screen(&sh).is_some() {
+            .flatten();
+        if sh.interrupt.is_set() && !sh.stop.is_stopped() {
+            // 探す間に利用者が操作を始めた。終わるのを待ち、今の画面からモデルに任せる。
+            wait_for_idle(&sh, deadline_after(secs(sh.cfg.max_seconds))).await;
             return None;
         }
-        let table = read_table(&sh, &frame).await?;
-        let id = only_named(&table, &names)?.id;
-        let cmd = ParsedCommand::canonical(Command::PressElement { id }, 0);
-        Some(self.run_batch(text, Batch::Found(frame, table, cmd)).await)
+        let (frame, table, cmd) = found?;
+        let earlier = self.earlier.clone();
+        let result = self.run_batch(text, Batch::Found(frame, table, cmd)).await;
+        let not_run = result.status == RunStatus::Error
+            && result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(NOT_RUN));
+        if not_run {
+            self.earlier = earlier;
+            return None;
+        }
+        Some(result)
     }
+}
+
+/// `named` を押すコマンドと、それを見つけたフレームと表。
+async fn find_named(
+    sh: &Shared,
+    named: &instant::Named,
+    after_input: Option<f64>,
+) -> Option<(SharedFrame, Arc<ElementTable>, ParsedCommand)> {
+    if let Some(t) = after_input {
+        settle_after_input(sh, t).await;
+    }
+    let frame = sh.feed.wait_first(FIND_WAIT).await?;
+    if stale_screen(sh).is_some() {
+        return None;
+    }
+    let table = read_table(sh, &frame).await?;
+    let id = only_named(&table, named)?.id;
+    let cmd = ParsedCommand::canonical(Command::PressElement { id }, 0);
+    Some((frame, table, cmd))
 }
 
 /// フレームと、その要素テーブル、そのフレームで実行するコマンド。intent は

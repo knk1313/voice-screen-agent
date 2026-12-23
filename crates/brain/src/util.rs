@@ -466,6 +466,7 @@ mod tests {
             value: None,
             enabled: true,
             rect,
+            front: true,
         }
     }
 

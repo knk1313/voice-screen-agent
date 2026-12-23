@@ -815,6 +815,7 @@ pub(crate) fn build_table<N>(
             value: c.value,
             enabled: c.snapshot.enabled,
             rect: c.rect,
+            front: c.window == 0,
         });
         entries.push((c.node, c.snapshot));
     }

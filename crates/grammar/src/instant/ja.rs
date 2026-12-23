@@ -307,6 +307,11 @@ fn key_intent(s: &str) -> Option<Intent> {
         .filter(clear)
 }
 
+/// 「`name`キーを押して」が、1つのキーか組み合わせになるか。
+pub(super) fn is_key_name(name: &str) -> bool {
+    key_intent(&format!("{name}キーを押して")).is_some()
+}
+
 fn repeat_word(s: &str) -> Option<Repeat> {
     let s = s.strip_suffix("スクロールして").unwrap_or(s);
     match s {

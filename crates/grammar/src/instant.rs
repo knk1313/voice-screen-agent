@@ -17,7 +17,7 @@ use vsa_types::apps::Known;
 use vsa_types::limits::SCROLL_PX_PER_LINE;
 use vsa_types::{Command, Key, MouseButton, ParsedCommand, Point};
 
-pub use named::named_press;
+pub use named::{Kind, Named, named_press};
 
 use crate::keys::{normalize_key, parse_combo};
 use crate::parse::{MAX_OPEN_CHARS, MAX_SCROLL_PX, MAX_TYPE_CHARS};

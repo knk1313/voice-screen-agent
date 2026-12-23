@@ -804,10 +804,22 @@ async fn a_name_that_does_not_settle_on_one_element_goes_to_the_model() {
     let twin: Edit = Some(|t| t.elements[2].name = Some("Search".to_owned()));
     let cut_off: Edit = Some(|t| t.truncated = true);
     let label: Edit = Some(|t| t.elements[0].role = "AXStaticText".to_owned());
+    // サイドバーの行、値が同じ欄、後ろのウィンドウのボタン。
+    let row: Edit = Some(|t| {
+        t.elements[2].role = "AXCell".to_owned();
+        t.elements[2].name = Some("Search".to_owned());
+    });
+    let value: Edit = Some(|t| t.elements[1].value = Some("search".to_owned()));
+    let behind: Edit = Some(|t| t.elements[0].front = false);
     for (text, edit) in [
         ("Searchをクリックして", twin),
         ("Searchをクリックして", cut_off),
         ("Searchをクリックして", label),
+        ("Searchをクリックして", row),
+        ("Searchをクリックして", value),
+        ("Searchをクリックして", behind),
+        // ボタンしかないのに、リンクと言われた。
+        ("Searchのリンクをクリックして", None),
         // 名前の一部だけ、無効、入力欄。
         ("Searをクリックして", None),
         ("Deleteを押して", None),
@@ -828,6 +840,46 @@ async fn a_name_that_does_not_settle_on_one_element_goes_to_the_model() {
         assert!(h.lines().is_empty(), "{mode:?}");
         assert_eq!(h.provider.count(), 1, "{mode:?}");
     }
+}
+
+/// ボタンの中の文字は、別の要素ではない。
+#[tokio::test(start_paused = true)]
+async fn the_label_inside_the_button_does_not_make_the_name_ambiguous() {
+    let h = with_elements(Some(|t| {
+        t.elements[2].role = "AXStaticText".to_owned();
+        t.elements[2].name = Some("Search".to_owned());
+        t.elements[2].rect = t.elements[0].rect;
+    }));
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["press #1"]);
+}
+
+/// 指示をキーボードで打つと、始まる前に割り込みのフラグが立つ。
+#[tokio::test(start_paused = true)]
+async fn input_before_the_request_does_not_turn_off_a_press_by_name() {
+    let h = with_elements(None);
+    h.interrupt.set();
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["press #1"]);
+    assert_eq!(h.provider.count(), 0);
+}
+
+/// 押さなかったのに「完了」と言わない。何も送っていないので、モデルがやり直す。
+#[tokio::test(start_paused = true)]
+async fn a_press_by_name_that_was_not_sent_goes_to_the_model() {
+    let mut h = with_elements(None);
+    h.can_act = Some(std::sync::Arc::new(|| Err("secure input is on".to_owned())));
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert!(h.lines().is_empty());
+    assert_eq!(h.provider.count(), 1, "{r:?}");
+    // 即時コマンドも、実行しなかったなら「完了」と言わない。
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.can_act = Some(std::sync::Arc::new(|| Err("secure input is on".to_owned())));
+    let r = h.brain().run_request("scroll down").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    assert!(h.lines().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

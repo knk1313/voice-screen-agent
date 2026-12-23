@@ -59,6 +59,7 @@ pub(crate) fn table() -> Arc<ElementTable> {
         value: None,
         enabled,
         rect: Rect::new(10, 10, 50, 20),
+        front: true,
     };
     Arc::new(ElementTable {
         table_id: 7,
