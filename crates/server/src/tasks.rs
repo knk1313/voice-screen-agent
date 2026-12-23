@@ -536,13 +536,9 @@ impl Registry {
         self.queued.as_deref()
     }
 
-    /// 順番待ちの指示が、聞こえてきた文から作ったものなら、その文。
-    pub fn queued_heard(&self) -> Option<&str> {
-        self.queued
-            .as_deref()
-            .and_then(|id| self.get(id))
-            .filter(|r| r.heard)
-            .map(|r| r.text.as_str())
+    /// 順番待ちの指示の記録。
+    pub fn waiting(&self) -> Option<&Record> {
+        self.queued.as_deref().and_then(|id| self.get(id))
     }
 
     pub fn set_queued(&mut self, id: Option<String>) {

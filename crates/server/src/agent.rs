@@ -226,7 +226,8 @@ enum Verdict<'a> {
 struct Heard<'a> {
     /// 判定を始めたときの [`Agent::stop_epoch`]。
     epoch: (u64, u64),
-    corrects: bool,
+    /// 訂正なら、その相手の指示(判定を始めたときに実行中だったもの)。
+    corrects: Option<String>,
     /// 記録するまで、次の文を判定させない。
     _turn: tokio::sync::MutexGuard<'a, ()>,
 }
@@ -326,6 +327,11 @@ impl Agent {
         if self.runtime().is_some() {
             return Vec::new();
         }
+        merge_problems(self.lacking(), lock(&self.start_error).clone())
+    }
+
+    /// 起動しなくてもわかる不足(キー、許可)。
+    fn lacking(&self) -> Vec<Problem> {
         let o = &self.options;
         let cfg = wiring::model_config(&o.key_envs, &o.base_urls, o.key_lookup.as_ref());
         let present = |n: &str| wiring::key_is_set(o.key_lookup.as_ref(), n);
@@ -336,8 +342,7 @@ impl Agent {
         } else {
             Permissions::default()
         };
-        let stat = static_problems(&Needs::of(o), key.as_deref(), &have, macos);
-        merge_problems(stat, lock(&self.start_error).clone())
+        static_problems(&Needs::of(o), key.as_deref(), &have, macos)
     }
 
     /// 起動しなくても確かにわかる、指示を受けられない理由(キーがない)。
@@ -525,10 +530,12 @@ impl Agent {
         if self.stop_epoch() != epoch {
             return Ok(Verdict::Ignored(None));
         }
-        // 独り言をきっかけに、許可のダイアログを出さない。
-        let problems = self.problems();
-        if !problems.is_empty() {
-            return Err(ApiError::not_ready(problems));
+        // 独り言をきっかけに、許可のダイアログを出さない。前の起動の失敗は理由にせず、また試す。
+        if self.runtime().is_none() {
+            let lacking = self.lacking();
+            if !lacking.is_empty() {
+                return Err(ApiError::not_ready(lacking));
+            }
         }
         // リクエストが切れても、起動は途中でやめない。
         let agent = Arc::clone(self);
@@ -538,12 +545,12 @@ impl Agent {
         if rt.is_harmless_request(&req.text) {
             return Ok(Verdict::Request(Some(Heard {
                 epoch,
-                corrects: false,
+                corrects: None,
                 _turn: turn,
             })));
         }
-        let (context, busy) = self.heard_context();
-        let Some(p) = rt.overheard(&req.text, &context, busy).await else {
+        let (context, running) = self.heard_context();
+        let Some(p) = rt.overheard(&req.text, &context, running.is_some()).await else {
             return Ok(Verdict::Ignored(Some("指示かどうかを判定できなかった")));
         };
         if p.addressed < HEARD_THRESHOLD {
@@ -551,12 +558,12 @@ impl Agent {
         }
         Ok(Verdict::Request(Some(Heard {
             epoch,
-            corrects: p.corrects >= CORRECTS_THRESHOLD,
+            corrects: running.filter(|_| p.corrects >= CORRECTS_THRESHOLD),
             _turn: turn,
         })))
     }
 
-    /// 止められた回数(停止、停止の言葉、停止キー、[`Agent::forget_heard`])。
+    /// 止められた回数。前が停止、停止の言葉、[`Agent::forget_heard`]、後ろが停止キー。
     fn stop_epoch(&self) -> (u64, u64) {
         (
             self.stops.load(Ordering::SeqCst),
@@ -570,16 +577,17 @@ impl Agent {
         self.stops.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 判定役に渡す、実行中か直前の指示と、実行中か。訂正や追加(「やっぱり16時で」)を見分けるため。
-    fn heard_context(&self) -> (String, bool) {
+    /// 判定役に渡す、実行中か直前の指示と、実行中の指示のID。訂正や追加(「やっぱり16時で」)を見分けるため。
+    fn heard_context(&self) -> (String, Option<String>) {
         let inner = lock(&self.inner);
         let quoted = |r: &Record| Value::from(r.text.as_str()).to_string();
         if let Some(r) = inner.reg.cur().and_then(|id| inner.reg.get(id)) {
-            let next = inner.reg.queued_heard().map_or_else(String::new, |t| {
-                format!(" Next it will do: {}.", Value::from(t))
-            });
+            let next = inner
+                .reg
+                .waiting()
+                .map_or_else(String::new, |q| format!(" Next it will do: {}.", quoted(q)));
             let now = format!("The assistant is now working on: {}.{next}", quoted(r));
-            return (now, true);
+            return (now, Some(r.id.clone()));
         }
         let last = inner
             .reg
@@ -588,7 +596,7 @@ impl Agent {
             .map_or_else(String::new, |r| {
                 format!("Moments ago it finished: {}.", quoted(r))
             });
-        (last, false)
+        (last, None)
     }
 
     /// 鍵の中で決めて、記録し、指示のフューチャーを始める。
@@ -637,7 +645,12 @@ impl Agent {
             return Ok(Plan::Duplicate(id));
         }
         let cur = inner.reg.cur().map(str::to_owned);
-        if cur.is_some() && req.if_busy == IfBusy::Reject {
+        let if_busy = if req.heard {
+            IfBusy::Follow
+        } else {
+            req.if_busy
+        };
+        if cur.is_some() && if_busy == IfBusy::Reject {
             return Err(ApiError::new(ErrorCode::Busy));
         }
         if let Some(e) = self.key_missing() {
@@ -681,11 +694,20 @@ impl Agent {
             };
             return Ok(Plan::Started(id, start));
         };
-        // 続けて話した指示は、実行中の指示を終わらせずに待つ(訂正なら引き継ぐ)。待っている
-        // 間にまた話したら、1つの指示につなげる。
-        let after = heard.is_some_and(|h| !h.corrects);
-        let text = match inner.reg.queued_heard().filter(|_| req.heard) {
-            Some(waiting) => format!("{waiting}\n{}", req.text),
+        // 話した指示は、ほかの指示を打ち切らず、ほかの指示に消されもしない。待っている指示が
+        // あれば(どちらかを話したなら)、1つの指示につなげる。
+        let waiting = inner
+            .reg
+            .waiting()
+            .filter(|q| req.heard || (q.heard && if_busy != IfBusy::Replace))
+            .map(|q| (q.text.clone(), q.replaces.is_some()));
+        // 実行中の指示を終わらせずに待つか。訂正なら引き継ぐ。判定の間に訂正の相手が終わって
+        // いたら、訂正ではなく次の指示として待つ。つなげる相手がもう引き継ぐ形なら、それに従う。
+        let after = heard.is_some_and(|h| h.corrects.as_ref() != Some(&cur))
+            && !waiting.as_ref().is_some_and(|(_, takes_over)| *takes_over);
+        let joined = waiting.is_some();
+        let text = match waiting {
+            Some((first, _)) => format!("{first}\n{}", req.text),
             None => req.text.clone(),
         };
         // Running か Closing -> Closing(`after` なら Running のまま)。
@@ -698,13 +720,13 @@ impl Agent {
         }
         inner.reg.set_queued(Some(id.clone()));
         if let Some(r) = inner.reg.get_mut(&id) {
-            r.heard = req.heard;
+            r.heard = req.heard || joined;
         }
         if !after && let Some(r) = inner.reg.get_mut(&cur) {
             r.replaced_by = Some(id.clone());
         }
         if !after && let Some(s) = inner.slots.get(&cur) {
-            match req.if_busy {
+            match if_busy {
                 IfBusy::Replace => {
                     if let Some(r) = inner.reg.get_mut(&cur)
                         && r.stop_cause.is_none()
@@ -971,7 +993,6 @@ impl Agent {
     /// 利用者が止めた。順番待ちの指示を始めずに終え、それを指す `replaced_by` を消し、
     /// 止める前に受けた文を二度押しの相手から外す。順番待ちがあれば true。
     fn drop_queued_by_user(&self, inner: &mut Inner) -> bool {
-        self.stops.fetch_add(1, Ordering::SeqCst);
         inner.reg.forget_last_received();
         let Some(q) = inner.reg.take_queued() else {
             return false;
@@ -983,6 +1004,7 @@ impl Agent {
 
     /// 実行中の指示を止め、順番待ちの指示を始めずに終える。(止めた指示のID、何か止めたか)。
     fn stop_locked(&self, inner: &mut Inner) -> (Option<String>, bool) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
         let mut any = self.drop_queued_by_user(inner);
         let cur = inner.reg.cur().map(str::to_owned);
         // 置き換えられて終わりかけの指示も含め、終わっていない指示をすべて止める。

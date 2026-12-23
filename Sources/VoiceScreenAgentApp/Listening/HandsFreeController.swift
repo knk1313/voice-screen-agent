@@ -99,9 +99,10 @@ final class HandsFreeController: ObservableObject {
                     if let message { self.phase = .failed(message) }
                 }
                 session.onAccepted = { [weak self] in self?.onAccepted?() }
+                // 通話中なら、start がすぐに「聞きません」に変える
+                self.phase = .listening
                 try session.start()
                 self.session = session
-                self.phase = .listening
             } catch {
                 self.fail("聞き始められませんでした：\(error.localizedDescription)", generation: current)
             }
