@@ -267,18 +267,20 @@ private final class HandsFreeSession {
         show(.hearing(text))
         guard text != partial else { return }
         partial = text
-        microphone?.endUtterance(afterSilence: UtteranceEnding.silence(after: text))
-        previewIfPausing()
+        let silence = UtteranceEnding.silence(after: text)
+        microphone?.endUtterance(afterSilence: silence)
+        // 言い切った形なら、途切れるのも待たずに尋ねておく
+        previewIf(isPausing || silence < UtteranceEnding.unfinished)
     }
 
     /// 話の切れ目に入ったら、指示かどうかの判定を先に始めてもらう。話し終わるのを待つ間に答えが出る
     private func pause(_ pausing: Bool) {
         isPausing = pausing
-        previewIfPausing()
+        previewIf(pausing)
     }
 
-    private func previewIfPausing() {
-        guard isPausing, !partial.isEmpty, pausedBy == nil, !isStopped else { return }
+    private func previewIf(_ ready: Bool) {
+        guard ready, !partial.isEmpty, pausedBy == nil, !isStopped else { return }
         agent.previewHeard(partial)
     }
 
