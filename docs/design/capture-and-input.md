@@ -13,7 +13,6 @@ Freefallの対応箇所：`capture/gate.py`、`ring.py`、`capturer.py`、Swift�
 | 項目 | 既定 | 意味 |
 | --- | --- | --- |
 | `fps` | 4 | 指示を実行している間の取得の頻度 |
-| `idle_fps` | 1 | 待機中の頻度 |
 | `max_edge` | 1008 | 縮めたあとの長辺（px）。環境変数`VSA_MAX_EDGE` |
 | `jpeg_quality` | 70 | モデルに送るJPEGの品質。環境変数`VSA_JPEG_QUALITY` |
 | `threshold` | 1.5 | 変化とみなす点数 |
@@ -38,7 +37,7 @@ Freefallの対応箇所：`capture/gate.py`、`ring.py`、`capturer.py`、Swift�
 - `FrameRing`は繰り返し読まずに待つ（`tokio::sync::Notify`か`watch`）。`wait_change_after`は、確かめてから待つまでの間に入ったフレームを取りこぼしてはいけない
 - `FrameRing::push`が通し番号（`seq`）を付ける。`set_error`は、今の取得の失敗をブレインに見せる（`FrameFeed::last_error`）
 - キャプチャのスレッドは、取得のエラーで止まらない。`last_failure`とリングのエラーに記録して続け、パニックしない。許可のエラーは1回だけはっきり知らせ、`permission_backoff`のあとに取り直す。落とされたら、固まった取得を最大`join_wait`待って、すぐ止まる
-- `set_active(false)`で待機中の頻度に落とす。実行中の指示があるときだけ`true`にする。`true`にしたらすぐ起きる
+- `set_active(false)`の間は、1枚も撮らずに眠る。待機中にCPUを使わず、macOSの画面収録の表示も出さないためである。実行中の指示があるときだけ`true`にする。`true`にすると、休む前のフレームを捨ててすぐ起きる。古い画面を今の画面と取り違えないためである
 
 ### 再生（`ReplayGrabber`）
 

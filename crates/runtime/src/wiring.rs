@@ -493,16 +493,18 @@ pub fn focus_area(plan: &SessionPlan, skip_pids: Vec<i32>) -> Option<FocusAreaFn
     })
 }
 
-/// 新しい ring へのキャプチャを開始する。run が始まるまでは、アイドル時のレートで。
+/// 新しい ring へのキャプチャを用意する。run が始まるまでは、1枚も撮らない。
 pub fn start_capture(
     grabber: Box<dyn ScreenGrabber>,
     clock: SessionClock,
     focus: Option<FocusAreaFn>,
 ) -> (Arc<FrameRing>, Capturer) {
     let ring = Arc::new(FrameRing::new(RING_SIZE));
-    let cfg = CaptureConfig::from_env();
+    let cfg = CaptureConfig {
+        start_idle: true,
+        ..CaptureConfig::from_env()
+    };
     let capturer = Capturer::start_with_focus(grabber, Arc::clone(&ring), clock, cfg, focus);
-    capturer.set_active(false);
     (ring, capturer)
 }
 
