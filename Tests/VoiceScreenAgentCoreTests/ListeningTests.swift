@@ -53,6 +53,39 @@ import Testing
         #expect(feed(&d, -15, seconds: 1) == [.opened])
     }
 
+    @Test func 言い切った文なら早く終わり_次の発話では元に戻る() {
+        var d = UtteranceDetector()
+        #expect(feed(&d, -70, seconds: 1) == [])
+        #expect(feed(&d, -25, seconds: 1) == [.opened])
+        #expect(!d.isPausing)
+        #expect(feed(&d, -70, seconds: 0.36) == [])
+        #expect(d.isPausing)
+        #expect(feed(&d, -25, seconds: 0.2) == [])
+        #expect(!d.isPausing)
+        d.endSilence = UtteranceEnding.silence(after: "Slackを開いてください")
+        #expect(feed(&d, -70, seconds: 0.56) == [.closed])
+        // 終わったあとに届いた文の長さは、次の発話に使わない
+        d.endSilence = UtteranceEnding.stop
+        #expect(feed(&d, -25, seconds: 1) == [.opened])
+        #expect(feed(&d, -70, seconds: 0.8) == [])
+        #expect(feed(&d, -70, seconds: 0.4) == [.closed])
+    }
+
+    @Test func 文の終わり方で_待つ長さを変える() {
+        for text in ["止めて", "止めて。", "Stop", "ちょっと待って"] {
+            #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.stop, "\(text)")
+        }
+        for text in ["メモを開いてください。", "下にスクロールお願いします", "これ消してほしい"] {
+            #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.complete, "\(text)")
+        }
+        for text in ["Slackを開いて", "この文を読んで。", "閉じて"] {
+            #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.request, "\(text)")
+        }
+        for text in ["", "て", "メモを", "明日の予定について", "今日は天気がいい", "田中さんだって"] {
+            #expect(UtteranceEnding.silence(after: text) == UtteranceEnding.unfinished, "\(text)")
+        }
+    }
+
     @Test func 指示がないまま時間がたつと切る() {
         var idle = IdleLimit(now: 100)
         #expect(!idle.isOver(now: 399, minutes: 5))

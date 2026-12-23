@@ -129,6 +129,18 @@ public struct APIClient: Sendable {
                            as: OKResponse.self, session: Self.urgent)
     }
 
+    /// 話し終わる前の文が指示かどうかを、先に判定させる。何も実行しない
+    public func previewHeard(_ text: String) async throws {
+        struct Request: Encodable {
+            let text: String
+        }
+        struct Response: Decodable {
+            let judging: Bool
+        }
+        let body = try JSONEncoder().encode(Request(text: text))
+        _ = try await send("POST", "/v1/heard/preview", body: body, timeout: Self.defaultTimeout, as: Response.self)
+    }
+
     private struct OKResponse: Decodable {
         let ok: Bool
     }

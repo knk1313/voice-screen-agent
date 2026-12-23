@@ -139,6 +139,9 @@ private final class HandsFreeSession {
     /// 送って、返事を待っている文
     private var sending: [Int: Task<Void, Never>] = [:]
     private var count = 0
+    /// いまの発話の、途中までの文
+    private var partial = ""
+    private var isPausing = false
     private var resetTask: Task<Void, Never>?
     private var isStopped = false
 
@@ -152,6 +155,9 @@ private final class HandsFreeSession {
         let source = MicrophoneSource(
             onUtterance: { [weak self] audio in
                 Task { @MainActor [weak self] in self?.begin(audio) }
+            },
+            onPause: { [weak self] pausing in
+                Task { @MainActor [weak self] in self?.pause(pausing) }
             },
             onLost: { [weak self] message in
                 Task { @MainActor [weak self] in self?.onEnd?(message) }
@@ -234,6 +240,10 @@ private final class HandsFreeSession {
         }
         count += 1
         let id = count
+        partial = ""
+        isPausing = false
+        // 話している間に、エージェントの起動とモデルへの接続を済ませる
+        agent.prepare()
         let before = previous
         let task = Task { [weak self, recognizer] in
             let text: Result<String, any Error>
@@ -255,10 +265,28 @@ private final class HandsFreeSession {
     private func showPartial(_ text: String, of id: Int) {
         guard id == count, utterances[id] != nil, pausedBy == nil else { return }
         show(.hearing(text))
+        guard text != partial else { return }
+        partial = text
+        microphone?.endUtterance(afterSilence: UtteranceEnding.silence(after: text))
+        previewIfPausing()
+    }
+
+    /// 話の切れ目に入ったら、指示かどうかの判定を先に始めてもらう。話し終わるのを待つ間に答えが出る
+    private func pause(_ pausing: Bool) {
+        isPausing = pausing
+        previewIfPausing()
+    }
+
+    private func previewIfPausing() {
+        guard isPausing, !partial.isEmpty, pausedBy == nil, !isStopped else { return }
+        agent.previewHeard(partial)
     }
 
     private func finish(_ result: Result<String, any Error>, startedAt: TimeInterval, id: Int) {
         utterances[id] = nil
+        if id == count {
+            isPausing = false
+        }
         checkOtherApps()
         guard !usage.overlapped(utteranceStartedAt: startedAt) else {
             if id == count { show(resting) }

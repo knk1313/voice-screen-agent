@@ -222,6 +222,25 @@ enum Verdict<'a> {
     Ignored(Option<&'static str>),
 }
 
+/// 話し終わる前に始めた判定([`Agent::preview_heard`])。
+struct Preview {
+    text: String,
+    /// 判定の材料。変わっていたら、答えを使わない。
+    context: (String, Option<String>),
+    answer: tokio::task::JoinHandle<Option<vsa_runtime::Overheard>>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.answer.abort();
+    }
+}
+
+/// 句読点と空白を除いた文。話し終わると、音声認識が足したり変えたりする。
+fn spoken_part(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
 /// 判定を通った文。
 struct Heard<'a> {
     /// 判定を始めたときの [`Agent::stop_epoch`]。
@@ -274,6 +293,8 @@ pub struct Agent {
     heard_turn: tokio::sync::Mutex<()>,
     /// 判定を待てる文の数。
     heard_places: tokio::sync::Semaphore,
+    /// 話し終わる前に始めた、いちばん新しい判定。
+    preview: Mutex<Option<Preview>>,
     /// 止められた回数。判定の間に止められたことを見分ける。
     stops: AtomicU64,
     /// 終了が始まった。もうランタイムを起動しない。
@@ -300,6 +321,7 @@ impl Agent {
             start_lock: tokio::sync::Mutex::new(()),
             heard_turn: tokio::sync::Mutex::new(()),
             heard_places: tokio::sync::Semaphore::new(HEARD_PLACES),
+            preview: Mutex::new(None),
             stops: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             start_error: Mutex::new(None),
@@ -550,7 +572,7 @@ impl Agent {
             })));
         }
         let (context, running) = self.heard_context();
-        let Some(p) = rt.overheard(&req.text, &context, running.is_some()).await else {
+        let Some(p) = self.judge_heard(&rt, &req.text, &context, &running).await else {
             return Ok(Verdict::Ignored(Some("指示かどうかを判定できなかった")));
         };
         if p.addressed < HEARD_THRESHOLD {
@@ -561,6 +583,58 @@ impl Agent {
             corrects: running.filter(|_| p.corrects >= CORRECTS_THRESHOLD),
             _turn: turn,
         })))
+    }
+
+    /// `text` が指示かを判定役に尋ねる。同じ文を、同じ材料で先に尋ねていれば、その答えを待つ。
+    async fn judge_heard(
+        &self,
+        rt: &Runtime,
+        text: &str,
+        context: &str,
+        running: &Option<String>,
+    ) -> Option<vsa_runtime::Overheard> {
+        let early = lock(&self.preview).take().filter(|p| {
+            p.text == spoken_part(text) && p.context.0 == context && p.context.1 == *running
+        });
+        if let Some(mut early) = early
+            && let Ok(Some(p)) = (&mut early.answer).await
+        {
+            return Some(p);
+        }
+        rt.overheard(text, context, running.is_some()).await
+    }
+
+    /// `POST /v1/heard/preview`。話の切れ目で、そこまでの文が指示かを先に尋ね始める。待たずに
+    /// 返し、始めたかを答える。何も実行しない。同じ文が `heard` の指示として届いたら、その答えを
+    /// 使う。判定の要らない文、ランタイムがまだないとき、判定が待っているときは始めない。
+    pub fn preview_heard(&self, text: &str) -> bool {
+        let Some(rt) = self.runtime() else {
+            return false;
+        };
+        let skip = is_stop_word(text)
+            || is_spoken_stop(text)
+            || too_short_to_be_heard(text)
+            || rt.is_harmless_request(text)
+            || self.heard_places.available_permits() < HEARD_PLACES;
+        if skip {
+            return false;
+        }
+        let context = self.heard_context();
+        let said = spoken_part(text);
+        let mut preview = lock(&self.preview);
+        if preview
+            .as_ref()
+            .is_some_and(|p| p.text == said && p.context == context)
+        {
+            return true;
+        }
+        let (text, about, busy) = (text.to_owned(), context.0.clone(), context.1.is_some());
+        *preview = Some(Preview {
+            text: said,
+            context,
+            answer: tokio::spawn(async move { rt.overheard(&text, &about, busy).await }),
+        });
+        true
     }
 
     /// 止められた回数。前が停止、停止の言葉、[`Agent::forget_heard`]、後ろが停止キー。
@@ -575,6 +649,7 @@ impl Agent {
     pub fn forget_heard(&self) {
         let _inner = lock(&self.inner);
         self.stops.fetch_add(1, Ordering::SeqCst);
+        lock(&self.preview).take();
     }
 
     /// 判定役に渡す、実行中か直前の指示と、実行中の指示のID。訂正や追加(「やっぱり16時で」)を見分けるため。
