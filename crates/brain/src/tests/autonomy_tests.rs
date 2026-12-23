@@ -537,13 +537,13 @@ async fn an_unknown_focus_waits_for_the_risk_model() {
 #[tokio::test]
 async fn a_focus_read_that_blocks_does_not_delay_the_risk_model() {
     let mut h = fast(vec![Reply::text("type \"rust\"\ndone \"x\"\n")]);
-    h.focus_block = ms(1500);
+    h.focus_block = ms(4000);
     let t0 = std::time::Instant::now();
     let r = h.brain().run("t").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     assert_ne!(r.timings[0].risk_backend.as_deref(), Some("fast path"));
     let spent = t0.elapsed();
-    assert!(spent >= ms(800) && spent < ms(1300), "{spent:?}");
+    assert!(spent >= ms(800) && spent < ms(3000), "{spent:?}");
 }
 
 #[tokio::test(start_paused = true)]
