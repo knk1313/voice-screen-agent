@@ -40,6 +40,9 @@ use crate::util::{
     release, same_app,
 };
 
+/// 画面を撮る前に実行するコマンドの、ターンのフレームの番号。フィードの番号は1から始まる。
+pub(crate) const UNSEEN_SEQ: u64 = 0;
+
 const FOCUS_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 const FOCUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 /// 近道（[`Dispatcher::fast_path`]）で、焦点を調べるのにかける時間の上限。判定モデルの答え
@@ -981,7 +984,17 @@ impl<'a> Dispatcher<'a> {
             && sh.cfg.acts()
             && outcome.via != Via::DryRun
         {
-            let since = outcome.posted_t.unwrap_or(dispatched);
+            let mut since = outcome.posted_t.unwrap_or(dispatched);
+            if self.turn.frame.seq == UNSEEN_SEQ {
+                // 画面を見ずに開いた。最初の1枚が開いたあとに撮ったものなら、それは比べる
+                // 元であって、アプリの反応ではない。
+                let first = tokio::select! {
+                    biased;
+                    () = halted(&sh.stop, &sh.interrupt) => None,
+                    f = sh.feed.wait_first(chain::OPEN_SETTLE_MAX) => f,
+                };
+                since = first.map_or(since, |f| f.t.max(since));
+            }
             let already_front = matches!(&cmd.command, Command::Open { name }
                 if !vsa_types::url::is_web_url(name)
                     && sh.frontmost_app.as_ref().and_then(|f| f()).is_some_and(|f| same_app(name, &f)));

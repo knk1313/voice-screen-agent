@@ -400,7 +400,8 @@ impl Brain {
     }
 
     /// `text` を、モデルなしで即時コマンドとして実行する。即時コマンドでなければ
-    /// `None`（[`Brain::run`] に送る）。brain は最初のフレームを待ち、ユーザーの
+    /// `None`（[`Brain::run`] に送る）。brain は最初のフレームを待ち
+    /// （アプリを開くだけなら待たない）、ユーザーの
     /// ポインタをそこに対応づけ（`cursor` 依存）、コマンドを計画し、gate を通して
     /// 実行し、実際に実行されたスクロールを、"again" と "a little more" のために覚える。
     pub async fn run_instant(&mut self, text: &str) -> Option<RunResult> {

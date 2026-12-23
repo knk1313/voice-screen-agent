@@ -30,7 +30,7 @@ fn unseen(now: f64) -> SharedFrame {
         width: 1,
         height: 1,
         t: now,
-        seq: 0,
+        seq: crate::dispatch::UNSEEN_SEQ,
         display: None,
         changed: false,
         diff: 0.0,

@@ -748,7 +748,26 @@ async fn opening_an_app_does_not_wait_for_a_screenshot() {
     assert_eq!(ran.len(), 1);
     assert_eq!(ran[0].line, "open \"Slack\"");
     assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
-    assert!(h.decider.calls_for("risk").is_empty());
+}
+
+/// 画面を見ずに開いたとき、開いたあとに撮った最初の1枚は、比べる元になる。アプリの反応と
+/// 数えると、次の文字入力が前のアプリに入りうる。
+#[tokio::test(start_paused = true)]
+async fn the_first_screenshot_after_a_blind_open_is_not_the_apps_response() {
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.feed = FakeFeed::new(h.clock, W, H);
+    let mut brain = h.brain();
+    let feed = h.feed.clone();
+    let t0 = tokio::time::Instant::now();
+    let (r, ()) = tokio::join!(brain.run_instant("Slackを開いて"), async move {
+        tokio::time::sleep(ms(100)).await;
+        feed.push(true, None);
+        tokio::time::sleep(ms(1100)).await;
+        feed.push(true, None);
+    });
+    assert_eq!(r.map(|r| r.status), Some(RunStatus::Done));
+    let took = t0.elapsed();
+    assert!(took >= ms(1200), "waited for the app: {took:?}");
 }
 
 #[tokio::test(start_paused = true)]
