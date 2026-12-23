@@ -427,6 +427,29 @@ async fn busy_11_a_stop_word_stops_and_makes_no_task() {
     r.close().await;
 }
 
+/// 音声入力では「止めて」が「止めてください。」と文字になる。動いている間は止め、
+/// 何も動いていなければ、画面への指示(動画を止めるなど)として受ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_11b_a_spoken_stop_stops_a_running_task_and_is_a_task_when_idle() {
+    let r = rig("11b", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let (code, v) = r.send(req("止めてください。")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "id": "t_1", "stopped": true, "disposition": "stopped" })
+    );
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "stopped");
+    assert_eq!(a["stopped_by"], "user");
+    assert!(r.agent.task("t_2").is_none(), "it made no task");
+    let (code, v) = r.send(req("止めてください。")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(v["disposition"], "started");
+    r.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_12_a_stop_while_closing_ends_both_and_b_is_never_planned() {
     let r = rig("12", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));
