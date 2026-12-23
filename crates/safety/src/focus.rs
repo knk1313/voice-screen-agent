@@ -104,6 +104,22 @@ fn has_phrase(texts: &[&str], phrases: &[&[&str]]) -> bool {
     })
 }
 
+/// 書類を書くだけのアプリ。本文での Return は、改行にしかならない。
+const DOCUMENT_APPS: &[&str] = &[
+    "com.apple.TextEdit",
+    "com.apple.Notes",
+    "com.apple.iWork.Pages",
+    "com.microsoft.Word",
+];
+
+/// 書類を書くアプリの本文なら true。
+pub(crate) fn in_document(focus: &FocusedField, receiver: Option<&AppRef>) -> bool {
+    focus.role == "AXTextArea"
+        && receiver
+            .and_then(|r| r.bundle_id.as_deref())
+            .is_some_and(|b| DOCUMENT_APPS.contains(&b))
+}
+
 /// 検索欄か、既知のブラウザーのアドレスバーなら true。
 pub(crate) fn is_search_or_address_bar(focus: &FocusedField, receiver: Option<&AppRef>) -> bool {
     if focus.role == "AXTextArea" || !FIELD_ROLES.contains(&focus.role.as_str()) {

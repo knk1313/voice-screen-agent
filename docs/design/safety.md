@@ -15,7 +15,7 @@ Freefallの対応箇所：`safety/gate.py`。
 | `rules.rs` | コマンドごとのルール、届き先のルール、危険度を聞くコマンド |
 | `gate.rs` | `RuleGate`（`assess`と`finalize`） |
 | `focus.rs` | 検索欄とアドレスバーの分類（`Auto`の一時停止を省く条件） |
-| `fast.rs` | 判定モデルに尋ねない近道の条件 |
+| `harmless.rs`、`fast.rs` | 判定モデルに尋ねない[近道](fast-paths.md)の条件 |
 | `confirm.rs` | 確認の質問の文、`yes`の読み取り |
 | `arbiter.rs`、`esc.rs` | 入力の調停、Escの判定 |
 
@@ -89,13 +89,13 @@ Freefallの対応箇所：`safety/gate.py`。
 
 ### 焦点の入力欄
 
-`Situation.focus`は、キーボードの焦点を持つ入力欄（`FocusedField`：ロール、サブロール、ロールの説明、名前、`AXIdentifier`）である。打った文字（`AXValue`）は読まない。`DriveElementSource::focused_field`が最前面のアプリの`AXFocusedUIElement`を読み、live のDriveだけに`BrainDeps::focus`として付く。ブレインは、`pause`になりうる`type`（要素の指定なし。`type #N`は#Nをクリックしてから打つので、それまでの焦点は当てにならず、免除しない）を確定する直前にだけ、別のスレッドで読み、300ミリ秒で打ち切る（時間切れは不明）。同じ返信で、焦点を動かしうるコマンド（クリック、要素のコマンド、`open`、`tab`・`return`・`escape`、cmd・control・optionのショートカット）のあとなら、そのあとに変化したフレームを500ミリ秒まで待ち、来なければ不明とする。直前がクリックなら、欄の位置と大きさ（`AXPosition`、`AXSize`）がその点を含むことも求める。Chromiumのページの欄は、フルツリーを求めるまでAXに見えないので、読む前に要素の表と同じ仕組みでアプリごとに1回求める。フックがないとき（dry-run、background、macOS以外）、読めないとき、焦点がないときは`None`（不明）で、一時停止を残す。
+`Situation.focus`は、キーボードの焦点を持つ入力欄（`FocusedField`：ロール、サブロール、ロールの説明、名前、`AXIdentifier`）である。打った文字（`AXValue`）は読まない。`DriveElementSource::focused_field`が最前面のアプリの`AXFocusedUIElement`を読み、live のDriveだけに`BrainDeps::focus`として付く。ブレインは、`pause`になりうる`type`（要素の指定なし。`type #N`は#Nをクリックしてから打つので、それまでの焦点は当てにならず、免除しない）を確定する直前にだけ、別のスレッドで読み、300ミリ秒で打ち切る（時間切れは不明）。同じ返信で、焦点を動かしうるコマンド（クリック、要素のコマンド、`open`、`tab`・`return`・`escape`、cmd・control・optionのショートカット）のあとなら、そのあとに変化したフレームを500ミリ秒まで待ち、来なければ不明とする。直前がクリックなら、代わりに、その点を含む欄（`AXPosition`、`AXSize`）に焦点が移るのを同じ時間まで待つ。Chromiumのページの欄は、フルツリーを求めるまでAXに見えないので、読む前に要素の表と同じ仕組みでアプリごとに1回求める。フックがないとき（dry-run、background、macOS以外）、読めないとき、焦点がないときは`None`（不明）で、一時停止を残す。
 
 分類は名前（`AXTitle`、`AXDescription`、プレースホルダー、ロールの説明）を単語に分け（英数字以外とcamelCaseの切れ目）、単語の完全一致で比べる。`research`や`searchlight`は検索ではない。日本語の「検索」は文字列として探す。書き込みの語（message、compose、comment、reply、chat、post、メッセージ、コメント、返信、投稿、チャット）は、`AXIdentifier`も含め、前方一致で検索の語に勝つ。`AXIdentifier`は検索の判定に使わない。メニューバーの「確認」の状態は、`Auto`では出さない（尋ねないため）。
 
 ### 近道
 
-`Auto`では、名前のある普通の1行の入力欄に改行のない1行を打つ`type`と、焦点がもうある空の欄への`type #N`（クリックせずに打つ）は、危険度を尋ねない（Freefallの`fast_allow`）。実行の直前に焦点を読んで決め、判定が先に出ていればそれを使う。認証や支払いの欄、秘密に見える文や指示、名前を読めない欄、ターミナル、届き先が不明なら通常の判定にする。`finalize`は必ず通る。
+`Auto`では、害がないとわかるコマンドは危険度を尋ねない。条件は[近道](fast-paths.md)にある。
 
 ### 分けて打ったテキスト
 

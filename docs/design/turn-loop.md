@@ -67,7 +67,7 @@ Freefallの対応箇所：`brain/loop.py`、`brain/prompt.py`、`clock.py`、`ta
 
 - 返答の最後の操作のあとのフレームでの判定し直し、判定から実行までの比較、早めの`step_done`、計画の古さの監視をしない
 - 行は、解析した瞬間に評価を始め、評価が済んだら実行する
-- `done`は1回だけ確かめる
+- `done`は1回だけ確かめる。確認は、計画と並行して[先に始める](fast-paths.md#完了の確認を計画と並行して始める)
 - `Assessment.pause`の付いたコマンドの前では、操作する実行は`Presenter::pausing`を呼び、`auto_pause`（既定3秒、0なら待たない）だけ待つ。その間の停止か割り込みで、そのコマンドを飛ばす
 - 取り消せない操作は、`Ask`と同じに危険度を尋ね、確認する（[安全ゲート](safety.md#auto)）。利用者が許可しなければ、返信の残りを実行せず、実行を`stopped`で終える（Freefallの`stops_on_refused_line`）
 

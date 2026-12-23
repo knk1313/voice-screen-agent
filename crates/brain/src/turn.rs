@@ -34,8 +34,8 @@ use crate::decide::{early_done, replan_watch};
 use crate::dispatch::Dispatcher;
 use crate::log::kinds;
 use crate::progress;
-use crate::prompt::{ContextInput, build_context, system_prompt};
-use crate::run::{Run, View, fill_app_responses, typed_feedback};
+use crate::prompt::{ContextInput, build_context, done_in_last_reply, system_prompt};
+use crate::run::{DoneAhead, Run, View, fill_app_responses, typed_feedback};
 use crate::tasks::TaskStore;
 use crate::timing::ActionTiming;
 use crate::util::{Abort, AbortOnDrop, cut, describe_element, global_shortcut, halted, snap_point};
@@ -179,17 +179,35 @@ pub(crate) fn assess_context(
         .element_id()
         .and_then(|id| table.and_then(|t| t.get(id)))
     {
+        // 入力欄は、その中心をポインターで押す。上に別の要素があれば、そちらに当たる。
+        let covered = matches!(
+            el.role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+        ) && table.is_some_and(|t| !is_topmost(t, el, el.rect.center()));
+        // 表を読んだあとに画面が変わったら、いまその要素の上に何かが重なっているかもしれない。
         ctx.push_str(&format!(
-            "Target element (untrusted app text): {}\n",
-            describe_element(el, 80)
+            "Target element (untrusted app text): {}{}\n",
+            describe_element(el, 80),
+            if !table_is_current {
+                " (as listed before the last action)"
+            } else if covered {
+                " (something else is on top)"
+            } else {
+                ""
+            }
         ));
     } else if let Some(el) = pressed_point(&cmd.command)
         .filter(|_| table_is_current)
         .and_then(|p| under(table?, p))
     {
+        // 名前のないボタンや、表に載りきらなかったものが、上にあるかもしれない。
+        let topmost = table.is_some_and(|t| {
+            !t.truncated && pressed_point(&cmd.command).is_some_and(|p| is_topmost(t, el, p))
+        });
         ctx.push_str(&format!(
-            "Target element (untrusted app text): {} (under the point)\n",
-            describe_element(el, 80)
+            "Target element (untrusted app text): {} (under the point{})\n",
+            describe_element(el, 80),
+            if topmost { ", topmost" } else { "" }
         ));
     }
     ctx.push_str(&format!("Task: {task}"));
@@ -225,6 +243,17 @@ fn under(table: &ElementTable, p: vsa_types::Point) -> Option<&vsa_types::Elemen
         .iter()
         .filter(|e| e.rect.contains(p) && crate::util::element_name(e).is_some())
         .min_by_key(|e| (e.rect.area(), e.id))
+}
+
+/// 点 `p` の下で、`el` より小さい要素（名前のないものも含む）がないか。押しても何も起きない
+/// 静的な文字（欄の中の薄い文字など）は数えない。
+fn is_topmost(table: &ElementTable, el: &vsa_types::Element, p: vsa_types::Point) -> bool {
+    table
+        .elements
+        .iter()
+        .filter(|e| e.rect.contains(p) && (e.role != "AXStaticText" || e.id == el.id))
+        .min_by_key(|e| (e.rect.area(), e.id))
+        .is_some_and(|e| e.id == el.id)
 }
 
 /// gate の評価を、いま始める。モデルが書き続けている間に進む。
@@ -682,7 +711,10 @@ pub(crate) async fn play_turn(
     run.feedback.clear();
     let mut images = vec![Arc::clone(&frame)];
     images.append(&mut run.extra_images);
-    let system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    let mut system = system_prompt(sh.space, table.is_some(), sh.cfg.mode == Mode::Guide);
+    if !sh.cfg.asks() {
+        system = done_in_last_reply(&system);
+    }
     sh.log(
         kinds::TURN,
         json!({
@@ -843,6 +875,9 @@ async fn wrap_up_aborts(sh: &Shared, abort: &Abort) {
     abort.set();
 }
 
+/// 計画と並行して尋ねる `step_done` を、プランナーのリクエストより遅らせる時間。
+const AHEAD_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// 前のターンが操作したときは、1 ターンを、早期の `step_done` と競わせる。
 /// プランナーは同じフレームで始まり、その間に decider がそれを判定する。
 /// ターンのコマンドは、その答えを待つ。
@@ -862,12 +897,32 @@ pub(crate) async fn step_turn(
     sh.presenter.turn(n, frame.seq);
     let table = read_table(sh, &frame).await;
     // 画面を見られない decider は、タスクが完了したとは言えない。
-    // `Autonomy::Auto` では並行の呼び出しはなく、`done` を 1 度だけ検証する。
+    let worth_asking = run.turn_mutated && sh.decider_sees_screen() && sh.cfg.acts();
     let threshold = sh
         .cfg
         .early_done_threshold
-        .filter(|_| run.turn_mutated && sh.decider_sees_screen() && sh.cfg.acts() && sh.cfg.asks());
+        .filter(|_| worth_asking && sh.cfg.asks());
     run.turn_mutated = false;
+    // `Auto` では、並行して尋ねるだけで、ターンは待たせない。このターンが `done` を書いたら、
+    // その確認に使う。
+    run.ahead = (worth_asking && !sh.cfg.asks() && sh.cfg.verify_done).then(|| {
+        let ask = early_done(
+            Arc::clone(sh),
+            run.judged_task(),
+            run.opened.clone(),
+            Arc::clone(&frame),
+            table.clone(),
+        );
+        DoneAhead {
+            frame_seq: frame.seq,
+            said: run.said.len(),
+            answer: AbortOnDrop::spawn(async move {
+                // 開いてある接続は、プランナーに使わせる。
+                tokio::time::sleep(AHEAD_DELAY).await;
+                ask.await
+            }),
+        }
+    });
     let seen = Observed {
         frame: Arc::clone(&frame),
         table: table.clone(),
