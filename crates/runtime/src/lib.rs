@@ -730,6 +730,24 @@ impl Runtime {
         vsa_grammar::instant::match_intent(text, last, self.clock.now()).is_some()
     }
 
+    /// つけっぱなしのマイクが拾った `text` が、エージェントへの指示である確率。判定役が
+    /// [`OVERHEARD_WAIT`] で答えないか、失敗したら `None`(指示とみなさない)。
+    pub async fn overheard(&self, text: &str, context: &str) -> Option<f64> {
+        let question = [vsa_types::decide::overheard(context)];
+        let answers = tokio::time::timeout(
+            OVERHEARD_WAIT,
+            self.models.decider.decide(&question, text, &[]),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        answers
+            .iter()
+            .find(|a| a.name == vsa_types::decide::ADDRESSED_TO_AGENT)?
+            .probability()
+            .filter(|p| p.is_finite())
+    }
+
     /// 次の指示のために、モデルへの接続を先に開く。直近に使った接続があれば何もしない。
     /// 画面は撮らず、モデルに何も送らない。返すフューチャーは、ランタイムを借りない。
     pub fn warm_up(&self) -> impl Future<Output = ()> + Send + use<> {
@@ -825,6 +843,9 @@ impl Drop for Runtime {
         self.input.shutdown(RELEASE_WAIT);
     }
 }
+
+/// 聞こえてきた文の判定を待つ時間。
+const OVERHEARD_WAIT: Duration = Duration::from_secs(5);
 
 /// planner、decider、speech-to-text と、それらを説明する行。
 fn build_models(

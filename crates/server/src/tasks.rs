@@ -56,12 +56,14 @@ pub struct TaskRequest {
     pub wait: bool,
     pub if_busy: IfBusy,
     pub request_id: Option<String>,
+    /// つけっぱなしのマイクが拾った文。指示かどうかを確かめてから受ける。
+    pub heard: bool,
 }
 
 const IF_BUSY_VALUES: &str = "if_busy が follow、replace、reject、steer のどれでもない";
 
-/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy`、`request_id` を
-/// 持つ JSON のオブジェクト。ほかの項目は無視する。
+/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy`、`request_id`、
+/// `heard` を持つ JSON のオブジェクト。ほかの項目は無視する。
 pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
     let v: Value =
         serde_json::from_slice(body).map_err(|_| ApiError::invalid("本文がJSONとして読めない"))?;
@@ -77,6 +79,11 @@ pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(ApiError::invalid("wait が true でも false でもない")),
+    };
+    let heard = match obj.get("heard") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("heard が true でも false でもない")),
     };
     let if_busy = match obj.get("if_busy") {
         None | Some(Value::Null) => IfBusy::default(),
@@ -99,6 +106,7 @@ pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
         wait,
         if_busy,
         request_id,
+        heard,
     })
 }
 
@@ -683,6 +691,11 @@ impl Registry {
     }
 }
 
+/// 判定するまでもなく短い、聞こえてきた文(「うん」「はい」)。
+pub fn too_short_to_be_heard(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() < 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +732,7 @@ mod tests {
                 wait: false,
                 if_busy: IfBusy::Follow,
                 request_id: None,
+                heard: false,
             }
         );
         let r = parse_task_request(
@@ -749,6 +763,7 @@ mod tests {
             br#"{"text":1}"#,
             br#"{"text":"   "}"#,
             br#"{"text":"x","wait":"yes"}"#,
+            br#"{"text":"x","heard":1}"#,
             br#"{"text":"x","if_busy":"queue"}"#,
             br#"{"text":"x","if_busy":1}"#,
             br#"{"text":"x","request_id":""}"#,

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AVFAudio
 import CoreGraphics
 
 /// エージェントに必要な macOS の許可。
@@ -10,6 +11,7 @@ enum Permission: String, CaseIterable, Identifiable {
     case screenRecording
     case accessibility
     case inputMonitoring
+    case microphone
 
     var id: String { rawValue }
 
@@ -18,6 +20,7 @@ enum Permission: String, CaseIterable, Identifiable {
         case .screenRecording: return "画面収録"
         case .accessibility: return "アクセシビリティ"
         case .inputMonitoring: return "入力監視"
+        case .microphone: return "マイク"
         }
     }
 
@@ -26,6 +29,7 @@ enum Permission: String, CaseIterable, Identifiable {
         case .screenRecording: return "画面を見るために使う"
         case .accessibility: return "マウスとキーボードを動かし、画面の部品を読むために使う"
         case .inputMonitoring: return "Esc での停止と、あなたの操作に気づくために使う"
+        case .microphone: return "聞きっぱなしモードで、話した指示を聞くために使う（使わなければいらない）"
         }
     }
 
@@ -34,6 +38,7 @@ enum Permission: String, CaseIterable, Identifiable {
         case .screenRecording: return CGPreflightScreenCaptureAccess()
         case .accessibility: return AXIsProcessTrusted()
         case .inputMonitoring: return CGPreflightListenEventAccess()
+        case .microphone: return AVAudioApplication.shared.recordPermission == .granted
         }
     }
 
@@ -48,6 +53,10 @@ enum Permission: String, CaseIterable, Identifiable {
             _ = AXIsProcessTrustedWithOptions(options)
         case .inputMonitoring:
             _ = CGRequestListenEventAccess()
+        case .microphone:
+            // 使う理由の文がないと、macOS がアプリを終わらせる
+            guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else { return }
+            AVAudioApplication.requestRecordPermission { _ in }
         }
     }
 
@@ -58,6 +67,7 @@ enum Permission: String, CaseIterable, Identifiable {
         case .screenRecording: anchor = "Privacy_ScreenCapture"
         case .accessibility: anchor = "Privacy_Accessibility"
         case .inputMonitoring: anchor = "Privacy_ListenEvent"
+        case .microphone: anchor = "Privacy_Microphone"
         }
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else { return }
         NSWorkspace.shared.open(url)

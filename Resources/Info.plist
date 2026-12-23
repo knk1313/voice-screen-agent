@@ -26,6 +26,10 @@
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>聞きっぱなしモードをオンにしている間、話した指示を聞くために使います。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>話した指示を、Macの中で文字にするために使います。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

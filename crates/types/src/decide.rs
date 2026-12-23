@@ -119,6 +119,23 @@ pub fn addressed_to_agent() -> Question {
     )
 }
 
+/// つけっぱなしのマイクが拾った発話が、いま実行してほしい指示か。`context` は、実行中か直前の
+/// 指示の説明(なければ空)。発話そのものは、質問の文ではなく、判定する文として渡す。
+pub fn overheard(context: &str) -> Question {
+    let mut instructions = String::from(
+        "The microphone is always on; this is one transcribed utterance. Does the speaker want \
+         this computer-controlling assistant to carry it out on the screen now? A correction of \
+         or an addition to its current or previous request counts. Talking to other people, \
+         thinking aloud, dictating text, media audio, and fragments do not. If unsure, answer \
+         low.",
+    );
+    if !context.is_empty() {
+        instructions.push(' ');
+        instructions.push_str(context);
+    }
+    predicate(ADDRESSED_TO_AGENT, &instructions)
+}
+
 pub fn intent_complete() -> Question {
     predicate(
         INTENT_COMPLETE,

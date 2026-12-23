@@ -245,7 +245,7 @@ final class AgentController: ObservableObject {
                     if stopAgain {
                         sendStop()
                     }
-                case .duplicate, .stopped:
+                case .duplicate, .stopped, .ignored:
                     break
                 case .unknown:
                     if stopAgain {
@@ -271,6 +271,21 @@ final class AgentController: ObservableObject {
                 finishSubmission(requestID, failure: error.localizedDescription)
                 return
             }
+        }
+    }
+
+    /// つけっぱなしのマイクが拾った文を渡す。指示だったときの表示は、サーバーのイベントに任せる
+    func hear(_ text: String) async -> HeardOutcome {
+        guard let client else { return .failed("サーバーが動いていません") }
+        do {
+            let response = try await client.startTask(
+                text: text, requestID: StartTaskRequest.makeRequestID(), heard: true
+            )
+            return HeardOutcome(response.disposition)
+        } catch let error as APIError {
+            return .failed(error.message)
+        } catch {
+            return .failed(error.localizedDescription)
         }
     }
 

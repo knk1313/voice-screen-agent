@@ -173,10 +173,13 @@ public struct PendingConfirm: Decodable, Equatable, Sendable {
 public struct StartTaskRequest: Encodable, Equatable, Sendable {
     public let text: String
     public let requestID: String
+    /// つけっぱなしのマイクが拾った文なら true。指示かどうかを、サーバーが確かめる。ふつうの指示では送らない
+    public let heard: Bool?
 
-    public init(text: String, requestID: String) {
+    public init(text: String, requestID: String, heard: Bool = false) {
         self.text = text
         self.requestID = requestID
+        self.heard = heard ? true : nil
     }
 
     /// 新しい `request_id`（UUID の小文字。英数字と `-` だけで36文字）
@@ -187,6 +190,7 @@ public struct StartTaskRequest: Encodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case text
         case requestID = "request_id"
+        case heard
     }
 }
 
@@ -200,12 +204,15 @@ public enum TaskDisposition: Equatable, Sendable {
     case duplicate
     /// 停止の言葉だった。指示にせず止めた
     case stopped
+    /// 聞こえた文（`heard`）が、指示ではなかった
+    case ignored
     /// 知らない値か、値がない
     case unknown(String)
 
     public init(rawValue: String) {
         switch rawValue {
         case "started": self = .started
+        case "ignored": self = .ignored
         case "queued": self = .queued
         case "duplicate": self = .duplicate
         case "stopped": self = .stopped

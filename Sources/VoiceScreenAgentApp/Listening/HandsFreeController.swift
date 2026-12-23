@@ -1,0 +1,264 @@
+import AppKit
+import AVFoundation
+import VoiceScreenAgentCore
+
+/// 「聞きっぱなしモード」。オンの間はマイクを開いたままにし、発話ごとに文字にして、サーバーに渡す。
+///
+/// 指示かどうかはサーバーが決める（docs/API.md の `heard`）。次のときは、自分でマイクを切る：指示がないまま
+/// 決めた時間がたった、画面をロックした、スリープする、マイクを使えなくなった
+@MainActor
+final class HandsFreeController: ObservableObject {
+    @Published private(set) var phase: ListeningPhase = .off {
+        didSet {
+            if phase != oldValue { onPhaseChange?(phase) }
+        }
+    }
+    @Published private(set) var settings: ListeningSettings
+
+    var onPhaseChange: ((ListeningPhase) -> Void)?
+    /// 聞こえた文を送る直前に呼ぶ（パネルを閉じる）
+    var willSend: (() -> Void)?
+
+    private let agent: AgentController
+    private let defaults = UserDefaults.standard
+    /// 動いている間だけある。型に macOS 26 の条件が付くので、`Any` で持つ
+    private var session: Any?
+    /// オンとオフの切り替えのたびに進める。前の回の遅れた結果を捨てるため
+    private var generation = 0
+
+    init(agent: AgentController) {
+        self.agent = agent
+        settings = ListeningSettings.load(from: UserDefaults.standard)
+        let off: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.turnOff() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: off)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: off)
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: off)
+    }
+
+    func toggle() {
+        if phase.isOn {
+            turnOff()
+        } else {
+            turnOn()
+        }
+    }
+
+    func turnOff() {
+        generation += 1
+        if #available(macOS 26.0, *) {
+            (session as? HandsFreeSession)?.stop()
+        }
+        session = nil
+        phase = .off
+    }
+
+    func setIdleMinutes(_ minutes: Int) {
+        settings.idleMinutes = minutes
+        settings.save(to: defaults)
+    }
+
+    private func turnOn() {
+        guard #available(macOS 26.0, *) else {
+            phase = .failed("聞きっぱなしモードは macOS 26 から使えます")
+            return
+        }
+        // 使う理由の文がないと、マイクの許可を求めたときに macOS がアプリを終わらせる（swift run で動かしたとき）
+        guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
+            phase = .failed("scripts/build-app.sh で作ったアプリで使ってください")
+            return
+        }
+        generation += 1
+        let current = generation
+        phase = .preparing
+        agent.prepare()
+        Task {
+            guard await AVAudioApplication.requestRecordPermission() else {
+                self.fail("マイクの許可がありません。設定の「許可」から許可してください", generation: current)
+                return
+            }
+            do {
+                let recognizer = try await UtteranceRecognizer(language: Locale(identifier: "ja-JP"))
+                guard current == self.generation else { return }
+                let session = HandsFreeSession(recognizer: recognizer, agent: self.agent,
+                                               idleMinutes: { [weak self] in self?.settings.idleMinutes ?? 0 })
+                session.onPhase = { [weak self] phase in
+                    guard let self, current == self.generation else { return }
+                    self.phase = phase
+                }
+                session.onEnd = { [weak self] message in
+                    guard let self, current == self.generation else { return }
+                    self.turnOff()
+                    if let message { self.phase = .failed(message) }
+                }
+                session.willSend = { [weak self] in self?.willSend?() }
+                try session.start()
+                self.session = session
+                self.phase = .listening
+            } catch {
+                self.fail("聞き始められませんでした：\(error.localizedDescription)", generation: current)
+            }
+        }
+    }
+
+    private func fail(_ message: String, generation current: Int) {
+        guard current == generation else { return }
+        phase = .failed(message)
+    }
+}
+
+/// マイクを開いてから切るまでの1回分
+@available(macOS 26.0, *)
+@MainActor
+private final class HandsFreeSession {
+    var onPhase: ((ListeningPhase) -> Void)?
+    /// 自分で終わるとき。うまくいかなかったなら、その理由
+    var onEnd: ((String?) -> Void)?
+    var willSend: (() -> Void)?
+
+    private let recognizer: UtteranceRecognizer
+    private let agent: AgentController
+    private let idleMinutes: () -> Int
+    private var microphone: MicrophoneSource?
+    private var timer: Timer?
+    private var idle = IdleLimit(now: HandsFreeSession.now())
+    private var usage = MicrophoneUsage(alreadyUsing: [])
+    /// マイクを使っているほかのアプリの名前
+    private var pausedBy: String?
+    /// 前の発話の文字起こし。話した順に送るために待つ
+    private var previous: Task<Void, Never>?
+    private var utterances: [Int: Task<Void, Never>] = [:]
+    private var count = 0
+    private var resetTask: Task<Void, Never>?
+    private var isStopped = false
+
+    init(recognizer: UtteranceRecognizer, agent: AgentController, idleMinutes: @escaping () -> Int) {
+        self.recognizer = recognizer
+        self.agent = agent
+        self.idleMinutes = idleMinutes
+    }
+
+    func start() throws {
+        // 自分のマイクを開く前に、もう使っているものを覚える
+        usage = MicrophoneUsage(alreadyUsing: MicrophoneUsers.current())
+        let source = MicrophoneSource(
+            onUtterance: { [weak self] audio in
+                Task { @MainActor [weak self] in self?.begin(audio) }
+            },
+            onLost: { [weak self] message in
+                Task { @MainActor [weak self] in self?.onEnd?(message) }
+            }
+        )
+        try source.start()
+        microphone = source
+        let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        tick.tolerance = 0.1
+        RunLoop.main.add(tick, forMode: .common)
+        timer = tick
+    }
+
+    func stop() {
+        isStopped = true
+        timer?.invalidate()
+        timer = nil
+        microphone?.stop()
+        microphone = nil
+        resetTask?.cancel()
+        utterances.values.forEach { $0.cancel() }
+        utterances = [:]
+    }
+
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func tick() {
+        checkOtherApps()
+        let now = Self.now()
+        if agent.state.isBusy {
+            idle.touch(now: now)
+        }
+        if idle.isOver(now: now, minutes: idleMinutes()) {
+            onEnd?(nil)
+        }
+    }
+
+    private func checkOtherApps() {
+        let others = usage.update(using: MicrophoneUsers.current(), now: Self.now())
+        let name = others.min().map(MicrophoneUsers.name(of:))
+        guard name != pausedBy else { return }
+        pausedBy = name
+        show(resting)
+    }
+
+    private var resting: ListeningPhase {
+        pausedBy.map(ListeningPhase.paused) ?? .listening
+    }
+
+    private func show(_ phase: ListeningPhase) {
+        guard !isStopped else { return }
+        resetTask?.cancel()
+        resetTask = nil
+        onPhase?(phase)
+        if case .heard = phase {
+            resetTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled, let self else { return }
+                self.show(self.resting)
+            }
+        }
+    }
+
+    private func begin(_ audio: AsyncStream<AudioChunk>) {
+        guard !isStopped else { return }
+        let startedAt = Self.now()
+        checkOtherApps()
+        if pausedBy == nil {
+            show(.hearing(""))
+        }
+        count += 1
+        let id = count
+        let before = previous
+        let task = Task { [weak self, recognizer] in
+            let text = try? await recognizer.transcribe(audio) { [weak self] partial in
+                Task { @MainActor [weak self] in self?.showPartial(partial, of: id) }
+            }
+            await before?.value
+            guard !Task.isCancelled else { return }
+            self?.finish(text, startedAt: startedAt, id: id)
+        }
+        previous = task
+        utterances[id] = task
+    }
+
+    private func showPartial(_ text: String, of id: Int) {
+        guard id == count, utterances[id] != nil, pausedBy == nil else { return }
+        show(.hearing(text))
+    }
+
+    private func finish(_ text: String?, startedAt: TimeInterval, id: Int) {
+        utterances[id] = nil
+        checkOtherApps()
+        guard let text, !text.isEmpty, !usage.overlapped(utteranceStartedAt: startedAt) else {
+            if id == count { show(resting) }
+            return
+        }
+        willSend?()
+        // 判定を待つ間も、次の発話（「止めて」など）を送れるように、返事は別に待つ
+        Task { [weak self, agent] in
+            let outcome = await agent.hear(text)
+            guard let self, !self.isStopped else { return }
+            if outcome == .accepted || outcome == .stopped {
+                self.idle.touch(now: Self.now())
+            }
+            // 次を話し始めていたら、そちらを見せ続ける
+            if self.utterances.isEmpty {
+                self.show(.heard(text, outcome))
+            }
+        }
+    }
+}

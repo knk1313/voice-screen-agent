@@ -10,6 +10,7 @@ import VoiceScreenAgentCore
 /// APIキーは行の「保存」でキーチェーンに入れ、すぐに反映する。
 struct SettingsView: View {
     @ObservedObject var controller: AgentController
+    @ObservedObject var handsFree: HandsFreeController
     @State private var draft = AppSettings()
     @State private var message: String?
     @State private var keyInput = ""
@@ -23,6 +24,7 @@ struct SettingsView: View {
             SettingsPage {
                 modelSection
                 behaviorSection
+                listeningSection
                 activitySection
                 permissionSection
                 apiSection
@@ -120,6 +122,27 @@ struct SettingsView: View {
         Binding(
             get: { draft.autonomy == .auto },
             set: { draft.autonomy = $0 ? .auto : .ask }
+        )
+    }
+
+    // MARK: - 聞きっぱなしモード
+
+    private var listeningSection: some View {
+        SettingsSection("聞きっぱなしモード", footer: "\(GlobalHotKey.display) でオンとオフを切り替える。音声はMacの中で文字にし、外に送らない。ただし、聞こえた文は指示かどうかを確かめるため、会話や独り言も上のモデルに送る。ほかのアプリがマイクを使っている間（通話など）は聞かない。macOS 26 以降") {
+            SettingsRow(title: "自動で切るまで", subtitle: "指示がないまま、この時間がたったらマイクを切る") {
+                Picker("", selection: idleMinutes) {
+                    ForEach(ListeningSettings.idleMinutesChoices, id: \.self) { Text("\($0) 分").tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
+    }
+
+    private var idleMinutes: Binding<Int> {
+        Binding(
+            get: { handsFree.settings.idleMinutes },
+            set: { handsFree.setIdleMinutes($0) }
         )
     }
 

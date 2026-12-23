@@ -283,7 +283,7 @@ public enum AgentReducer {
                 s.statusLine = Text.nothingToStop
             }
 
-        case .unknown:
+        case .ignored, .unknown:
             return neutral(s, response)
         }
         return s

@@ -15,8 +15,10 @@ final class PanelModel: ObservableObject {
 struct PanelView: View {
     @ObservedObject var controller: AgentController
     @ObservedObject var model: PanelModel
+    @ObservedObject var handsFree: HandsFreeController
     let onSubmit: (String) -> Void
     let onOpenSettings: () -> Void
+    let onToggleHandsFree: () -> Void
     let onQuit: () -> Void
 
     @FocusState private var isFocused: Bool
@@ -79,7 +81,19 @@ struct PanelView: View {
                 }
             }
 
+            if case let .failed(message) = handsFree.phase {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
+                Button(handsFree.phase.isOn ? "聞くのをやめる" : "聞きっぱなしにする", action: onToggleHandsFree)
+                    .buttonStyle(.settings)
+                Text(GlobalHotKey.display)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("設定…", action: onOpenSettings)
                     .buttonStyle(.settings)

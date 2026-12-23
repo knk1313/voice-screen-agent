@@ -93,10 +93,11 @@ public struct APIClient: Sendable {
     }
 
     /// 指示を送る。`requestID` は Return の1回ごとに作り、送り直すときは同じ値を渡す
-    public func startTask(text: String, requestID: String) async throws -> StartTaskResponse {
+    /// `heard` は、つけっぱなしのマイクが拾った文のとき true にする
+    public func startTask(text: String, requestID: String, heard: Bool = false) async throws -> StartTaskResponse {
         let body: Data
         do {
-            body = try JSONEncoder().encode(StartTaskRequest(text: text, requestID: requestID))
+            body = try JSONEncoder().encode(StartTaskRequest(text: text, requestID: requestID, heard: heard))
         } catch {
             throw APIError.decoding(String(describing: error))
         }

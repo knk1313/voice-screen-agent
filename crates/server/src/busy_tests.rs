@@ -45,10 +45,19 @@ fn frame(dir: &Path) -> PathBuf {
 }
 
 fn rig_with(name: &str, planner: Arc<dyn Provider>, fake: FakeProvider, check: Duration) -> Rig {
-    let dir = temp_dir(name);
     let decider = FakeDecider::new()
         .with_probability("step_done", 0.9)
         .with_delay(check);
+    rig_deciding(name, planner, fake, decider)
+}
+
+fn rig_deciding(
+    name: &str,
+    planner: Arc<dyn Provider>,
+    fake: FakeProvider,
+    decider: FakeDecider,
+) -> Rig {
+    let dir = temp_dir(name);
     let options = RuntimeOptions {
         provider: "fake:test".into(),
         frames: vec![frame(&dir)],
@@ -84,6 +93,15 @@ fn req(text: &str) -> TaskRequest {
         wait: false,
         if_busy: IfBusy::Follow,
         request_id: None,
+        heard: false,
+    }
+}
+
+/// つけっぱなしのマイクが拾った文。
+fn heard(text: &str) -> TaskRequest {
+    TaskRequest {
+        heard: true,
+        ..req(text)
     }
 }
 
@@ -402,6 +420,87 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
         "{}",
         last.text
     );
+    r.close().await;
+}
+
+/// `addressed_to_agent` に `p` で答える判定役にした [`rig`]。判定に `wait` かかる。
+fn listening(name: &str, p: f64, wait: Duration) -> Rig {
+    let planner = FakeProvider::new("test").with_replies([A_DONE, A_DONE]);
+    rig_deciding(
+        name,
+        Arc::new(planner.clone()),
+        planner,
+        FakeDecider::new()
+            .with_probability("step_done", 0.9)
+            .with_probability("addressed_to_agent", p)
+            .with_delay(wait),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_request_runs_and_talk_to_others_is_ignored() {
+    let r = listening("heard-yes", 0.7, Duration::ZERO);
+    let (status, v) = r.send(heard(A)).await;
+    assert_eq!(
+        (status, &v["disposition"]),
+        (StatusCode::ACCEPTED, &json!("started"))
+    );
+    r.finished("t_1").await;
+    // 直前の指示が、訂正かどうかの判定の材料になる。
+    r.send(heard("やっぱり16時にして")).await;
+    let asked = r.decider.calls();
+    let last = asked
+        .iter()
+        .rfind(|c| c.questions[0].name == "addressed_to_agent")
+        .expect("asked");
+    assert_eq!(last.text, "やっぱり16時にして");
+    assert!(last.questions[0].instructions.contains(A));
+    r.close().await;
+
+    let r = listening("heard-no", 0.69, Duration::ZERO);
+    let (status, v) = r.send(heard("明日の会議なんだけどさ")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, json!({ "id": null, "disposition": "ignored" }));
+    assert_eq!(r.planner.requests().len(), 0);
+    // 同じ文でも、打った指示は判定しない。
+    let (_, v) = r.send(req("明日の会議なんだけどさ")).await;
+    assert_eq!(v["disposition"], "started");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_instant_command_is_not_judged_and_a_mumble_is_not_either() {
+    let r = listening("heard-instant", 0.0, Duration::ZERO);
+    let (_, v) = r.send(heard("下にスクロールして")).await;
+    assert_eq!(v["disposition"], "started");
+    r.finished("t_1").await;
+    let (_, v) = r.send(heard("うん。")).await;
+    assert_eq!(v["disposition"], "ignored");
+    assert!(r.decider.calls().is_empty());
+    r.close().await;
+}
+
+/// 「止めて」は、前の文の判定が終わるのを待たない。判定の間に止められた文は、始まらない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_stop_does_not_wait_and_drops_what_is_being_judged() {
+    let r = listening("heard-stop", 0.9, Duration::from_millis(800));
+    let agent = Arc::clone(&r.agent);
+    let judging = tokio::spawn(async move { agent.submit(heard(A)).await });
+    r.checking(1).await;
+    let t = std::time::Instant::now();
+    let (_, v) = r.send(heard("止めて")).await;
+    assert_eq!(v["disposition"], "stopped");
+    assert!(
+        t.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+    let (_, v) = judging
+        .await
+        .expect("joined")
+        .unwrap_or_else(|e| panic!("{:?}", e.body()));
+    assert_eq!(v["disposition"], "ignored");
+    assert_eq!(r.planner.requests().len(), 0);
     r.close().await;
 }
 

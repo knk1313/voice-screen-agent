@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 APP="build/Voice Screen Agent.app"
 APP_ID="io.github.knk1313.voice-screen-agent"
 HELPER_ID="$APP_ID.vsa"
+# Hardened Runtime では、この権利がないとマイクの許可を求めることもできない
+ENTITLEMENTS="Resources/App.entitlements"
 
 # Swift のアプリ
 swift build -c release --product VoiceScreenAgentApp
@@ -39,14 +41,14 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 # どちらも要件を識別子にしておき、ビルドし直してハッシュが変わっても、同じものとして扱われるようにする。
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   codesign --force --options runtime --sign "$SIGN_IDENTITY" --identifier "$HELPER_ID" "$APP/Contents/MacOS/vsa"
-  codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP"
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP"
 else
   # アドホック署名の既定の要件はバイナリのハッシュで、ビルドし直すたびに変わり、許可が外れる。
   # 要件を識別子にしておき、ビルドし直しても同じアプリとして扱われるようにする。
   # ただし同じ識別子を名乗る別のバイナリも許可とキーチェーンの項目を使えるため、普段使いでは SIGN_IDENTITY を渡す
   codesign --force --options runtime --sign - --identifier "$HELPER_ID" \
     --requirements "=designated => identifier \"$HELPER_ID\"" "$APP/Contents/MacOS/vsa"
-  codesign --force --options runtime --sign - \
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - \
     --requirements "=designated => identifier \"$APP_ID\"" "$APP"
 fi
 codesign --verify --verbose "$APP/Contents/MacOS/vsa"
