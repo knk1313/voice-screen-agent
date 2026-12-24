@@ -56,12 +56,14 @@ pub struct TaskRequest {
     pub wait: bool,
     pub if_busy: IfBusy,
     pub request_id: Option<String>,
+    /// つけっぱなしのマイクが拾った文。指示かどうかを確かめてから受ける。
+    pub heard: bool,
 }
 
 const IF_BUSY_VALUES: &str = "if_busy が follow、replace、reject、steer のどれでもない";
 
-/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy`、`request_id` を
-/// 持つ JSON のオブジェクト。ほかの項目は無視する。
+/// `POST /v1/tasks` の本文を読んで確かめる。`text`(必須)、`wait`、`if_busy`、`request_id`、
+/// `heard` を持つ JSON のオブジェクト。ほかの項目は無視する。
 pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
     let v: Value =
         serde_json::from_slice(body).map_err(|_| ApiError::invalid("本文がJSONとして読めない"))?;
@@ -77,6 +79,11 @@ pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(ApiError::invalid("wait が true でも false でもない")),
+    };
+    let heard = match obj.get("heard") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("heard が true でも false でもない")),
     };
     let if_busy = match obj.get("if_busy") {
         None | Some(Value::Null) => IfBusy::default(),
@@ -99,6 +106,7 @@ pub fn parse_task_request(body: &[u8]) -> Result<TaskRequest, ApiError> {
         wait,
         if_busy,
         request_id,
+        heard,
     })
 }
 
@@ -134,6 +142,74 @@ pub fn is_stop_word(text: &str) -> bool {
         .trim_end_matches(['。', '.', '．', '!', '！', ' '])
         .to_ascii_lowercase();
     STOP_WORDS.contains(&t.as_str())
+}
+
+/// 話し言葉の停止で、止める意味を持つ部分。
+const SPOKEN_STOPS: [&str; 15] = [
+    "止めて",
+    "とめて",
+    "やめて",
+    "止まって",
+    "とまって",
+    "待って",
+    "まって",
+    "ストップして",
+    "ストップ",
+    "停止して",
+    "中止して",
+    "キャンセルして",
+    "stopit",
+    "stop",
+    "cancel",
+];
+
+/// 話し言葉の停止の前後に付く、それだけでは止める意味を持たない部分。
+const SPOKEN_AROUND: [&str; 16] = [
+    "えーっと",
+    "えっと",
+    "えーと",
+    "あの",
+    "あっ",
+    "あ",
+    "ちょっと",
+    "もう",
+    "一旦",
+    "いったん",
+    "ください",
+    "下さい",
+    "くれ",
+    "よ",
+    "ね",
+    "please",
+];
+
+/// 音声入力で届く停止の言い方か(「止めてください。」「えっと、ストップ、ストップ！」)。
+/// 文のすべてが [`SPOKEN_STOPS`] と [`SPOKEN_AROUND`] だけでできているときに限る。「動画を
+/// 止めて」や「止めてから保存して」は指示である。何も動いていないときの「止めてください」は
+/// 画面への指示でありうるので、呼び出し側は指示が動いているときだけこれを使う。
+pub fn is_spoken_stop(text: &str) -> bool {
+    let t: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"、。，．,.!！?？…".contains(*c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let mut rest = t.as_str();
+    let mut stops = false;
+    while !rest.is_empty() {
+        // 長いものから当てる(「ストップして」を「ストップ」と読まない)。
+        let hit = SPOKEN_STOPS
+            .iter()
+            .map(|w| (*w, true))
+            .chain(SPOKEN_AROUND.iter().map(|w| (*w, false)))
+            .filter(|(w, _)| rest.starts_with(w))
+            .max_by_key(|(w, _)| w.len());
+        let Some((word, is_stop)) = hit else {
+            return false;
+        };
+        stops |= is_stop;
+        rest = &rest[word.len()..];
+    }
+    stops
 }
 
 /// 止めた理由。
@@ -249,6 +325,8 @@ pub struct Record {
     pub ran: bool,
     /// モデルを呼ばない即時コマンド(前の指示として渡さない)。
     pub instant: bool,
+    /// 聞こえてきた文から作った指示。始まる前に次が聞こえたら、つなげる。
+    pub heard: bool,
     /// 結果と終わった時刻。終わるまでは `None`。
     pub finished: Option<(Outcome, String)>,
     pub finished_at: Option<Instant>,
@@ -432,6 +510,7 @@ impl Registry {
             stop_cause: None,
             ran: false,
             instant: false,
+            heard: false,
             finished: None,
             finished_at: None,
         });
@@ -455,6 +534,11 @@ impl Registry {
     /// 順番待ちの指示のID。
     pub fn queued(&self) -> Option<&str> {
         self.queued.as_deref()
+    }
+
+    /// 順番待ちの指示の記録。
+    pub fn waiting(&self) -> Option<&Record> {
+        self.queued.as_deref().and_then(|id| self.get(id))
     }
 
     pub fn set_queued(&mut self, id: Option<String>) {
@@ -615,6 +699,11 @@ impl Registry {
     }
 }
 
+/// 判定するまでもなく短い、聞こえてきた文(「うん」「はい」)。
+pub fn too_short_to_be_heard(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() < 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,6 +740,7 @@ mod tests {
                 wait: false,
                 if_busy: IfBusy::Follow,
                 request_id: None,
+                heard: false,
             }
         );
         let r = parse_task_request(
@@ -681,6 +771,7 @@ mod tests {
             br#"{"text":1}"#,
             br#"{"text":"   "}"#,
             br#"{"text":"x","wait":"yes"}"#,
+            br#"{"text":"x","heard":1}"#,
             br#"{"text":"x","if_busy":"queue"}"#,
             br#"{"text":"x","if_busy":1}"#,
             br#"{"text":"x","request_id":""}"#,
@@ -730,6 +821,48 @@ mod tests {
             assert!(!is_stop_word(w), "{w}");
         }
         assert_eq!(normalize("  a \n b\t c "), "a b c");
+    }
+
+    #[test]
+    fn spoken_stops_are_understood_but_instructions_that_contain_them_are_not() {
+        for w in [
+            "止めてください。",
+            "止めて下さい",
+            "とめてくれ！",
+            "ストップして",
+            "ストップ、ストップ！",
+            "止まって。",
+            "もうやめて。",
+            "えっと、止めて。",
+            "あ、ちょっと待って！",
+            "待って、止めて。",
+            "停止してください。",
+            "中止してください",
+            "キャンセルして。",
+            "一旦止めて",
+            "Please stop.",
+            "Stop, stop!",
+            "stop it",
+        ] {
+            assert!(is_spoken_stop(w), "{w}");
+        }
+        for w in [
+            "",
+            "。",
+            "えっと",
+            "ください",
+            "please",
+            "動画を止めて",
+            "予約をキャンセルして",
+            "止めてから保存して",
+            "やめておいて",
+            "待っているメールに返信して",
+            "停止してから再起動して",
+            "stop the music",
+            "stopit now",
+        ] {
+            assert!(!is_spoken_stop(w), "{w}");
+        }
     }
 
     #[test]

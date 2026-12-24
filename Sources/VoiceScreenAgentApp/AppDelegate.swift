@@ -8,11 +8,14 @@ import VoiceScreenAgentCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = AgentController()
     private let panelModel = PanelModel()
+    private lazy var handsFree = HandsFreeController(agent: controller)
+    private let listeningPill = ListeningPillController()
+    private lazy var handsFreeKey = GlobalHotKey { [weak self] in self?.handsFree.toggle() }
     private var statusItem: NSStatusItem?
     private var panel: MenuPanelController?
     private lazy var settingsWindow = SettingsWindow(
         title: "Voice Screen Agent の設定", size: NSSize(width: 600, height: 680)
-    ) { [controller] in SettingsView(controller: controller) }
+    ) { [controller, handsFree] in SettingsView(controller: controller, handsFree: handsFree) }
     /// ポインタの横のラベル
     private var activityOverlay: ActivityOverlayController?
     private var confirmPanel: ConfirmPanelController?
@@ -32,8 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let view = PanelView(
             controller: controller,
             model: panelModel,
+            handsFree: handsFree,
             onSubmit: { [weak self] text in self?.submitFromPanel(text) },
             onOpenSettings: { [weak self] in self?.openSettings() },
+            onToggleHandsFree: { [weak self] in self?.toggleHandsFreeFromPanel() },
             onQuit: { NSApp.terminate(nil) }
         )
         let panel = MenuPanelController(content: view)
@@ -65,6 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onConfirmClosed = { [weak self] id in
             self?.confirmPanel?.close(id: id)
         }
+        handsFree.onPhaseChange = { [weak self] phase in
+            guard let self else { return }
+            self.listeningPill.update(phase)
+            self.updateIcon(self.controller.state.phase)
+        }
+        // パネルがキーウィンドウのままだと、エージェントのキー入力が届かない
+        handsFree.onAccepted = { [weak self] in self?.panel?.close() }
+        handsFree.hotKeyWorks = handsFreeKey.register()
         updateIcon(controller.state.phase)
         overlay.update(controller.state.activity)
         controller.launch()
@@ -72,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// サーバーを止め、後始末を終えるまで待ってから終わる（最大8秒）
     func applicationWillTerminate(_ notification: Notification) {
+        handsFree.turnOff()
         controller.shutdown()
     }
 
@@ -87,23 +101,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelModel.followUp = false
             panelModel.openCount += 1
             controller.refreshStatusIfRunning()
+            controller.prepare()
         }
         panel.toggle(from: sender)
     }
 
-    /// パネルを閉じ、元のアプリを前面に戻し、少し待ってから指示を送る（エージェントは前面のアプリを操作する）。
+    /// パネルを閉じ、元のアプリを前面に戻し、戻ったのを見てから指示を送る（エージェントは前面のアプリを操作する）。
     ///
     /// パネルがキーウィンドウでなくなったことを確かめてから送る。エージェントのキー入力がパネルの入力欄に入らないようにする
     private func submitFromPanel(_ text: String) {
         panel?.close()
         panelModel.followUp = false
-        if let app = targetApp, !app.isTerminated {
-            _ = app.activate(options: [])
-        }
-        controller.submit(text, delayNanoseconds: 300_000_000, isSafeToSend: { [weak self] in
-            guard let self else { return false }
-            return !(self.panel?.panel.isKeyWindow ?? false)
+        let target = targetApp.flatMap { $0.isTerminated ? nil : $0 }
+        _ = target?.activate(options: [])
+        let panelIsKey: @MainActor () -> Bool = { [weak self] in self?.panel?.panel.isKeyWindow ?? false }
+        let panelIsVisible: @MainActor () -> Bool = { [weak self] in self?.panel?.panel.isVisible ?? false }
+        controller.submit(text, settleSeconds: 0.3, isSettled: {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            return !panelIsVisible() && !panelIsKey() && (target == nil || front == target?.processIdentifier)
+        }, isSafeToSend: { [weak self] in
+            self != nil && !panelIsKey()
         })
+    }
+
+    private func toggleHandsFreeFromPanel() {
+        panel?.close()
+        handsFree.toggle()
     }
 
     private func openSettings() {
@@ -124,6 +147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .serverDown, .notReady:
             symbol = "exclamationmark.circle"
             description = "Voice Screen Agent：準備ができていません"
+        case .idle where handsFree.phase.isOn, .finished where handsFree.phase.isOn:
+            symbol = "mic.fill"
+            description = "Voice Screen Agent：聞いています"
         case .idle, .finished:
             symbol = "cursorarrow.rays"
             description = "Voice Screen Agent"

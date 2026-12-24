@@ -38,6 +38,8 @@ final class AgentController: ObservableObject {
     private var isQuitting = false
     private var eventsTask: Task<Void, Never>?
     private var statusTimer: Timer?
+    /// 待機中に、状態を読まずに過ごした回数
+    private var quietTicks = 0
 
     /// Return を押してから、サーバーの返事が来るまでの指示
     private struct Submission {
@@ -86,10 +88,36 @@ final class AgentController: ObservableObject {
         restartServer()
         statusTimer?.invalidate()
         // 許可を与えた、キーを入れた、などの変化を拾うため、ときどき状態を読み直す
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.refreshStatusIfRunning()
+                self?.statusTimerFired()
             }
+        }
+        // ほかの処理とまとめて起きてよい。待機中に、このためだけにCPUを起こさない
+        timer.tolerance = 2
+        statusTimer = timer
+    }
+
+    /// 準備ができて待機している間は、12回に1回（約1分）だけ読む。状態の変化はイベントで届き、
+    /// パネルを開いたときにも読み直す
+    private func statusTimerFired() {
+        switch state.phase {
+        case .idle, .finished:
+            quietTicks += 1
+            guard quietTicks >= 12 else { return }
+        case .serverDown, .notReady, .starting, .queued, .running:
+            break
+        }
+        quietTicks = 0
+        refreshStatusIfRunning()
+    }
+
+    /// パネルを開いたときに呼ぶ。指示を打っている間に、エージェントの起動とモデルへの接続を済ませる。
+    /// 失敗しても、指示を送ったときに同じ準備をするので、知らせない
+    func prepare() {
+        guard let client else { return }
+        Task {
+            _ = try? await client.prepare()
         }
     }
 
@@ -167,9 +195,10 @@ final class AgentController: ObservableObject {
 
     /// 指示を送る。実行中の指示があれば、サーバーが前の指示を区切りで終わらせてから始める（if_busy は送らない）。
     ///
-    /// Return の1回ごとに `request_id` を作る。`delayNanoseconds` だけ待ってから送る（前面のアプリを戻すため）。
-    /// 送る直前に `isSafeToSend` が false なら送らない（パネルがキーウィンドウのまま、など）
-    func submit(_ text: String, delayNanoseconds: UInt64 = 0,
+    /// Return の1回ごとに `request_id` を作る。前面のアプリが戻るまで（`isSettled` が true になるまで）、最大
+    /// `settleSeconds` 秒待ってから送る。送る直前に `isSafeToSend` が false なら送らない（パネルがキーウィンドウのまま、など）
+    func submit(_ text: String, settleSeconds: TimeInterval = 0,
+                isSettled: @escaping @MainActor () -> Bool = { true },
                 isSafeToSend: @escaping @MainActor () -> Bool = { true }) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -177,8 +206,9 @@ final class AgentController: ObservableObject {
         submission = Submission(requestID: requestID)
         dispatch(.taskRequested(trimmed))
         Task {
-            if delayNanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            let deadline = Date().addingTimeInterval(settleSeconds)
+            while !isSettled() && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
             }
             await self.send(trimmed, requestID: requestID, isSafeToSend: isSafeToSend)
         }
@@ -215,7 +245,7 @@ final class AgentController: ObservableObject {
                     if stopAgain {
                         sendStop()
                     }
-                case .duplicate, .stopped:
+                case .duplicate, .stopped, .ignored:
                     break
                 case .unknown:
                     if stopAgain {
@@ -241,6 +271,38 @@ final class AgentController: ObservableObject {
                 finishSubmission(requestID, failure: error.localizedDescription)
                 return
             }
+        }
+    }
+
+    /// つけっぱなしのマイクが拾った文を渡す。指示だったときの表示は、サーバーのイベントに任せる
+    func hear(_ text: String) async -> HeardOutcome {
+        guard let client else { return .failed("サーバーが動いていません") }
+        do {
+            let response = try await client.startTask(
+                text: text, requestID: StartTaskRequest.makeRequestID(), heard: true
+            )
+            return HeardOutcome(response)
+        } catch let error as APIError {
+            return .failed(error.message)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// 話の切れ目で、そこまでの文が指示かどうかを先に判定させる。何も実行しない。失敗しても、話し終わったあとに
+    /// 判定するので、知らせない
+    func previewHeard(_ text: String) {
+        guard let client else { return }
+        Task {
+            try? await client.previewHeard(text)
+        }
+    }
+
+    /// マイクを切ったときに呼ぶ。判定中の文が、あとから始まらないようにする
+    func forgetHeard() {
+        guard let client else { return }
+        Task {
+            try? await client.forgetHeard()
         }
     }
 

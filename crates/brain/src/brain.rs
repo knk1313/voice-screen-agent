@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep_until};
 use vsa_grammar::instant::{self, InstantError, Intent, LastScroll};
 use vsa_grammar::{ParserConfig, parse_line};
 use vsa_types::{
-    Activity, AgentState, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
+    Activity, AgentState, Command, CommandSink, CoordinateSpace, Decider, ElementSource, EventLog,
     FrameFeed, InterruptFlag, Mapping, Mode, Parsed, ParsedCommand, Presenter, Provider,
     SafetyGate, SessionClock, SharedFrame, StopFlag, Verdict,
 };
@@ -22,7 +22,7 @@ use crate::decide::{app_check, step_done};
 use crate::dispatch::Dispatcher;
 use crate::inbox::{INBOX_CAP, Inbox};
 use crate::log::kinds;
-use crate::prompt::{Earlier, earlier_lines, follow_up_of};
+use crate::prompt::{Earlier, earlier_lines, follow_up_of, rules_prompt};
 use crate::result::{RunResult, RunStatus};
 use crate::run::{
     DoneChecked, Run, fill_app_responses, settle, settle_after_input, shows_screen_after,
@@ -35,6 +35,12 @@ use crate::util::{
     Pauses, ReleaseReport, SinkGuard, cut, deadline_after, halted, one_line, push_capped, secs,
     until_deadline,
 };
+
+mod direct;
+mod done;
+
+use direct::{Batch, head_start};
+use done::{Next, conclude, done_then_takeover};
 
 /// 実行のどの部分も読むだけで、誰も書き換えないもの。
 pub(crate) struct Shared {
@@ -182,11 +188,15 @@ pub struct Brain {
     last_scroll: Option<LastScroll>,
     /// 次の実行のコンテキストに入れる前の指示([`Brain::set_earlier`])。
     earlier: Vec<Earlier>,
+    /// 利用者の決まりごと([`Brain::set_rules`])。
+    rules: Vec<String>,
     /// 最後に画面を変える入力を送ったセッション時刻(前の実行のものも含む。
     /// [`Brain::set_after_input`])。次の実行の最初の画面は、この入力が落ち着いたあとのものにする。
     after_input: Option<f64>,
 }
 
+/// `open` の名前のアプリもフォルダもないときの、実行先のエラー。
+const OPEN_NOT_FOUND: &str = "open_not_found";
 const NO_FRAMES: &str = "no frames captured (Screen Recording permission?)";
 /// 区切りフラグで終えた実行の要約。
 pub(crate) const SUPERSEDED: &str = "superseded";
@@ -220,16 +230,6 @@ pub(crate) fn interrupted_feedback(acted: &[String]) -> String {
 }
 /// コンテキストのために保持する final の書き起こし（直近 5 件を表示する）。
 const MAX_TRANSCRIPT: usize = 50;
-
-/// モデルなしの実行が行うこと。
-enum Batch {
-    /// 呼び出し側が組み立てた（パース済みの）コマンド。バッチを手で
-    /// 作るのはテストだけで、いまのところ、どのフロントエンドも必要としていない。
-    #[cfg(test)]
-    Commands(Vec<ParsedCommand>),
-    /// 即時コマンド。実行のフレームに対して計画する。
-    Intent(Intent),
-}
 
 impl Brain {
     pub fn new(deps: BrainDeps, cfg: BrainConfig) -> Self {
@@ -291,6 +291,7 @@ impl Brain {
             inbox_rx,
             last_scroll: None,
             earlier: Vec::new(),
+            rules: Vec::new(),
             after_input: None,
         }
     }
@@ -311,6 +312,12 @@ impl Brain {
     /// 次の実行に渡す、同じ利用者の前の指示。次の実行が使い、そのあとは残らない。
     pub fn set_earlier(&mut self, earlier: Vec<Earlier>) {
         self.earlier = earlier;
+    }
+
+    /// 利用者がいつも守ってほしい決まりごと。プランナーにだけ渡し、判定(リスクと `done`)には
+    /// 渡さない。決まりごとが、送信や削除の確認を省く理由にならないようにするためである。
+    pub fn set_rules(&mut self, rules: Vec<String>) {
+        self.rules = rules;
     }
 
     /// `run()` の実行中に、final の書き起こしを入れる。
@@ -337,9 +344,14 @@ impl Brain {
     }
 
     /// このセッションで最後に実行したスクロール（"again" がこれを繰り返す）。
-    #[cfg(test)]
-    pub(crate) fn last_scroll(&self) -> Option<LastScroll> {
+    pub fn last_scroll(&self) -> Option<LastScroll> {
         self.last_scroll
+    }
+
+    /// 前の指示が最後に実行したスクロールを引き継ぐ。brain は指示ごとに作るため、
+    /// 渡さないと、次の指示の "again" や「もっと」が何も繰り返せない。
+    pub fn set_last_scroll(&mut self, last: Option<LastScroll>) {
+        self.last_scroll = last;
     }
 
     /// `text` がいま即時コマンドなら true（モデルは呼ばない）。
@@ -378,15 +390,30 @@ impl Brain {
 
     /// 入力された、または話された依頼が行うこと。`text` が即時コマンドなら
     /// それ（[`Brain::run_instant`]）、そうでなければプランナーのタスク（[`Brain::run`]）。
+    /// 即時コマンドの `open` で、その名前のアプリがなければ、何も実行していないので、
+    /// プランナーに任せる（アプリの代わりにブラウザーで開ける、など）。即時コマンドでなくても、
+    /// 名前で指した要素が画面に1つだけあれば、モデルなしで押す。
     pub async fn run_request(&mut self, text: &str) -> RunResult {
+        let earlier = self.earlier.clone();
         if let Some(result) = self.run_instant(text).await {
+            let missing = result.status == RunStatus::Error
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.ends_with(OPEN_NOT_FOUND));
+            if !missing {
+                return result;
+            }
+            self.earlier = earlier;
+        } else if let Some(result) = self.press_named(text).await {
             return result;
         }
         self.run(text).await
     }
 
     /// `text` を、モデルなしで即時コマンドとして実行する。即時コマンドでなければ
-    /// `None`（[`Brain::run`] に送る）。brain は最初のフレームを待ち、ユーザーの
+    /// `None`（[`Brain::run`] に送る）。brain は最初のフレームを待ち
+    /// （アプリを開くだけなら待たない）、ユーザーの
     /// ポインタをそこに対応づけ（`cursor` 依存）、コマンドを計画し、gate を通して
     /// 実行し、実際に実行されたスクロールを、"again" と "a little more" のために覚える。
     pub async fn run_instant(&mut self, text: &str) -> Option<RunResult> {
@@ -419,6 +446,7 @@ impl Brain {
             inbox_rx,
             last_scroll,
             earlier,
+            rules,
             after_input,
             ..
         } = self;
@@ -434,6 +462,7 @@ impl Brain {
         let mut run = Run::new(task, from_partial);
         let earlier = std::mem::take(earlier);
         run.earlier = earlier_lines(&earlier);
+        run.rules = rules_prompt(rules);
         run.follow_up = follow_up_of(&earlier);
         let mut result = RunResult::new(RunStatus::MaxTurns);
         // 確認のプロンプトに費やした時間が、この締め切りをずらす（`Pauses` を参照）。
@@ -453,7 +482,7 @@ impl Brain {
         .flatten();
         let mut turn = 0;
         if first.is_none() {
-            result.fail(RunStatus::Error, NO_FRAMES);
+            result.fail(RunStatus::Error, no_frames(&sh));
         } else if let Some(t) = *after_input {
             // 直前の実行の最後の入力の結果が写る前の画面で、最初のターンを計画しない。
             let _ = unless_stopped(
@@ -461,6 +490,16 @@ impl Brain {
                 until_deadline(&sh.pauses, deadline, settle_after_input(&sh, t)),
             )
             .await;
+        }
+        if first.is_some() && !from_partial {
+            // 停止と引き継ぎはディスパッチャが見る。ここで打ち切ると、開いた記録が残らない。
+            let opened = until_deadline(
+                &sh.pauses,
+                deadline,
+                head_start(&sh, sink.sink(), tasks, &mut run, task),
+            )
+            .await;
+            result.commands += opened.unwrap_or(0);
         }
         // 最後の割り込みは、ユーザーではなく、再計画の監視によるもの。
         let mut replanned = false;
@@ -543,11 +582,7 @@ impl Brain {
             if let Some(line) = run.declined.take() {
                 // 取り消せない操作を、利用者が許可しなかった。ほかの方法で続けない。
                 sink.release();
-                let summary = format!(
-                    "Not run: you did not approve {}.",
-                    cut(&one_line(&line), 120)
-                );
-                result.set(RunStatus::Stopped, summary);
+                result.set(RunStatus::Stopped, declined_summary(&line));
                 break;
             }
             if let Some(line) = run.repeat_refused.take() {
@@ -626,170 +661,12 @@ impl Brain {
         }
         sink.release();
         stopped_wins(&sh, &mut result);
-        remember_scroll(last_scroll, &run);
+        remember_scroll(last_scroll, &run, false);
         if run.last_dispatch_t.is_some() {
             *after_input = run.last_dispatch_t;
         }
         finish(&sh, run, result, turn)
     }
-
-    /// 即時コマンドと明示的なコマンド一覧。1 つのフレームに対して、順に
-    /// gate を通して実行する。モデルの呼び出しも検証もない。
-    async fn run_batch(&mut self, label: &str, batch: Batch) -> RunResult {
-        let sh = Arc::clone(&self.sh);
-        let Self {
-            sink,
-            tasks,
-            last_scroll,
-            ..
-        } = self;
-        let mut sink = SinkGuard::new(sink.as_mut(), sh.release_report());
-        sh.interrupt.clear();
-        let mut run = Run::new(label, false);
-        run.follow_up = follow_up_of(&std::mem::take(&mut self.earlier));
-        let mut result = RunResult::new(RunStatus::Done);
-        let lines: Option<Vec<&str>> = match &batch {
-            #[cfg(test)]
-            Batch::Commands(c) => Some(c.iter().map(|c| c.line.as_str()).collect()),
-            Batch::Intent(_) => None,
-        };
-        log_start(&sh, label, Some(lines.unwrap_or_default()));
-        if let Some(t) = self.after_input {
-            // 直前の入力の結果が写る前の画面で、コマンドを組み立てない。
-            let _ = unless_stopped(&sh, settle_after_input(&sh, t)).await;
-        }
-        let frame = match sh.feed.newest() {
-            Some(f) => Some(f),
-            None => unless_stopped(&sh, sh.feed.wait_first(sh.cfg.first_frame_timeout))
-                .await
-                .flatten(),
-        };
-        let prepared = match frame {
-            None => Err(match batch {
-                Batch::Intent(_) => InstantError::NoFrame.to_string(),
-                #[cfg(test)]
-                Batch::Commands(_) => NO_FRAMES.to_owned(),
-            }),
-            Some(frame) => match stale_screen(&sh) {
-                Some(why) => Err(why),
-                None => prepare(&sh, frame, batch).await,
-            },
-        };
-        let (frame, table, commands) = match prepared {
-            Ok(p) => p,
-            Err(e) => {
-                result.fail(RunStatus::Error, e);
-                sink.release();
-                stopped_wins(&sh, &mut result);
-                return finish(&sh, run, result, 0);
-            }
-        };
-        result.commands = u32::try_from(commands.len()).unwrap_or(u32::MAX);
-        let now = sh.clock.now();
-        let frame_t = frame.t.min(now);
-        let mut turn = Turn::new(0, Arc::clone(&frame), table);
-        {
-            let abort = crate::util::Abort::default();
-            let mut dispatcher =
-                Dispatcher::new(&sh, sink.sink(), tasks, &mut run, &mut turn, &abort);
-            for (i, cmd) in commands.into_iter().enumerate() {
-                let index = u32::try_from(i + 1).unwrap_or(u32::MAX);
-                let timing = ActionTiming {
-                    frame_t,
-                    mutating: cmd.command.is_mutating(),
-                    ..ActionTiming::at(0, index, cmd.as_written(), now)
-                };
-                // ディスパッチャが順に評価する。その前の行を
-                // コンテキストにする。
-                dispatcher
-                    .dispatch(Queued {
-                        cmd,
-                        timing,
-                        assess: None,
-                    })
-                    .await;
-            }
-        }
-        let problem = run.timings.iter().find_map(|t| {
-            if t.verdict == Some(Verdict::Deny) {
-                Some(format!("{}: denied", t.command))
-            } else {
-                t.error.as_ref().map(|e| format!("{}: {e}", t.command))
-            }
-        });
-        if run.superseded {
-            // 次の指示が来て、始めなかったコマンドがある。済んだとは言えない。
-            result.set(RunStatus::Stopped, SUPERSEDED);
-            result.error = None;
-        } else if let Some(problem) = problem {
-            result.fail(RunStatus::Error, problem);
-        } else if sh.interrupt.is_set() {
-            result.fail(RunStatus::Error, "interrupted");
-        } else {
-            result.set(RunStatus::Done, label);
-        }
-        sink.release();
-        stopped_wins(&sh, &mut result);
-        remember_scroll(last_scroll, &run);
-        if run.last_dispatch_t.is_some() {
-            self.after_input = run.last_dispatch_t;
-        }
-        finish(&sh, run, result, 0)
-    }
-}
-
-/// フレームと、その要素テーブル、そのフレームで実行するコマンド。intent は
-/// ユーザーのポインタの位置で計画する。すべてのコマンドは、このフレームに対して
-/// もう一度検査する。`Err` はユーザー向けのメッセージ。
-async fn prepare(
-    sh: &Shared,
-    frame: SharedFrame,
-    batch: Batch,
-) -> Result<
-    (
-        SharedFrame,
-        Option<Arc<vsa_types::ElementTable>>,
-        Vec<ParsedCommand>,
-    ),
-    String,
-> {
-    let commands = match batch {
-        #[cfg(test)]
-        Batch::Commands(c) => c,
-        Batch::Intent(intent) => {
-            let pointer = sh
-                .cursor
-                .as_ref()
-                .filter(|_| frame.display.is_some())
-                .and_then(|f| f())
-                .and_then(|g| Mapping::for_frame(&frame).to_shot(g));
-            instant::plan(&intent, frame.width, frame.height, pointer).map_err(|e| e.to_string())?
-        }
-    };
-    if commands.is_empty() {
-        return Err("no command lines".to_owned());
-    }
-    let limit = usize::try_from(sh.cfg.max_commands_per_turn).unwrap_or(usize::MAX);
-    if commands.len() > limit {
-        return Err(format!(
-            "{} commands: at most {limit} run at once",
-            commands.len()
-        ));
-    }
-    let table = read_table(sh, &frame).await;
-    let cfg = ParserConfig {
-        elements: table.clone(),
-        ..ParserConfig::pixels(frame.width, frame.height)
-    };
-    let mut checked = Vec::with_capacity(commands.len());
-    for (i, cmd) in commands.into_iter().enumerate() {
-        match parse_line(&cmd.line, i, &cfg) {
-            Some(Parsed::Command(c)) if c.command == cmd.command => checked.push(cmd),
-            Some(Parsed::Rejected(r)) => return Err(format!("{:?}: {}", r.raw, r.reason)),
-            _ => return Err(format!("{:?} is not a command", cmd.line)),
-        }
-    }
-    Ok((frame, table, checked))
 }
 
 /// タスクを受けたら、最初のキャプチャと並行して、モデルへの接続を先に開く。
@@ -833,10 +710,13 @@ fn stopped_wins(sh: &Shared, result: &mut RunResult) {
     }
 }
 
-/// "again" は、実際に実行されたスクロールを繰り返す。
-fn remember_scroll(last: &mut Option<LastScroll>, run: &Run) {
-    if let Some((t, dx, dy)) = run.scrolled {
-        *last = Some(LastScroll { t, dx, dy });
+/// "again" は、直前の指示が即時コマンドのスクロールだったときだけ、それを繰り返す。
+/// プランナーのタスクのあとの「もう一度」は、そのタスクへの返事のことが多い。
+fn remember_scroll(last: &mut Option<LastScroll>, run: &Run, instant: bool) {
+    match run.scrolled {
+        Some((t, dx, dy)) if instant => *last = Some(LastScroll { t, dx, dy }),
+        _ if !instant || run.last_dispatch_t.is_some() => *last = None,
+        _ => {}
     }
 }
 
@@ -874,6 +754,22 @@ fn stale_screen(sh: &Shared) -> Option<String> {
             "screen capture has stopped delivering frames; {screen}, so the agent will not act on it"
         ),
     })
+}
+
+/// 利用者が `line` を許可しなかったときの要約。
+fn declined_summary(line: &str) -> String {
+    format!(
+        "Not run: you did not approve {}.",
+        cut(&one_line(line), 120)
+    )
+}
+
+/// 画面が1枚も届かなかった理由。
+fn no_frames(sh: &Shared) -> String {
+    match sh.feed.last_error() {
+        Some(e) => format!("screen capture is failing ({})", cut(&e, 300)),
+        None => NO_FRAMES.to_owned(),
+    }
 }
 
 fn stop_reason(sh: &Shared) -> String {
@@ -920,341 +816,8 @@ async fn wait_for_idle(sh: &Shared, deadline: Instant) {
     }
 }
 
-/// ターンのあと、実行ループが行うこと。
-enum Next {
-    /// 実行は、`result` のまま終わる。
-    Finish,
-    /// すぐにもう一度計画する（フィードバックを追加済み）。
-    Continue,
-    /// 検証中に stop または割り込みがあった。release してから、ループが
-    /// 実行を終わらせるか、再計画する。
-    Halted,
-    /// 実行を終わらせるものはなかった。画面が落ち着くのを待ってから、もう一度計画する。
-    Settle,
-}
-
-/// ターンのあと。guide の答え、ユーザーへの質問、`done` のいずれかで実行が
-/// 終わる（`done` は、実行が検証できるなら、先に検証する）。
-async fn conclude(
-    sh: &Shared,
-    run: &mut Run,
-    result: &mut RunResult,
-    end: TurnEnd,
-    turn: u32,
-    deadline: Instant,
-) -> Next {
-    if sh.cfg.mode == Mode::Guide && end.showed && (end.done_summary.is_some() || !end.inspected) {
-        // 答えた。次に動くのはユーザー。画面は何も変わっていないので、
-        // 検証するものもない。
-        let start = run.said.len().saturating_sub(2);
-        let said = run.said.get(start..).unwrap_or(&[]).join(" ");
-        let summary = end
-            .done_summary
-            .or_else(|| (!said.is_empty()).then_some(said))
-            .unwrap_or_else(|| "answered".to_owned());
-        result.set(RunStatus::Done, summary);
-        return Next::Finish;
-    }
-    let Some(summary) = end.done_summary.clone() else {
-        if end.asked {
-            let said = run.said.last().cloned().unwrap_or_default();
-            sh.log(kinds::ASKED, json!({ "turn": turn, "said": said }));
-            result.set(RunStatus::Asked, said);
-            return Next::Finish;
-        }
-        return Next::Settle;
-    };
-    if !sh.cfg.verify_done {
-        result.set(RunStatus::Done, summary);
-        return Next::Finish;
-    }
-    if sh.cfg.acts() && sh.decider.is_some() && !sh.decider_sees_screen() {
-        // 画面を見られない decider は、`step_done` に定数で答える。それは
-        // 判定ではなく、操作を行った実行が、それを根拠に成功を報告してはならない。
-        sh.log(
-            kinds::DONE_CHECK,
-            json!({ "ok": false, "reason": NO_SEEING_DECIDER }),
-        );
-        result.set(RunStatus::Unverified, summary);
-        result.error = Some(format!("model said done, but {NO_SEEING_DECIDER}"));
-        return Next::Finish;
-    }
-    let verified = unless_halted(
-        sh,
-        until_deadline(
-            &sh.pauses,
-            deadline,
-            verify_done(sh, run, &summary, &end.observed, turn),
-        ),
-    )
-    .await;
-    let p = match verified {
-        None => return Next::Halted,
-        Some(Err(())) => {
-            result.set(RunStatus::Timeout, summary);
-            return Next::Finish;
-        }
-        Some(Ok(p)) => p,
-    };
-    result.verified_p = p;
-    let Some(p) = p else {
-        if !sh.cfg.acts() {
-            result.set(RunStatus::Done, summary);
-            return Next::Finish;
-        }
-        // 操作は成功していたかもしれない。判定がないことは、繰り返す理由にも、
-        // 成功を報告する理由にもならない。
-        result.set(RunStatus::Unverified, summary);
-        result.error = Some(match sh.decision_error() {
-            Some(e) => format!("model said done but step_done returned no verdict ({e})"),
-            None => "model said done but step_done returned no verdict".to_owned(),
-        });
-        return Next::Finish;
-    };
-    if p < sh.cfg.done_threshold {
-        let dry = !sh.cfg.live;
-        if run.done_check_reused {
-            // 同じ主張を、何も変えずにもう一度書いた。確認は同じ答えを返すので、続けても
-            // ターンを使い切るだけである。
-            result.set(RunStatus::Unverified, summary);
-            result.error = Some(format!(
-                "model said done again with nothing changed and step_done p={p:.2} < {:.2} \
-                 again; stopped instead of using up the turns",
-                sh.cfg.done_threshold
-            ));
-            return Next::Finish;
-        }
-        // 操作をせずに `done` を書き直すだけのターンが続いた。画面は小さく動き続けることが
-        // あり(時計、入力中の表示)、使い回しの判定には当たらないので、回数で止める。
-        let (n, at) = run.done_rejected;
-        let n = if n > 0 && at == run.acted_at {
-            n + 1
-        } else {
-            1
-        };
-        run.done_rejected = (n, run.acted_at);
-        if n >= DONE_REJECTIONS {
-            result.set(RunStatus::Unverified, summary);
-            result.error = Some(format!(
-                "model said done {n} times without acting in between and step_done p={p:.2} < {:.2} \
-                 each time; stopped instead of using up the turns",
-                sh.cfg.done_threshold
-            ));
-            return Next::Finish;
-        }
-        if !dry && run.approved_turn.is_some_and(|t| t < turn) {
-            // 利用者が承認した取り消せない操作のあと、その結果の画面を見たうえで、モデルは
-            // 終わったと言っている。画面で確かめられないだけで、もう済んでいるかもしれない
-            // (投稿のあと、一覧の先頭に出ないなど)。続けさせると、同じ投稿や送信をやり直す。
-            // ここで終えて、利用者に確かめてもらう。同じ返信の `done` は、結果(確認の
-            // ダイアログなど)を見ずに書いたものなので、次のターンで見させる。
-            sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
-            result.set(RunStatus::Unverified, summary);
-            result.error = Some(format!(
-                "the approved action ran, but the screenshot does not confirm its result \
-                 (step_done p={p:.2} < {:.2}); not repeated: check it yourself",
-                sh.cfg.done_threshold
-            ));
-            return Next::Finish;
-        }
-        if !dry && turn < sh.cfg.max_turns {
-            sh.log(kinds::NOT_DONE, json!({ "turn": turn, "p": p }));
-            run.feedback(if run.approved_turn.is_some() {
-                // 同じ返信で、結果を見ずに `done` を書いた。「続けて」とだけ言うと、やり直す。
-                format!(
-                    "Result not confirmed yet (p={p:.2}), but the approved action already ran. \
-                     Look at the screen: finish a dialog or composer if one is open, otherwise \
-                     do not repeat the action and write done."
-                )
-            } else {
-                format!("Not done yet (p={p:.2}). Check screen and continue.")
-            });
-            return Next::Continue;
-        }
-        let why = if dry {
-            "dry-run: the screen never changes"
-        } else {
-            "no turns left"
-        };
-        result.set(RunStatus::Unverified, summary);
-        result.error = Some(format!(
-            "model said done but step_done p={p:.2} < {:.2} (the latest screenshot does not \
-             show the claimed effect; {why})",
-            sh.cfg.done_threshold
-        ));
-        return Next::Finish;
-    }
-    result.set(RunStatus::Done, summary);
-    Next::Finish
-}
-
-/// `done` を書いたあと、確かめる前か確かめている間に、利用者が操作を引き継いだ。
-/// 実行はここで終える。計画し直さない。利用者が結果を見て、わざと取り消したかも
-/// しれないためである(取り消したあとの画面を見たモデルは、投稿や送信をやり直す)。
-/// 割り込みを見た時点の、最後の操作のあとのフレームがあれば、それで `done` を確かめる。
-/// なければ、または確かめられなければ `Unverified` にする。
-async fn done_then_takeover(sh: &Shared, run: &Run, result: &mut RunResult, summary: String) {
-    sh.log(
-        kinds::INTERRUPT,
-        json!({ "source": "user", "after_done": true, "cause": takeover_cause(sh) }),
-    );
-    // 割り込みはすぐに見える(どの待ちも割り込みと競う)。いま最新のフレームは、利用者が
-    // 何かを取り消す前の画面である(取り消すには数秒かかる)。最後の操作のあとの画面で
-    // なければ使わない。
-    let frame = sh.feed.newest().filter(|f| {
-        run.last_dispatch_t
-            .is_none_or(|d| shows_screen_after(sh, f, d))
-    });
-    sh.log(
-        kinds::DONE_AFTER_INTERRUPT,
-        json!({ "frame_seq": frame.as_ref().map(|f| f.seq) }),
-    );
-    if !sh.cfg.verify_done {
-        result.set(RunStatus::Done, summary);
-        return;
-    }
-    let p = match &frame {
-        Some(f) if sh.decider.is_some() && sh.decider_sees_screen() => unless_stopped(
-            sh,
-            step_done(sh, &run.judged_task(), &summary, &run.said, f, None),
-        )
-        .await
-        .flatten(),
-        _ => None,
-    };
-    result.verified_p = p;
-    match p {
-        Some(p) if p >= sh.cfg.done_threshold => result.set(RunStatus::Done, summary),
-        _ => {
-            let why = match (p, &frame) {
-                (Some(p), _) => format!("step_done p={p:.2} on the last screen before that"),
-                (None, Some(_)) => "no verdict on the last screen before that".to_owned(),
-                (None, None) => "no screenshot from before that showed the result".to_owned(),
-            };
-            result.set(RunStatus::Unverified, summary);
-            result.error = Some(format!(
-                "the user took over after the agent said done; the agent stopped instead of \
-                 acting again ({why})"
-            ));
-        }
-    }
-}
-
-/// 操作をはさまずに `done` が確認に断られたら、実行を終える回数。
-const DONE_REJECTIONS: u32 = 3;
-
 /// [`RunResult::recent`] に入れる行の数。
 const RECENT_LINES: usize = 8;
-
-/// decider が画面を見られないとき、`done` を検証しない理由。
-const NO_SEEING_DECIDER: &str = "no model that can see the screen checked it";
-
-/// `summary` が画面の内容かどうかを、`step_done` に尋ねる。
-///
-/// - `done` のターンが見たフレームが、最後の操作のあとに撮られ、そのあと画面が変化して
-///   いないなら、そのフレームと表で、待たずにすぐ尋ねる（そうでなければ、画面が落ち着く
-///   のを待ち、新しいフレームと表を読む。ターンは終わっているので、新しい表を読んでよい）
-/// - 同じ主張を、変わらない画面で確かめ済みなら、尋ねずにその答えを使い回す
-/// - かかった時間は、`Run::done_check_ms` とログ（`done_check_timing`）に別に残す
-async fn verify_done(
-    sh: &Shared,
-    run: &mut Run,
-    summary: &str,
-    observed: &Observed,
-    turn: u32,
-) -> Option<f64> {
-    let started = Instant::now();
-    let started_t = sh.clock.now();
-    let reuse = turn_frame_is_current(sh, run, &observed.frame).await;
-    if !reuse {
-        // done のターンが操作していたかもしれない。その結果が写っているフレームを判定する。
-        settle(sh, run.last_dispatch_t).await;
-    }
-    if let Some(why) = app_check(sh, run.opened.as_deref()) {
-        sh.log(kinds::DONE_CHECK, json!({ "ok": false, "reason": why }));
-        run.feedback(format!(
-            "done rejected: {why}. Check screen and continue, or say what went wrong."
-        ));
-        return Some(0.0);
-    }
-    run.done_check_reused = false;
-    if let Some(p) = checked_before(sh, run, summary).await {
-        run.done_check_reused = true;
-        record_done_check(sh, run, turn, started, Some(p), reuse, true);
-        return Some(p);
-    }
-    let (frame, table) = if reuse {
-        (Arc::clone(&observed.frame), observed.table.clone())
-    } else {
-        let frame = sh.feed.newest()?;
-        let table = read_table(sh, &frame).await;
-        (frame, table)
-    };
-    let task = run.judged_task();
-    let p = step_done(sh, &task, summary, &run.said, &frame, table.as_deref()).await;
-    if let Some(p) = p {
-        run.done_checked = Some(DoneChecked {
-            claim: summary.to_owned(),
-            frame_t: frame.t,
-            started_t,
-            p,
-            said: run.said.len(),
-        });
-    }
-    record_done_check(sh, run, turn, started, p, reuse, false);
-    p
-}
-
-/// `done` のターンのフレームを、そのまま確認に使ってよいか。そのフレームが最後の操作の
-/// あとに撮られ（ターンの前に画面が落ち着くのを待った）、そのあとに画面が変化していない。
-async fn turn_frame_is_current(sh: &Shared, run: &Run, frame: &vsa_types::Frame) -> bool {
-    run.last_dispatch_t.is_none_or(|d| frame.t > d)
-        && sh
-            .feed
-            .wait_change_after(frame.t, Duration::ZERO)
-            .await
-            .is_none()
-}
-
-/// 同じ主張を、変わらない画面で確かめ済みなら、そのときの答え。確かめを始めたあとに
-/// 操作したか、確かめたフレームのあとに画面が変化していれば `None`。
-async fn checked_before(sh: &Shared, run: &Run, summary: &str) -> Option<f64> {
-    let before = run
-        .done_checked
-        .as_ref()
-        .filter(|c| c.claim == summary && c.said == run.said.len())?;
-    if run.last_dispatch_t.is_some_and(|d| d > before.started_t) {
-        return None;
-    }
-    sh.feed
-        .wait_change_after(before.frame_t, Duration::ZERO)
-        .await
-        .is_none()
-        .then_some(before.p)
-}
-
-fn record_done_check(
-    sh: &Shared,
-    run: &mut Run,
-    turn: u32,
-    started: Instant,
-    p: Option<f64>,
-    reused_frame: bool,
-    cached: bool,
-) {
-    let latency_ms = (started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
-    run.done_check_ms = Some(run.done_check_ms.unwrap_or(0.0) + latency_ms);
-    sh.log(
-        kinds::DONE_CHECK_TIMING,
-        json!({
-            "turn": turn,
-            "latency_ms": latency_ms,
-            "p": p,
-            "reused_frame": reused_frame,
-            "cached": cached,
-        }),
-    );
-}
 
 fn finish(sh: &Shared, mut run: Run, mut result: RunResult, turns: u32) -> RunResult {
     fill_app_responses(&mut run.timings, sh);

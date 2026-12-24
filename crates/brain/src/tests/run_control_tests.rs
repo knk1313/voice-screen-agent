@@ -554,18 +554,20 @@ async fn run_instant_plans_at_the_pointer_and_repeats_the_scroll_that_ran() {
             "click 100 200 left",
         ]
     );
-    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(180));
+    // ほかの操作をしたら、もう繰り返さない。
+    assert_eq!(brain.last_scroll(), None);
     assert_eq!(h.provider.count(), 0);
     let start = h.log.of(kinds::RUN_START);
     assert_eq!(start[0]["instant"], true);
     assert_eq!(start[0]["task"], "scroll down");
 
+    brain.run_instant("scroll down").await.expect("instant");
     // 拒否されたスクロールは実行されなかった。"again" は、その前の
     // スクロールを繰り返す。
     h.gate.rule("scroll", Assessment::deny("no"));
     let r = brain.run_instant("scroll up").await.expect("instant");
     assert_eq!(r.status, RunStatus::Error);
-    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(180));
+    assert_eq!(brain.last_scroll().map(|s| s.dy), Some(360));
 }
 
 #[tokio::test(start_paused = true)]
@@ -583,6 +585,126 @@ async fn run_instant_click_needs_the_pointer() {
     let r = brain.run_instant("scroll down").await.expect("instant");
     assert_eq!(r.status, RunStatus::Done);
     assert_eq!(h.lines(), ["scroll 400 300 0 360"]);
+}
+
+/// アプリは指示ごとに新しい brain を作る。スクロールの記憶を渡せば、「もっと」が効く。
+#[tokio::test(start_paused = true)]
+async fn a_scroll_carries_over_to_the_brain_of_the_next_request() {
+    let h = Harness::new(Mode::Drive, vec![]);
+    let mut first = h.brain();
+    first
+        .run_instant("下にスクロールして")
+        .await
+        .expect("instant");
+    let last = first.last_scroll();
+    assert_eq!(last.map(|s| s.dy), Some(360));
+    let mut next = h.brain();
+    assert!(!next.is_instant("もう少し"));
+    next.set_last_scroll(last);
+    let r = next.run_request("もう少し").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["scroll 400 300 0 360", "scroll 400 300 0 180"]);
+    assert_eq!(h.provider.count(), 0);
+}
+
+/// モデルが「続けますか？」と尋ねたあとの「もう一度」は、返事であって、スクロールではない。
+#[tokio::test(start_paused = true)]
+async fn a_scroll_inside_a_task_is_not_what_again_repeats() {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![
+            Reply::text("scroll 400 300 0 360\n"),
+            Reply::text("say \"続けますか？\"\n"),
+        ],
+    );
+    h.cfg.verify_done = false;
+    let mut brain = h.brain();
+    brain
+        .run_instant("下にスクロールして")
+        .await
+        .expect("instant");
+    let r = brain.run_request("最新の記事を探して").await;
+    assert_eq!(r.status, RunStatus::Asked);
+    assert!(!brain.is_instant("もう一度"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_an_app_that_is_not_installed_falls_back_to_the_model() {
+    let mut h = Harness::new(
+        Mode::Drive,
+        vec![Reply::text("open \"https://slack.com/\"\ndone \"x\"\n")],
+    );
+    h.cfg.verify_done = false;
+    h.sink_cfg
+        .errors
+        .insert("open \"Slack\"".into(), "open_not_found".into());
+    let mut brain = h.brain();
+    brain.set_earlier(vec![crate::Earlier {
+        text: "田中さんの返事を確かめて".to_owned(),
+        age: std::time::Duration::from_secs(5),
+        end: crate::EarlierEnd::Done,
+        summary: None,
+        commands: 1,
+        ran: Vec::new(),
+    }]);
+    let r = brain.run_request("Slackを開いて").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.provider.count(), 1);
+    // 前の指示は、モデルに回ってからも伝わる。
+    let plan = h.provider.user(0);
+    assert!(plan.contains("田中さんの返事を確かめて"), "{plan}");
+    // ほかの失敗は、もう一度試すと二重になりうるので、そのまま伝える。
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.sink_cfg
+        .errors
+        .insert("open \"Slack\"".into(), "open_timeout".into());
+    let r = h.brain().run_request("Slackを開いて").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    assert_eq!(h.provider.count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_begins_by_opening_an_app_opens_it_before_the_first_plan() {
+    let task = "Chromeを開いて、東京の天気を調べて";
+    let run = |front: Option<&str>, mode| {
+        let mut h = Harness::new(mode, vec![Reply::text("done \"x\"\n")]);
+        h.cfg.verify_done = false;
+        h.frontmost = front.map(str::to_owned);
+        h
+    };
+    let h = run(Some("Notes"), Mode::Drive);
+    let r = h.brain().run(task).await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(r.turns, 1);
+    assert_eq!(h.lines(), ["open \"Google Chrome\""]);
+    assert_eq!(r.commands, 2, "the early open and the done");
+    let plan = h.provider.user(0);
+    assert!(plan.contains("open \"Google Chrome\" (ok)"), "{plan}");
+    assert!(plan.contains(task), "{plan}");
+
+    // すでに最前面なら開き直さない。画面を示すだけの Guide と、前面に出さない Background でも
+    // 開かない。
+    let h = run(Some("Google Chrome"), Mode::Drive);
+    h.brain().run(task).await;
+    assert!(h.lines().is_empty(), "{:?}", h.lines());
+    for mode in [Mode::Guide, Mode::Background] {
+        let h = run(Some("Notes"), mode);
+        h.brain().run(task).await;
+        assert!(h.lines().is_empty(), "{:?}", h.lines());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_head_start_is_told_to_the_model_and_the_task_goes_on() {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
+    h.cfg.verify_done = false;
+    h.sink_cfg
+        .errors
+        .insert("open \"Google Chrome\"".into(), "open_not_found".into());
+    let r = h.brain().run("Chromeを開いて、天気を調べて").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let plan = h.provider.user(0);
+    assert!(plan.contains("open_not_found"), "{plan}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -603,6 +725,251 @@ async fn run_instant_waits_for_the_first_frame() {
     let r = h.brain().run_instant("scroll down").await.expect("instant");
     assert_eq!(r.status, RunStatus::Error);
     assert_eq!(r.error.as_deref(), Some("no screen frame yet"));
+}
+
+/// 休んでいたキャプチャの最初の1枚は、すぐには届かない。アプリを開くだけなら待たない。
+#[tokio::test(start_paused = true)]
+async fn opening_an_app_does_not_wait_for_a_screenshot() {
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.feed = FakeFeed::new(h.clock, W, H);
+    let mut brain = h.brain();
+    // 直前の入力が落ち着くのも待たない。
+    brain.set_after_input(Some(h.clock.now()));
+    let feed = h.feed.clone();
+    let t0 = tokio::time::Instant::now();
+    let (r, ()) = tokio::join!(
+        brain.run_instant("Slackを開いて"),
+        later(500, move || {
+            feed.push(true, None);
+        })
+    );
+    assert_eq!(r.map(|r| r.status), Some(RunStatus::Done));
+    let ran = h.executed();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].line, "open \"Slack\"");
+    assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
+}
+
+/// 判定の要らないキーは、画面も要素の表も待たずに押す。指示の始めは、画面がまだ1枚もない。
+/// スクロールは画面だけを待つ。ゲートが通さないキーは、画面を待って判定する。
+#[tokio::test(start_paused = true)]
+async fn keys_asked_for_outright_wait_for_neither_the_judge_nor_the_screen() {
+    for (task, receiver, from, to, judged) in [
+        ("次のタブ", true, 0, 50, false),
+        ("タブを閉じて", true, 0, 50, false),
+        ("貼り付けて", true, 0, 50, false),
+        ("貼り付けて", false, 500, 550, true),
+        ("エンターを押して", true, 500, 550, true),
+        ("下にスクロールして", true, 500, 550, true),
+    ] {
+        let mut h = Harness::new(Mode::Drive, vec![]);
+        h.cfg.autonomy = vsa_types::Autonomy::Auto;
+        h.gate.fast.store(true, Ordering::SeqCst);
+        h.receiver = receiver.then(|| vsa_types::AppRef {
+            pid: 1,
+            name: "Notes".to_owned(),
+            bundle_id: None,
+        });
+        h.feed = FakeFeed::new(h.clock, W, H);
+        h.elements = true;
+        let mut brain = h.brain();
+        let feed = h.feed.clone();
+        let t0 = Instant::now();
+        let (r, ()) = tokio::join!(
+            brain.run_request(task),
+            later(500, move || {
+                feed.push(true, None);
+            })
+        );
+        assert_eq!(r.status, RunStatus::Done, "{task}: {r:?}");
+        assert_eq!(h.executed().len(), 1, "{task}");
+        let ran = h.executed()[0].start - t0;
+        assert!(ran >= ms(from) && ran < ms(to), "{task}: {ran:?}");
+        assert_eq!(*lock(&h.element_src.reads), 0, "{task}");
+        assert_eq!(!h.gate.assessed_lines().is_empty(), judged, "{task}");
+        assert_eq!(lock(&h.gate.finalized).len(), 1, "{task}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_on_a_named_site_opens_its_result_page_without_a_model() {
+    for (task, line) in [
+        (
+            "Googleで猫を検索して",
+            "open \"https://www.google.com/search?q=%E7%8C%AB\"",
+        ),
+        (
+            "search YouTube for rust & c#",
+            "open \"https://www.youtube.com/results?search_query=rust%20%26%20c%23\"",
+        ),
+    ] {
+        let mut h = Harness::new(Mode::Drive, vec![]);
+        h.feed = FakeFeed::new(h.clock, W, H);
+        let mut brain = h.brain();
+        let feed = h.feed.clone();
+        let t0 = tokio::time::Instant::now();
+        let (r, ()) = tokio::join!(
+            brain.run_request(task),
+            later(500, move || {
+                feed.push(true, None);
+            })
+        );
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(h.provider.count(), 0);
+        let ran = h.executed();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].line, line);
+        assert!(ran[0].start - t0 < ms(100), "{:?}", ran[0].start - t0);
+    }
+}
+
+/// 画面を見ずに開いたとき、開いたあとに撮った最初の1枚は、比べる元になる。アプリの反応と
+/// 数えると、次の文字入力が前のアプリに入りうる。
+#[tokio::test(start_paused = true)]
+async fn the_first_screenshot_after_a_blind_open_is_not_the_apps_response() {
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.feed = FakeFeed::new(h.clock, W, H);
+    let mut brain = h.brain();
+    let feed = h.feed.clone();
+    let t0 = tokio::time::Instant::now();
+    let (r, ()) = tokio::join!(brain.run_instant("Slackを開いて"), async move {
+        tokio::time::sleep(ms(100)).await;
+        feed.push(true, None);
+        tokio::time::sleep(ms(1100)).await;
+        feed.push(true, None);
+    });
+    assert_eq!(r.map(|r| r.status), Some(RunStatus::Done));
+    let took = t0.elapsed();
+    assert!(took >= ms(1200), "waited for the app: {took:?}");
+}
+
+fn with_elements(edit: Option<fn(&mut vsa_types::ElementTable)>) -> Harness {
+    let mut h = Harness::new(Mode::Drive, vec![Reply::text("done \"x\"\n")]);
+    h.cfg.verify_done = false;
+    h.elements = true;
+    *lock(&h.element_src.edit) = edit;
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_only_button_with_the_spoken_name_is_pressed_without_the_model() {
+    for text in [
+        "search をクリックして",
+        "Searchボタンを押して",
+        "click the Search button",
+    ] {
+        let h = with_elements(None);
+        let r = h.brain().run_request(text).await;
+        assert_eq!(r.status, RunStatus::Done, "{text}: {r:?}");
+        assert_eq!(h.lines(), ["press #1"], "{text}");
+        assert_eq!(h.provider.count(), 0, "{text}");
+        // モデルが書いたコマンドと同じく、ゲートが、要素の名前と指示を見て判定する。
+        let assessed = lock(&h.gate.assessed).clone();
+        assert_eq!(assessed.len(), 1);
+        assert!(assessed[0].context.contains("button \"Search\""));
+        assert!(assessed[0].context.contains(text));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_does_not_settle_on_one_element_goes_to_the_model() {
+    type Edit = Option<fn(&mut vsa_types::ElementTable)>;
+    let twin: Edit = Some(|t| t.elements[2].name = Some("Search".to_owned()));
+    let cut_off: Edit = Some(|t| t.truncated = true);
+    let label: Edit = Some(|t| t.elements[0].role = "AXStaticText".to_owned());
+    // サイドバーの行、値が同じ欄、後ろのウィンドウのボタン。
+    let row: Edit = Some(|t| {
+        t.elements[2].role = "AXCell".to_owned();
+        t.elements[2].name = Some("Search".to_owned());
+    });
+    let value: Edit = Some(|t| t.elements[1].value = Some("search".to_owned()));
+    let behind: Edit = Some(|t| t.elements[0].front = false);
+    for (text, edit) in [
+        ("Searchをクリックして", twin),
+        ("Searchをクリックして", cut_off),
+        ("Searchをクリックして", label),
+        ("Searchをクリックして", row),
+        ("Searchをクリックして", value),
+        ("Searchをクリックして", behind),
+        // ボタンしかないのに、リンクと言われた。
+        ("Searchのリンクをクリックして", None),
+        // 名前の一部だけ、無効、入力欄。
+        ("Searをクリックして", None),
+        ("Deleteを押して", None),
+        ("Queryをクリックして", None),
+        ("右上のSearchをクリックして", None),
+    ] {
+        let h = with_elements(edit);
+        let r = h.brain().run_request(text).await;
+        assert_eq!(r.status, RunStatus::Done, "{text}: {r:?}");
+        assert!(h.lines().is_empty(), "{text}: {:?}", h.lines());
+        assert_eq!(h.provider.count(), 1, "{text}");
+    }
+    // 画面を示すだけの Guide と、対象が最前面とは限らない Background でも、モデルに任せる。
+    for mode in [Mode::Guide, Mode::Background] {
+        let mut h = with_elements(None);
+        h.cfg.mode = mode;
+        h.brain().run_request("Searchをクリックして").await;
+        assert!(h.lines().is_empty(), "{mode:?}");
+        assert_eq!(h.provider.count(), 1, "{mode:?}");
+    }
+}
+
+/// ボタンの中の文字は、別の要素ではない。
+#[tokio::test(start_paused = true)]
+async fn the_label_inside_the_button_does_not_make_the_name_ambiguous() {
+    let h = with_elements(Some(|t| {
+        t.elements[2].role = "AXStaticText".to_owned();
+        t.elements[2].name = Some("Search".to_owned());
+        t.elements[2].rect = t.elements[0].rect;
+    }));
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["press #1"]);
+}
+
+/// 指示をキーボードで打つと、始まる前に割り込みのフラグが立つ。
+#[tokio::test(start_paused = true)]
+async fn input_before_the_request_does_not_turn_off_a_press_by_name() {
+    let h = with_elements(None);
+    h.interrupt.set();
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    assert_eq!(h.lines(), ["press #1"]);
+    assert_eq!(h.provider.count(), 0);
+}
+
+/// 押さなかったのに「完了」と言わない。何も送っていないので、モデルがやり直す。
+#[tokio::test(start_paused = true)]
+async fn a_press_by_name_that_was_not_sent_goes_to_the_model() {
+    let mut h = with_elements(None);
+    h.can_act = Some(std::sync::Arc::new(|| Err("secure input is on".to_owned())));
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert!(h.lines().is_empty());
+    assert_eq!(h.provider.count(), 1, "{r:?}");
+    // 即時コマンドも、実行しなかったなら「完了」と言わない。
+    let mut h = Harness::new(Mode::Drive, vec![]);
+    h.can_act = Some(std::sync::Arc::new(|| Err("secure input is on".to_owned())));
+    let r = h.brain().run_request("scroll down").await;
+    assert_eq!(r.status, RunStatus::Error, "{r:?}");
+    assert!(h.lines().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_press_by_name_the_user_declines_ends_stopped_and_does_not_reach_the_model() {
+    let h = with_elements(None);
+    h.gate.rule(
+        "press",
+        Assessment {
+            asked: true,
+            ..Assessment::deny("the user said no")
+        },
+    );
+    let r = h.brain().run_request("Searchをクリックして").await;
+    assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+    assert!(r.summary.contains("you did not approve press #1"), "{r:?}");
+    assert!(h.lines().is_empty());
+    assert_eq!(h.provider.count(), 0);
 }
 
 #[tokio::test(start_paused = true)]

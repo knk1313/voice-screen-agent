@@ -25,6 +25,9 @@ pub struct Element {
     pub enabled: bool,
     /// このテーブルが属するフレームのピクセルで表す。
     pub rect: Rect,
+    /// 最前面(フォーカス中)のウィンドウの中にある。表には、同じアプリのほかのウィンドウの要素も
+    /// 載る。
+    pub front: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

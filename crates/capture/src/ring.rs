@@ -91,6 +91,14 @@ impl FrameRing {
         }
     }
 
+    /// 残したフレームをすべて捨てる。通し番号は続きから数える。
+    pub(crate) fn clear(&self) {
+        let mut st = self.lock();
+        st.frames.clear();
+        st.verified_t = None;
+        st.last_error = None;
+    }
+
     /// セッション時刻 `t` でも画面が最新フレームと一致していた(ゲートが grab を
     /// 捨てた)ことを記録する。リングが空のときは無視し、時刻を巻き戻すこともしない。
     pub fn mark_verified(&self, t: f64) {

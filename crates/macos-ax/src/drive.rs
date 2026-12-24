@@ -107,6 +107,14 @@ impl<N: AxNode> DriveSourceCore<N> {
         crate::focus::read_focused_field(&app)
     }
 
+    /// 覚えているアプリとその表を手放す。こちらが頼んだフルツリーは元に戻す。次に読むときに、
+    /// また最前面のアプリから始める。戻し終わるまでロックを持つ。先に放すと、次の読み取りが、まだ
+    /// オンのツリーを「もともとオン」とみなして頼まず、そのあとでオフになる。
+    pub fn release(&self) {
+        let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+
     /// ブロッキング。このフレームの、最前面のアプリのテーブル。最前面のアプリが
     /// ホスト(または不明)の場合や、ウィンドウがない場合は `None`。
     pub fn read(&self, mapping: Mapping, frame_seq: u64) -> Option<Arc<vsa_types::ElementTable>> {

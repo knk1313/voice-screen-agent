@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use vsa_types::apps::Known;
 use vsa_types::exec::AppOpener;
 
 use vsa_types::text::is_hidden_or_control;
@@ -114,17 +115,29 @@ pub fn resolve(
     if n.contains('/') {
         return None;
     }
+    if let Some(app) = installed(&low, home, list) {
+        return Some(app);
+    }
+    // 書かれた名前のアプリがなければ、別名（「Chrome」「クローム」）として引く。
+    match vsa_types::apps::known(n)? {
+        Known::App(real) => installed(&real.to_lowercase(), home, list),
+        Known::Folder(real) if real.to_lowercase() != low => resolve(real, home, is_folder, list),
+        Known::Folder(_) => None,
+        Known::Site(url) => Some(OpenTarget::Url(url.to_owned())),
+    }
+}
+
+/// 小文字の名前 `low` のアプリ。
+fn installed(low: &str, home: &Path, list: &dyn Fn(&Path) -> Vec<String>) -> Option<OpenTarget> {
     let want = if low.ends_with(".app") {
-        low
+        low.to_owned()
     } else {
         format!("{low}.app")
     };
-    for dir in app_directories(home) {
-        if let Some(hit) = list(&dir).into_iter().find(|e| e.to_lowercase() == want) {
-            return Some(OpenTarget::App(dir.join(hit)));
-        }
-    }
-    None
+    app_directories(home).into_iter().find_map(|dir| {
+        let hit = list(&dir).into_iter().find(|e| e.to_lowercase() == want)?;
+        Some(OpenTarget::App(dir.join(hit)))
+    })
 }
 
 /// `/usr/bin/open` への引数。`-g` は最前面のアプリを最前面に保つ。
@@ -308,6 +321,46 @@ mod tests {
             Some(OpenTarget::App("/Users/u/Applications/Mine.app".into()))
         );
         assert_eq!(r("nope"), None);
+    }
+
+    #[test]
+    fn resolves_spoken_aliases_after_the_name_as_written() {
+        let home = PathBuf::from("/Users/u");
+        let is_folder = |p: &Path| p == Path::new("/Users/u/Downloads");
+        let list = |d: &Path| -> Vec<String> {
+            match d.to_str() {
+                Some("/Applications") => vec!["Google Chrome.app".into(), "Cursor.app".into()],
+                Some("/System/Applications") => vec!["System Settings.app".into()],
+                _ => vec![],
+            }
+        };
+        let r = |n: &str| resolve(n, &home, &is_folder, &list);
+        let app = |p: &str| Some(OpenTarget::App(PathBuf::from(p)));
+        assert_eq!(r("Chrome"), app("/Applications/Google Chrome.app"));
+        assert_eq!(r("クローム"), app("/Applications/Google Chrome.app"));
+        assert_eq!(r("設定"), app("/System/Applications/System Settings.app"));
+        assert_eq!(
+            r("ダウンロード"),
+            Some(OpenTarget::Folder("/Users/u/Downloads".into()))
+        );
+        assert_eq!(
+            r("YouTube"),
+            Some(OpenTarget::Url("https://www.youtube.com/".into()))
+        );
+        // 表にあっても、入っていないアプリは見つからない。
+        assert_eq!(r("Slack"), None);
+        assert_eq!(r("書類"), None);
+        // 書かれた名前どおりのアプリを、別名より先に使う。
+        let own = |d: &Path| -> Vec<String> {
+            match d.to_str() {
+                Some("/Applications") => vec!["Google Chrome.app".into(), "Chrome.app".into()],
+                _ => vec![],
+            }
+        };
+        assert_eq!(
+            resolve("Chrome", &home, &is_folder, &own),
+            app("/Applications/Chrome.app")
+        );
     }
 
     #[test]

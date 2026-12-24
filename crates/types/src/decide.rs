@@ -98,6 +98,7 @@ pub trait Decider: Send + Sync {
 }
 
 pub const ADDRESSED_TO_AGENT: &str = "addressed_to_agent";
+pub const CORRECTS_CURRENT: &str = "corrects_current";
 pub const INTENT_COMPLETE: &str = "intent_complete";
 pub const STEP_DONE: &str = "step_done";
 pub const RISK: &str = "risk";
@@ -116,6 +117,33 @@ pub fn addressed_to_agent() -> Question {
         ADDRESSED_TO_AGENT,
         "Is this transcript addressed to the computer assistant (not background speech or talking \
          to others)?",
+    )
+}
+
+/// つけっぱなしのマイクが拾った発話が、いま実行してほしい指示か。`context` は、実行中か直前の
+/// 指示の説明(なければ空)。発話そのものは、質問の文ではなく、判定する文として渡す。
+pub fn overheard(context: &str) -> Question {
+    let mut instructions = String::from(
+        "The microphone is always on; this is one transcribed utterance. Does the speaker want \
+         this computer-controlling assistant to carry it out on the screen now? A correction of \
+         or an addition to its current or previous request counts. Talking to other people, \
+         thinking aloud, dictating text, media audio, and fragments do not. If unsure, answer \
+         low.",
+    );
+    if !context.is_empty() {
+        instructions.push(' ');
+        instructions.push_str(context);
+    }
+    predicate(ADDRESSED_TO_AGENT, &instructions)
+}
+
+/// 聞こえてきた発話が、実行中の指示の訂正か(次の指示なら、実行中の指示が終わってから始める)。
+pub fn corrects_current() -> Question {
+    predicate(
+        CORRECTS_CURRENT,
+        "Does this utterance change or cancel the request the assistant is working on now, so that \
+         finishing it as it stands would be wrong? A further step or an unrelated new request does \
+         not.",
     )
 }
 

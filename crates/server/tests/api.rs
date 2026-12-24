@@ -547,6 +547,18 @@ async fn busy_follow_reject_replace_duplicates_and_stop_over_http() {
     assert_eq!(waited.json()["status"], "stopped");
     assert_eq!(waited.json()["disposition"], "duplicate");
     assert_eq!(s.status().await["state"], "idle");
+    // 先回りも、本文も Content-Type も要らないが、トークンは要る。
+    let r = send_raw(
+        s.port,
+        raw("POST", "/v1/prepare", &[s.host(), s.auth()], ""),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["preparing"].as_bool()),
+        (200, Some(true))
+    );
+    let r = send_raw(s.port, raw("POST", "/v1/prepare", &[s.host()], "")).await;
+    assert_eq!(r.status, 401);
     // 止めるものはもうない。/v1/stop には本文も Content-Type も要らない。
     let r = send_raw(s.port, raw("POST", "/v1/stop", &[s.host(), s.auth()], "")).await;
     assert_eq!(r.json(), serde_json::json!({ "stopped": false }));

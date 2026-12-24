@@ -191,6 +191,12 @@ pub trait SafetyGate: Send + Sync {
         false
     }
 
+    /// 利用者がそれだけを頼んだキー（「タブを閉じて」など）を、`receiver` に、危険度を尋ねずに
+    /// 押してよいか。通したコマンドも [`Self::finalize`] に渡す。
+    fn may_press_unasked(&self, _cmd: &crate::Command, _receiver: Option<&AppRef>) -> bool {
+        false
+    }
+
     /// 判定モデルの答えを待たずに通してよければ、その判定。`None` は通常の判定に回す。
     /// 呼び出し側は、返った判定も [`Self::finalize`] に渡す。`task` は利用者の指示。
     fn fast_path(

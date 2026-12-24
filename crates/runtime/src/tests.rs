@@ -113,7 +113,12 @@ async fn a_stop_while_idle_does_not_carry_into_the_next_task() {
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     // 即時コマンドも、同じ入口を通って実行される。
     assert!(rt.is_instant("scroll down"));
+    assert!(!rt.is_instant("もっと"), "nothing to repeat yet");
     let r = rt.run("scroll down").await;
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    // 次のタスクの brain も、直前のスクロールを覚えている。
+    assert!(rt.is_instant("もっと"));
+    let r = rt.run("もっと").await;
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -234,4 +239,20 @@ fn default_log_dirs() {
         PathBuf::from("/Users/u/.local/state/vsa")
     );
     assert_eq!(default_log_dir(false, None, None), PathBuf::from("runs"));
+}
+
+/// 最後に使ってから何もなければ戻す。実行中と、そのあとに使われたときは戻さない。
+#[test]
+fn the_app_tree_is_released_only_after_the_last_use() {
+    let mut u = TreeUse::default();
+    let first = u.touch().expect("idle");
+    assert!(u.is_last(first));
+    let second = u.touch().expect("idle");
+    assert!(!u.is_last(first) && u.is_last(second));
+    u.begin();
+    assert!(!u.is_last(second));
+    assert_eq!(u.touch(), None, "a run is using it");
+    u.busy = false;
+    let after = u.touch().expect("idle");
+    assert!(u.is_last(after) && !u.is_last(second));
 }

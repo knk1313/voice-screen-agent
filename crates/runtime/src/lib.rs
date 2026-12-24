@@ -24,9 +24,10 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LoopCheck};
+use vsa_brain::{Brain, BrainDeps, Inbox, JsonlLog, LastScroll, LoopCheck};
 use vsa_capture::{CaptureStats, Capturer, FrameRing};
 use vsa_macos::{AppInfo, DisplaySwitch, InputTap, MissingPermission, PermissionNeeds};
+use vsa_macos_ax::DriveElementSource;
 use vsa_safety::InputArbiter;
 use vsa_types::{
     Activity, AudioStream, Confirmer, Decider, Effort, ElementSource, EventLog, FrameFeed,
@@ -142,6 +143,8 @@ pub struct TestModels {
 pub struct RunContext {
     /// 同じ利用者が直前に頼んだ指示と、その終わり方。プランナーのコンテキストに入る。
     pub earlier: Vec<Earlier>,
+    /// 利用者がいつも守ってほしい決まりごと。プランナーのシステムプロンプトに入る。
+    pub rules: Vec<String>,
     /// 区切りフラグ。立つと、まだ始めていないコマンドを始めず、実行中のコマンドと
     /// `done` の確認を終えてから止まる。タスクごとに呼び出し側が作る(次のタスクに
     /// 届かないよう、ランタイムには置かない)。
@@ -253,7 +256,10 @@ pub struct Runtime {
     running: AtomicBool,
     run_lock: tokio::sync::Mutex<()>,
     tasks_run: AtomicU32,
-    protected: Mutex<Vec<i32>>,
+    protected: Arc<Mutex<Vec<i32>>>,
+    /// 最前面のアプリの表の元(要素つきの Drive)と、その使われ方([`Runtime::keep_tree`])。
+    elements: Option<Arc<DriveElementSource>>,
+    tree_use: Arc<Mutex<TreeUse>>,
     target: Mutex<Option<AppInfo>>,
     confirmer: Mutex<Option<Arc<dyn Confirmer>>>,
     last_log: Mutex<Option<PathBuf>>,
@@ -262,6 +268,8 @@ pub struct Runtime {
     /// 最後に画面を変える入力を送ったセッション時刻。次のタスクの brain に渡し、最初の
     /// ターンがその入力の結果を写す画面で計画するようにする。
     last_input: Mutex<Option<f64>>,
+    /// 最後に実行したスクロール。次のタスクの "again" と「もっと」が繰り返す。
+    last_scroll: Mutex<Option<LastScroll>>,
     log_dir: PathBuf,
     background: Vec<JoinHandle<()>>,
     notice: Notice,
@@ -481,6 +489,15 @@ impl Runtime {
                 Arc::clone(&notice),
             ));
         }
+        let protected = Arc::new(Mutex::new(protected));
+        let elements = plan.drive_elements.then(|| {
+            let skip = Arc::clone(&protected);
+            Arc::new(DriveElementSource::new(Arc::new(move || {
+                vsa_macos::frontmost_app()
+                    .map(|a| a.pid)
+                    .filter(|p| !lock(&skip).contains(p))
+            })))
+        });
         let log_dir = log_dir(options.log_dir.as_deref());
         let confirmer = options.confirmer.clone();
         Ok(Runtime {
@@ -500,12 +517,15 @@ impl Runtime {
             running: AtomicBool::new(false),
             run_lock: tokio::sync::Mutex::new(()),
             tasks_run: AtomicU32::new(0),
-            protected: Mutex::new(protected),
+            protected,
+            elements,
+            tree_use: Arc::default(),
             target: Mutex::new(target),
             confirmer: Mutex::new(confirmer),
             last_log: Mutex::new(None),
             inbox: Mutex::new(None),
             last_input: Mutex::new(None),
+            last_scroll: Mutex::new(None),
             log_dir,
             background,
             notice,
@@ -530,14 +550,17 @@ impl Runtime {
         };
         self.arbiter.set_stop(stop.clone());
         self.running.store(true, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let result = match self.brain(&stop, ctx.wrap_up) {
             Ok((mut brain, target)) => {
                 brain.set_earlier(ctx.earlier);
+                brain.set_rules(ctx.rules);
                 *lock(&self.inbox) = Some(brain.inbox());
                 self.follow_window(target);
                 self.capturer.set_active(true);
                 let r = brain.run_request(text).await;
                 *lock(&self.last_input) = brain.last_input_t();
+                *lock(&self.last_scroll) = brain.last_scroll();
                 self.capturer.set_active(false);
                 *lock(&self.inbox) = None;
                 r
@@ -545,7 +568,32 @@ impl Runtime {
             Err(e) => RunResult::failed(e),
         };
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
+        self.keep_tree();
         result
+    }
+
+    /// Electron などのアプリに頼んだフルツリーを、[`TREE_KEEP`] の間は残す。指示のたびに頼み直すと、
+    /// アプリがツリーを作る間、最初のターンの表が遅く、欠ける。そのあと使わなければ元に戻す。
+    fn keep_tree(&self) {
+        let Some(source) = self.elements.clone() else {
+            return;
+        };
+        let tree_use = Arc::clone(&self.tree_use);
+        let Some(mine) = lock(&tree_use).touch() else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(TREE_KEEP).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                // ロックを持ったまま戻す。その間に始まる指示は、戻し終わるのを待って頼み直す。
+                let tree_use = lock(&tree_use);
+                if tree_use.is_last(mine) {
+                    source.release();
+                }
+            })
+            .await;
+        });
     }
 
     /// 指示の始めに、操作するウィンドウがある画面を撮るようにする。`target` は、その指示が
@@ -604,6 +652,7 @@ impl Runtime {
             .brain(&stop, InterruptFlag::new())
             .map_err(RuntimeError::Other)?;
         self.running.store(true, Ordering::SeqCst);
+        lock(&self.tree_use).begin();
         let (tx, rx) = mpsc::channel(32);
         let pipeline = VoicePipeline::new(
             Arc::clone(&stt),
@@ -626,8 +675,11 @@ impl Runtime {
         })
         .await;
         *lock(&self.last_input) = brain.last_input_t();
+        *lock(&self.last_scroll) = brain.last_scroll();
         task.abort();
         self.running.store(false, Ordering::SeqCst);
+        lock(&self.tree_use).busy = false;
+        self.keep_tree();
         Ok(last)
     }
 
@@ -721,7 +773,80 @@ impl Runtime {
 
     /// `text` が即時コマンド(モデルなしで実行する)のとき true。
     pub fn is_instant(&self, text: &str) -> bool {
-        vsa_grammar_free_is_instant(text)
+        let last = *lock(&self.last_scroll);
+        vsa_grammar::instant::match_intent(text, last, self.clock.now()).is_some()
+    }
+
+    /// つけっぱなしのマイクが拾った `text` を、判定役に尋ねる。`busy` なら、実行中の指示の訂正かも
+    /// 尋ねる。[`OVERHEARD_WAIT`] で答えないか、失敗したら `None`。
+    pub async fn overheard(&self, text: &str, context: &str, busy: bool) -> Option<Overheard> {
+        use vsa_types::decide::{
+            ADDRESSED_TO_AGENT, CORRECTS_CURRENT, corrects_current, overheard,
+        };
+        let mut questions = vec![overheard(context)];
+        if busy {
+            questions.push(corrects_current());
+        }
+        let answers = tokio::time::timeout(
+            OVERHEARD_WAIT,
+            self.models.decider.decide(&questions, text, &[]),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let p = |name: &str| {
+            answers
+                .iter()
+                .find(|a| a.name == name)?
+                .probability()
+                .filter(|p| p.is_finite())
+        };
+        Some(Overheard {
+            addressed: p(ADDRESSED_TO_AGENT)?,
+            corrects: if busy { p(CORRECTS_CURRENT)? } else { 0.0 },
+        })
+    }
+
+    /// 聞こえてきた `text` を、判定役に尋ねずに実行してよいか。害の小さい即時コマンド
+    /// (スクロールと、頼む形で言ったアプリの起動)だけを受ける。「コピー」「閉じて」のような
+    /// ものは、会話の切れ端でも形が合うので、判定役に尋ねる。検索は、聞こえた言葉が外のサイトに
+    /// 送られるので、これも尋ねる。
+    pub fn is_harmless_request(&self, text: &str) -> bool {
+        use vsa_grammar::instant::{Intent, is_search_url, match_intent};
+        let last = *lock(&self.last_scroll);
+        match match_intent(text, last, self.clock.now()) {
+            Some(Intent::Scroll { .. }) => true,
+            Some(Intent::Open { name }) if !is_search_url(&name) => {
+                let said = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+                said.ends_with('て') || said.ends_with("ください") || said.is_ascii()
+            }
+            _ => false,
+        }
+    }
+
+    /// 停止キーで止めた回数。指示の合間も数える。
+    pub fn stop_presses(&self) -> u64 {
+        self.arbiter.stop_presses()
+    }
+
+    /// 次の指示のために、モデルへの接続を先に開き、最前面のアプリに要素のツリーを頼む。
+    /// 画面は撮らず、モデルに何も送らない。返すフューチャーは、ランタイムを借りない。
+    pub fn warm_up(&self) -> impl Future<Output = ()> + Send + use<> {
+        let provider = Arc::clone(&self.models.provider);
+        let source = self.elements.clone().filter(|_| !self.is_running());
+        if source.is_some() {
+            self.keep_tree();
+        }
+        async move {
+            // 最前面のアプリに、フルツリーを先に頼む。読むのは焦点の欄の役割と名前だけで、
+            // どこにも送らない。
+            let tree = async {
+                if let Some(source) = source {
+                    let _ = tokio::task::spawn_blocking(move || source.focused_field()).await;
+                }
+            };
+            tokio::join!(provider.warm_up(), tree);
+        }
     }
 
     /// タスク1つ分の brain。専用の停止フラグ、sink、ゲート、ログを持つ。Background では、
@@ -742,12 +867,6 @@ impl Runtime {
             .map_err(|e| format!("cannot write a log in {}: {e}", self.log_dir.display()))?;
         *lock(&self.last_log) = Some(file_log.path().to_path_buf());
         let log: Arc<dyn EventLog> = Arc::new(file_log);
-        let front_skip = protected.clone();
-        let front: wiring::FrontPid = Arc::new(move || {
-            vsa_macos::frontmost_app()
-                .map(|a| a.pid)
-                .filter(|p| !front_skip.contains(p))
-        });
         let parts = wiring::sink(
             plan,
             wiring::SinkDeps {
@@ -756,7 +875,7 @@ impl Runtime {
                 stop,
                 interrupt: &self.interrupt,
                 input: &self.input,
-                front: Some(front),
+                source: self.elements.clone(),
             },
         )?;
         let own = if plan.acts() { protected } else { Vec::new() };
@@ -790,6 +909,7 @@ impl Runtime {
         }
         let mut brain = Brain::new(deps, plan.brain.clone());
         brain.set_after_input(*lock(&self.last_input));
+        brain.set_last_scroll(*lock(&self.last_scroll));
         Ok((brain, target.map(|t| t.pid)))
     }
 
@@ -804,17 +924,61 @@ impl Drop for Runtime {
         for t in &self.background {
             t.abort();
         }
+        // アプリに頼んだフルツリーを元に戻す。
+        if let Some(source) = &self.elements {
+            source.release();
+        }
         // キーボードの入力ソースも元に戻す(macOS: メインスレッドは、まだキューを処理して
         // いなければならない。CLI の threads.rs を参照)。
         self.input.shutdown(RELEASE_WAIT);
     }
 }
 
-/// 即時コマンドは、テキストだけから認識する(スクロールの "again" は brain の記憶を
-/// 必要とするが、新しいタスクにはそれがない)。
-fn vsa_grammar_free_is_instant(text: &str) -> bool {
-    vsa_grammar::instant::match_intent(text, None, 0.0).is_some()
+/// [`Runtime::overheard`] の答え(どちらも確率)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overheard {
+    /// エージェントへの指示である。
+    pub addressed: f64,
+    /// 実行中の指示の訂正である。
+    pub corrects: f64,
 }
+
+/// 最前面のアプリの表の元の使われ方。
+#[derive(Default)]
+struct TreeUse {
+    /// 使うたびに増える番号。
+    last: u64,
+    /// 指示を実行中。
+    busy: bool,
+}
+
+impl TreeUse {
+    /// 指示を始める。
+    fn begin(&mut self) {
+        self.last += 1;
+        self.busy = true;
+    }
+
+    /// 指示の合間に使った。その番号。実行中なら `None`(終わったときに数え直す)。
+    fn touch(&mut self) -> Option<u64> {
+        if self.busy {
+            return None;
+        }
+        self.last += 1;
+        Some(self.last)
+    }
+
+    /// `mine` のあとに、だれも使っていない。
+    fn is_last(&self, mine: u64) -> bool {
+        !self.busy && self.last == mine
+    }
+}
+
+/// 指示のあと、アプリに頼んだフルツリーを残しておく時間。
+const TREE_KEEP: Duration = Duration::from_secs(120);
+
+/// 聞こえてきた文の判定を待つ時間。
+const OVERHEARD_WAIT: Duration = Duration::from_secs(5);
 
 /// planner、decider、speech-to-text と、それらを説明する行。
 fn build_models(

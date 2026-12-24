@@ -9,6 +9,8 @@
 //! 含む)に届いた停止も失われない。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -26,10 +28,11 @@ use vsa_types::{InterruptFlag, StopFlag};
 use crate::confirm::{AppConfirmer, Pending};
 use crate::errors::{ApiError, ErrorCode};
 use crate::events::EventHub;
+use crate::rules;
 use crate::state::now_rfc3339;
 use crate::tasks::{
-    IfBusy, Outcome, Phase, Record, Registry, Remembered, StopCause, TaskRequest, is_stop_word,
-    normalize,
+    IfBusy, Outcome, Phase, Record, Registry, Remembered, StopCause, TaskRequest, is_spoken_stop,
+    is_stop_word, normalize, too_short_to_be_heard,
 };
 
 /// 取り消した指示の停止を、実行が終わるまで繰り返す間隔。
@@ -203,6 +206,57 @@ struct Inner {
     slots: HashMap<String, Slot>,
 }
 
+/// 聞こえてきた文を指示とみなす確率。勝手に動くより、聞き逃すほうを選ぶ。
+const HEARD_THRESHOLD: f64 = 0.7;
+/// 終わった指示を、判定の材料にする時間。
+const HEARD_RECENT: Duration = Duration::from_secs(60);
+
+/// 実行中の指示の訂正とみなす確率。
+const CORRECTS_THRESHOLD: f64 = 0.6;
+/// 同時に判定を待てる文の数(判定中のものを含む)。
+const HEARD_PLACES: usize = 3;
+
+/// [`Agent::overhear`] の結果。
+enum Verdict<'a> {
+    /// 指示として受ける。判定しなかった文(停止の言葉、再送)では `None`。
+    Request(Option<Heard<'a>>),
+    /// 受けない。判定そのものができなかったなら、その理由。
+    Ignored(Option<&'static str>),
+}
+
+/// 話し終わる前に始めた判定([`Agent::preview_heard`])。
+struct Preview {
+    text: String,
+    /// 判定の材料。変わっていたら、答えを使わない。
+    context: (String, Option<String>),
+    answer: tokio::task::JoinHandle<Option<vsa_runtime::Overheard>>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.answer.abort();
+    }
+}
+
+/// 句読点と空白を除いた文。話し終わると、音声認識が足したり変えたりする。
+fn spoken_part(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// 判定を通った文。
+struct Heard<'a> {
+    /// 判定を始めたときの [`Agent::stop_epoch`]。
+    epoch: (u64, u64),
+    /// 訂正なら、その相手の指示(判定を始めたときに実行中だったもの)。
+    corrects: Option<String>,
+    /// 記録するまで、次の文を判定させない。
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+fn ignored_json(error: Option<&str>) -> Value {
+    json!({ "id": null, "disposition": "ignored", "error": error })
+}
+
 /// `submit` の、鍵を外したあとにすること。
 enum Plan {
     /// 新しい指示は作っていない。当たった指示。
@@ -213,6 +267,8 @@ enum Plan {
     Started(String, Option<oneshot::Receiver<Result<(), ApiError>>>),
     /// 前の指示が終わってから始める。
     Queued(String),
+    /// 判定の間に止められた、聞こえてきた文。
+    Ignored,
 }
 
 /// 守るプロセス(`--protect-pid`。メニューバーのアプリ)のウィンドウも、スクリーンショットに
@@ -230,11 +286,23 @@ fn with_hidden(mut options: RuntimeOptions, protect_pids: &[i32]) -> RuntimeOpti
 pub struct Agent {
     options: RuntimeOptions,
     protect_pids: Vec<i32>,
+    /// 利用者の決まりごと([`crate::rules`])を読むフォルダー。
+    rules_dir: Option<PathBuf>,
     hub: Arc<EventHub>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     /// アプリの答えを待っている確認([`crate::confirm`])。
     confirms: Arc<Pending>,
     start_lock: tokio::sync::Mutex<()>,
+    /// 聞こえてきた文を判定する順番([`Agent::overhear`])。
+    heard_turn: tokio::sync::Mutex<()>,
+    /// 判定を待てる文の数。
+    heard_places: tokio::sync::Semaphore,
+    /// 話し終わる前に始めた、いちばん新しい判定。
+    preview: Mutex<Option<Preview>>,
+    /// 止められた回数。判定の間に止められたことを見分ける。
+    stops: AtomicU64,
+    /// 終了が始まった。もうランタイムを起動しない。
+    closing: AtomicBool,
     start_error: Mutex<Option<Problem>>,
     inner: Mutex<Inner>,
     finished: watch::Sender<u64>,
@@ -251,10 +319,16 @@ impl Agent {
         Self {
             options: with_hidden(options, &protect_pids),
             protect_pids,
+            rules_dir: None,
             hub,
             runtime: Mutex::new(None),
             confirms: Arc::new(Pending::default()),
             start_lock: tokio::sync::Mutex::new(()),
+            heard_turn: tokio::sync::Mutex::new(()),
+            heard_places: tokio::sync::Semaphore::new(HEARD_PLACES),
+            preview: Mutex::new(None),
+            stops: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
             start_error: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             finished,
@@ -271,6 +345,12 @@ impl Agent {
         self
     }
 
+    /// `dir` の決まりごとを、指示のたびに読んでプランナーに渡す。
+    pub fn with_rules_dir(mut self, dir: PathBuf) -> Self {
+        self.rules_dir = Some(dir);
+        self
+    }
+
     fn runtime(&self) -> Option<Arc<Runtime>> {
         lock(&self.runtime).clone()
     }
@@ -280,6 +360,11 @@ impl Agent {
         if self.runtime().is_some() {
             return Vec::new();
         }
+        merge_problems(self.lacking(), lock(&self.start_error).clone())
+    }
+
+    /// 起動しなくてもわかる不足(キー、許可)。
+    fn lacking(&self) -> Vec<Problem> {
         let o = &self.options;
         let cfg = wiring::model_config(&o.key_envs, &o.base_urls, o.key_lookup.as_ref());
         let present = |n: &str| wiring::key_is_set(o.key_lookup.as_ref(), n);
@@ -290,8 +375,7 @@ impl Agent {
         } else {
             Permissions::default()
         };
-        let stat = static_problems(&Needs::of(o), key.as_deref(), &have, macos);
-        merge_problems(stat, lock(&self.start_error).clone())
+        static_problems(&Needs::of(o), key.as_deref(), &have, macos)
     }
 
     /// 起動しなくても確かにわかる、指示を受けられない理由(キーがない)。
@@ -311,6 +395,9 @@ impl Agent {
     /// 時間切れや切断で起動の結果が失われることはない。
     async fn ensure_runtime(&self) -> Result<Arc<Runtime>, ApiError> {
         let _one = self.start_lock.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::not_ready(Vec::new()));
+        }
         if let Some(rt) = self.runtime() {
             return Ok(rt);
         }
@@ -331,6 +418,11 @@ impl Agent {
             .map_err(|e| RuntimeError::Other(format!("the start failed: {e}")))
             .and_then(|r| r);
         match started {
+            Ok(rt) if self.closing.load(Ordering::SeqCst) => {
+                // 起動の間に終了が始まった。残さずに閉じる。
+                let _ = tokio::task::spawn_blocking(move || rt.shutdown()).await;
+                Err(ApiError::not_ready(Vec::new()))
+            }
             Ok(rt) => {
                 let mut pids = self.protect_pids.clone();
                 if let Ok(own) = i32::try_from(std::process::id()) {
@@ -355,6 +447,25 @@ impl Agent {
         }
     }
 
+    /// `POST /v1/prepare`。次の指示がすぐ始まるように、ランタイムの起動とモデルへの接続を
+    /// 先に済ませる。待たずに返し、始めたかを答える。画面は撮らず、モデルには何も送らない。
+    /// 足りないもの(キー、許可)があるときは始めない。ここで始めると、頼んでいない許可の
+    /// ダイアログが出るためである。
+    pub fn prepare(self: &Arc<Self>) -> bool {
+        if !self.problems().is_empty() {
+            return false;
+        }
+        let agent = Arc::clone(self);
+        tokio::spawn(async move {
+            // ランタイムは持ち続けない。接続を待つ間に終了しても、すぐ閉じられる。
+            let warm_up = agent.ensure_runtime().await.map(|rt| rt.warm_up());
+            if let Ok(warm_up) = warm_up {
+                warm_up.await;
+            }
+        });
+        true
+    }
+
     fn publish_task(&self, id: &str, phase: &str, replaces: Option<&str>) {
         let data = match phase {
             "duplicate" => json!({ "task": id, "phase": phase }),
@@ -370,9 +481,20 @@ impl Agent {
         self: &Arc<Self>,
         req: TaskRequest,
     ) -> Result<(StatusCode, Value), ApiError> {
-        let plan = self.plan(&req)?;
+        let heard = if req.heard {
+            match self.overhear(&req).await? {
+                Verdict::Request(heard) => heard,
+                Verdict::Ignored(error) => return Ok((StatusCode::OK, ignored_json(error))),
+            }
+        } else {
+            None
+        };
+        let plan = self.plan(&req, heard.as_ref())?;
+        // 記録したので、次の文の判定に移ってよい。`wait` の間は持たない。
+        drop(heard);
         let (id, disposition) = match plan {
             Plan::Stopped(v) => return Ok((StatusCode::OK, v)),
+            Plan::Ignored => return Ok((StatusCode::OK, ignored_json(None))),
             Plan::Duplicate(id) => (id, "duplicate"),
             Plan::Queued(id) => (id, "queued"),
             Plan::Started(id, start) => {
@@ -416,8 +538,159 @@ impl Agent {
         Ok((status, body))
     }
 
+    /// 聞こえてきた文を、指示として受けるか。停止の言葉と再送は、判定を待たせずに [`Agent::plan`] に
+    /// 任せる。害の小さい即時コマンドはそのまま受け、ほかは判定役に尋ねる。迷ったら受けない。
+    ///
+    /// 話した順に始まるように、判定は1つずつ行う。判定の間に止められた文は、[`Agent::plan`] が
+    /// 捨てる。
+    async fn overhear(self: &Arc<Self>, req: &TaskRequest) -> Result<Verdict<'_>, ApiError> {
+        let epoch = self.stop_epoch();
+        if is_stop_word(&req.text) || is_spoken_stop(&req.text) {
+            return Ok(Verdict::Request(None));
+        }
+        let rid = req.request_id.as_deref();
+        if rid.is_some_and(|r| lock(&self.inner).reg.recall(r).is_some()) {
+            return Ok(Verdict::Request(None));
+        }
+        if too_short_to_be_heard(&req.text) {
+            return Ok(Verdict::Ignored(None));
+        }
+        // 判定が遅れてたまった文は、受けても間が抜けている。
+        let Ok(_place) = self.heard_places.try_acquire() else {
+            return Ok(Verdict::Ignored(Some("判定が追いつかない")));
+        };
+        let turn = self.heard_turn.lock().await;
+        if self.stop_epoch() != epoch {
+            return Ok(Verdict::Ignored(None));
+        }
+        // 独り言をきっかけに、許可のダイアログを出さない。前の起動の失敗は理由にせず、また試す。
+        if self.runtime().is_none() {
+            let lacking = self.lacking();
+            if !lacking.is_empty() {
+                return Err(ApiError::not_ready(lacking));
+            }
+        }
+        // リクエストが切れても、起動は途中でやめない。
+        let agent = Arc::clone(self);
+        let rt = tokio::spawn(async move { agent.ensure_runtime().await })
+            .await
+            .map_err(|_| ApiError::not_ready(Vec::new()))??;
+        if rt.is_harmless_request(&req.text) {
+            return Ok(Verdict::Request(Some(Heard {
+                epoch,
+                corrects: None,
+                _turn: turn,
+            })));
+        }
+        let (context, running) = self.heard_context();
+        let Some(p) = self.judge_heard(&rt, &req.text, &context, &running).await else {
+            return Ok(Verdict::Ignored(Some("指示かどうかを判定できなかった")));
+        };
+        if p.addressed < HEARD_THRESHOLD {
+            return Ok(Verdict::Ignored(None));
+        }
+        Ok(Verdict::Request(Some(Heard {
+            epoch,
+            corrects: running.filter(|_| p.corrects >= CORRECTS_THRESHOLD),
+            _turn: turn,
+        })))
+    }
+
+    /// `text` が指示かを判定役に尋ねる。同じ文を、同じ材料で先に尋ねていれば、その答えを待つ。
+    async fn judge_heard(
+        &self,
+        rt: &Runtime,
+        text: &str,
+        context: &str,
+        running: &Option<String>,
+    ) -> Option<vsa_runtime::Overheard> {
+        let early = lock(&self.preview).take().filter(|p| {
+            p.text == spoken_part(text) && p.context.0 == context && p.context.1 == *running
+        });
+        if let Some(mut early) = early
+            && let Ok(Some(p)) = (&mut early.answer).await
+        {
+            return Some(p);
+        }
+        rt.overheard(text, context, running.is_some()).await
+    }
+
+    /// `POST /v1/heard/preview`。話の切れ目で、そこまでの文が指示かを先に尋ね始める。待たずに
+    /// 返し、始めたかを答える。何も実行しない。同じ文が `heard` の指示として届いたら、その答えを
+    /// 使う。判定の要らない文、ランタイムがまだないとき、判定が待っているときは始めない。
+    pub fn preview_heard(&self, text: &str) -> bool {
+        let Some(rt) = self.runtime() else {
+            return false;
+        };
+        let skip = is_stop_word(text)
+            || is_spoken_stop(text)
+            || too_short_to_be_heard(text)
+            || rt.is_harmless_request(text)
+            || self.heard_places.available_permits() < HEARD_PLACES;
+        if skip {
+            return false;
+        }
+        let context = self.heard_context();
+        let said = spoken_part(text);
+        let mut preview = lock(&self.preview);
+        if preview
+            .as_ref()
+            .is_some_and(|p| p.text == said && p.context == context)
+        {
+            return true;
+        }
+        let (text, about, busy) = (text.to_owned(), context.0.clone(), context.1.is_some());
+        *preview = Some(Preview {
+            text: said,
+            context,
+            answer: tokio::spawn(async move { rt.overheard(&text, &about, busy).await }),
+        });
+        true
+    }
+
+    /// 止められた回数。前が停止、停止の言葉、[`Agent::forget_heard`]、後ろが停止キー。
+    fn stop_epoch(&self) -> (u64, u64) {
+        (
+            self.stops.load(Ordering::SeqCst),
+            self.runtime().map_or(0, |rt| rt.stop_presses()),
+        )
+    }
+
+    /// `POST /v1/heard/cancel`。判定中の文を、指示として受けない。実行中の指示は続ける。
+    pub fn forget_heard(&self) {
+        let _inner = lock(&self.inner);
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        lock(&self.preview).take();
+    }
+
+    /// 判定役に渡す、実行中か直前の指示と、実行中の指示のID。訂正や追加(「やっぱり16時で」)を見分けるため。
+    fn heard_context(&self) -> (String, Option<String>) {
+        let inner = lock(&self.inner);
+        let quoted = |r: &Record| Value::from(r.text.as_str()).to_string();
+        if let Some(r) = inner.reg.cur().and_then(|id| inner.reg.get(id)) {
+            let next = inner
+                .reg
+                .waiting()
+                .map_or_else(String::new, |q| format!(" Next it will do: {}.", quoted(q)));
+            let now = format!("The assistant is now working on: {}.{next}", quoted(r));
+            return (now, Some(r.id.clone()));
+        }
+        let last = inner
+            .reg
+            .last()
+            .filter(|r| r.finished_at.is_some_and(|t| t.elapsed() < HEARD_RECENT))
+            .map_or_else(String::new, |r| {
+                format!("Moments ago it finished: {}.", quoted(r))
+            });
+        (last, None)
+    }
+
     /// 鍵の中で決めて、記録し、指示のフューチャーを始める。
-    fn plan(self: &Arc<Self>, req: &TaskRequest) -> Result<Plan, ApiError> {
+    fn plan(
+        self: &Arc<Self>,
+        req: &TaskRequest,
+        heard: Option<&Heard<'_>>,
+    ) -> Result<Plan, ApiError> {
         let now = Instant::now();
         let mut inner = lock(&self.inner);
         self.note_stop_key(&mut inner);
@@ -432,14 +705,19 @@ impl Agent {
                 Remembered::Stop(v) => Plan::Stopped(v),
             });
         }
-        // 2. 停止の言葉。
-        if is_stop_word(&req.text) {
+        // 2. 停止の言葉。話し言葉の言い方は、指示が動いているときだけ停止とみなす。
+        // 聞こえてきた文なら、判定中の指示を止めたいこともあるので、いつでも停止とみなす。
+        let spoken = req.heard || inner.reg.cur().is_some();
+        if is_stop_word(&req.text) || (spoken && is_spoken_stop(&req.text)) {
             let (id, stopped) = self.stop_locked(&mut inner);
             let v = json!({ "id": id, "stopped": stopped, "disposition": "stopped" });
             if let Some(r) = rid {
                 inner.reg.remember(r, Remembered::Stop(v.clone()));
             }
             return Ok(Plan::Stopped(v));
+        }
+        if heard.is_some_and(|h| h.epoch != self.stop_epoch()) {
+            return Ok(Plan::Ignored);
         }
         // 3. 実行中か順番待ちと同じ文、二度押し。
         if let Some(id) = inner
@@ -453,7 +731,12 @@ impl Agent {
             return Ok(Plan::Duplicate(id));
         }
         let cur = inner.reg.cur().map(str::to_owned);
-        if cur.is_some() && req.if_busy == IfBusy::Reject {
+        let if_busy = if req.heard {
+            IfBusy::Follow
+        } else {
+            req.if_busy
+        };
+        if cur.is_some() && if_busy == IfBusy::Reject {
             return Err(ApiError::new(ErrorCode::Busy));
         }
         if let Some(e) = self.key_missing() {
@@ -497,19 +780,39 @@ impl Agent {
             };
             return Ok(Plan::Started(id, start));
         };
-        // Running か Closing -> Closing。
+        // 話した指示は、ほかの指示を打ち切らず、ほかの指示に消されもしない。待っている指示が
+        // あれば(どちらかを話したなら)、1つの指示につなげる。
+        let waiting = inner
+            .reg
+            .waiting()
+            .filter(|q| req.heard || (q.heard && if_busy != IfBusy::Replace))
+            .map(|q| (q.text.clone(), q.replaces.is_some()));
+        // 実行中の指示を終わらせずに待つか。訂正なら引き継ぐ。判定の間に訂正の相手が終わって
+        // いたら、訂正ではなく次の指示として待つ。つなげる相手がもう引き継ぐ形なら、それに従う。
+        let after = heard.is_some_and(|h| h.corrects.as_ref() != Some(&cur))
+            && !waiting.as_ref().is_some_and(|(_, takes_over)| *takes_over);
+        let joined = waiting.is_some();
+        let text = match waiting {
+            Some((first, _)) => format!("{first}\n{}", req.text),
+            None => req.text.clone(),
+        };
+        // Running か Closing -> Closing(`after` なら Running のまま)。
+        let replaces = (!after).then(|| cur.clone());
         let id = inner
             .reg
-            .add(&req.text, rid, Phase::Queued, Some(cur.clone()), now, &at);
+            .add(&text, rid, Phase::Queued, replaces.clone(), now, &at);
         if let Some(old) = inner.reg.take_queued() {
             self.drop_queued(&mut inner, &old, Some(&id), StopCause::Next);
         }
         inner.reg.set_queued(Some(id.clone()));
-        if let Some(r) = inner.reg.get_mut(&cur) {
+        if let Some(r) = inner.reg.get_mut(&id) {
+            r.heard = req.heard || joined;
+        }
+        if !after && let Some(r) = inner.reg.get_mut(&cur) {
             r.replaced_by = Some(id.clone());
         }
-        if let Some(s) = inner.slots.get(&cur) {
-            match req.if_busy {
+        if !after && let Some(s) = inner.slots.get(&cur) {
+            match if_busy {
                 IfBusy::Replace => {
                     if let Some(r) = inner.reg.get_mut(&cur)
                         && r.stop_cause.is_none()
@@ -532,14 +835,8 @@ impl Agent {
             }
         }
         inner.slots.insert(id.clone(), slot);
-        self.publish_task(&id, "queued", Some(&cur));
-        tokio::spawn(Arc::clone(self).run_task(
-            id.clone(),
-            req.text.clone(),
-            cancel_rx,
-            (wrap_up, stop),
-            None,
-        ));
+        self.publish_task(&id, "queued", replaces.as_deref());
+        tokio::spawn(Arc::clone(self).run_task(id.clone(), text, cancel_rx, (wrap_up, stop), None));
         Ok(Plan::Queued(id))
     }
 
@@ -683,6 +980,10 @@ impl Agent {
                     self.drop_queued_by_user(&mut inner);
                 }
             }
+            if let Some(r) = inner.reg.get_mut(&id) {
+                // アプリがなくてプランナーに回った指示は、ふつうの指示として次に渡す。
+                r.instant &= result.turns == 0;
+            }
             inner
                 .reg
                 .finish(
@@ -711,11 +1012,13 @@ impl Agent {
         (wrap_up, stop): (InterruptFlag, StopFlag),
         earlier: Vec<vsa_runtime::Earlier>,
     ) -> RunResult {
+        let rules = rules::read(self.rules_dir.clone()).await;
         let mut run = {
             let rt = Arc::clone(rt);
             let text = text.to_owned();
             let ctx = RunContext {
                 earlier,
+                rules,
                 wrap_up: wrap_up.clone(),
                 stop: Some(stop.clone()),
             };
@@ -789,6 +1092,7 @@ impl Agent {
 
     /// 実行中の指示を止め、順番待ちの指示を始めずに終える。(止めた指示のID、何か止めたか)。
     fn stop_locked(&self, inner: &mut Inner) -> (Option<String>, bool) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
         let mut any = self.drop_queued_by_user(inner);
         let cur = inner.reg.cur().map(str::to_owned);
         // 置き換えられて終わりかけの指示も含め、終わっていない指示をすべて止める。
@@ -868,6 +1172,7 @@ impl Agent {
 
     /// すべて止め、指示が終わるのを最大 `wait` 待ち、ランタイムを閉じる(押したままの入力は離す)。
     pub async fn shutdown(&self, wait: Duration) {
+        self.closing.store(true, Ordering::SeqCst);
         self.stop();
         let mut rx = self.finished.subscribe();
         let _ = tokio::time::timeout(wait, async {
@@ -878,6 +1183,8 @@ impl Agent {
             }
         })
         .await;
+        // `prepare` が始めた起動は指示ではないので、上では待っていない。
+        let _ = tokio::time::timeout(wait, self.start_lock.lock()).await;
         let rt = lock(&self.runtime).take();
         if let Some(rt) = rt {
             rt.stop_handle().stop("shut down");

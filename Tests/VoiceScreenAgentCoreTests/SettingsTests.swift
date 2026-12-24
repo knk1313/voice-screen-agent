@@ -149,5 +149,18 @@ struct SettingsTests {
         #expect(paths.tokenFile.path == "/Users/me/Library/Application Support/voice-screen-agent/api-token")
         #expect(paths.serverInfoFile.path == "/Users/me/Library/Application Support/voice-screen-agent/server.json")
         #expect(paths.logsDirectory.path == "/Users/me/Library/Logs/vsa")
+        #expect(paths.rulesFile.path == "/Users/me/Library/Application Support/voice-screen-agent/rules.txt")
+    }
+
+    @Test func 決まりごとのファイルは_なければメモだけで作り_あれば触らない() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let paths = AppPaths(home: home)
+        try paths.createRulesFileIfNeeded()
+        let made = try String(contentsOf: paths.rulesFile, encoding: .utf8)
+        #expect(made.split(separator: "\n").allSatisfy { $0.hasPrefix("#") })
+        try Data("返事は短く\n".utf8).write(to: paths.rulesFile)
+        try paths.createRulesFileIfNeeded()
+        #expect(try String(contentsOf: paths.rulesFile, encoding: .utf8) == "返事は短く\n")
     }
 }

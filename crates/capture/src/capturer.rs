@@ -47,9 +47,8 @@ pub(crate) fn parse_jpeg_quality(value: Option<&str>) -> u8 {
 pub struct CaptureConfig {
     /// アクティブ時の毎秒の grab 回数(上限値。grab が遅いと下がる)。
     pub fps: f64,
-    /// アイドル時の毎秒の grab 回数([`Capturer::set_active`] を参照)。`fps` を
-    /// 超えることはない。
-    pub idle_fps: f64,
+    /// 休んだ状態で始める([`Capturer::set_active`] で撮り始めるまで、1枚も撮らない)。
+    pub start_idle: bool,
     /// モデルに見せるフレームの長辺。
     pub max_edge: u32,
     pub jpeg_quality: u8,
@@ -68,7 +67,7 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             fps: 4.0,
-            idle_fps: 1.0,
+            start_idle: false,
             max_edge: DEFAULT_MAX_EDGE,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             threshold: 1.5,
@@ -114,14 +113,14 @@ struct Shared {
     /// 停止要求と起床フラグ。あわせて condvar も持ち、眠っているスレッドをすぐ
     /// 起こせるようにする。
     ctl: (Mutex<Ctl>, Condvar),
-    /// `idle_fps` で動いている間は true。キャプチャは active の状態で始まる。
+    /// 休んでいる間は true。スレッドは眠り、画面を撮らない。
     idle: AtomicBool,
 }
 
 #[derive(Default)]
 struct Ctl {
     stop: bool,
-    /// キャプチャのレートが上がったときに立てる。今の sleep を打ち切るためのもの。
+    /// すぐ撮らせるときに立てる。今の sleep を打ち切るためのもの。
     wake: bool,
 }
 
@@ -136,6 +135,7 @@ pub type FocusAreaFn = Box<dyn FnMut(&DisplayGeometry, u32, u32) -> Option<Focus
 /// 専用スレッドでキャプチャのループを動かす。drop すると停止して join する。
 pub struct Capturer {
     shared: Arc<Shared>,
+    ring: Arc<FrameRing>,
     thread: Option<JoinHandle<()>>,
     join_wait: Duration,
 }
@@ -161,12 +161,16 @@ impl Capturer {
         cfg: CaptureConfig,
         focus: Option<FocusAreaFn>,
     ) -> Capturer {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            idle: AtomicBool::new(cfg.start_idle),
+            ..Shared::default()
+        });
         let worker = Arc::clone(&shared);
+        let frames = Arc::clone(&ring);
         let join_wait = cfg.join_wait;
         let spawned = std::thread::Builder::new()
             .name("vsa-capture".into())
-            .spawn(move || run(grabber, &ring, clock, &cfg, &worker, focus));
+            .spawn(move || run(grabber, &frames, clock, &cfg, &worker, focus));
         let thread = match spawned {
             Ok(h) => Some(h),
             Err(e) => {
@@ -176,6 +180,7 @@ impl Capturer {
         };
         Capturer {
             shared,
+            ring,
             thread,
             join_wait,
         }
@@ -185,11 +190,13 @@ impl Capturer {
         *lock(&self.shared.stats)
     }
 
-    /// 設定済みの `fps`(`true`、起動時の状態)と `idle_fps`(`false`)を切り替える。
-    /// active になると、アイドル期間が明けるのを待たずにスレッドをすぐ起こす。
+    /// `fps` で撮る(`true`)か、1枚も撮らずに休む(`false`)かを切り替える。休んでいる間は
+    /// CPU を使わず、macOS の画面収録の表示も出ない。撮り始めるときは、休む前のフレームを
+    /// 捨ててからスレッドをすぐ起こす。読む側は、今の画面を写した最初の1枚を待つ。
     pub fn set_active(&self, active: bool) {
         let was_idle = self.shared.idle.swap(!active, Ordering::SeqCst);
         if active && was_idle {
+            self.ring.clear();
             self.wake();
         }
     }
@@ -251,8 +258,18 @@ fn sleep_or_stop(shared: &Shared, d: Duration) -> bool {
     ctl.stop
 }
 
-fn is_stopped(shared: &Shared) -> bool {
-    lock(&shared.ctl.0).stop
+/// 休んでいる間は眠る。停止が要求されていたら true を返す。
+fn stopped_or_rest(shared: &Shared) -> bool {
+    let mut ctl = lock(&shared.ctl.0);
+    // `set_active` は、`idle` を下ろしてから `ctl` を握って起こすので、取りこぼさない。
+    while !ctl.stop && shared.idle.load(Ordering::SeqCst) {
+        ctl = shared
+            .ctl
+            .1
+            .wait(ctl)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    ctl.stop
 }
 
 /// 1回の grab、ゲート判定、push のステップに必要なものすべて。
@@ -285,11 +302,18 @@ impl Pipeline<'_> {
         // grabber は解像度や配置の変更に追従していることがある。
         // フレームには、取得元の grab のジオメトリを持たせる。
         let display = grabber.display();
-        if display.display_id != self.display.display_id || self.ring.is_empty() {
+        // リングが空なら(休んだあと、ディスプレイを変えて戻したとき)、読む側は次の1枚を
+        // 待っているので、必ず残す。変化の印は、同じディスプレイの、空にする前の画面と比べて
+        // 付ける。無条件に「変化した」とすると、直前の入力にアプリが反応したと読み違え、
+        // 反応する前の画面で計画してしまう。
+        let awaited = self.ring.is_empty();
+        if display.display_id != self.display.display_id {
             // 別のディスプレイの絵とは比べない。同じ大きさで似た画面だと「変化なし」になり、
-            // 前のディスプレイの JPEG を使い回してしまう。リングが空なら（ディスプレイを
-            // 変えて戻したときも）、読む側は次の1枚を待っているので、必ず残す。
+            // 前のディスプレイの JPEG を使い回してしまう。
             self.gate = ChangeGate::new(self.cfg.threshold, self.cfg.heartbeat);
+            self.prev_jpeg = None;
+        }
+        if awaited {
             self.prev_jpeg = None;
         }
         self.display = display;
@@ -310,11 +334,11 @@ impl Pipeline<'_> {
             s.grabs += 1;
             s.last_grab_ms = grab_ms;
             s.last_score = d.score;
-            if !d.keep {
+            if !d.keep && !awaited {
                 s.dropped += 1;
             }
         }
-        if !d.keep {
+        if !d.keep && !awaited {
             // 残した最新フレームとまだ一致している。これにより、観測側は「静かな画面」と
             // 「止まったキャプチャ」を区別できる。
             self.ring.mark_verified(t);
@@ -351,6 +375,10 @@ impl Pipeline<'_> {
             changed_in_focus: d.changed_in_focus,
             label: String::new(),
         });
+        if awaited && !d.changed {
+            // 空にする前の画面と同じだと確かめた。
+            self.ring.mark_verified(t);
+        }
         let mut s = lock(&shared.stats);
         s.kept += 1;
         if encoded {
@@ -378,7 +406,6 @@ fn run(
 ) {
     let fps = sanitized_fps(cfg.fps, 4.0);
     let period = Duration::from_secs_f64(1.0 / fps);
-    let idle_period = Duration::from_secs_f64(1.0 / sanitized_fps(cfg.idle_fps, 1.0).min(fps));
     let mut pipe = Pipeline {
         ring,
         clock,
@@ -392,14 +419,9 @@ fn run(
         focus,
     };
     let mut reported_permission = false;
-    while !is_stopped(shared) {
+    while !stopped_or_rest(shared) {
         let started = Instant::now();
         let outcome = catch_unwind(AssertUnwindSafe(|| pipe.step(grabber.as_mut(), shared)));
-        let period = if shared.idle.load(Ordering::SeqCst) {
-            idle_period
-        } else {
-            period
-        };
         let mut wait = period.saturating_sub(started.elapsed());
         let err = match outcome {
             Ok(Ok(())) => {
@@ -878,46 +900,35 @@ mod tests {
     }
 
     #[test]
-    fn set_active_switches_rate_and_wakes_at_once() {
-        // 最も遅いアイドルレート(毎秒0.1回、10秒周期)では、アイドル時の grab は
-        // 負荷にかかわらず稀で、5秒の `wait_until` の上限内でさらに grab を
-        // 増やせるのは、すぐに起こした場合だけである。
+    fn a_resting_capture_grabs_nothing_and_restarts_with_a_fresh_frame() {
         let cfg = CaptureConfig {
-            idle_fps: 0.1,
+            start_idle: true,
             ..fast_cfg()
         };
         let (cap, ring, probe) = start_reuse(cfg, false);
-        cap.set_active(false);
-        assert!(wait_until(|| ring.newest().is_some()));
-        let idle_grabs = probe.grabs.load(Ordering::SeqCst);
+        let grabs = || probe.grabs.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(50));
-        let after = probe.grabs.load(Ordering::SeqCst);
-        // 切り替わった時点で進行中だった grab までに収まる。
-        assert!(after <= idle_grabs + 1, "idle: {idle_grabs} -> {after}");
-        cap.set_active(true);
-        assert!(wait_until(
-            || probe.grabs.load(Ordering::SeqCst) >= after + 5
-        ));
-    }
+        assert_eq!(grabs(), 0, "nothing before the first run");
 
-    #[test]
-    fn idle_fps_above_fps_is_capped_and_bad_values_fall_back() {
-        for idle_fps in [1000.0, 0.0, f64::NAN] {
-            let cfg = CaptureConfig {
-                fps: 20.0,
-                idle_fps,
-                ..fast_cfg()
-            };
-            let (cap, ring, _probe) = start_reuse(cfg, false);
-            cap.set_active(false);
-            assert!(
-                wait_until(|| ring.newest().is_some()),
-                "idle_fps {idle_fps}"
-            );
-            let t = Instant::now();
-            drop(cap);
-            assert!(t.elapsed() < Duration::from_secs(1));
-        }
+        cap.set_active(true);
+        assert!(wait_until(|| ring.newest().is_some() && grabs() >= 3));
+        cap.set_active(false);
+        // 切り替わった時点で進行中だった grab が終わるのを待つ。
+        std::thread::sleep(Duration::from_millis(50));
+        let (rested, old) = (grabs(), ring.newest().expect("frame"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(grabs(), rested, "no grab while resting");
+
+        cap.set_active(true);
+        // 休む前の画面を、今の画面として返さない。
+        assert!(ring.newest().is_none_or(|f| f.seq > old.seq));
+        assert!(wait_until(|| ring.newest().is_some_and(|f| f.t > old.t)));
+
+        // 休んでいるスレッドも、すぐ止まる。
+        cap.set_active(false);
+        let t = Instant::now();
+        drop(cap);
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -1011,5 +1022,43 @@ mod tests {
         // 起こせば、10秒の間隔も待たない
         c.wake();
         assert!(ring.wait_first(Duration::from_secs(2)).await.is_some());
+    }
+
+    /// 休んだあとの最初の1枚は必ず届くが、休む前と同じ画面なら「変化した」とは言わない。
+    /// 言うと、直前の入力にアプリがもう反応したと読み違える。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_frame_after_a_rest_is_a_change_only_if_the_screen_changed() {
+        let script: Script = Arc::default();
+        let ring = Arc::new(FrameRing::new(8));
+        let cap = Capturer::start(
+            Box::new(FakeGrabber {
+                script: Arc::clone(&script),
+                fallback: 10,
+                panic_once: false,
+            }),
+            Arc::clone(&ring),
+            SessionClock::new(),
+            CaptureConfig {
+                fps: 50.0,
+                ..CaptureConfig::default()
+            },
+        );
+        let wait = Duration::from_secs(5);
+        assert!(ring.wait_first(wait).await.expect("a frame").changed);
+        let rest = || async {
+            cap.set_active(false);
+            // 休む直前に始めた grab が終わるのを待つ。
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        rest().await;
+        cap.set_active(true);
+        let same = ring.wait_first(wait).await.expect("a frame");
+        assert!(!same.changed && !same.changed_in_focus, "{same:?}");
+        assert!(!same.jpeg.is_empty());
+        rest().await;
+        lock(&script).extend((0..500).map(|_| Ok(solid(200))));
+        cap.set_active(true);
+        let other = ring.wait_first(wait).await.expect("a frame");
+        assert!(other.changed && other.changed_in_focus, "{other:?}");
     }
 }

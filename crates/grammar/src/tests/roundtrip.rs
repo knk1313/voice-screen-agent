@@ -300,6 +300,7 @@ fn table_with_ids() -> std::sync::Arc<vsa_types::ElementTable> {
             value: None,
             enabled: true,
             rect: Rect::new(0, 0, 1, 1),
+            front: true,
         })
         .collect();
     std::sync::Arc::new(ElementTable {

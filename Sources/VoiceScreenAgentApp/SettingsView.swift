@@ -10,11 +10,13 @@ import VoiceScreenAgentCore
 /// APIキーは行の「保存」でキーチェーンに入れ、すぐに反映する。
 struct SettingsView: View {
     @ObservedObject var controller: AgentController
+    @ObservedObject var handsFree: HandsFreeController
     @State private var draft = AppSettings()
     @State private var message: String?
     @State private var keyInput = ""
     @State private var keyMessage: String?
     @State private var grants: [String: Bool] = [:]
+    @State private var rulesError: String?
 
     private let permissionTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -23,6 +25,7 @@ struct SettingsView: View {
             SettingsPage {
                 modelSection
                 behaviorSection
+                listeningSection
                 activitySection
                 permissionSection
                 apiSection
@@ -113,6 +116,21 @@ struct SettingsView: View {
             SettingsToggleRow("連続入力を速くする",
                               subtitle: "文字入力がうまくいった直後は、モデルに考えさせずに次へ進む。画面の読み違いが増えることがある",
                               isOn: $draft.quickTurns)
+            SettingsDivider()
+            SettingsRow(title: "決まりごと",
+                        subtitle: rulesError ?? "「メールは Spark を使う」のように、1行に1つ書く。保存すると次の指示から効く") {
+                Button("ファイルを開く") { openRules() }
+                    .buttonStyle(.settings)
+            }
+        }
+    }
+
+    private func openRules() {
+        do {
+            try controller.paths.createRulesFileIfNeeded()
+            rulesError = NSWorkspace.shared.open(controller.paths.rulesFile) ? nil : "ファイルを開けなかった"
+        } catch {
+            rulesError = "ファイルを作れなかった：\(error.localizedDescription)"
         }
     }
 
@@ -120,6 +138,27 @@ struct SettingsView: View {
         Binding(
             get: { draft.autonomy == .auto },
             set: { draft.autonomy = $0 ? .auto : .ask }
+        )
+    }
+
+    // MARK: - 聞きっぱなしモード
+
+    private var listeningSection: some View {
+        SettingsSection("聞きっぱなしモード", footer: "\(handsFree.hotKeyWorks ? "\(GlobalHotKey.display) でオンとオフを切り替える" : "\(GlobalHotKey.display) はほかのアプリが使っているため、パネルのボタンで切り替える")。音声はMacの中で文字にし、外に送らない。ただし、聞こえた文は指示かどうかを確かめるため、会話や独り言も上のモデルに送る。ほかのアプリがマイクを使っている間（通話など）は聞かない。macOS 26 以降") {
+            SettingsRow(title: "自動で切るまで", subtitle: "指示がないまま、この時間がたったらマイクを切る") {
+                Picker("", selection: idleMinutes) {
+                    ForEach(ListeningSettings.idleMinutesChoices, id: \.self) { Text("\($0) 分").tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
+    }
+
+    private var idleMinutes: Binding<Int> {
+        Binding(
+            get: { handsFree.settings.idleMinutes },
+            set: { handsFree.setIdleMinutes($0) }
         )
     }
 

@@ -2220,15 +2220,98 @@ async fn the_fast_path_leaves_everything_uncertain_to_the_risk_model() {
     }
     let now = fast_now(&none, Some(&chrome), Some(&f));
     assert!(g.fast_path(&cmd, "enter my password", &now).is_none());
+    // Return は、検索欄とアドレスバーのほかでは、送信になりうる。
+    let send = typed("hello\n");
+    assert!(g.may_take_fast_path(&send));
+    assert!(g.fast_path(&send, "t", &now).is_none());
     for text in [
-        "hello\n",
         "a\tb",
+        "a\nsudo reboot",
         "sudo reboot",
         "rm -rf /",
         "hunter2-Secret!",
     ] {
         assert!(!g.may_take_fast_path(&typed(text)), "{text:?}");
     }
+}
+
+#[tokio::test]
+async fn return_in_a_search_field_and_text_in_a_document_need_no_judge() {
+    let decider = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let g = auto_gate(Arc::clone(&decider), FakeConfirmer::new(false));
+    let none = HeldState::default();
+    let (chrome, edit) = (app("com.google.Chrome"), app("com.apple.TextEdit"));
+    let slack = app("com.tinyspeck.slackmacgap");
+    let search = field("AXTextField", None, Some("Search"));
+    let body = field("AXTextArea", None, None);
+    let passes = |text: &str, receiver, focus, task| {
+        g.fast_path(
+            &typed(text),
+            task,
+            &fast_now(&none, Some(receiver), Some(focus)),
+        )
+        .is_some_and(|a| a.verdict == Verdict::Allow && !a.pause)
+    };
+    assert!(passes("天気\n", &chrome, &search, "t"));
+    assert!(!passes("a\nb\n", &chrome, &search, "t"), "two Returns");
+    assert!(passes("買い物\n- 牛乳\n\n- 卵\n", &edit, &body, "t"));
+    assert!(passes("牛乳", &edit, &body, "t"));
+    assert!(!passes("こんにちは\n", &slack, &body, "t"), "a chat sends");
+    assert!(!passes("牛乳\n", &edit, &body, "write my password"));
+    assert!(!passes("a\nhunter2-Secret!", &edit, &body, "t"));
+    assert!(decider.calls().is_empty());
+}
+
+/// 害がないとわかるものは、判定モデルにも利用者にも尋ねない。`Ask` では、いつも尋ねる。
+#[tokio::test]
+async fn auto_does_not_ask_the_judge_about_harmless_presses_and_opens() {
+    let decider = FakeDecider::new("primary", Behaviour::Score(4.0));
+    let auto = auto_gate(Arc::clone(&decider), FakeConfirmer::new(false));
+    let ask = RuleGate::new(
+        GateConfig::default(),
+        Some(Arc::clone(&decider) as Arc<dyn Decider>),
+        None,
+        None,
+    );
+    let ctx = |el: &str| format!("Target element (untrusted app text): {el}\nTask: x");
+    let open = |name: &str| ParsedCommand::canonical(Command::Open { name: name.into() }, 0);
+    for (cmd, ctx) in [
+        (
+            click(),
+            ctx("textfield \"Delete reason\" (under the point, topmost)"),
+        ),
+        (click(), ctx("textarea")),
+        (click(), ctx("popupbutton \"Repeat\"")),
+        (open("Slack"), "Task: x".to_owned()),
+    ] {
+        let a = auto.assess(&cmd, Some(frame()), &ctx).await;
+        assert_eq!((a.verdict, a.risk), (Verdict::Allow, None), "{ctx}");
+        assert!(decider.calls().is_empty(), "{ctx}");
+    }
+    for (cmd, ctx) in [
+        (click(), ctx("button \"Save\"")),
+        (click(), ctx("static \"textfield\"")),
+        // 名前のないボタンが上にあるか、表に載りきっていない。
+        (click(), ctx("textarea \"Message\" (under the point)")),
+        (
+            click(),
+            ctx("textarea \"Message\" (something else is on top)"),
+        ),
+        // 前の操作で開いたダイアログが、上にあるかもしれない。
+        (
+            click(),
+            ctx("textarea \"Message\" (as listed before the last action)"),
+        ),
+        (click(), "Task: click the textfield".to_owned()),
+        (open("https://example.com/leave?id=1"), "Task: x".to_owned()),
+    ] {
+        let before = decider.calls().len();
+        auto.assess(&cmd, Some(frame()), &ctx).await;
+        assert_eq!(decider.calls().len(), before + 1, "{ctx}");
+    }
+    let before = decider.calls().len();
+    ask.assess(&open("Slack"), None, "Task: x").await;
+    assert_eq!(decider.calls().len(), before + 1);
 }
 
 /// 危険なシェルの文を2つの `type` に分けても、近道では通らない。
@@ -2276,8 +2359,62 @@ async fn the_fast_path_covers_typing_into_a_numbered_field_with_the_same_rules()
     assert!(g.fast_path(&cmd, "t", &now).is_some());
     let now = fast_now(&none, Some(&chrome), Some(&password));
     assert!(g.fast_path(&cmd, "t", &now).is_none());
-    for text in ["hello\n", "sudo reboot", "hunter2-Secret!"] {
+    let send = into("hello\n");
+    let now = fast_now(&none, Some(&chrome), Some(&f));
+    assert!(g.fast_path(&send, "t", &now).is_none(), "it may submit");
+    let search = field("AXTextField", None, Some("Search"));
+    let now = fast_now(&none, Some(&chrome), Some(&search));
+    assert!(g.fast_path(&send, "t", &now).is_some());
+    for text in ["sudo reboot", "hunter2-Secret!"] {
         assert!(!g.may_take_fast_path(&into(text)), "{text:?}");
+    }
+}
+
+#[test]
+fn only_plain_keys_into_a_known_ordinary_app_go_unasked() {
+    let auto = auto_gate(
+        FakeDecider::new("primary", Behaviour::Score(4.0)),
+        FakeConfirmer::new(false),
+    );
+    let ask = RuleGate::new(GateConfig::default(), None, None, None);
+    let press = |keys: &[&str]| Command::Press {
+        keys: keys
+            .iter()
+            .map(|k| vsa_types::Key::canonical(k).expect("key"))
+            .collect(),
+    };
+    let (chrome, terminal) = (app("com.google.Chrome"), app("com.apple.Terminal"));
+    for keys in [&["cmd", "w"][..], &["cmd", "v"], &["control", "tab"]] {
+        let cmd = press(keys);
+        assert!(auto.may_press_unasked(&cmd, Some(&chrome)), "{keys:?}");
+        assert!(!auto.may_press_unasked(&cmd, Some(&terminal)), "{keys:?}");
+        assert!(!auto.may_press_unasked(&cmd, None), "{keys:?}");
+        assert!(!ask.may_press_unasked(&cmd, Some(&chrome)), "{keys:?}");
+    }
+    // ターミナルを内蔵するアプリ、知らないターミナル、bundle id を読めないアプリ。
+    let unnamed = AppRef {
+        bundle_id: None,
+        ..chrome.clone()
+    };
+    for other in [&app("com.microsoft.VSCode"), &app("dev.example.term")] {
+        for keys in [&["cmd", "v"], &["cmd", "w"], &["cmd", "r"]] {
+            let cmd = press(keys);
+            assert!(!auto.may_press_unasked(&cmd, Some(other)), "{keys:?}");
+        }
+        let cmd = press(&["cmd", "m"]);
+        assert!(auto.may_press_unasked(&cmd, Some(other)));
+        assert!(!auto.may_press_unasked(&cmd, Some(&unnamed)));
+    }
+    for keys in [
+        &["return"][..],
+        &["cmd", "delete"],
+        &["cmd", "q"],
+        &["delete"],
+    ] {
+        assert!(
+            !auto.may_press_unasked(&press(keys), Some(&chrome)),
+            "{keys:?}"
+        );
     }
 }
 

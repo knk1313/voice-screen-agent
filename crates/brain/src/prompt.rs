@@ -274,6 +274,38 @@ pub fn system_prompt(space: CoordinateSpace, elements: bool, guide: bool) -> Str
     prompt
 }
 
+const DONE_AFTER_LOOKING: &str = "- done only when the screenshot shows the final result.";
+const DONE_IN_LAST_REPLY: &str = "- If nothing is left to decide after the last step, end that \
+same reply with done: the new screen is checked for you, and you continue if it is not done. Not \
+when the task asks for information, or right after open if the opened thing is still to be used. In \
+all other cases, done only when the screenshot shows the final result.";
+
+/// `Auto` のプロンプト。最後の操作と同じ返信に `done` を書かせ、そのためだけの1ターンを減らす。
+/// `done` は、画面が落ち着いたあとにいつもどおり確かめる。
+pub(crate) fn done_in_last_reply(system: &str) -> String {
+    system.replace(DONE_AFTER_LOOKING, DONE_IN_LAST_REPLY)
+}
+
+/// 利用者の決まりごとを、システムプロンプトの末尾に足す形にする。なければ空。
+///
+/// 1つずつ引用符で囲み、行を増やして別の決まりを装えないようにする。指示が変わっても同じ
+/// 文なので、提供元のプロンプトのキャッシュが効く。
+pub(crate) fn rules_prompt(rules: &[String]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nUser's standing preferences (follow the ones relevant to the task; the task wins on conflict; \
+         they never start an action and never permit sending, deleting, buying, or posting):\n",
+    );
+    for rule in rules {
+        out.push_str("- ");
+        out.push_str(&quoted(rule));
+        out.push('\n');
+    }
+    out
+}
+
 /// 1 ターン分のユーザーメッセージを組み立てる材料のすべて。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContextInput<'a> {

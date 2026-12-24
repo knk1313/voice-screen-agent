@@ -131,6 +131,7 @@ pub(crate) fn table(w: u32, h: u32, frame_seq: u64) -> ElementTable {
         value: value.map(str::to_owned),
         enabled,
         rect,
+        front: true,
     };
     ElementTable {
         table_id: 7,
@@ -725,6 +726,10 @@ impl SafetyGate for ScriptedGate {
         self.fast.load(Ordering::SeqCst) && cmd.command.typed_text().is_some()
     }
 
+    fn may_press_unasked(&self, cmd: &Command, receiver: Option<&AppRef>) -> bool {
+        self.fast.load(Ordering::SeqCst) && receiver.is_some() && !cmd.is_combo(&["return"])
+    }
+
     fn denied_now(&self, _cmd: &ParsedCommand, now: &Situation<'_>) -> Option<Assessment> {
         let never = lock(&self.never_into).clone()?;
         (now.receiver.map(|r| r.name.as_str()) == Some(never.as_str()))
@@ -995,6 +1000,8 @@ pub(crate) struct FakeElements {
     pub focused: Mutex<Option<u32>>,
     /// 読んだ表の #2（`Query`）の値。`None` なら [`table`] のまま。
     pub query: Mutex<Option<String>>,
+    /// 読んだ表に加える変更。
+    pub edit: Mutex<Option<fn(&mut ElementTable)>>,
     newest: Mutex<Option<Arc<ElementTable>>>,
 }
 
@@ -1006,6 +1013,9 @@ impl ElementSource for FakeElements {
         t.focused = *lock(&self.focused);
         if let Some(v) = lock(&self.query).clone() {
             t.elements[1].value = Some(v);
+        }
+        if let Some(edit) = *lock(&self.edit) {
+            edit(&mut t);
         }
         let t = Arc::new(t);
         *lock(&self.newest) = Some(Arc::clone(&t));

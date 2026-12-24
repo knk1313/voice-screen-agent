@@ -13,9 +13,11 @@
 //! - [`safety`]、[`control`]：判定結果、stop フラグ、ユーザー入力のシグナル。
 //! - [`element`]：アクセシビリティの要素テーブル。
 //! - [`present`]、[`log`]、[`mode`]、[`clock`]：表示、テレメトリ、モード、時刻。
+//! - [`apps`]：話された名前から、アプリ・フォルダ・サイトを引く表。
 //! - [`limits`]：複数のクレートが一致させるべきサイズ。
 //! - [`text`]：人に見せる信頼できないテキストのための、唯一のサニタイザ。
 
+pub mod apps;
 pub mod audio;
 pub mod clock;
 pub mod command;

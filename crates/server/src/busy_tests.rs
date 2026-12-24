@@ -45,10 +45,19 @@ fn frame(dir: &Path) -> PathBuf {
 }
 
 fn rig_with(name: &str, planner: Arc<dyn Provider>, fake: FakeProvider, check: Duration) -> Rig {
-    let dir = temp_dir(name);
     let decider = FakeDecider::new()
         .with_probability("step_done", 0.9)
         .with_delay(check);
+    rig_deciding(name, planner, fake, decider)
+}
+
+fn rig_deciding(
+    name: &str,
+    planner: Arc<dyn Provider>,
+    fake: FakeProvider,
+    decider: FakeDecider,
+) -> Rig {
+    let dir = temp_dir(name);
     let options = RuntimeOptions {
         provider: "fake:test".into(),
         frames: vec![frame(&dir)],
@@ -62,7 +71,7 @@ fn rig_with(name: &str, planner: Arc<dyn Provider>, fake: FakeProvider, check: D
     };
     let hub = Arc::new(EventHub::new(8));
     let events = hub.subscribe().expect("room");
-    let agent = Arc::new(Agent::new(options, Vec::new(), hub));
+    let agent = Arc::new(Agent::new(options, Vec::new(), hub).with_rules_dir(dir.clone()));
     Rig {
         agent,
         planner: fake,
@@ -84,6 +93,15 @@ fn req(text: &str) -> TaskRequest {
         wait: false,
         if_busy: IfBusy::Follow,
         request_id: None,
+        heard: false,
+    }
+}
+
+/// つけっぱなしのマイクが拾った文。
+fn heard(text: &str) -> TaskRequest {
+    TaskRequest {
+        heard: true,
+        ..req(text)
     }
 }
 
@@ -405,6 +423,324 @@ async fn busy_09_a_correction_right_after_the_end_sees_the_earlier_request() {
     r.close().await;
 }
 
+/// `addressed_to_agent` に `p` で答える判定役にした [`rig`]。判定に `wait` かかる。
+fn listening(name: &str, p: f64, wait: Duration) -> Rig {
+    let planner = FakeProvider::new("test").with_replies([A_DONE, A_DONE]);
+    rig_deciding(
+        name,
+        Arc::new(planner.clone()),
+        planner,
+        FakeDecider::new()
+            .with_probability("step_done", 0.9)
+            .with_probability("addressed_to_agent", p)
+            .with_delay(wait),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_request_runs_and_talk_to_others_is_ignored() {
+    let r = listening("heard-yes", 0.7, Duration::ZERO);
+    let (status, v) = r.send(heard(A)).await;
+    assert_eq!(
+        (status, &v["disposition"]),
+        (StatusCode::ACCEPTED, &json!("started"))
+    );
+    r.finished("t_1").await;
+    // 直前の指示が、訂正かどうかの判定の材料になる。
+    r.send(heard("やっぱり16時にして")).await;
+    let asked = r.decider.calls();
+    let last = asked
+        .iter()
+        .rfind(|c| c.questions[0].name == "addressed_to_agent")
+        .expect("asked");
+    assert_eq!(last.text, "やっぱり16時にして");
+    assert!(last.questions[0].instructions.contains(A));
+    r.close().await;
+
+    let r = listening("heard-no", 0.69, Duration::ZERO);
+    let (status, v) = r.send(heard("明日の会議なんだけどさ")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "id": null, "disposition": "ignored", "error": null })
+    );
+    assert_eq!(r.planner.requests().len(), 0);
+    // 同じ文でも、打った指示は判定しない。
+    let (_, v) = r.send(req("明日の会議なんだけどさ")).await;
+    assert_eq!(v["disposition"], "started");
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_harmless_overheard_commands_skip_the_judge() {
+    let r = listening("heard-instant", 0.0, Duration::ZERO);
+    let (_, v) = r.send(heard("下にスクロールして")).await;
+    assert_eq!(v["disposition"], "started");
+    r.finished("t_1").await;
+    let (_, v) = r.send(heard("うん。")).await;
+    assert_eq!(v["disposition"], "ignored");
+    assert!(r.decider.calls().is_empty());
+    // 会話の切れ端でも形が合うもの。
+    for t in [
+        "コピー。",
+        "ペースト",
+        "元に戻して",
+        "タブを閉じて",
+        "エンター押して",
+        "全選択",
+        "YouTube開く",
+        "Googleで猫を検索して",
+    ] {
+        let (_, v) = r.send(heard(t)).await;
+        assert_eq!(v["disposition"], "ignored", "{t}");
+    }
+    r.close().await;
+}
+
+/// 「止めて」は、前の文の判定が終わるのを待たない。判定の間に止められた文は、始まらない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_stop_does_not_wait_and_drops_what_is_being_judged() {
+    let r = listening("heard-stop", 0.9, Duration::from_millis(800));
+    let agent = Arc::clone(&r.agent);
+    let judging = tokio::spawn(async move { agent.submit(heard(A)).await });
+    r.checking(1).await;
+    let t = std::time::Instant::now();
+    let (_, v) = r.send(heard("止めて")).await;
+    assert_eq!(v["disposition"], "stopped");
+    assert!(
+        t.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+    let (_, v) = judging
+        .await
+        .expect("joined")
+        .unwrap_or_else(|e| panic!("{:?}", e.body()));
+    assert_eq!(v["disposition"], "ignored");
+    assert_eq!(r.planner.requests().len(), 0);
+    r.close().await;
+}
+
+/// 話し言葉の停止は、判定中の文にも効く。停止キーと、マイクを切ったときの取り消しも同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_stops_the_agent_also_drops_what_is_being_judged() {
+    for how in ["spoken", "cancel"] {
+        let r = listening(
+            &format!("heard-drop-{how}"),
+            0.9,
+            Duration::from_millis(600),
+        );
+        let agent = Arc::clone(&r.agent);
+        let judging = tokio::spawn(async move { agent.submit(heard(A)).await });
+        r.checking(1).await;
+        if how == "spoken" {
+            let (_, v) = r.send(heard("ちょっと待って")).await;
+            assert_eq!(v["disposition"], "stopped");
+        } else {
+            r.agent.forget_heard();
+        }
+        let (_, v) = judging
+            .await
+            .expect("joined")
+            .unwrap_or_else(|e| panic!("{:?}", e.body()));
+        assert_eq!(v["disposition"], "ignored", "{how}");
+        assert_eq!(r.planner.requests().len(), 0, "{how}");
+        r.close().await;
+    }
+}
+
+/// 話の切れ目で先に尋ねた答えを、同じ文が届いたら使う。文が変わったら尋ね直す。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_saves_the_wait_only_for_the_same_words() {
+    let r = listening("heard-preview", 0.9, Duration::from_millis(700));
+    assert!(!r.agent.preview_heard(A), "nothing starts the runtime");
+    r.send(heard("下にスクロールして")).await;
+    r.finished("t_1").await;
+    for quiet in ["止めて", "うん", "下にスクロールして"] {
+        assert!(!r.agent.preview_heard(quiet), "{quiet}");
+    }
+    let asked = r.decider.calls().len();
+    assert!(r.agent.preview_heard("メモを"));
+    assert!(r.agent.preview_heard("メモを開いて日記を書いて"));
+    assert!(
+        r.agent.preview_heard("メモを開いて、日記を書いて"),
+        "the same words"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let t = std::time::Instant::now();
+    let (_, v) = r.send(heard("メモを開いて、日記を書いて。")).await;
+    assert_eq!(v["disposition"], "started");
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    r.finished("t_2").await;
+    let judged = r
+        .decider
+        .calls()
+        .iter()
+        .skip(asked)
+        .filter(|c| c.questions[0].name == "addressed_to_agent")
+        .count();
+    assert!(judged <= 2, "{judged}");
+
+    assert!(r.agent.preview_heard("カレンダーを見せて"));
+    r.agent.forget_heard();
+    let t = std::time::Instant::now();
+    r.send(heard("カレンダーを見せて")).await;
+    assert!(t.elapsed() >= Duration::from_millis(650), "asked again");
+    r.close().await;
+}
+
+/// 続けて話した指示は、実行中の指示を打ち切らない。待っている間に話したものは1つにつなげる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_said_one_after_another_all_run_in_order() {
+    let r = listening("heard-order", 0.9, Duration::from_millis(500));
+    r.send(heard(A)).await;
+    let (_, b) = r.send(heard("メモを開いてそれを書いて")).await;
+    assert_eq!(
+        (&b["disposition"], &b["replaces"]),
+        (&json!("queued"), &Value::Null)
+    );
+    let (_, c) = r.send(heard("最後に保存して")).await;
+    assert_eq!(c["disposition"], "queued");
+    let a = r.finished("t_1").await;
+    assert_eq!(
+        (&a["status"], &a["replaced_by"]),
+        (&json!("done"), &Value::Null)
+    );
+    let c = r.finished(c["id"].as_str().expect("id")).await;
+    assert_eq!(c["status"], "done");
+    let calls = r.planner.requests().len();
+    let plan = r.context(calls - 1);
+    assert!(
+        plan.contains("メモを開いてそれを書いて") && plan.contains("最後に保存して"),
+        "{plan}"
+    );
+    r.close().await;
+}
+
+/// 訂正なら、実行中の指示を区切りで終わらせて引き継ぐ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overheard_correction_takes_over_the_running_request() {
+    let planner = FakeProvider::new("test").with_replies([A_DONE, A_DONE]);
+    let r = rig_deciding(
+        "heard-fix",
+        Arc::new(planner.clone()),
+        planner,
+        FakeDecider::new()
+            .with_probability("step_done", 0.9)
+            .with_probability("addressed_to_agent", 0.9)
+            .with_probability("corrects_current", 0.9)
+            .with_delay(Duration::from_millis(500)),
+    );
+    r.send(heard(A)).await;
+    let (_, b) = r.send(heard("やっぱり16時にして")).await;
+    assert_eq!(
+        (&b["disposition"], &b["replaces"]),
+        (&json!("queued"), &json!("t_1"))
+    );
+    r.finished("t_2").await;
+    r.close().await;
+}
+
+/// 訂正の相手が判定の間に終わったら、次の指示を打ち切らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correction_never_cuts_a_request_it_was_not_about() {
+    let planner = FakeProvider::new("test").with_replies([A_DONE, A_DONE, A_DONE]);
+    let r = rig_deciding(
+        "heard-fix-late",
+        Arc::new(planner.clone()),
+        planner,
+        FakeDecider::new()
+            .with_probability("step_done", 0.9)
+            .with_probability("addressed_to_agent", 0.9)
+            .with_probability("corrects_current", 0.9)
+            .with_delay(Duration::from_millis(600)),
+    );
+    // A は打った指示で、`done` の確認に 600 ミリ秒かかる。
+    r.send(req(A)).await;
+    r.checking(1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let agent = Arc::clone(&r.agent);
+    let judging = tokio::spawn(async move { agent.submit(heard("やっぱり16時にして")).await });
+    r.checking(2).await;
+    r.finished("t_1").await;
+    let (_, b) = r.send(req("メモを開いて日記を書いて")).await;
+    assert_eq!(b["disposition"], "started");
+    let (_, c) = judging
+        .await
+        .expect("joined")
+        .unwrap_or_else(|e| panic!("{:?}", e.body()));
+    assert_eq!(
+        (&c["disposition"], &c["replaces"]),
+        (&json!("queued"), &Value::Null)
+    );
+    let b = r.finished(b["id"].as_str().expect("id")).await;
+    assert_eq!(
+        (&b["status"], &b["replaced_by"]),
+        (&json!("done"), &Value::Null)
+    );
+    r.close().await;
+}
+
+/// 打った指示と話した指示が混ざっても、待っている指示を失わない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_and_spoken_requests_waiting_together_are_joined() {
+    for typed_first in [true, false] {
+        let r = listening(
+            &format!("heard-mix-{typed_first}"),
+            0.9,
+            Duration::from_millis(500),
+        );
+        r.send(req(A)).await;
+        r.checking(1).await;
+        // 判定しない文にして、A の確認中に2つとも届かせる。
+        let (typed, spoken) = ("メモを開いてそれを書いて", "下にスクロールして");
+        let (first, second) = if typed_first {
+            (req(typed), heard(spoken))
+        } else {
+            (heard(spoken), req(typed))
+        };
+        let (_, b) = r.send(first).await;
+        assert_eq!(b["disposition"], "queued");
+        let (_, c) = r.send(second).await;
+        // 打った指示は、これまでどおり実行中の指示を引き継ぐ。
+        assert_eq!(
+            (&c["disposition"], &c["replaces"]),
+            (&json!("queued"), &json!("t_1"))
+        );
+        let c = r.finished(c["id"].as_str().expect("id")).await;
+        assert_eq!(c["status"], "done");
+        let plan = r.context(r.planner.requests().len() - 1);
+        assert!(plan.contains(typed) && plan.contains(spoken), "{plan}");
+        r.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edited_rules_reach_the_next_request_without_a_restart() {
+    let r = rig("rules", &[A_DONE, A_DONE], Duration::ZERO);
+    r.send(req(A)).await;
+    r.finished("t_1").await;
+    std::fs::write(
+        r.dir.join(crate::rules::RULES_FILE),
+        "予定は「dele」に入れる\n",
+    )
+    .unwrap();
+    r.send(req("16時にも入れて")).await;
+    r.finished("t_2").await;
+    let calls = r.planner.requests();
+    assert!(!calls[0].system.contains("standing preferences"));
+    assert!(
+        calls[1].system.contains("- \"予定は「dele」に入れる\""),
+        "{}",
+        calls[1].system
+    );
+    r.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn busy_11_a_stop_word_stops_and_makes_no_task() {
     let r = rig("11", &[A_DONE], Duration::from_secs(5));
@@ -424,6 +760,68 @@ async fn busy_11_a_stop_word_stops_and_makes_no_task() {
         v,
         json!({ "id": null, "stopped": false, "disposition": "stopped" })
     );
+    r.close().await;
+}
+
+/// 先回りの起動は、モデルへの接続を開くだけで、画面も指示も送らない。何度呼んでも、
+/// 指示と重なってもよい。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_starts_the_runtime_and_warms_the_connection_without_planning() {
+    let r = rig("prepare", &[A_DONE], Duration::from_millis(1));
+    assert!(r.agent.prepare());
+    until(|| r.planner.warm_up_count() == 1).await;
+    assert!(r.planner.requests().is_empty(), "nothing was sent");
+    assert_eq!(r.agent.status()["state"], "idle");
+    assert!(r.agent.prepare());
+    let (code, v) = r.send(req(A)).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(v["id"], "t_1", "prepare made no task");
+    assert_eq!(r.finished("t_1").await["status"], "done");
+    r.close().await;
+}
+
+/// `prepare` は指示ではないが、その起動も終了のときに残さない。残すと、入力を離さずに
+/// プロセスが終わることがある。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_during_prepare_leaves_no_runtime_and_none_starts_after_it() {
+    let r = rig("prepare-shutdown", &[], Duration::ZERO);
+    *crate::agent::tests_start_delay(&r.agent) = Duration::from_millis(400);
+    assert!(r.agent.prepare());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.agent.shutdown(Duration::from_secs(3)).await;
+    assert!(
+        !crate::agent::tests_stop_key(&r.agent, "test"),
+        "no runtime"
+    );
+    r.agent.prepare();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !crate::agent::tests_stop_key(&r.agent, "test"),
+        "none after"
+    );
+    r.close().await;
+}
+
+/// 音声入力では「止めて」が「止めてください。」と文字になる。動いている間は止め、
+/// 何も動いていなければ、画面への指示(動画を止めるなど)として受ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_11b_a_spoken_stop_stops_a_running_task_and_is_a_task_when_idle() {
+    let r = rig("11b", &[A_DONE, "done \"B\"\n"], Duration::from_secs(5));
+    r.send(req(A)).await;
+    r.checking(1).await;
+    let (code, v) = r.send(req("止めてください。")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({ "id": "t_1", "stopped": true, "disposition": "stopped" })
+    );
+    let a = r.finished("t_1").await;
+    assert_eq!(a["status"], "stopped");
+    assert_eq!(a["stopped_by"], "user");
+    assert!(r.agent.task("t_2").is_none(), "it made no task");
+    let (code, v) = r.send(req("止めてください。")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(v["disposition"], "started");
     r.close().await;
 }
 

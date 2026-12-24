@@ -80,6 +80,15 @@ public struct APIClient: Sendable {
         return URLSession(configuration: config)
     }()
 
+    /// 止めるためだけのセッション。返事を待つ呼び出しがたまって同時の接続の上限に達しても、停止は待たせない
+    private static let urgent: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
     public var baseURL: String { "http://127.0.0.1:\(port)" }
 
     // MARK: - 呼び出し
@@ -93,18 +102,47 @@ public struct APIClient: Sendable {
     }
 
     /// 指示を送る。`requestID` は Return の1回ごとに作り、送り直すときは同じ値を渡す
-    public func startTask(text: String, requestID: String) async throws -> StartTaskResponse {
+    /// `heard` は、つけっぱなしのマイクが拾った文のとき true にする
+    public func startTask(text: String, requestID: String, heard: Bool = false) async throws -> StartTaskResponse {
         let body: Data
         do {
-            body = try JSONEncoder().encode(StartTaskRequest(text: text, requestID: requestID))
+            body = try JSONEncoder().encode(StartTaskRequest(text: text, requestID: requestID, heard: heard))
         } catch {
             throw APIError.decoding(String(describing: error))
         }
         return try await send("POST", "/v1/tasks", body: body, timeout: Self.startTaskTimeout, as: StartTaskResponse.self)
     }
 
+    /// 次の指示がすぐ始まるように、エージェントの起動とモデルへの接続を先に済ませるよう頼む
+    public func prepare() async throws -> PrepareResponse {
+        try await send("POST", "/v1/prepare", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: PrepareResponse.self)
+    }
+
     public func stop() async throws -> StopResponse {
-        try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self)
+        try await send("POST", "/v1/stop", body: Data("{}".utf8), timeout: Self.defaultTimeout, as: StopResponse.self,
+                       session: Self.urgent)
+    }
+
+    /// 判定中の聞こえた文（`heard`）を、指示として受けないよう頼む。実行中の指示は続く
+    public func forgetHeard() async throws {
+        _ = try await send("POST", "/v1/heard/cancel", body: Data("{}".utf8), timeout: Self.defaultTimeout,
+                           as: OKResponse.self, session: Self.urgent)
+    }
+
+    /// 話し終わる前の文が指示かどうかを、先に判定させる。何も実行しない
+    public func previewHeard(_ text: String) async throws {
+        struct Request: Encodable {
+            let text: String
+        }
+        struct Response: Decodable {
+            let judging: Bool
+        }
+        let body = try JSONEncoder().encode(Request(text: text))
+        _ = try await send("POST", "/v1/heard/preview", body: body, timeout: Self.defaultTimeout, as: Response.self)
+    }
+
+    private struct OKResponse: Decodable {
+        let ok: Bool
     }
 
     /// 取り消せない操作の確認 `id` に答える。`approve` が true のときだけ実行される
@@ -153,11 +191,11 @@ public struct APIClient: Sendable {
     }
 
     private func send<T: Decodable>(_ method: String, _ path: String, body: Data?, timeout: TimeInterval,
-                                    as type: T.Type) async throws -> T {
+                                    as type: T.Type, session: URLSession? = nil) async throws -> T {
         let request = try makeRequest(method, path, body: body, timeout: timeout)
         let result: (Data, URLResponse)
         do {
-            result = try await Self.session.data(for: request)
+            result = try await (session ?? Self.session).data(for: request)
         } catch {
             throw APIError.transport(error.localizedDescription)
         }

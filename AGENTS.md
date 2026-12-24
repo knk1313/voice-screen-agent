@@ -25,7 +25,7 @@
 | .appを作って`/Applications`に置く | `scripts/build-app.sh --install` |
 | 起動 | `open "build/Voice Screen Agent.app"` |
 
-Swift は lint を入れていない。`swift build`で警告が出ないことを確かめる。Linux では Swift をビルドできないため、Swift の変更は Mac で確かめる。
+Swift は lint を入れていない。`swift build`で警告が出ないことを確かめる。Linux では Swift をビルドできないため、Swift の変更は Mac か、PRのCI（`.github/workflows/ci.yml`）で確かめる。
 
 ## 完了の前に確かめる
 
