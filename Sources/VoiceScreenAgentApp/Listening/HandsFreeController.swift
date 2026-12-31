@@ -79,7 +79,7 @@ final class HandsFreeController: ObservableObject {
         let current = generation
         phase = .preparing
         agent.prepare()
-        Task {
+        Task { [self] in
             guard await AVAudioApplication.requestRecordPermission() else {
                 self.fail("マイクの許可がありません。設定の「許可」から許可してください", generation: current)
                 return
