@@ -46,9 +46,13 @@ impl Fingerprint {
 /// `frame` と `table` の指紋。JPEG を読めなければ `None`。
 pub(crate) fn fingerprint(frame: &Frame, table: Option<&ElementTable>) -> Option<Fingerprint> {
     let img = load_from_memory_with_format(&frame.jpeg, ImageFormat::Jpeg).ok()?;
-    let small = image::imageops::resize(&img.to_luma8(), GRID_W, GRID_H, FilterType::Triangle);
+    let small = image::DynamicImage::from(img.into_luma8()).resize_exact(
+        GRID_W,
+        GRID_H,
+        FilterType::Triangle,
+    );
     Some(Fingerprint {
-        grid: small.into_raw(),
+        grid: small.into_luma8().into_raw(),
         table: table.map(table_hash),
     })
 }
