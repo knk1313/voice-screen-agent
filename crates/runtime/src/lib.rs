@@ -10,7 +10,7 @@
 //! キャプチャと tap を止める。
 //!
 //! フロントエンドが上に加えるもの: 表示のしかた([`vsa_types::Presenter`])、
-//! 確認のしかた([`vsa_types::Confirmer`]。[`Autonomy::Ask`] のときだけ使う)、
+//! 確認のしかた([`vsa_types::Confirmer`]。[`Autonomy::Auto`] では取り消せない操作だけに使う)、
 //! そして独自の開始時のルール(CLI で "yes" を入力させる処理とカウントダウン)。
 
 pub mod input;
@@ -102,8 +102,8 @@ pub struct RuntimeOptions {
     pub base_urls: Vec<(String, String)>,
     /// 実行ログを置くフォルダ。`None` なら [`default_log_dir`]。
     pub log_dir: Option<PathBuf>,
-    /// リスクのあるコマンドについて確認する。動作するセッションで `Autonomy::Ask` の
-    /// ときだけ使う。そこで `None` なら、そのようなコマンドは拒否される。
+    /// 確認する相手。動作するセッションで、`Autonomy::Ask` ではリスクのあるコマンド、
+    /// `Autonomy::Auto` では取り消せない操作に使う。`None` なら、そのコマンドは拒否される。
     pub confirmer: Option<Arc<dyn Confirmer>>,
     /// エージェント自身の UI をホストするプロセス(アプリ)。そこへの入力は拒否し、
     /// そのコントロールは読まない。
@@ -723,7 +723,7 @@ impl Runtime {
         *lock(&self.target) = app;
     }
 
-    /// 次のタスクから使う、`Autonomy::Ask` の confirmer。
+    /// 次のタスクから使う confirmer。
     pub fn set_confirmer(&self, confirmer: Option<Arc<dyn Confirmer>>) {
         *lock(&self.confirmer) = confirmer;
     }

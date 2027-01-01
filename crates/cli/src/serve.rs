@@ -142,7 +142,7 @@ fn options(a: &ServeArgs, keys: Option<KeyLookup>) -> Result<RuntimeOptions, Str
         key_envs,
         base_urls,
         log_dir: Some(crate::args::log_dir(a.log_dir.as_deref())),
-        // 尋ねる相手はいない。--autonomy ask では、確認が要るコマンドは断る。
+        // サーバーが、ランタイムの起動のあとに、アプリに尋ねる confirmer を入れる。
         confirmer: None,
         host_app_pid: None,
         capture_hidden_pids: Vec::new(),
