@@ -1691,6 +1691,33 @@ async fn a_target_named_like_delete_is_asked_whatever_the_score() {
 }
 
 #[tokio::test]
+async fn japanese_names_that_buy_or_throw_away_are_asked_even_when_the_judge_is_wrong_or_silent() {
+    for (name, english) in [
+        ("今すぐ買う", "Buy Now"),
+        ("ゴミ箱に入れる", "Move to Trash"),
+        ("ゴミ箱を空にする", "Empty Trash"),
+        ("アンインストール", "Uninstall"),
+    ] {
+        for judge in [|| Behaviour::Score(0.0), || Behaviour::Fail] {
+            for label in [english, name] {
+                let g = auto_gate(
+                    FakeDecider::new("primary", judge()),
+                    FakeConfirmer::new(false),
+                );
+                let ctx =
+                    format!("Target element (untrusted app text): button \"{label}\"\nTask: x");
+                let a = g.assess(&click(), Some(frame()), &ctx).await;
+                let held = HeldState::default();
+                let app = text_edit();
+                let f = g.finalize(&click(), a, &text_edit_now(&held, &app)).await;
+                assert!(f.asked, "{label}: {}", f.reason);
+                assert_eq!(f.verdict, Verdict::Deny, "{label}: {}", f.reason);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn auto_without_anyone_to_ask_does_not_run_an_irreversible_action() {
     let d = FakeDecider::new("primary", Behaviour::Score(4.0));
     let g = RuleGate::new(
