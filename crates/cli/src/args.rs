@@ -144,8 +144,9 @@ pub struct RunArgs {
     /// 音声入力と併用すると、エージェントが話している間はマイクをミュートする。
     #[arg(long)]
     pub speak: bool,
-    /// auto(デフォルト): 確認せずに動作する。
-    /// 有効なのは、hard deny のルール、この端末には入力しないルール、kill switch だけ。
+    /// auto(デフォルト): 確認せずに動作する。取り消せない操作(送信、削除、支払いなど)だけは、
+    /// 尋ねる相手がいないので実行しない。hard deny のルール、この端末には入力しないルール、
+    /// kill switch も有効。
     /// ask: リスクのあるコマンドをすべて decider で判定し、先に y/N で確認する。
     #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
     pub autonomy: Autonomy,
@@ -211,8 +212,9 @@ pub struct ServeArgs {
     /// drive(デフォルト)、background、guide のいずれか。
     #[arg(long, default_value = "drive", value_parser = parse_serve_mode, value_name = "MODE")]
     pub mode: Mode,
-    /// auto(デフォルト): 確認せずに動作する。
-    /// ask: 確認が必要になるコマンドは拒否する。サーバーには確認する相手がいないため。
+    /// auto(デフォルト): 取り消せない操作(送信、削除、支払いなど)の前だけ、API のイベント
+    /// `confirm` で確認する。
+    /// ask: リスクのあるコマンドをすべて判定し、同じイベントで確認する。答えがなければ実行しない。
     #[arg(long, default_value = "auto", value_parser = parse_autonomy, value_name = "auto|ask")]
     pub autonomy: Autonomy,
     /// 実行中のタスクを止める操作: esc(serve のデフォルト)または esc-twice。
