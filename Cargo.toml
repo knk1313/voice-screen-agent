@@ -46,6 +46,12 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# 画面の画像を読んで縮める処理は、最適化なしだと1回に0.3秒ほどかかり、テストの時間の半分以上を占める。
+[profile.dev.package]
+image.opt-level = 3
+zune-core.opt-level = 3
+zune-jpeg.opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
