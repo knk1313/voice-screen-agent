@@ -145,7 +145,7 @@ pub fn is_stop_word(text: &str) -> bool {
 }
 
 /// 話し言葉の停止で、止める意味を持つ部分。
-const SPOKEN_STOPS: [&str; 15] = [
+const SPOKEN_STOPS: [&str; 18] = [
     "止めて",
     "とめて",
     "やめて",
@@ -156,8 +156,11 @@ const SPOKEN_STOPS: [&str; 15] = [
     "ストップして",
     "ストップ",
     "停止して",
+    "停止",
     "中止して",
+    "中止",
     "キャンセルして",
+    "キャンセル",
     "stopit",
     "stop",
     "cancel",
@@ -840,11 +843,20 @@ mod tests {
             "中止してください",
             "キャンセルして。",
             "一旦止めて",
+            "停止、停止！",
+            "いったん停止。",
+            "ちょっと中止",
+            "えっと、キャンセル。",
+            "キャンセル、キャンセル！",
             "Please stop.",
             "Stop, stop!",
             "stop it",
         ] {
             assert!(is_spoken_stop(w), "{w}");
+        }
+        for w in STOP_WORDS {
+            let said = format!("えっと、{w}、{w}！");
+            assert!(is_spoken_stop(&said), "{said}");
         }
         for w in [
             "",
@@ -858,6 +870,9 @@ mod tests {
             "やめておいて",
             "待っているメールに返信して",
             "停止してから再起動して",
+            "一時停止",
+            "会議を中止",
+            "キャンセル待ち",
             "stop the music",
             "stopit now",
         ] {
